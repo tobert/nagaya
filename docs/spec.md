@@ -5394,9 +5394,11 @@ uses three cycles and closed messages, with no control vectors or layer loop.
 Before a job feeds tokens, the service verifies each object and its source digest, producer identity, native
 layout, length and position count. The rendered span carries the artifact id in the Recipe. A copy Quantum
 mounts each span in order, moving the job to a new slot, and the job feeds surrounding text normally. The
-Ledger charges one native part buffer on the host for the mount. A mount needs a second slot that holds the
-context. Snapshots at message boundaries use the normal store. Interval copies and reply heads are deferred for
-cartridge contexts. A generation can restore a matching context head before feeding its question.
+Ledger charges one native part buffer on the host for the mount. A build with cartridges reserves two fitting
+slots before feeding its prefix. The two slots alternate as source and destination across successive mounts.
+Cartridges are accepted in user and tool messages. The mount checks that floating-point parts are finite before
+publishing the destination. Snapshots at message boundaries use the normal store. Interval copies and reply
+heads are deferred for cartridge contexts. A generation can restore a matching head before feeding its question.
 
 For an FP32 live cache, the artifact manifest may name `global_format` as `f16` or `bf16`. An absent
 value means FP32. The compact formats round global K and V to nearest even and leave the sliding rings

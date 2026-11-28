@@ -114,6 +114,47 @@ impl Device {
     }
 }
 
+/// Own allocations while the engine is being opened.
+pub(crate) struct OpeningDevice<'a> {
+    card: &'a B70Card,
+    device: Option<Device>,
+}
+
+impl<'a> OpeningDevice<'a> {
+    pub(crate) fn new(card: &'a B70Card) -> Self {
+        Self {
+            card,
+            device: Some(Device::new(card)),
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> Device {
+        self.device.take().expect("opening device holds allocations")
+    }
+}
+
+impl std::ops::Deref for OpeningDevice<'_> {
+    type Target = Device;
+
+    fn deref(&self) -> &Device {
+        self.device.as_ref().expect("opening device holds allocations")
+    }
+}
+
+impl std::ops::DerefMut for OpeningDevice<'_> {
+    fn deref_mut(&mut self) -> &mut Device {
+        self.device.as_mut().expect("opening device holds allocations")
+    }
+}
+
+impl Drop for OpeningDevice<'_> {
+    fn drop(&mut self) {
+        if let Some(device) = &mut self.device {
+            device.free_all(self.card);
+        }
+    }
+}
+
 /// The device memory of the engine with its card, for an upload.
 pub struct OnCard<'a> {
     pub device: &'a mut Device,
@@ -131,5 +172,27 @@ impl Upload for OnCard<'_> {
 
     fn writes(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nagaya_mk_bmg::{INKLING2_KERNEL, KERNEL_ENTRY, level_zero::L0Cluster, vram::card_memory};
+
+    #[test]
+    #[ignore = "requires an exclusive B70 card"]
+    fn failed_open_guard_releases_device_memory() {
+        let pci = nagaya_mk_bmg::test_cards::card();
+        let cluster = L0Cluster::init_at(INKLING2_KERNEL, KERNEL_ENTRY, std::slice::from_ref(&pci)).unwrap();
+        let card = &cluster.cards[0];
+        let before = card_memory(&pci).unwrap().vram;
+        let bytes = 64 << 20;
+        {
+            let mut opening = OpeningDevice::new(card);
+            opening.zeros(card, bytes);
+            assert!(card_memory(&pci).unwrap().vram >= before + bytes as u64);
+        }
+        assert!(card_memory(&pci).unwrap().vram < before + bytes as u64);
     }
 }

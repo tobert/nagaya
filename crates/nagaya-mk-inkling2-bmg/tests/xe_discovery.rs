@@ -467,6 +467,10 @@ fn oracle_pages_preserve_cross_file_recall_at_original_positions() {
             engine.enable_compact_oracle(slot).unwrap();
             let moved = engine.move_compact_oracle_history_to_ram(slot).unwrap();
             assert_eq!(moved, 8 * CAPACITY * 2 * 2048);
+            let limits = engine.limits();
+            let host = limits.memory.mandatory.iter().find(|t| t.name == "kv.host").unwrap();
+            assert_eq!(host.bytes, moved as u64);
+            assert_kv_accounting(&limits);
             eprintln!(
                 "RAM to VRAM: {bytes} bytes across full-attention runs in {elapsed:?}; moved {moved} bytes of history to RAM"
             );
@@ -491,6 +495,19 @@ fn oracle_pages_preserve_cross_file_recall_at_original_positions() {
             "{result:?}"
         );
     }
+}
+
+#[cfg(feature = "oracle-pages")]
+fn assert_kv_accounting(limits: &nagaya_abi::Limits) {
+    let slot_bytes: u64 = limits.slots.iter().map(|slot| slot.bytes * u64::from(slot.count)).sum();
+    let kv_bytes: u64 = limits
+        .memory
+        .mandatory
+        .iter()
+        .filter(|term| matches!(term.name.as_str(), "kv" | "kv.host"))
+        .map(|term| term.bytes)
+        .sum();
+    assert_eq!(slot_bytes, kv_bytes);
 }
 
 #[cfg(feature = "oracle-pages")]
@@ -523,6 +540,7 @@ fn cartridge_mounts_directly_into_ram_history() {
         .unwrap();
     assert_eq!(host.bytes, 8 * 1024 * 1024 * 1024);
     assert_eq!(host.tier, nagaya_abi::Tier::Host);
+    assert_kv_accounting(&engine.limits());
 
     let id = cartridge::compile(&mut engine, 0, &tokenizer, &source, lib.path()).unwrap();
     let digest = *blake3::hash(source.as_bytes()).as_bytes();
@@ -559,6 +577,10 @@ fn cartridge_mounts_directly_into_ram_history() {
     assert_eq!(engine.slot_clear(2), nagaya_abi::WriteResult::Ok);
     let mut artifact = Artifact::open(lib.path(), id).unwrap();
     engine.mount_into_ram_slot(0, 2, &digest, &mut artifact).unwrap();
+    let segment = card::segment(2, end, &suffix, &[last]);
+    assert!(engine.pass(&[segment], &[]).is_err());
+    engine.set_oracle_page_windows(2, [0, 32]).unwrap();
+    engine.enable_compact_oracle(2).unwrap();
     let restored = card::pass(&mut engine, 2, end, &suffix, &[last]).remove(0);
     assert_eq!(card::other_bits(&actual, &restored).0, 0);
     let at = last + 1;

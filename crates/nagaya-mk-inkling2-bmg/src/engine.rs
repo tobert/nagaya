@@ -17,7 +17,7 @@ use nagaya_mk_bmg::ring::Ring;
 use nagaya_mk_bmg::safetensors::{MappedSafeTensors, SafeTensorsView};
 use nagaya_mk_bmg::{IGC_REVISION, INKLING2_KERNEL, INKLING2_PROFILE_KERNEL, KERNEL_ENTRY, OCLOC_VERSION};
 
-use crate::device::{Device, OnCard};
+use crate::device::{Device, OnCard, OpeningDevice};
 use crate::host::ops::HIDDEN;
 use crate::host::weights::LOGITS;
 use crate::media::{Grid, HeldRows};
@@ -336,6 +336,24 @@ impl Inkling2Engine {
     }
 
     #[cfg(feature = "oracle-pages")]
+    fn clear_oracle_selection(&mut self, slot: usize) {
+        let memory = &mut self.slots[slot];
+        memory.oracle_windows = None;
+        memory.oracle_active = false;
+        self.identity.numbers.remove(&format!("oracle.slot.{slot}"));
+        self.identity.numbers.remove(&format!("oracle.compact.slot.{slot}"));
+    }
+
+    #[cfg(feature = "oracle-pages")]
+    pub(crate) fn dense_producer_for_slot(&self, slot: SlotId) -> Result<[u8; 32], String> {
+        let memory = self.slots.get(slot as usize).ok_or("unknown cartridge scratch slot")?;
+        if memory.oracle_host_history || memory.oracle_windows.is_some() {
+            return Err("cartridge compilation needs a dense scratch slot".into());
+        }
+        Ok(self.dense_cartridge_producer)
+    }
+
+    #[cfg(feature = "oracle-pages")]
     fn refresh_oracle_recent(&self, slot: usize) {
         let memory = &self.slots[slot];
         let end = self.held.n[slot] as usize;
@@ -371,7 +389,9 @@ impl Inkling2Engine {
             }
         }
         memory.oracle_host_history = true;
-        Ok(old_device_bytes - self.device.bytes)
+        let moved = old_device_bytes - self.device.bytes;
+        Self::charge_host_kv(&mut self.limits, moved as u64);
+        Ok(moved)
     }
 
     /// Exercise the selected-page transfer on real model state before the offline oracle readout.
@@ -463,6 +483,31 @@ impl Inkling2Engine {
         crate::cartridge::mount_with_producer(self, prefix, destination, source_digest, artifact, &producer)
     }
 
+    fn charge_host_kv(limits: &mut Limits, host_kv: u64) {
+        if host_kv == 0 {
+            return;
+        }
+        let terms = &mut limits.memory.mandatory;
+        let device = terms.iter_mut().find(|term| term.name == "kv").expect("KV memory term");
+        device.bytes -= host_kv;
+        if let Some(host) = terms.iter_mut().find(|term| term.name == "kv.host") {
+            host.bytes += host_kv;
+        } else {
+            terms.push(nagaya_abi::MandatoryTerm {
+                name: "kv.host".into(),
+                tier: nagaya_abi::Tier::Host,
+                bytes: host_kv,
+                lifetime: nagaya_abi::Lifetime::Engine,
+                kinds: vec![
+                    nagaya_abi::Kind::Decode,
+                    nagaya_abi::Kind::Prefill,
+                    nagaya_abi::Kind::Read,
+                    nagaya_abi::Kind::Copy,
+                ],
+            });
+        }
+    }
+
     fn open_with(config: Config, pci: &str, kernel: Kernel, ram_slots: &[SlotId]) -> Result<Self, String> {
         config.check()?;
         let dir = config.model_dir.clone();
@@ -501,19 +546,9 @@ impl Inkling2Engine {
         // Only the engine's card gets a context, so the open does not stall the work of another card.
         let cluster = L0Cluster::init_at(kernel.1, KERNEL_ENTRY, &[pci.to_owned()])?;
         let card = &cluster.cards[0];
-        // The profile binary reads its buffer of clocks from argument 7 at each launch, the first at this open too.
-        let profile = (kernel.0 == PROFILE_KERNEL.0).then(|| {
-            let clocks = card.alloc_device_usm::<u64>(PROFILE_BYTES / 8);
-            card.fill_zero_sync(clocks as *mut std::ffi::c_void, PROFILE_BYTES);
-            // SAFETY: the card holds the profile binary, and the buffer holds PROFILE_BYTES bytes of this card.
-            unsafe { card.set_profile(clocks as *mut std::ffi::c_void) };
-            Profile {
-                clocks,
-                launches: Vec::new(),
-            }
-        });
         let driver = cluster.driver_version();
-        let mut device = Device::new(card);
+        let identity = identity_of(model, checkpoint_digest, facts, &config, pci, driver, kernel)?;
+        let mut device = OpeningDevice::new(card);
         let weights = weights::load(
             &mut OnCard {
                 device: &mut device,
@@ -586,27 +621,7 @@ impl Inkling2Engine {
         };
         #[cfg(not(feature = "oracle-pages"))]
         let oracle_work = 0;
-        if host_kv > 0 {
-            let term = limits
-                .memory
-                .mandatory
-                .iter_mut()
-                .find(|t| t.name == "kv")
-                .expect("KV memory term");
-            term.bytes -= host_kv;
-            limits.memory.mandatory.push(nagaya_abi::MandatoryTerm {
-                name: "kv.host".into(),
-                tier: nagaya_abi::Tier::Host,
-                bytes: host_kv,
-                lifetime: nagaya_abi::Lifetime::Engine,
-                kinds: vec![
-                    nagaya_abi::Kind::Decode,
-                    nagaya_abi::Kind::Prefill,
-                    nagaya_abi::Kind::Read,
-                    nagaya_abi::Kind::Copy,
-                ],
-            });
-        }
+        Self::charge_host_kv(&mut limits, host_kv);
         limits.check()?;
         let planned = planned_weights + vision::WEIGHTS_BYTES as u64 + config.slots_bytes() - host_kv
             + spec::bufs_bytes(config.max_block)
@@ -620,6 +635,17 @@ impl Inkling2Engine {
                 device.bytes
             ));
         }
+        // The profile binary reads its buffer of clocks from argument 7 at each launch, the first at this open too.
+        let profile = (kernel.0 == PROFILE_KERNEL.0).then(|| {
+            let clocks = card.alloc_device_usm::<u64>(PROFILE_BYTES / 8);
+            card.fill_zero_sync(clocks as *mut std::ffi::c_void, PROFILE_BYTES);
+            // SAFETY: the card holds the profile binary, and the buffer holds PROFILE_BYTES bytes of this card.
+            unsafe { card.set_profile(clocks as *mut std::ffi::c_void) };
+            Profile {
+                clocks,
+                launches: Vec::new(),
+            }
+        });
         let mut ring = Ring::new(card, spec::scratch_floats(config.max_seq()));
         // Under memory pressure, the driver gives a buffer its memory only at its first use. The open writes each
         // other buffer, so it fills the ring too, and the check sees all of it.
@@ -645,14 +671,13 @@ impl Inkling2Engine {
         }
         if let Err(message) = fits {
             ring.free(card);
-            device.free_all(card);
             if let Some(profile) = &profile {
                 card.free(profile.clocks as *mut std::ffi::c_void);
             }
             return Err(message);
         }
 
-        let identity = identity_of(model, checkpoint_digest, facts, &config, pci, driver, kernel)?;
+        let device = device.finish();
         let runs = (1..=usize::from(limits_cycles_max(&limits))).map(spec::runs).collect();
         let held = Held::with_cache(&config.seqs(), config.extra_runs, config.cache);
         Ok(Self {
@@ -928,6 +953,13 @@ impl Inkling2Engine {
         }
         // The check comes before the clear, so a refused probe changes nothing.
         let block = self.held.check_probe(slot, ids, self.config.max_block)?;
+        #[cfg(feature = "oracle-pages")]
+        {
+            if self.slots[slot].oracle_host_history {
+                return Err("a residual probe needs a dense scratch slot".into());
+            }
+            self.clear_oracle_selection(slot);
+        }
         self.held.clear(slot);
         self.forward(
             slot,
@@ -1129,11 +1161,12 @@ impl Engine for Inkling2Engine {
         self.last_error = None;
         if segments.len() > 1 {
             #[cfg(feature = "oracle-pages")]
-            if self
-                .slots
-                .iter()
-                .any(|slot| slot.oracle_windows.is_some() || slot.oracle_host_history)
-            {
+            if segments.iter().any(|segment| {
+                let State::Slot(slot) = segment.state;
+                self.slots
+                    .get(slot as usize)
+                    .is_some_and(|memory| memory.oracle_windows.is_some() || memory.oracle_host_history)
+            }) {
                 return Err(self.fail(refused("the offline oracle probe requires single-slot passes".into())));
             }
             return self.pass_batch(segments, taps);
@@ -1313,6 +1346,8 @@ impl Parts for Inkling2Engine {
             Ok(slot) => {
                 if n == 0 {
                     self.zero_conv(slot);
+                    #[cfg(feature = "oracle-pages")]
+                    self.clear_oracle_selection(slot);
                 }
                 self.held.set_n(slot, n);
                 #[cfg(feature = "oracle-pages")]
@@ -1336,6 +1371,8 @@ impl Slots for Inkling2Engine {
         }
         self.held.clear(slot as usize);
         self.zero_conv(slot as usize);
+        #[cfg(feature = "oracle-pages")]
+        self.clear_oracle_selection(slot as usize);
         WriteResult::Ok
     }
 }
@@ -1347,5 +1384,36 @@ impl Coverage for Inkling2Engine {
 
     fn fits(&self, coverage: &CoverageSpan, slot: SlotId) -> Result<(), String> {
         self.held.fits(slot as usize, coverage)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn host_kv_charge_preserves_logical_slot_bytes() {
+        let config = Config {
+            model_dir: PathBuf::new(),
+            slots: vec![4096; 2],
+            max_block: spec::DEFAULT_MAX_BLOCK,
+            extra_runs: spec::DEFAULT_EXTRA_RUNS,
+            cache: spec::KvFormat::Bf16,
+        };
+        let mut limits = spec::limits(&config, 1);
+        Inkling2Engine::charge_host_kv(&mut limits, 4096);
+        Inkling2Engine::charge_host_kv(&mut limits, 8192);
+        let kv = limits.memory.mandatory.iter().find(|term| term.name == "kv").unwrap();
+        let host = limits
+            .memory
+            .mandatory
+            .iter()
+            .find(|term| term.name == "kv.host")
+            .unwrap();
+        assert_eq!(host.tier, nagaya_abi::Tier::Host);
+        assert_eq!(host.bytes, 12288);
+        assert_eq!(kv.bytes + host.bytes, config.slots_bytes());
+        limits.check().unwrap();
     }
 }

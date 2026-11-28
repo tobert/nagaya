@@ -94,7 +94,10 @@ fn content_json(m: &Message, index: usize, failed: bool) -> Result<Option<Json>,
             for (j, p) in parts.iter().enumerate() {
                 list.push(match p {
                     Part::Text { text: t } => Json::Object(vec![pair("type", text("text")), pair("text", text(t))]),
-                    Part::Cartridge { .. } => Json::Object(vec![pair("type", text("image"))]),
+                    Part::Cartridge { .. } => {
+                        check_media_role(m.role, index, j, "a cartridge")?;
+                        Json::Object(vec![pair("type", text("image"))])
+                    }
                     Part::Object { mime, .. } => {
                         check_image(m.role, index, j, mime)?;
                         Json::Object(vec![pair("type", text("image"))])
@@ -123,12 +126,16 @@ fn check_image(role: Role, message: usize, part: usize, mime: &str) -> Result<()
             ),
         ));
     }
+    check_media_role(role, message, part, "an image")
+}
+
+fn check_media_role(role: Role, message: usize, part: usize, media: &str) -> Result<(), FamilyError> {
     if !matches!(role, Role::User | Role::Tool) {
         return Err(FamilyError::client_param(
-            param,
+            part_param(message, part),
             format!(
-                "nothing ran: Inkling 2 reads an image in a user or a tool message, not in a {} message. Move the \
-                 image to a user message.",
+                "nothing ran: Inkling 2 reads {media} in a user or a tool message, not in a {} message. Move \
+                 the part to a user message.",
                 role_str(role)
             ),
         ));
@@ -168,7 +175,10 @@ pub(crate) fn image_parts(messages: &[Message]) -> Result<Vec<ImagePart>, Family
                     check_image(m.role, i, j, mime)?;
                     (id, mime.as_str())
                 }
-                Part::Cartridge { id, .. } => (id, gogi_proto::objects::CARTRIDGE_MIME),
+                Part::Cartridge { id, .. } => {
+                    check_media_role(m.role, i, j, "a cartridge")?;
+                    (id, gogi_proto::objects::CARTRIDGE_MIME)
+                }
                 Part::Text { .. } => continue,
             };
             out.push(ImagePart {
@@ -282,4 +292,26 @@ pub(crate) fn message_strings(m: &Message) -> Vec<&str> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cartridge_parts_require_a_user_or_tool_role() {
+        for (role, accepted) in [("user", true), ("assistant", false), ("system", false)] {
+            let message: Message = serde_json::from_value(serde_json::json!({
+                "role": role,
+                "content": [{
+                    "type": "cartridge",
+                    "id": format!("blake3:{}", "a".repeat(64)),
+                    "source_digest": format!("blake3:{}", "b".repeat(64))
+                }]
+            }))
+            .unwrap();
+            assert_eq!(content_json(&message, 0, false).is_ok(), accepted);
+            assert_eq!(image_parts(&[message]).is_ok(), accepted);
+        }
+    }
 }

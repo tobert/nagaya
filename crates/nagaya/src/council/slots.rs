@@ -117,3 +117,62 @@ pub fn take(
     }
     Err(if fitting { NoSlot::Busy } else { NoSlot::TooLarge })
 }
+
+/// Reserve two fitting slots under one lock. Neither slot is held on failure.
+pub fn take_pair(
+    pool: &Arc<Mutex<SlotPool>>,
+    engine: &mut dyn Engine,
+    limits: &Limits,
+    tokens: usize,
+) -> Result<(SlotLease, SlotLease), NoSlot> {
+    let mut held = pool.lock().expect("the slot pool lock is poisoned");
+    let mut fitting = 0;
+    let mut first = None;
+    for slot in 0..held.len() as u32 {
+        if !fits(engine, limits, slot, tokens) {
+            continue;
+        }
+        fitting += 1;
+        if held.busy[slot as usize] {
+            continue;
+        }
+        if let Some(first) = first {
+            held.busy[first as usize] = true;
+            held.busy[slot as usize] = true;
+            let lease = |slot| SlotLease {
+                pool: Arc::clone(pool),
+                slot,
+            };
+            return Ok((lease(first), lease(slot)));
+        }
+        first = Some(slot);
+    }
+    Err(if fitting < 2 { NoSlot::TooLarge } else { NoSlot::Busy })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nagaya_abi::{SlotLimit, fake::FakeAlways};
+
+    #[test]
+    fn cartridge_pair_reservation_is_all_or_nothing() {
+        let mut engine = FakeAlways::with_slots(vec![SlotLimit {
+            bytes: 16384,
+            count: 2,
+            tokens: 4096,
+        }]);
+        let limits = engine.limits();
+        let pool = Arc::new(Mutex::new(SlotPool::new(&limits)));
+        let held = take(&pool, &mut engine, &limits, 128).unwrap();
+        assert_eq!(take_pair(&pool, &mut engine, &limits, 128).unwrap_err(), NoSlot::Busy);
+        assert_eq!(pool.lock().unwrap().free(), 1);
+        drop(held);
+        let pair = take_pair(&pool, &mut engine, &limits, 128).unwrap();
+        assert_eq!((pair.0.slot(), pair.1.slot()), (0, 1));
+        assert_eq!(pool.lock().unwrap().free(), 0);
+        assert_eq!(take_pair(&pool, &mut engine, &limits, 128).unwrap_err(), NoSlot::Busy);
+        drop(pair);
+        assert_eq!(pool.lock().unwrap().free(), 2);
+    }
+}

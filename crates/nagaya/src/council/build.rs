@@ -711,6 +711,7 @@ pub struct ContextBody<T: Then> {
     /// the job knows that.
     room: usize,
     lease: Option<SlotLease>,
+    cartridge_spare: Option<SlotLease>,
     started: bool,
     /// True while the build runs, before its work starts.
     building: bool,
@@ -798,6 +799,7 @@ impl<T: Then> ContextBody<T> {
             inserted: Vec::new(),
             room,
             lease: None,
+            cartridge_spare: None,
             started: false,
             building: true,
             waiting: false,
@@ -1043,6 +1045,7 @@ impl<T: Then> ContextBody<T> {
     fn send(&mut self, result: Result<Finished<T>, ServiceError>) {
         self.untrack();
         self.lease = None;
+        self.cartridge_spare = None;
         // The mark is host memory. Free it and its charge before the caller hears the result.
         self.mark = None;
         if let Some(tx) = self.tx.take() {
@@ -1074,14 +1077,23 @@ impl<T: Then> ContextBody<T> {
             require_cartridge_slots(&self.shared, engine, self.room)?;
             cartridge_room(self.room)
         };
-        let lease =
-            slots::take(&self.shared.pool, engine, &self.shared.limits, room).map_err(|reason| match reason {
-                NoSlot::TooLarge => too_large(self.room),
-                NoSlot::Busy => ServiceError::Busy(format!(
-                    "every slot that holds {} tokens is in use; try again, or send the request as batch",
-                    self.room
-                )),
-            })?;
+        let result = if self.mounts.is_empty() {
+            slots::take(&self.shared.pool, engine, &self.shared.limits, room).map(|lease| (lease, None))
+        } else {
+            slots::take_pair(&self.shared.pool, engine, &self.shared.limits, room)
+                .map(|(lease, spare)| (lease, Some(spare)))
+        };
+        let (lease, spare) = result.map_err(|reason| match reason {
+            NoSlot::TooLarge => too_large(self.room),
+            NoSlot::Busy if !self.mounts.is_empty() => {
+                ServiceError::Busy("mounting a cartridge needs two free slots".into())
+            }
+            NoSlot::Busy => ServiceError::Busy(format!(
+                "every slot that holds {} tokens is in use; try again, or send the request as batch",
+                self.room
+            )),
+        })?;
+        self.cartridge_spare = spare;
         let slot = lease.slot();
         self.lease = Some(lease);
         let state = self.state();
@@ -1223,6 +1235,7 @@ impl<T: Then> ContextBody<T> {
     /// Ask the work for its next want, and plan the quanta of the want.
     fn next_want(&mut self, engine: &mut dyn Engine, got: Got) -> Result<Ran, ServiceError> {
         self.building = false;
+        self.cartridge_spare = None;
         let want = self
             .then
             .as_mut()
@@ -1355,17 +1368,11 @@ impl<T: Then> ContextBody<T> {
     #[cfg(feature = "xe")]
     fn mount_cartridge(&mut self, index: usize, engine: &mut dyn Engine) -> Result<(), ServiceError> {
         let prefix = self.slot();
-        let lease = slots::take(
-            &self.shared.pool,
-            engine,
-            &self.shared.limits,
-            cartridge_room(self.room),
-        )
-        .map_err(|reason| match reason {
-            NoSlot::TooLarge => too_large(self.room),
-            NoSlot::Busy => ServiceError::Busy("mounting a cartridge needs a second free slot".into()),
-        })?;
-        let dest = lease.slot();
+        let dest = self
+            .cartridge_spare
+            .as_ref()
+            .expect("a cartridge build reserves two slots")
+            .slot();
         let mount = &mut self.mounts[index];
         if self.fed.len() != mount.first {
             return Err(ServiceError::internal("cartridge is out of order in the context"));
@@ -1382,7 +1389,7 @@ impl<T: Then> ContextBody<T> {
             return Err(ServiceError::internal("cartridge published the wrong position"));
         }
         self.fed.extend_from_slice(&self.tokens[mount.first..end]);
-        self.lease = Some(lease);
+        std::mem::swap(&mut self.lease, &mut self.cartridge_spare);
         Ok(())
     }
 

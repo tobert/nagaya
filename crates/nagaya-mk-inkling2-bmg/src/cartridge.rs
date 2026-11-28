@@ -86,6 +86,25 @@ fn unpack_global(plane: &mut [u8], format: GlobalFormat) -> Result<(), String> {
     Ok(())
 }
 
+fn check_finite(dtype: Dtype, bytes: &[u8]) -> Result<(), String> {
+    let invalid = match dtype {
+        Dtype::BF16 => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .position(|&raw| u16::from_le_bytes(raw) & 0x7f80 == 0x7f80),
+        Dtype::F32 => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .position(|&raw| !f32::from_le_bytes(raw).is_finite()),
+        _ => None,
+    };
+    invalid.map_or(Ok(()), |index| {
+        Err(format!("non-finite {dtype:?} value {index} in cartridge"))
+    })
+}
+
 fn io(error: std::io::Error) -> String {
     error.to_string()
 }
@@ -199,14 +218,11 @@ pub fn compile_with_format(
     let end = n + PREFIX_TOKENS as u64;
     fits(engine, layout, slot, end)?;
     let block = engine.limits().max_pass_inputs;
-    let mut manifest = Manifest::new(
-        identity_digest(&identity),
-        CYCLES,
-        source.as_bytes(),
-        &tokens,
-        &prefix,
-        block,
-    );
+    #[cfg(feature = "oracle-pages")]
+    let producer = engine.dense_producer_for_slot(slot)?;
+    #[cfg(not(feature = "oracle-pages"))]
+    let producer = identity_digest(&identity);
+    let mut manifest = Manifest::new(producer, CYCLES, source.as_bytes(), &tokens, &prefix, block);
     manifest.global_format = format;
     let state = State::Slot(slot);
     let result = (|| {
@@ -402,6 +418,7 @@ pub(crate) fn mount_with_producer(
                     unpack_global(payload, format)?;
                 } else {
                     reader.read_exact(payload).map_err(io)?;
+                    check_finite(limits.dtype, payload).map_err(|error| format!("{}: {error}", limits.name))?;
                 }
                 if head != 0 {
                     parts
@@ -442,6 +459,14 @@ pub(crate) fn mount_with_producer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_float_parts_require_finite_values() {
+        assert!(check_finite(Dtype::BF16, &0x3f80u16.to_le_bytes()).is_ok());
+        assert!(check_finite(Dtype::BF16, &0x7f80u16.to_le_bytes()).is_err());
+        assert!(check_finite(Dtype::F32, &f32::NAN.to_le_bytes()).is_err());
+        assert!(check_finite(Dtype::U32, &3u32.to_le_bytes()).is_ok());
+    }
 
     #[test]
     fn packed_planes_round_to_nearest_even_and_widen_without_overwriting() {
