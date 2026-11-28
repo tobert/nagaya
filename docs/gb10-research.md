@@ -199,24 +199,110 @@ These floors are estimates from counts, with no attention and no epilogue. A fai
 - Gain: a stored prefix costs seconds, not minutes.
 - Bits: no change. A restore gives the bits of the prefill.
 
-### P9. A prefill in chunks that run apart
+### P9. Inkling 2 cartridges
 
-- Fact: the trunk uses no RoPE, so a key does not hold its position. A key of a chunk that ran from position 0 can
-  go to another position with no change.
-- Fact: 40 of the 48 runs read only the 1,024 positions before a row. Only the 8 full runs and the convolution
-  states read further back.
-- Idea: prefill each chunk of a document alone, from an empty slot, on any card or node and at any time. Then splice
-  the chunks: put the keys and values of the full runs of each chunk into one slot, at the chunk's positions. Two
-  forms:
-  - (a) no repair;
-  - (b) a repair: run the first 1,024 positions of each chunk again with the true context before them, so that its
-    sliding rings and convolution states are right.
-- Gain: a prefill that is parallel across nodes and runs as text arrives. A stored chunk loads with no prefill (P8).
-  A document that many contexts share is prefilled once.
-- Bits: they move against a straight prefill. The chunks are part of the recipe (spec 6), so the same chunks give
-  the same bits: a spliced context is a new recipe with its own identity, not a fallback.
-- First measure: a PG-19 text of 32K positions, straight and in chunks of 4K and 8K, forms (a) and (b). Compare the
-  top token and the KL of the next 256 tokens against the straight prefill, and the needles of L4.
+[Pre-Processed KV Cartridges & Sparse Paging](https://eriskii.net/research/inkling-ikv) measures independent
+prefill on Inkling 2 Mini. Global keys have no RoPE phase to undo at a new position. Their contents still depend
+on the build prefix, and earlier full runs can propagate that dependence into later sliding runs. Long-context
+query scaling also depends on position. A cartridge therefore defines a different computation from straight prefill.
+
+**Proposed.** Start on BMG while sm121 serves inference. Use one engine and its native state format. Compile a
+whole file behind a disposable eight-token prefix, discard those global KV rows, and save the global rows of the
+file, the last 1,024 sliding rows, the convolution state and the cycle count. At mount, assemble a fresh slot:
+keep the live prefix's global rows, append the cartridge's global rows at their destination positions, and take
+the sliding and convolution state from the cartridge. Start with files of at least 1,024 tokens. Use the current
+part writes and coverage checks. Read out logits by feeding the same live suffix after each variant.
+
+1. Check bit-exact restoration at the same prefix and position. Compare straight prefill, a bare standalone
+   cartridge, the eight-token prefix variant and a boundary repair. The report found that stripping a prefix
+   reduced mean KL from 0.029 to 0.015 in one stitching probe, while a 16-token repair made a separate probe worse.
+   The [BMG probe](../crates/nagaya-mk-inkling2-bmg/tests/xe_cartridge.rs) exercises the exact, bare and
+   eight-token controls in memory. File I/O and repair follow the initial probe.
+2. Start with the 32K PG-19 comparison in 4K and 8K chunks and add source files and near-identical logs. Compare
+   top-token agreement and KL over 256 teacher-forced tokens, exact symbol retrieval and file attribution.
+   Vary the destination prefix and cross the 8,192-position query scaling threshold. Test live file headers
+   when attribution fails. Add EOF tails next, then mid-file slices with a live 1,024-token suffix to rebuild
+   sliding and convolution state at the cut.
+3. Time compile, warm and cold mount (including disk read, host assembly and device copy), and the time from
+   request to first token. Record artifact bytes, peak staging bytes, subsequent decode speed and reuse count.
+   The article measured 1.76 s for the same 46.4K-token read against 94.57 s of raw prefill on its sparse control.
+   On its coding task, the best cartridge run took 366.4 s against 467.7 s sparse and 402.3 s dense, with
+   different trajectories and rubric scores. Dense EOF and mid-file probes reported 8.9x and 3.04x respectively.
+   Measure the break-even point on BMG using the native format and charge offline compile to the first reuse.
+4. Trial an explicit ordered cartridge input to council builds after the dense probe. Use the existing object
+   transport for bytes. Bind the manifest to source tokens, producer identity, state format, cycle count and
+   compilation policy. The Recipe includes the object ContentId, ordered placement, span and repair policy.
+   Report bytes and positions in a dry run and refuse incompatible or over-budget inputs before slot writes.
+   An explicit mount has distinct replay identity. Cross-engine import needs a common format and parity evidence.
+
+**BMG result, 2026-11-28.** One 1,991-token Rust file, 16 teacher-forced readouts and matching pass boundaries
+for the exact control. These mounts copy state through host memory. The native artifact is about 448 MiB,
+and the largest working buffer is under 8 MiB. The timed mount excludes disk I/O and the live suffix, which
+takes about 0.20 s in each mounted case.
+
+| Mount | Live file prefill | In-memory mount | Top token | Mean KL |
+| --- | ---: | ---: | ---: | ---: |
+| Same prefix and position | 2.70 s | 56 ms | 16/16 | 0 |
+| Changed prefix, bare compile | 2.71 s | 56 ms | 10/16 | 0.1362 |
+| Changed prefix, strip eight tokens | 2.72 s | 98 ms | 14/16 | 0.0484 |
+
+The exact replay kept every logit bit. Zeroing the first convolution part before mounting made the exact
+control fail with a maximum logit gap of 0.352 on the first checked row. Build times were 2.69–2.78 s.
+This probe measures the cost of state
+transfer and the change in the distribution. Cold mount and multi-file attribution still need measurement.
+
+**Repository navigation probe.** The full-source corpus is four files covering BMG's bit and ring tests,
+sm121 cache packing, and Nagaya snapshot parking. The source map lists workspace crates plus the paths, line
+numbers and item signatures of those four files. Score the next-token choice among three candidate paths for
+each question. Compare raw source, separate file cartridges with live headers and footers, file cartridges with
+an additional manifest, raw map, and one disk-backed map cartridge. Measure the first question readout alongside
+body ingestion. For the disk run, sync the artifact and advise the kernel to evict its cached pages before the
+first mount, then mount it again with the pages warm. The revision probe reads two copies of one path, renaming
+one public function in the second copy, and asks which symbol each read contained.
+
+**Navigation result, 2026-11-28.** One B70 run, four three-choice path questions. The artifact was compiled separately
+for each cartridge condition. The table times body ingestion, excluding live headers and footers. The first
+question readout took 0.27–0.29 s across the five conditions.
+
+| Input | Body tokens | Body ingestion | Paths correct |
+| --- | ---: | ---: | ---: |
+| Raw source | 16,665 | 24.98 s | 2/4 |
+| Source cartridges | 16,665 | 0.620 s in memory | 3/4 |
+| Source cartridges with manifest | 16,665 | 0.619 s in memory | 3/4 |
+| Raw map | 1,594 | 2.32 s | 2/4 |
+| Map cartridge | 1,594 | 37 ms warm, 70 ms after eviction advice | 2/4 |
+
+Full-source cartridge compilation took 23.77 s without the manifest and 23.84 s with it. Map compilation
+including artifact writes took 2.43 s. The map cartridge missed the two latter path questions. Its speed makes
+it a candidate for providing context, but exact symbol routing should use the map as an index and retrieve
+source for verification.
+The raw and mounted maps each got two answers right, on different questions. The four questions do not
+establish a general accuracy difference.
+
+With two revisions of the same path, raw source scored 1/2 and cartridges scored 0/2, swapping the two symbols.
+The source digests differed. A content-addressed lookup can distinguish which bytes went into each artifact, but
+the model still needs explicit revision labels and a check against source when it compares versions.
+
+**Code-loaded heads.** Build a fixed context from excerpts of the BMG state writer, its coverage rules, and its
+restore tests. Save the assembled state to a local artifact, then restore a fresh slot for each question. Compare
+a head built by straight prefill with one built by mounting the same excerpts. Native state is the reference.
+This tests repeated reasoning over an already loaded body of code. Server-side source reads are a separate
+Council feature. Mounted KV is visible through existing attention. Learned cartridge routing would require a
+model that can select the memory, while an engine can score available KV pages at inference time.
+
+**Code-loaded result.** Three excerpts totaled 12,984 body tokens. Both heads answered all three
+multiple-choice questions correctly: the write order, the count and coverage checks, and the unit test that
+covers the restore. Straight body prefill took 18.89 s. After 18.34 s of separate compilation, mounting the
+excerpts took 0.435 s. Both 13,225-position heads took about 0.21 s to write and were 1.12 GiB each. Warm restores
+took 0.177–0.181 s per question. The first question readout added 0.28 s. Headers and footers were live in both
+paths. This tests a small set of constrained questions with separate branches from each saved head.
+
+**Seat variants.** Three serial seats answered the same three questions, one per seat. A shared cartridge-built
+head took 435 ms to mount and 209 ms to save, then 171–172 ms per restore. One disk-backed library of the same
+three excerpts took 18.69 s to compile and write. With the library warm, seats with different live prefixes
+mounted it in 370–375 ms per seat. Both variants scored 3/3, as did the shared raw-prefill control. Their first
+question readouts took 270–306 ms after the restore or build. These measurements exclude live headers and
+footers from the mount timings. The probe did not measure concurrent GPU use or answer synthesis.
 
 ## The decode step at short context
 
@@ -384,7 +470,83 @@ At depth the cache sets the speed. A step at 409,600 positions takes 88 ms with 
   the chunks it picks, in a finer format.
 - Gain: a cache that is not bound by the RAM of the card, and fewer bytes for each step. Not known before L2.
 - Bits: they move. It needs the gates of coherence and retrieval (L4).
-- First measure: the measure of L2. Then the read rate of NVMe for chunks of 64 to 1,024 positions.
+- First measure: the measure of L2. Then the read rate of NVMe for chunks of 64 to 1,024 positions. Measure
+  dense native, dense quantized, and quantized with deterministic query-aware top-K selection on the same inputs,
+  before adding NVMe reads. Start with 64-token pages. Report page-scoring time, bytes fetched, decode throughput,
+  and exact and multi-hop retrieval. The [IKV report](https://eriskii.net/research/inkling-ikv) shows a crossover
+  around 85K–95K positions on Apple Silicon that needs measuring on each backend. At 10M positions, the needle
+  page ranked first in all three trials and exact recall was 0/3.
+
+**B70 RAM staging probe.** The ignored `pinned_ram_bf16_page_staging` Xe test
+measures one full-attention run with one decode row. It uses synthetic BF16
+K/V, two marked far pages, zero relative bias and a 1,024-row recent suffix.
+The oracle selects both markers and compacts the far pages. Compare resident
+selected pages against the same data staged from pinned host USM. The dense
+65,536-position run took 2.34 ms. Timings below are medians of 31 runs.
+
+| Selected far rows | K/V per run | Resident attention | Coalesced DMA | Coalesced DMA + attention | Per-page DMA + attention |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 512 | 2 MiB | 0.47 ms | 0.09 ms | 0.57 ms | 0.69 ms |
+| 2,048 | 8 MiB | 0.61 ms | 0.31 ms | 0.92 ms | 1.34 ms |
+| 8,192 | 32 MiB | 0.68 ms | 1.19 ms | 1.87 ms | 3.56 ms |
+
+Both DMA paths reproduced every selected-resident output bit. At 8,192 far
+rows the coalesced path used two copies, one per plane. The per-page path
+synchronized each of its 256 copies. The timings exclude page selection and
+host gathering. This measures one kernel with synthetic markers. It does not
+measure model retrieval or decode at original, noncontiguous page positions.
+
+**Original-position model probe.** The offline `oracle-pages` feature masks
+full-attention scores in place. On a 15K-token Mini fixture it keeps two
+1,024-token far spans and the newest 1,024 tokens for each query. The two
+spans contain source fragments at positions 64 and 8,192. Dense BF16 and the
+oracle both returned the exact identifiers `ORCHID_ROUTE` and
+`archive_heliotrope`. The masked run preserved absolute positions, including
+their contributions to relative bias. Its first readout took 220 ms against
+219 ms for dense. The mask still uses the dense kernel schedule.
+A third run copied the selected K/V for all eight full-attention runs to
+pinned RAM, cleared the selected device spans and restored them to their
+original addresses. The 64 MiB upload took 2.60 ms and the first logits
+matched the resident oracle bit for bit. The generated identifiers also
+matched. This staging run keeps the original dense VRAM allocation.
+
+**Compact active history on B70.** The offline engine can move a populated
+slot's full-attention K/V allocations to pinned RAM and free their original
+device allocations. Each full-attention run gathers the fixed far windows
+and the aligned recent tail into one reusable compact GPU allocation. The
+kernel keeps original positions and chunk reduction order and skips loads
+for omitted tiles. Sliding and convolution state stay resident on the card.
+
+| Mini, 15K code fixture | First readout | Mean of 16 forced decode tokens |
+| --- | ---: | ---: |
+| Dense BF16, VRAM | 218.93 ms | 38.80 ms/token |
+| Original-position mask, VRAM | 220.05 ms | 38.92 ms/token |
+| Compact fixed pages, pinned RAM | 229.11 ms | 41.51 ms/token |
+
+For one 16K slot at three cycles the move released 512 MiB of device
+allocations. The reusable staging allocation was about 14 MiB at a 512-row
+block limit, for about 498 MiB reclaimed. The compact first logits and the
+decoded answer matched the original-position oracle. These are single-run
+results, with a dense prefill before the move.
+
+**Direct RAM cartridge mount on B70.** The offline engine can open two
+128K RAM-backed slots and report 8 GiB of pinned full-attention history in
+its mandatory host memory terms. It allocates and accounts for the GPU
+staging and recent-window rings at open. Mount writes global K/V directly
+to pinned RAM, with sliding and convolution state in VRAM. The GPU-resident
+recent mirror is seeded at mount/activation and updated as new rows arrive.
+
+The 6,003-token artifact mounted in 35.75 ms into the RAM slot and 33.82 ms
+into the VRAM slot, one warm sample each. The fixture chained the artifact
+from a RAM prefix into a second RAM slot at 12,006 positions. The first
+readout, readout after remount, and readout after advancing across the
+recent-window wrap matched the VRAM masked reference bit for bit.
+
+**Proposed serving work.** The offline path uses two fixed 1,024-token far
+spans. Use the announced host and device costs for admission and connect
+the RAM-slot mount operation to explicit Council selection. Measure
+decode across longer contexts and varied repository questions before
+enabling query-aware page selection.
 
 ## Memory
 
@@ -429,6 +591,13 @@ These items change what the model can do, not how fast a step runs.
 - Open: the model card and the varloop research model say what the cycles are trained for. Read them first.
 - First measure: the loss of the next token on PG-19 text at 1 to 5 cycles, on the GPU. It needs no new code.
 
+**Related architecture.** [Mixture-of-Loops Transformer](https://arxiv.org/abs/2611.34923) trains a loop to
+restart from embeddings and read preceding-loop KV only at earlier positions. This removes the same-position
+feedback dependency and permits single-traversal decode. Its U-MoLT latency result (996.6 ms versus 1,000.6 ms
+for non-looped OLMo3) measures a 4,096-token prefill and 64 decode steps at about 113M parameters.
+Inkling 2's recurrence still runs at each position. Keep cycle count in the cartridge manifest and measure the
+cycle dial on Inkling separately. A future engine with trained cross-loop memory would need its own state layout.
+
 ### I2. Many rows for one answer
 
 - Fact: 16 rows give 234 tokens each second in all, 6.4 times the rate of 1 row.
@@ -450,8 +619,7 @@ These items change what the model can do, not how fast a step runs.
 5. P3 to P6 and D3 to D5: small gains, in any order.
 6. I1 and L4: measures that need GPU time and no kernel work. They can run between the lanes.
 7. D2, L2 and L3 last: they move bits, and they need the wider gates of L4.
-8. Later: P9 and L5. They change how a context is made and kept, not how a step runs. The first measure of L2 tells
-   whether L5 can pay. P8 comes first, because P9 loads its chunks by restore.
+8. P9 runs on BMG alongside the GB10 work. L5 follows L2 and starts with dense and sparse cache controls.
 
 ## The tools
 

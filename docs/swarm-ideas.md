@@ -311,3 +311,154 @@ The stages map to a chat with no evaluator: the user judges.
 - Which rule of joined forks helps: the sum of the log probabilities, the mean of the probabilities, or a contrast?
 - Is the merge a council v2 feature, or a lab route first (`/nagaya/v1/lab/`)?
 - Does a swarm round run as one job, or does the client drive it with many requests?
+
+## Code-loaded seats
+
+**Proposed.** Kaijutsu selects an immutable source revision and an ordered set of excerpts for one round. Give
+the seats a shared corpus and test two placements of seat-specific instructions:
+
+- **Shared head.** Build the common corpus once, seal a held head, and append the seat role and question on each
+  fork. Use the existing Council build, restore and read paths (spec 11.3c). A raw prefill already provides this
+  mode. Cartridges reduce the cost of constructing the head when the corpus changes.
+- **Private prefix.** Put the seat role or private context before the corpus. Reuse one library of immutable
+  artifacts and assemble a different head for each seat. Each build records the ordered cartridge ContentIds
+  and logical spans in its Recipe. Initially, the BMG worker copies native state into a private slot for
+  each seat. A cache on the execution node can share the artifact bytes, and concurrent seats still need
+  their own GPU state.
+
+Use one BMG engine identity for the first path. Add explicit mounts as a build operation on the engine's group
+thread, using the existing copy budget and store lifecycle. The worker checks the manifest, total positions,
+and part coverage before it publishes a head. The accounting includes mount bytes and staging separately from
+tokens fed. Keep source revision and excerpt boundaries in the manifest so the evaluator can verify citations.
+
+Next measure a complete swarm round: warm and cold builds, time to first readout, total slot and host bytes,
+and whether the final synthesis identifies the correct file and symbol. Compare against private-prefix raw
+prefill to separate role placement from the effect of stitching. The probe uses native state, serial seats, and
+independent question readouts. Its results are in [Inkling 2 cartridges](gb10-research.md#p9-inkling-2-cartridges).
+
+**Partitioned round.** One B70 engine ran three seats serially. Each seat mounted one excerpt from a shared
+library, for 12,984 body tokens across the round instead of 38,952 when every seat read all three. Warm body
+mounts took 46–79 ms per seat, 190 ms in total. Compilation and disk writes took 18.43 s once. The specialists
+answered all three constrained questions correctly. The harness attached the path, symbol and excerpt digest
+to each selected answer. The synthesizer read the 320-token packet and answered the combined coverage question
+correctly, then attributed the regression test to the wrong reviewer. This fixture leaves citation verification
+to the host and does not gate free-form synthesis quality.
+
+**Proposed agent flow.** Kaijutsu reads Council identity and selects a model that advertises cartridge support.
+It pins a source revision, indexes paths and symbols, and asks a compatible engine to compile selected UTF-8
+excerpts in the background. The compiler returns a manifest and an artifact ContentId. Council can reuse the
+existing object transfer and keep routes for these bytes. An ordered cartridge part in a context identifies
+the artifact and its logical span. Council expands it between live path and revision labels and returns a head
+with usage and mount costs. A dry run checks positions and compatibility before a real build.
+
+Kaijutsu keeps the ordinary transcript. For a file tool result it looks up the exact returned bytes and emits a
+cartridge part only when the model and artifact match. Council v2 currently takes the full context on each
+generation request and finds the held prefix from the Recipe. Appending a question to the same context follows
+that path. An explicit missing or incompatible mount fails before slot writes. Kaijutsu can submit a separate
+text request for cache misses. In a specialist round it assigns excerpt manifests per seat, collects findings
+with source revision, path, symbol and excerpt digest, and sends those findings to a synthesis context. It
+verifies cited symbols against the pinned checkout. Server-executed file reads can be added independently.
+
+### Discovery and synthesis implementation plan
+
+**Proposed.** Use cartridges for read-heavy orientation, investigation and planning. A round starts with a
+question and a checkout revision. Kaijutsu resolves exact names with the source index, assigns related evidence to
+specialists, and asks a synthesizer for findings, uncertainties and an implementation plan. Evidence travels as
+stable IDs attached to revision, path, source range and digest. Kaijutsu resolves those IDs for display and opens
+the live source before an edit. The main agent edits, runs commands and validates the result through its ordinary
+tools. A changed file gets a new source digest, and a later read can compile the new revision independently.
+
+**First implementation.** Move native BMG artifact compilation and mounting out of the GPU probe into a local
+Nagaya path. Start with complete excerpts of at least one sliding window, one engine identity, one cycle count
+per build, and a versioned manifest. Keep source digest and rendered token identity in the manifest alongside
+the producer and compilation policy. Write and seal immutable artifacts on NVMe, and reuse the existing part
+coverage checks when assembling a fresh slot. Validate compatibility, lengths and context fit before the first
+write. A partial failure must leave the slot unusable until cleared. Save an assembled head through the existing
+snapshot lifecycle so follow-up questions can share it. Keep the artifact encoding and mount operation behind a
+local entry point while the format and failure behavior are exercised.
+
+The local Rust entry points are [native compile and mount](../crates/nagaya-mk-inkling2-bmg/src/cartridge.rs).
+The [artifact store](../crates/nagaya-store/src/cartridge.rs) publishes whole blobs by ContentId and verifies
+their bytes when opened. The native adapter checks the current source digest, producer identity, layout,
+cycle count and slot fit. Callers can save the mounted state with the ordinary snapshot API.
+
+The first end-to-end fixture runs one discovery round against pinned Nagaya source. It builds three specialist
+contexts from different excerpts and sends structured findings to a synthesis context. Ask for a cross-file
+explanation, an implementation plan and evidence IDs, then resolve every cited ID against the fixture's source.
+Run the same discovery round with raw text as the control. Compare warm and cold time to first readout, compile
+and staging cost, correctness of the plan, and citation resolution. Include a same-prefix bit-exact replay,
+an edited-source cache miss, and incompatible and truncated artifacts that fail before slot writes. Record
+results from concurrent seats separately when the serial fixture is working.
+
+**Council and Kaijutsu integration.** Once the local round works, expose one ordered cartridge input through
+the Council build and generation paths and reuse object transport for the bytes. Include the mounts in the
+Recipe and make the dry run account for their logical positions and staging. Kaijutsu can use the same planning
+round for shared heads and specialist subsets. A file read with no compatible artifact uses an ordinary text
+input. Later experiments can evaluate compact storage per workload, internal source reads and page selection
+independently.
+
+**Local discovery result.** On B70, three native artifacts took 19.09 s to compile, hash and seal, totaling
+1.74 GiB of payload. Peak per-part staging was 21.9 MiB. The fixture measured from seat setup through the first
+answer logit, including content verification for each mount.
+
+| Specialist input | Time to first readout |
+| --- | ---: |
+| Raw source | 4.59–8.35 s |
+| Native artifact after eviction advice | 0.69–0.75 s |
+| Warm native artifact | 0.67–0.72 s |
+
+All three modes produced a two-step instrumentation plan, explained the whole-restore gate, named the regression
+test and cited three resolvable evidence IDs. The cartridge plan was less specific about which coverage fields
+to log. The fixture starts at the answer marker and compares one task with a fixed output budget. A separate
+test verified same-prefix bit-exact replay through both the mount and standard snapshot APIs, and refused a
+changed source digest, incompatible producer and truncated payload before changing the destination.
+
+**Compact global KV.** The same B70 discovery task used native FP32 rings and convolution state in all modes.
+FP16 and BF16 each reduced the aggregate payload from 1.74 GiB to 1.34 GiB. The mount timings include opening
+and hashing each artifact, host conversion, and copying the resulting native parts into the slot.
+
+| Global storage | Warm mount, three excerpts | Mount after eviction advice | Warm first readout |
+| --- | ---: | ---: | ---: |
+| FP32 | 150–215 ms | 175–244 ms | 664–722 ms |
+| FP16 | 206–321 ms | 227–342 ms | 721–827 ms |
+| BF16 | 178–266 ms | 200–289 ms | 692–772 ms |
+
+Both compact variants produced a usable two-step plan, named the exact test, and cited all three evidence IDs.
+On this workload BF16 mounted faster than FP16 on each excerpt, and native FP32 was faster than both. The
+compact paths widen on the host. This comparison measures storage and mount, with no packed attention result.
+
+**Proposed default.** Target BF16 for B70 cartridge storage and as the first packed live-cache candidate.
+Use the current FP32 attention path as the reference, and compare BF16 and FP16 at the same long-context
+lengths with FP32 accumulation. Measure decode bandwidth and exact retrieval before choosing the live-cache
+default. The storage probe favors BF16 among the 16-bit formats tested on the three source excerpts.
+
+**Packed live-cache probe on B70.** Inkling 2 Mini ran with the FP32 cache and with
+`cache = "bf16"` on the same card. Both recalled the exact label `cobalt-613` after a
+12,000-token code distractor. Decode measures 32 single-token passes near position
+12,049 with the same explicit inputs. Slot memory is for a 16,384-position slot
+with 24 reserve runs.
+
+| Live format | Slot bytes | Prefill | Decode |
+| --- | ---: | ---: | ---: |
+| FP32 | 2,084,208,640 | 17.63 s | 39.36 ms/token |
+| BF16 | 1,044,021,248 | 18.14 s | 44.68 ms/token |
+
+The packed path keeps global and sliding K and V in BF16 from the cache writer
+through the DPAS inputs, with FP32 accumulation. It saves about 50% of slot
+memory and took about 14% longer per decode token in this run. This probe used
+one prompt, one context depth, and one sample per format. The first packed
+attention path used scalar V loads and included zero terms in the DPAS arithmetic.
+A native BF16 cartridge mount and a restored canonical snapshot also reproduced
+every logit bit of same-prefix BF16 prefill on the source fixture.
+
+
+**Decided 2026-11-28.** Default the B70 Inkling 2 live cache to BF16. A subgroup
+block read replaces the scalar V loads, and the packed attention path uses
+three DPAS products while preserving their accumulation order. With the same
+12K code fixture, optimized BF16 took 38.20 ms/token against 40.13 ms/token for
+FP32. Both prefills took 17.85 s and both recalled the exact label. The slot
+memory reduction stays at about 50%. These are single-run timings. Explicit
+`cache = "f32"` selects the FP32 cache. Cartridge compatibility follows the
+producer engine identity, so rebuild artifacts for the new engine. The optimized
+path retained exact cartridge replay and matched separate decode rows bit for
+bit when batched at positions 41 and 2,289.
