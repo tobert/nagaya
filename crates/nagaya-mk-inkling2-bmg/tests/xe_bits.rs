@@ -105,6 +105,7 @@ fn the_logits_keep_the_bits_of_the_fixture() {
         slots: vec![4_096],
         max_block: DEFAULT_MAX_BLOCK,
         extra_runs: EXTRA_RUNS,
+        cache: nagaya_mk_inkling2_bmg::spec::KvFormat::F32,
     };
     let cards = nagaya_mk_bmg::test_cards::card();
     let mut engine = Inkling2Engine::open(config, &cards).unwrap_or_else(|e| panic!("the open failed: {e}"));

@@ -22,7 +22,7 @@
             // The partial sums of each chunk of keys for n query positions p0 .. p0 + n - 1, as OP_ATTN_STREAM takes
             // them, with the relative bias of each score. The fields:
             // - a: the queries [n][24][128] f32, after the clip and the log scale.
-            // - b: the key plane, rows of [8][128] f32. The value plane follows it at m rows (cells) or at
+            // - b: the key plane, rows of [8][128] f32 or bf16 (FLAG_INKLING2_KV_BF16). The value plane follows at m rows (cells) or at
             //   ring + KV_RING_SPILL rows (a ring). Key position j is row j, or row j % ring in a ring.
             // - c: the relative states [n][24][16] f32, after the clip and the log scale.
             // - x: proj [16][1024] bf16, the distance contiguous, as the checkpoint holds it.
@@ -46,8 +46,12 @@
             __global const ushort* PROJ = (__global const ushort*)task.x;
             const uint H = INKLING2_HEADS, KV = INKLING2_KV_HEADS, D = INKLING2_HEAD_DIM;
             bool rows = (flags & FLAG_ATTN_ROWS) != 0;
+            bool packed = (flags & FLAG_INKLING2_KV_BF16) != 0;
             __global const uint4* ROWS = (__global const uint4*)task.b;
-            uint contexts = rows ? task.n : 1u, ck = task.k, ring = task.layer;
+            bool oracle = (flags & FLAG_INKLING2_ORACLE) != 0;
+            bool compact = (flags & FLAG_INKLING2_COMPACT) != 0;
+            uint contexts = rows ? task.n : 1u, ck = task.k, ring = oracle ? 0u : task.layer;
+            uint anchor0 = (task.layer & 0xffffu) * 64u, anchor1 = (task.layer >> 16) * 64u;
             // The block of one context: n positions from p0, and its first chunk and count of chunks.
             uint N = rows ? 1u : task.n;
             uint t_tiles = (N + 15) / 16;
@@ -75,11 +79,12 @@
                 // The context of the item: its queries, its states, its planes and its chunks.
                 uint4 row = rows ? ROWS[ctx] : (uint4)(0u);
                 uint p0 = rows ? row.z : task.p0;
-                __global const float* Kc = rows ? (__global const float*)as_ulong(row.xy) : (__global const float*)task.b;
-                __global const float* Vc = Kc + kv_plane_rows(rows ? (ulong)row.w : (ulong)task.m, ring) * KV * D;
+                __global const uchar* Kc = rows ? (__global const uchar*)as_ulong(row.xy) : (__global const uchar*)task.b;
+                __global const uchar* Vc = Kc + kv_plane_rows(rows ? (ulong)row.w : (ulong)task.m, ring) * KV * D * (packed ? 2 : 4);
                 __global const float* Qc = Q + (ulong)ctx * H * D;
                 __global const float* RELc = REL + (ulong)ctx * H * INKLING2_REL_STATES;
-                uint key_rows = p0 + N, k_height = kv_surface_rows(key_rows, ring);
+                uint key_rows = p0 + N, k_height = compact ? task.m : kv_surface_rows(key_rows, ring);
+                uint recent = (max(p0, 1023u) - 1023u) & ~31u;
                 uint2 cuts = inkling2_attn_chunks(N, p0, ck, ring);
                 uint c_first = cuts.x;
                 bool active = item < total && c < cuts.y;
@@ -98,7 +103,8 @@
                 uint row0 = sub_group_broadcast(active ? (uint)kv_row(c_lo, ring) : 0u, 0);
                 for (uint rd = 0; rd < rounds; rd++) {
                     uint base = c_lo + rd * INKLING2_ATTN_KEYS, jp = base + 32 * mem;
-                    bool mine = jp < j_hi && jp + 32 > j_lo;
+                    uint compact_key = compact ? inkling2_compact_row(jp, anchor0, anchor1, recent) : 0u;
+                    bool mine = jp < j_hi && jp + 32 > j_lo && compact_key != 0xffffffffu;
                     // Step 1: the sums q . k of this subgroup's key pair, then the scale, the bias and the mask. A
                     // key that a position does not read gets the score -INFINITY.
                     float8 sc[2][2];
@@ -106,7 +112,7 @@
                     if (mine) {
                         uint krow[2];
                         for (uint nt = 0; nt < 2; nt++) {
-                            krow[nt] = row0 + 32 * mem + 16 * nt;
+                            krow[nt] = (compact ? compact_key : row0 + 32 * mem) + 16 * nt;
                             if (ring && krow[nt] >= ring) krow[nt] -= ring;
                         }
                         for (uint k0 = 0; k0 < D; k0 += 16) {
@@ -119,11 +125,21 @@
                             _Pragma("unroll") for (uint nt = 0; nt < 2; nt++) {
                                 uint kv[16];
                                 int kr = (int)krow[nt];
-                                intel_sub_group_2d_block_read_transpose_32b_16r8x1c((__global void*)Kc, KV * D * 4, k_height, KV * D * 4, (int2)(kvh * D + k0, kr), kv);
-                                intel_sub_group_2d_block_read_transpose_32b_16r8x1c((__global void*)Kc, KV * D * 4, k_height, KV * D * 4, (int2)(kvh * D + k0 + 8, kr), kv + 8);
-                                int8 kh, km, kl;
-                                split3_pairs(kv, &kh, &km, &kl);
-                                _Pragma("unroll") for (uint mt = 0; mt < 2; mt++) sc[mt][nt] = dpas_split6(qh[mt], qm[mt], ql[mt], kh, km, kl, sc[mt][nt]);
+                                int8 kh, km = 0, kl = 0;
+                                if (packed) {
+                                    // Each word already holds the two adjacent key channels of a DPAS B pair.
+                                    intel_sub_group_2d_block_read_transpose_32b_16r8x1c((__global void*)Kc, KV * D * 2, k_height, KV * D * 2, (int2)((kvh * D + k0) / 2, kr), kv);
+                                    kh = as_int8(vload8(0, kv));
+                                } else {
+                                    intel_sub_group_2d_block_read_transpose_32b_16r8x1c((__global void*)Kc, KV * D * 4, k_height, KV * D * 4, (int2)(kvh * D + k0, kr), kv);
+                                    intel_sub_group_2d_block_read_transpose_32b_16r8x1c((__global void*)Kc, KV * D * 4, k_height, KV * D * 4, (int2)(kvh * D + k0 + 8, kr), kv + 8);
+                                    split3_pairs(kv, &kh, &km, &kl);
+                                }
+                                _Pragma("unroll") for (uint mt = 0; mt < 2; mt++) {
+                                    sc[mt][nt] = packed
+                                        ? inkling2_dpas_packed(qh[mt], qm[mt], ql[mt], kh, sc[mt][nt])
+                                        : dpas_split6(qh[mt], qm[mt], ql[mt], kh, km, kl, sc[mt][nt]);
+                                }
                             }
                         }
                         for (uint mt = 0; mt < 2; mt++) {
@@ -146,6 +162,11 @@
                                         bias = (dist >= 0 && dist < INKLING2_REL_EXTENT) ? b : 0.0f;
                                     }
                                     bool valid = row_in && j <= pos && j >= lowest;
+                                    if (oracle) {
+                                        valid &= pos - min(pos, j) < 1024u
+                                            || (j >= anchor0 && j - anchor0 < 1024u)
+                                            || (j >= anchor1 && j - anchor1 < 1024u);
+                                    }
                                     float s = inkling2_score(sc[mt][nt][r], bias);
                                     sc[mt][nt][r] = valid ? s : -INFINITY;
                                 }
@@ -203,7 +224,8 @@
                         for (uint ti = 0; ti < INKLING2_ATTN_KEYS / 16; ti++) {
                             uint jt = base + 16 * ti;
                             if (jt < j_lo || jt >= j_hi) continue;
-                            uint vy = row0 + 16 * ti;
+                            uint vy = compact ? inkling2_compact_row(jt, anchor0, anchor1, recent) : row0 + 16 * ti;
+                            if (vy == 0xffffffffu) continue;
                             if (ring && vy >= ring) vy -= ring;
                             short8 ph[2], pm[2], pl[2];
                             _Pragma("unroll") for (uint mt = 0; mt < 2; mt++) {
@@ -211,12 +233,32 @@
                                 intel_sub_group_2d_block_read_32b_8r16x1c((__global void*)tprob, INKLING2_ATTN_KEYS * 4, 16, INKLING2_ATTN_KEYS * 4, (int2)(16 * ti, 8 * mt), pv);
                                 split3_rows(pv, &ph[mt], &pm[mt], &pl[mt]);
                             }
+                            uint packed_v[16];
+                            if (packed) {
+                                // A 32-bit block read gives each lane two adjacent channels from each value row.
+                                intel_sub_group_2d_block_read_32b_16r16x1c((__global void*)Vc, KV * D * 2, k_height, KV * D * 2, (int2)((kvh * D + 32 * mem) / 2, (int)vy), packed_v);
+                            }
                             _Pragma("unroll") for (uint nt = 0; nt < 2; nt++) {
-                                uint vv[16];
-                                intel_sub_group_2d_block_read_32b_16r16x1c((__global void*)Vc, KV * D * 4, k_height, KV * D * 4, (int2)(kvh * D + 32 * mem + 16 * nt, (int)vy), vv);
-                                int8 vh, vm, vl;
-                                split3_pairs(vv, &vh, &vm, &vl);
-                                _Pragma("unroll") for (uint mt = 0; mt < 2; mt++) o[mt][nt] = dpas_split6(ph[mt], pm[mt], pl[mt], vh, vm, vl, o[mt][nt]);
+                                int8 vh, vm = 0, vl = 0;
+                                if (packed) {
+                                    // Select the channel and pair consecutive rows for DPAS.
+                                    uint source = 8 * nt + lane / 2;
+                                    uint shift = (lane & 1u) * 16;
+                                    _Pragma("unroll") for (uint i = 0; i < 8; i++) {
+                                        uint a = intel_sub_group_shuffle(packed_v[2 * i], source) >> shift;
+                                        uint b = intel_sub_group_shuffle(packed_v[2 * i + 1], source) >> shift;
+                                        vh[i] = (int)((a & 0xffffu) | (b << 16));
+                                    }
+                                } else {
+                                    uint vv[16];
+                                    intel_sub_group_2d_block_read_32b_16r16x1c((__global void*)Vc, KV * D * 4, k_height, KV * D * 4, (int2)(kvh * D + 32 * mem + 16 * nt, (int)vy), vv);
+                                    split3_pairs(vv, &vh, &vm, &vl);
+                                }
+                                _Pragma("unroll") for (uint mt = 0; mt < 2; mt++) {
+                                    o[mt][nt] = packed
+                                        ? inkling2_dpas_packed(ph[mt], pm[mt], pl[mt], vh, o[mt][nt])
+                                        : dpas_split6(ph[mt], pm[mt], pl[mt], vh, vm, vl, o[mt][nt]);
+                                }
                             }
                         }
                     }

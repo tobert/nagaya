@@ -235,6 +235,7 @@ fn the_rows_of_each_layer_come_from_the_last_run_of_each_layer() {
         slots: vec![4096],
         max_block: 512,
         extra_runs: 48,
+        cache: Default::default(),
     };
     let engine = limits(&config, 1);
     let width = 2304;

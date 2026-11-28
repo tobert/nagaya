@@ -234,7 +234,7 @@ pub fn text_pieces(m: &gogi_proto::Message) -> Vec<&str> {
             .iter()
             .map(|p| match p {
                 gogi_proto::Part::Text { text } => text.as_str(),
-                gogi_proto::Part::Object { .. } => {
+                gogi_proto::Part::Object { .. } | gogi_proto::Part::Cartridge { .. } => {
                     panic!(
                         "a family got an object part, which the route refuses for a served model with no media inputs"
                     )
@@ -438,6 +438,22 @@ pub trait Family: Send + Sync {
     /// on its own (gogi `continuation::seams`). A field that does not is [`FamilyError::Client`] that names
     /// `continue`.
     fn render(&self, context: &Context, generation_prompt: bool) -> Result<Rendering, FamilyError>;
+
+    /// Render a context with whole-cartridge lengths in the order of its cartridge parts.
+    fn render_cartridges(
+        &self,
+        context: &Context,
+        generation_prompt: bool,
+        positions: &[usize],
+    ) -> Result<Rendering, FamilyError> {
+        if !positions.is_empty() {
+            return Err(FamilyError::client_param(
+                "messages",
+                "this family does not render cartridge parts",
+            ));
+        }
+        self.render(context, generation_prompt)
+    }
 
     /// Plan a decision read of one context, or of no context. A queue schema that does not match the asked
     /// questions is [`FamilyError::Client`].

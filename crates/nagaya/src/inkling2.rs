@@ -24,7 +24,7 @@ pub const KIND: &str = spec::KIND;
 pub const MODEL_VARIABLE: &str = "INKLING2_MODEL_DIR";
 
 /// The keys of the engine config.
-const KEYS: [&str; 4] = ["model_dir", "slots", "max_block", "extra_runs"];
+const KEYS: [&str; 5] = ["model_dir", "slots", "max_block", "extra_runs", "cache"];
 
 /// The path `dir` as a model folder of `what`. It must be a directory.
 fn folder(dir: PathBuf, what: &str) -> Result<PathBuf, String> {
@@ -80,7 +80,7 @@ pub fn config(table: &toml::Table) -> Result<Config, PlanError> {
     if let Some(key) = table.keys().find(|key| !KEYS.contains(&key.as_str())) {
         return Err(fail(format!(
             "{what} has the key `{key}`, which the engine does not know; the keys are `model_dir`, `slots`, \
-             `max_block` and `extra_runs`"
+             `max_block`, `extra_runs` and `cache`"
         )));
     }
     let model_dir = model_dir(table, &what).map_err(fail)?;
@@ -119,7 +119,16 @@ pub fn config(table: &toml::Table) -> Result<Config, PlanError> {
         None => spec::DEFAULT_EXTRA_RUNS,
         Some(value) => count("extra_runs", value)?,
     };
+    let cache = match table.get("cache") {
+        None => spec::KvFormat::default(),
+        Some(value) => match value.as_str() {
+            Some("f32") => spec::KvFormat::F32,
+            Some("bf16") => spec::KvFormat::Bf16,
+            _ => return Err(fail(format!("{what}: cache must be f32 or bf16"))),
+        },
+    };
     let config = Config {
+        cache,
         model_dir,
         slots,
         max_block,
@@ -284,5 +293,20 @@ mod factory {
             }
             Ok(Box::new(engine))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_cache_defaults_to_bf16_and_can_be_set_to_f32() {
+        let mut table = toml::Table::new();
+        table.insert("model_dir".into(), ".".into());
+        table.insert("slots".into(), 1.into());
+        assert_eq!(config(&table).unwrap().cache, spec::KvFormat::Bf16);
+        table.insert("cache".into(), "f32".into());
+        assert_eq!(config(&table).unwrap().cache, spec::KvFormat::F32);
     }
 }

@@ -298,8 +298,30 @@ impl Card {
         blocks: &[(usize, usize)],
         chunk_keys: u32,
     ) -> Vec<Vec<f32>> {
+        self.attend_with_bf16(x, layout, written, blocks, chunk_keys, false)
+    }
+
+    fn attend_with_bf16(
+        &self,
+        x: &Inputs,
+        layout: Layout,
+        written: usize,
+        blocks: &[(usize, usize)],
+        chunk_keys: u32,
+        packed: bool,
+    ) -> Vec<Vec<f32>> {
         let card = self.card();
-        let kv = Buf::of_f32(card, &planes(x, layout, written));
+        let values = planes(x, layout, written);
+        let kv = if packed {
+            let bytes: Vec<_> = values
+                .iter()
+                .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+                .collect();
+            assert_eq!(bytes.len(), values.len() * 2);
+            Buf::of(card, &bytes)
+        } else {
+            Buf::of_f32(card, &values)
+        };
         let proj = Buf::of(
             card,
             &x.proj_bits.iter().flat_map(|b| b.to_le_bytes()).collect::<Vec<u8>>(),
@@ -333,7 +355,11 @@ impl Card {
                 chunk_keys,
             };
             let mut ring = Ring::new(card, attention.scratch_floats());
-            ring.set(&attention.tasks());
+            ring.set(&if packed {
+                attention.tasks_bf16()
+            } else {
+                attention.tasks()
+            });
             // SAFETY: the buffers hold the rows of the block, the planes hold `plane_rows` rows of each, and the
             // scratch holds `scratch_floats`.
             unsafe { ring.run(card) };
@@ -579,4 +605,227 @@ fn the_same_split_gives_the_same_bits_and_another_split_stays_in_the_bound() {
     let small = card.attend(&x, full, 600, &[(0, 512)], 128);
     let (count, gap) = other_bits(&one[0], &small[0]);
     eprintln!("full, chunks of 2,048 against chunks of 128: {count} values of other bits, largest gap {gap:.3e}");
+}
+
+#[test]
+fn packed_bf16_attention_matches_the_same_rounded_values_in_f32_planes() {
+    let card = Card::open();
+    let mut x = Inputs::random(2304, 92);
+    for value in x.k.iter_mut().chain(&mut x.v) {
+        *value = half::bf16::from_f32(*value).to_f32();
+    }
+    for (layout, written, blocks) in [
+        (Layout::Cells(2304), 2304, [(2047, 1), (2272, 32)]),
+        (Layout::Cells(2304), 2293, [(1, 1), (2292, 1)]),
+        (Layout::Ring, 2304, [(2047, 1), (2272, 32)]),
+    ] {
+        let expected = card.attend(&x, layout, written, &blocks, 256);
+        let actual = card.attend_with_bf16(&x, layout, written, &blocks, 256, true);
+        for (native, packed) in expected.iter().zip(&actual) {
+            assert_eq!(native.len(), packed.len());
+            assert!(
+                native.iter().zip(packed).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "packed KV changed the result for BF16-representable inputs"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "exclusive B70 RAM paging benchmark"]
+fn pinned_ram_bf16_page_staging() {
+    use std::time::{Duration, Instant};
+
+    const PAGE: usize = 64;
+    const RECENT: usize = 1024;
+    const DEPTH: usize = 65_536;
+    const NEEDLES: [usize; 2] = [17, 613];
+    const TRIALS: usize = 31;
+    let card = Card::open();
+    let gpu = card.card();
+    let mut query = vec![0f32; Q_ROW];
+    for head in query.as_chunks_mut::<HEAD_DIM>().0 {
+        head[..16].fill(5.0);
+    }
+    let q = Buf::of_f32(gpu, &query);
+    let rel = Buf::zeros(gpu, REL_ROW * 4);
+    let proj = Buf::zeros(gpu, REL_EXTENT * D_REL * 2);
+    let sinks = Buf::zeros(gpu, HEADS * 4);
+    let out = Buf::zeros(gpu, Q_ROW * 4);
+    let row_bytes = KV_ROW * 2;
+    let payload = |pages: &[usize]| {
+        let rows = pages.len() * PAGE + RECENT;
+        let mut bits = vec![0u16; rows * KV_ROW * 2];
+        for (i, page) in pages.iter().enumerate() {
+            if let Some(marker) = NEEDLES.iter().position(|needle| needle == page) {
+                let offset = i * PAGE * KV_ROW;
+                for head in 0..KV_HEADS {
+                    let at = offset + head * HEAD_DIM;
+                    bits[at..at + 16].fill(half::bf16::from_f32(5.0).to_bits());
+                    bits[rows * KV_ROW + at + marker] = half::bf16::ONE.to_bits();
+                }
+            }
+        }
+        bits
+    };
+    let median = |v: &mut [Duration]| {
+        v.sort_unstable();
+        v[v.len() / 2]
+    };
+    for far in [DEPTH - RECENT, 512, 2048, 8192] {
+        let mut pages: Vec<_> = (0..DEPTH / PAGE - RECENT / PAGE)
+            .filter(|p| !NEEDLES.contains(p))
+            .take(far / PAGE - 2)
+            .chain(NEEDLES)
+            .collect();
+        pages.sort_unstable();
+        let bits = payload(&pages);
+        let rows = far + RECENT;
+        let bytes = bits.len() * 2;
+        let kv = Buf::zeros(gpu, bytes);
+        let host = gpu.alloc_host_usm::<u16>(bits.len());
+        // SAFETY: host allocation holds the entire packed payload.
+        unsafe { std::ptr::copy_nonoverlapping(bits.as_ptr(), host, bits.len()) };
+        gpu.memcpy_sync(kv.0.cast(), host.cast(), bytes);
+        let attention = Inkling2Attention {
+            q: q.at(),
+            kv: kv.at(),
+            rel: rel.at(),
+            proj: proj.at(),
+            sinks: sinks.at(),
+            out: out.at(),
+            n: 1,
+            p0: (rows - 1) as u32,
+            max_seq: rows as u32,
+            ring: 0,
+            chunk_keys: 2048,
+        };
+        let mut ring = Ring::new(gpu, attention.scratch_floats());
+        ring.set(&attention.tasks_bf16());
+        // SAFETY: the descriptor and scratch reference live buffers of the declared sizes.
+        unsafe { ring.run(gpu) };
+        let resident = out.read_f32(gpu);
+        assert!(
+            resident
+                .as_chunks::<HEAD_DIM>()
+                .0
+                .iter()
+                .all(|h| h[0] > 0.49 && h[1] > 0.49)
+        );
+        let mut resident_times = Vec::new();
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            unsafe { ring.run(gpu) };
+            resident_times.push(start.elapsed());
+        }
+        if far == DEPTH - RECENT {
+            eprintln!("dense {DEPTH}: {:?} attention per run", median(&mut resident_times));
+        } else {
+            eprintln!(
+                "far={far}: {} KiB, resident {:?}",
+                2 * far * row_bytes / 1024,
+                median(&mut resident_times)
+            );
+            for (label, copy_rows) in [("coalesced", far), ("one DMA per page", PAGE)] {
+                // The recent rows are zero in this fixture. Clear both planes so the result depends on the copies.
+                gpu.fill_zero_sync(kv.0.cast(), bytes);
+                let mut copy_times = Vec::new();
+                let mut staged_times = Vec::new();
+                for _ in 0..TRIALS {
+                    let start = Instant::now();
+                    for plane in 0..2 {
+                        for at in (0..far).step_by(copy_rows) {
+                            let offset = (plane * rows + at) * row_bytes;
+                            // SAFETY: the copy is inside the corresponding host and device plane.
+                            unsafe {
+                                gpu.memcpy_sync(
+                                    kv.0.add(offset).cast(),
+                                    host.cast::<u8>().add(offset).cast(),
+                                    copy_rows * row_bytes,
+                                );
+                            }
+                        }
+                    }
+                    copy_times.push(start.elapsed());
+                    unsafe { ring.run(gpu) };
+                    staged_times.push(start.elapsed());
+                }
+                let staged = out.read_f32(gpu);
+                assert_eq!(other_bits(&resident, &staged).0, 0);
+                eprintln!(
+                    "{label}: copy {:?}, staged {:?}",
+                    median(&mut copy_times),
+                    median(&mut staged_times)
+                );
+            }
+        }
+        ring.free(gpu);
+        kv.free(gpu);
+        gpu.free(host.cast());
+    }
+    for buffer in [q, rel, proj, sinks, out] {
+        buffer.free(gpu);
+    }
+}
+
+#[test]
+fn compact_fixed_pages_match_original_position_mask() {
+    const P0: usize = 4181;
+    const ROWS: usize = P0 + 19;
+    let x = Inputs::random(ROWS, 232);
+    let card = Card::open();
+    let gpu = card.card();
+    let windows = [2u16, 20];
+    let recent = (P0 - 1023) / 32 * 32;
+    let ranges = [128..1152, 1280..2304, recent..ROWS];
+    let dense: Vec<_> =
+        x.k.iter()
+            .chain(&x.v)
+            .flat_map(|&x| half::bf16::from_f32(x).to_le_bytes())
+            .collect();
+    let compact: Vec<_> = [&x.k, &x.v]
+        .into_iter()
+        .flat_map(|plane| {
+            ranges
+                .iter()
+                .flat_map(move |range| &plane[range.start * KV_ROW..range.end * KV_ROW])
+        })
+        .flat_map(|&x| half::bf16::from_f32(x).to_le_bytes())
+        .collect();
+    let dense = Buf::of(gpu, &dense);
+    let compact = Buf::of(gpu, &compact);
+    let q = Buf::of_f32(gpu, &x.q[P0 * Q_ROW..]);
+    let rel = Buf::of_f32(gpu, &x.rel[P0 * REL_ROW..]);
+    let proj = Buf::of(
+        gpu,
+        &x.proj_bits.iter().flat_map(|b| b.to_le_bytes()).collect::<Vec<_>>(),
+    );
+    let sinks = Buf::of_f32(gpu, &x.sink[P0 * HEADS..]);
+    let out = Buf::zeros(gpu, (ROWS - P0) * Q_ROW * 4);
+    let descriptor = Inkling2Attention {
+        q: q.at(),
+        kv: dense.at(),
+        rel: rel.at(),
+        proj: proj.at(),
+        sinks: sinks.at(),
+        out: out.at(),
+        n: (ROWS - P0) as u32,
+        p0: P0 as u32,
+        max_seq: ROWS as u32,
+        ring: 0,
+        chunk_keys: 256,
+    };
+    let mut ring = Ring::new(gpu, descriptor.scratch_floats());
+    ring.set(&descriptor.tasks_oracle_bf16(windows));
+    // SAFETY: both allocations hold all rows declared by their descriptors.
+    unsafe { ring.run(gpu) };
+    let expected = out.read_f32(gpu);
+    let tasks = descriptor.tasks_compact_bf16(windows, compact.at());
+    ring.set(&tasks);
+    unsafe { ring.run(gpu) };
+    assert_eq!(other_bits(&expected, &out.read_f32(gpu)).0, 0);
+    ring.free(gpu);
+    for buf in [dense, compact, q, rel, proj, sinks, out] {
+        buf.free(gpu);
+    }
 }

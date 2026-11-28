@@ -1,0 +1,158 @@
+//! Prepare cartridge objects before a context job can write engine state.
+
+#[cfg(feature = "xe")]
+use gogi_proto::objects::CARTRIDGE_MIME;
+use gogi_proto::{
+    Invalid,
+    context::{CartridgeUsage, Context},
+    message::{Content, Part},
+};
+use nagaya_council::family::Rendering;
+#[cfg(feature = "xe")]
+use nagaya_store::ContentId;
+use nagaya_store::cartridge::Artifact;
+
+use super::{Service, error::ServiceError};
+
+pub(super) struct Mount {
+    pub first: usize,
+    pub count: usize,
+    pub row_bytes: u64,
+    #[cfg(feature = "xe")]
+    pub source_digest: [u8; 32],
+    pub artifact: Artifact,
+}
+
+impl Service {
+    pub(crate) fn supports_cartridges(&self) -> bool {
+        #[cfg(feature = "xe")]
+        {
+            nagaya_mk_inkling2_bmg::cartridge::supported(&self.shared.limits)
+                && self.shared.limits.slots.iter().map(|slot| slot.count).sum::<u32>() >= 2
+                && self.objects.get().is_some()
+                && self.family.media_inputs().iter().any(|mime| mime == "image/png")
+        }
+        #[cfg(not(feature = "xe"))]
+        {
+            false
+        }
+    }
+
+    pub(super) fn render_cartridges(
+        &self,
+        context: &Context,
+        generation: bool,
+    ) -> Result<(Rendering, Vec<Mount>), ServiceError> {
+        context.check()?;
+        let mut parts = Vec::new();
+        for (i, message) in context.messages.iter().enumerate() {
+            let Some(Content::Parts(content)) = &message.content else {
+                continue;
+            };
+            for (j, part) in content.iter().enumerate() {
+                if let Part::Cartridge { id, source_digest } = part {
+                    parts.push((format!("messages[{i}].content[{j}]"), id, source_digest));
+                }
+            }
+        }
+        if parts.is_empty() {
+            return Ok((self.family.render(context, generation)?, Vec::new()));
+        }
+        if !self.supports_cartridges() {
+            return Err(Invalid::param("messages", "this model does not advertise cartridge input").into());
+        }
+        if context.open().is_some()
+            || !context.control.is_empty()
+            || context.layer_loop.is_some()
+            || context.cycles.is_some_and(|cycles| cycles != 3)
+        {
+            return Err(Invalid::param(
+                "messages",
+                "cartridge contexts need three cycles, no controls, and closed messages",
+            )
+            .into());
+        }
+        #[cfg(not(feature = "xe"))]
+        return Err(Invalid::param("messages", "this server has no native cartridge engine").into());
+
+        #[cfg(feature = "xe")]
+        {
+            let mut mounts = Vec::with_capacity(parts.len());
+            let mut total = 0usize;
+            for (param, id, source) in parts {
+                let invalid = |message: String| Invalid::param(param.clone(), message);
+                let id = ContentId::from_hex(id.trim_start_matches("blake3:")).map_err(|e| invalid(e.to_string()))?;
+                let source =
+                    ContentId::from_hex(source.trim_start_matches("blake3:")).map_err(|e| invalid(e.to_string()))?;
+                let path = {
+                    let mut store = self
+                        .objects
+                        .get()
+                        .expect("cartridge support includes objects")
+                        .lock()
+                        .expect("the object store lock is poisoned");
+                    store
+                        .get(&id, super::objects_now())
+                        .map_err(|e| ServiceError::internal(e.to_string()))?
+                        .filter(|found| found.mime == CARTRIDGE_MIME)
+                        .ok_or_else(|| ServiceError::NotHeld {
+                            param: param.clone(),
+                            message: format!("cartridge {} is missing; upload it as {CARTRIDGE_MIME}", id.hex()),
+                        })?
+                        .path
+                };
+                let mut artifact = Artifact::open_path(&path, id).map_err(invalid)?;
+                let count = nagaya_mk_inkling2_bmg::cartridge::validate(
+                    &self.shared.identity,
+                    &self.shared.limits,
+                    source.as_bytes(),
+                    &mut artifact,
+                )
+                .map_err(invalid)? as usize;
+                total = total
+                    .checked_add(count)
+                    .ok_or_else(|| ServiceError::past_context(usize::MAX, self.config.context_tokens))?;
+                if total > self.config.context_tokens {
+                    return Err(ServiceError::past_context(total, self.config.context_tokens));
+                }
+                mounts.push(Mount {
+                    first: 0,
+                    count,
+                    row_bytes: nagaya_mk_inkling2_bmg::cartridge::live_row_bytes(&self.shared.limits),
+                    source_digest: *source.as_bytes(),
+                    artifact,
+                });
+            }
+            let lengths: Vec<_> = mounts.iter().map(|mount| mount.count).collect();
+            let rendering = self.family.render_cartridges(context, generation, &lengths)?;
+            for (mount, span) in mounts
+                .iter_mut()
+                .zip(rendering.media.iter().filter(|part| part.mime == CARTRIDGE_MIME))
+            {
+                mount.first = span.first;
+            }
+            Ok((rendering, mounts))
+        }
+    }
+}
+
+pub(super) fn usage(mounts: &[Mount], kept: usize) -> Option<CartridgeUsage> {
+    (!mounts.is_empty()).then(|| {
+        let mut usage = CartridgeUsage {
+            mounted: 0,
+            bytes: 0,
+            staging_bytes: 0,
+        };
+        for mount in mounts.iter().filter(|mount| mount.first >= kept) {
+            usage.mounted += mount.count as u64;
+            usage.bytes += mount.artifact.payload_len();
+            usage.staging_bytes = usage.staging_bytes.max(staging(mount));
+        }
+        usage
+    })
+}
+
+pub(super) fn staging(mount: &Mount) -> u64 {
+    // Native B70 global planes stage the entire live prefix plus the mounted rows, one part at a time.
+    (mount.first + mount.count) as u64 * mount.row_bytes
+}

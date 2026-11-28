@@ -35,6 +35,34 @@ impl Device {
         ptr as u64
     }
 
+    /// Zeroed GPU-addressable system RAM. It is tracked separately from VRAM.
+    pub(crate) fn host_zeros(&mut self, card: &B70Card, bytes: usize) -> u64 {
+        let bytes = rounded(bytes);
+        let ptr = card.alloc_host_usm::<u8>(bytes);
+        // SAFETY: this CPU allocation holds all the requested bytes and has no outstanding GPU use.
+        unsafe { ptr.write_bytes(0, bytes) };
+        self.allocs.push(ptr.cast());
+        ptr as u64
+    }
+
+    /// Move an owned allocation to GPU-addressable system RAM and release its VRAM.
+    #[cfg(feature = "oracle-pages")]
+    pub fn move_to_host(&mut self, card: &B70Card, address: u64, bytes: usize) -> u64 {
+        let bytes = rounded(bytes);
+        let device = address as *mut c_void;
+        let entry = self
+            .allocs
+            .iter_mut()
+            .find(|entry| **entry == device)
+            .expect("owned KV plane");
+        let host = card.alloc_host_usm::<u8>(bytes).cast::<c_void>();
+        card.memcpy_sync(host, device, bytes);
+        card.free(device);
+        *entry = host;
+        self.bytes -= bytes;
+        host as u64
+    }
+
     /// Fill `bytes` bytes at `at` with zeros.
     pub fn zero(&self, card: &B70Card, at: u64, bytes: usize) {
         card.fill_zero_sync(at as *mut c_void, bytes);

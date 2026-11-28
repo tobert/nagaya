@@ -232,6 +232,16 @@ impl Inkling2Family {
         generation_prompt: bool,
         grid: &dyn Fn(&ImagePart) -> Result<crate::media::Grid, FamilyError>,
     ) -> Result<Rendering, FamilyError> {
+        self.render_parts(context, generation_prompt, &|part| Ok(grid(part)?.tokens()), &[])
+    }
+
+    fn render_parts(
+        &self,
+        context: &Context,
+        generation_prompt: bool,
+        image: &dyn Fn(&ImagePart) -> Result<usize, FamilyError>,
+        cartridges: &[usize],
+    ) -> Result<Rendering, FamilyError> {
         context.check()?;
         let tools = messages::tools_json(&context.tools);
         let msgs = messages::messages_json(&context.messages)?;
@@ -292,8 +302,25 @@ impl Inkling2Family {
         if parts.is_empty() {
             return Ok(rendering);
         }
-        let grids = parts.iter().map(grid).collect::<Result<Vec<_>, FamilyError>>()?;
-        expand(rendering, &parts, &grids)
+        let mut cartridge = cartridges.iter().copied();
+        let counts = parts
+            .iter()
+            .map(|part| {
+                if part.mime == gogi_proto::objects::CARTRIDGE_MIME {
+                    cartridge
+                        .next()
+                        .ok_or_else(|| FamilyError::client_param(part.param(), "cartridge needs a prepared artifact"))
+                } else {
+                    image(part)
+                }
+            })
+            .collect::<Result<Vec<_>, FamilyError>>()?;
+        if cartridge.next().is_some() {
+            return Err(FamilyError::internal("unused prepared cartridge"));
+        }
+        let image_marker = self.tokenizer().token_id("<|content_image|>");
+        let text_marker = self.tokenizer().token_id("<|content_text|>");
+        expand(rendering, &parts, &counts, image_marker.zip(text_marker))
     }
 
     pub fn tokenizer(&self) -> &Tokenizer {
@@ -464,6 +491,20 @@ impl Family for Inkling2Family {
         self.render_with(context, generation_prompt, &|part| self.part_grid(part))
     }
 
+    fn render_cartridges(
+        &self,
+        context: &Context,
+        generation_prompt: bool,
+        positions: &[usize],
+    ) -> Result<Rendering, FamilyError> {
+        self.render_parts(
+            context,
+            generation_prompt,
+            &|part| Ok(self.part_grid(part)?.tokens()),
+            positions,
+        )
+    }
+
     fn decision_read(&self, input: &DecisionInput<'_>) -> Result<Box<dyn ReadPlan>, FamilyError> {
         read::decision_read(self, input, &[])
     }
@@ -555,7 +596,12 @@ fn media_error(param: &str, e: crate::media::MediaError) -> FamilyError {
 /// Put one placeholder for each image token in place of the one that the template writes for each part
 /// (`processing_inkling2.py:37`), and move the end and the boundaries with it. The template writes the placeholder
 /// once for each part, and client text cannot spell it, so a count that differs is a defect of the template.
-fn expand(rendering: Rendering, parts: &[ImagePart], grids: &[crate::media::Grid]) -> Result<Rendering, FamilyError> {
+fn expand(
+    rendering: Rendering,
+    parts: &[ImagePart],
+    counts: &[usize],
+    markers: Option<(u32, u32)>,
+) -> Result<Rendering, FamilyError> {
     let placeholder = crate::media::IMAGE_TOKEN;
     let mut tokens = Vec::with_capacity(rendering.tokens.len());
     // For each position of the template's tokens, the position in the expanded tokens.
@@ -568,19 +614,27 @@ fn expand(rendering: Rendering, parts: &[ImagePart], grids: &[crate::media::Grid
             continue;
         }
         let n = media.len();
-        let (Some(part), Some(grid)) = (parts.get(n), grids.get(n)) else {
+        let (Some(part), Some(&count)) = (parts.get(n), counts.get(n)) else {
             return Err(FamilyError::internal(
                 "the rendering holds more image placeholders than the context has image parts. The chat template \
                  changed shape.",
             ));
         };
+        if part.mime == gogi_proto::objects::CARTRIDGE_MIME {
+            let (image, text) = markers.ok_or_else(|| FamilyError::internal("missing cartridge content markers"))?;
+            let last = tokens
+                .last_mut()
+                .filter(|last| **last == image)
+                .ok_or_else(|| FamilyError::internal("cartridge placeholder has no content marker"))?;
+            *last = text;
+        }
         media.push(nagaya_council::family::MediaSpan {
             first: tokens.len(),
-            count: grid.tokens(),
+            count,
             mime: part.mime.clone(),
             id: part.id.clone(),
         });
-        tokens.extend(std::iter::repeat_n(placeholder, grid.tokens()));
+        tokens.extend(std::iter::repeat_n(placeholder, count));
     }
     moved.push(tokens.len());
     if media.len() != parts.len() {

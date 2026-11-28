@@ -15,8 +15,8 @@ use nagaya_mk_bmg::tasks::{self, ConvTaps, HeadClip, Inkling2Attention, Inkling2
 use crate::host::ops::{D_REL, EPS, EXPERTS, HEAD_DIM, HEADS, HIDDEN, INTERMEDIATE, KV_HEADS, QK_CLIP, REL_CLIP};
 use crate::host::weights::{BLOCK, CYCLE_END, CYCLE_START, LAYERS, is_full};
 use crate::spec::{
-    self, CONV_ROW, HEAD_ROWS, KV_ROW, MAX_LOGIT_ROWS, RING_ROWS, ROUTE_WORDS, Run, SINK_ROWS, Taps, plane_rows,
-    state_layer,
+    self, CONV_ROW, HEAD_ROWS, KV_ROW, KvFormat, MAX_LOGIT_ROWS, RING_ROWS, ROUTE_WORDS, Run, SINK_ROWS, Taps,
+    plane_rows, state_layer,
 };
 use crate::weights::{Layer, Weights};
 
@@ -256,6 +256,17 @@ pub struct TapRing<'a> {
 /// plane follows it.
 #[derive(Clone, Debug)]
 pub struct SlotMemory {
+    pub cache: KvFormat,
+    #[cfg(feature = "oracle-pages")]
+    pub oracle_windows: Option<[u16; 2]>,
+    #[cfg(feature = "oracle-pages")]
+    pub oracle_staging: Option<u64>,
+    #[cfg(feature = "oracle-pages")]
+    pub oracle_host_history: bool,
+    #[cfg(feature = "oracle-pages")]
+    pub oracle_recent: Vec<u64>,
+    #[cfg(feature = "oracle-pages")]
+    pub oracle_active: bool,
     /// The positions of the slot.
     pub seq: usize,
     /// The planes of each state.
@@ -267,13 +278,44 @@ pub struct SlotMemory {
 impl SlotMemory {
     /// The memory of a slot of `seq` positions with `extra` entries of the reserve, from `z`.
     pub fn new(z: &mut dyn FnMut(usize) -> u64, seq: usize, extra: usize) -> Self {
+        Self::with_cache(z, seq, extra, KvFormat::F32)
+    }
+
+    pub fn with_cache(z: &mut dyn FnMut(usize) -> u64, seq: usize, extra: usize, cache: KvFormat) -> Self {
+        Self::with_allocations(&mut |bytes, _| z(bytes), seq, extra, cache)
+    }
+
+    pub(crate) fn with_allocations(
+        allocate: &mut dyn FnMut(usize, bool) -> u64,
+        seq: usize,
+        extra: usize,
+        cache: KvFormat,
+    ) -> Self {
         let mut planes = Vec::new();
         let mut conv = Vec::new();
         for s in 0..LAYERS + extra {
-            planes.push(z(2 * plane_rows(seq, s) * KV_ROW * 4));
-            conv.push(z(spec::CONV_BYTES as usize));
+            planes.push(allocate(
+                2 * plane_rows(seq, s) * cache.row_bytes() as usize,
+                is_full(state_layer(s)),
+            ));
+            conv.push(allocate(spec::CONV_BYTES as usize, false));
         }
-        Self { seq, planes, conv }
+        Self {
+            seq,
+            planes,
+            conv,
+            cache,
+            #[cfg(feature = "oracle-pages")]
+            oracle_windows: None,
+            #[cfg(feature = "oracle-pages")]
+            oracle_staging: None,
+            #[cfg(feature = "oracle-pages")]
+            oracle_host_history: false,
+            #[cfg(feature = "oracle-pages")]
+            oracle_recent: Vec::new(),
+            #[cfg(feature = "oracle-pages")]
+            oracle_active: false,
+        }
     }
 
     /// The entries of the reserve.
@@ -298,7 +340,7 @@ impl SlotMemory {
     /// The address of the key row (`value` false) or the value row of position `pos` of state `s`.
     pub fn row(&self, s: usize, value: bool, pos: usize) -> u64 {
         let plane = if value { plane_rows(self.seq, s) } else { 0 };
-        self.planes[s] + ((plane + self.row_of(s, pos)) * KV_ROW * 4) as u64
+        self.planes[s] + (plane + self.row_of(s, pos)) as u64 * self.cache.row_bytes()
     }
 
     /// The runs of device rows that hold positions `rows` of state `s`: one run, or two where a ring wraps. Each run is
@@ -337,6 +379,16 @@ pub struct TaskRing<'a> {
     pub control: &'a [Control],
     /// The taps of the pass, which read the logit rows. `None` with no tap.
     pub taps: Option<TapRing<'a>>,
+}
+
+/// At most two resident runs of rows in the recent mirror.
+#[cfg(feature = "oracle-pages")]
+pub(crate) fn recent_runs(from: usize, n: usize) -> impl Iterator<Item = (usize, usize, usize)> {
+    let first = from % RING_ROWS;
+    let head = n.min(RING_ROWS - first);
+    [(0, first, head), (head, 0, n - head)]
+        .into_iter()
+        .filter(|&(_, _, len)| len != 0)
 }
 
 /// The tasks of a pass: the tasks before the first run, the tasks of each run, and the tasks after the last run.
@@ -856,17 +908,20 @@ fn run_tasks(
             pos0 as u32,
             false,
         ));
-        t.push(tasks::head_clip(
+        let write_kv = |input, output, clip| {
+            if slot.cache == KvFormat::Bf16 {
+                tasks::head_clip_bf16(input, output, pn, KV_HEADS as u32, HEAD_DIM as u32, clip)
+            } else {
+                tasks::head_clip(input, output, pn, KV_HEADS as u32, HEAD_DIM as u32, clip, None)
+            }
+        };
+        t.push(write_kv(
             at_row(bufs.k_conv, p.row, KV_ROW),
             slot.row(s, false, pos0),
-            pn,
-            KV_HEADS as u32,
-            HEAD_DIM as u32,
             HeadClip::L2 {
                 scale: 0,
                 bound: QK_CLIP,
             },
-            None,
         ));
         t.push(tasks::residual_conv(
             at_row(bufs.v_in, p.row, kv_in as usize),
@@ -880,22 +935,19 @@ fn run_tasks(
             pos0 as u32,
             false,
         ));
-        t.push(tasks::head_clip(
+        t.push(write_kv(
             at_row(bufs.v_conv, p.row, KV_ROW),
             slot.row(s, true, pos0),
-            pn,
-            KV_HEADS as u32,
-            HEAD_DIM as u32,
             HeadClip::Rms,
-            None,
         ));
         // The rows past the end of a ring move to its start, bit for bit, before the attention reads them.
         let ring = slot.ring(s);
         if ring > 0 && pos0 % ring + p.n > ring {
-            let spill = words(pos0 % ring + p.n - ring, KV_ROW);
+            let row_words = (slot.cache.row_bytes() / 4) as usize;
+            let spill = words(pos0 % ring + p.n - ring, row_words);
             for value in [false, true] {
                 let start = slot.row(s, value, 0);
-                let past = start + (ring * KV_ROW * 4) as u64;
+                let past = start + ring as u64 * slot.cache.row_bytes();
                 t.push(tasks::copy(past, start, spill));
             }
         }
@@ -932,7 +984,11 @@ fn run_tasks(
             "the attention of a batch fits the scratch of a block"
         );
         writes.push((attention.table, attention.table()));
-        t.extend(attention.tasks());
+        t.extend(if places[0].slot.cache == KvFormat::Bf16 {
+            attention.tasks_bf16()
+        } else {
+            attention.tasks()
+        });
     }
     for p in places.iter().filter(|_| places.len() == 1) {
         let ring = p.slot.ring(s);
@@ -949,7 +1005,55 @@ fn run_tasks(
             ring: ring as u32,
             chunk_keys: tasks::inkling2_chunk_keys(ring as u32),
         };
-        t.extend(attention.tasks());
+        let mut attention_tasks = attention.tasks();
+        if p.slot.cache == KvFormat::Bf16 {
+            attention_tasks = attention.tasks_bf16();
+        }
+        #[cfg(feature = "oracle-pages")]
+        if ring == 0
+            && let Some(windows) = p.slot.oracle_windows
+        {
+            attention_tasks = attention.tasks_oracle_bf16(windows);
+            if let Some(staging) = p.slot.oracle_staging {
+                let recent = attention.compact_tail() as usize;
+                attention_tasks = attention.tasks_compact_bf16(windows, staging);
+                let plane_rows = u64::from(attention_tasks[0].m);
+                let row_bytes = p.slot.cache.row_bytes();
+                for (plane, value) in [false, true].into_iter().enumerate() {
+                    let mut dst = staging + plane as u64 * plane_rows * row_bytes;
+                    let row_words = (row_bytes / 4) as usize;
+                    for from in windows.map(|start| usize::from(start) * 64) {
+                        t.push(tasks::copy(
+                            p.slot.row(s, value, from),
+                            dst,
+                            words(spec::WINDOW, row_words),
+                        ));
+                        dst += spec::WINDOW as u64 * row_bytes;
+                    }
+                    let count = p.pos0 + p.n - recent;
+                    if let Some(&mirror) = p.slot.oracle_recent.get(s) {
+                        let mirror = mirror + plane as u64 * RING_ROWS as u64 * row_bytes;
+                        for (offset, row, len) in recent_runs(p.pos0, p.n) {
+                            t.push(tasks::copy(
+                                p.slot.row(s, value, p.pos0 + offset),
+                                mirror + row as u64 * row_bytes,
+                                words(len, row_words),
+                            ));
+                        }
+                        for (offset, row, len) in recent_runs(recent, count) {
+                            t.push(tasks::copy(
+                                mirror + row as u64 * row_bytes,
+                                dst + offset as u64 * row_bytes,
+                                words(len, row_words),
+                            ));
+                        }
+                    } else {
+                        t.push(tasks::copy(p.slot.row(s, value, recent), dst, words(count, row_words)));
+                    }
+                }
+            }
+        }
+        t.extend(attention_tasks);
     }
     t.push(tasks::output_gate(bufs.attn, bufs.gate, bufs.attn, n32, q32));
     t.push(tiled(tasks::matmul(bufs.attn, lw.wo, bufs.o, n32, h32, q32, false)));

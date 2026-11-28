@@ -273,13 +273,13 @@
             __global const ushort* Sc = (__global const ushort*)task.b;
             __global float* C = (__global float*)task.c;
             uint H = task.m, D = task.k, mode = task.layer & 0xFFu;
+            bool packed = (flags & FLAG_INKLING2_KV_BF16) != 0;
             bool logs = (task.layer & 0x100u) != 0;
             float bound = as_float((uint)task.x);
             ulong heads = (ulong)task.n * H;
             for (ulong item = gsg; item < heads; item += n_gsg) {
                 uint t = (uint)(item / H), h = (uint)(item % H);
                 __global const float* xin = A + item * D;
-                __global float* y = C + item * D;
                 float ss = 0.0f;
                 for (uint i = lane; i < D; i += 16u) {
                     float v = Sc ? xin[i] * bf16_to_f32(Sc[h * D + i]) : xin[i];
@@ -292,7 +292,9 @@
                 for (uint i = lane; i < D; i += 16u) {
                     float v = Sc ? xin[i] * bf16_to_f32(Sc[h * D + i]) : xin[i];
                     v = v * f;
-                    y[i] = logs ? v * ls : v;
+                    v = logs ? v * ls : v;
+                    if (packed) ((__global ushort*)C)[item * D + i] = inkling2_bf16(v);
+                    else C[item * D + i] = v;
                 }
             }
         }

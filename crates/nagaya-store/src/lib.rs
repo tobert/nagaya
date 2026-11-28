@@ -14,6 +14,7 @@ use safetensors::{Dtype as SafeDtype, SafeTensors};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+pub mod cartridge;
 pub mod conditioning;
 pub mod objects;
 
@@ -456,6 +457,55 @@ pub fn snapshot_from_engine(
         check_tensor(tensor)?;
     }
     Ok(Snapshot { tensors, parent: None })
+}
+
+/// The BLAKE3 key-derivation context of a recipe and an identity digest (spec 6.2).
+const RECIPE_KEY_CONTEXT: &str = "nagaya recipe v1";
+
+/// The digest of an engine identity (spec 6.2, 12.1).
+///
+/// It does not cover `build`, the facts of the build: the canary hash decides if a build changed the bits. A new build
+/// with the same canary hash has the same digest.
+pub fn identity_digest(identity: &nagaya_abi::Identity) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_derive_key(RECIPE_KEY_CONTEXT);
+    add(&mut hasher, 1, identity.model.as_bytes());
+    add(&mut hasher, 2, identity.checkpoint_digest.as_bytes());
+    add(&mut hasher, 3, identity.tokenizer_hash.as_bytes());
+    add(&mut hasher, 4, identity.template.as_bytes());
+    let mut numbers = Vec::new();
+    numbers.extend_from_slice(&(identity.numbers.len() as u64).to_le_bytes());
+    for (name, value) in &identity.numbers {
+        add_to(&mut numbers, name.as_bytes());
+        add_to(&mut numbers, value.as_bytes());
+    }
+    add(&mut hasher, 5, &numbers);
+    add(&mut hasher, 6, identity.plan_table.as_bytes());
+    let mut settings = Vec::new();
+    settings.extend_from_slice(&(identity.bit_settings.len() as u64).to_le_bytes());
+    for setting in &identity.bit_settings {
+        add_to(&mut settings, setting.name.as_bytes());
+        add_to(&mut settings, setting.value.as_bytes());
+        settings.push(match setting.class {
+            nagaya_abi::BitClass::ReferenceDefining => 1,
+            nagaya_abi::BitClass::Approx => 2,
+            nagaya_abi::BitClass::Policy => 3,
+        });
+    }
+    add(&mut hasher, 7, &settings);
+    add(&mut hasher, 8, identity.canary_hash.as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+fn add(hasher: &mut blake3::Hasher, tag: u16, bytes: &[u8]) {
+    hasher.update(&tag.to_le_bytes());
+    add_to(hasher, bytes);
+}
+
+fn add_to(writer: &mut impl std::io::Write, bytes: &[u8]) {
+    writer
+        .write_all(&(bytes.len() as u64).to_le_bytes())
+        .expect("a vector write cannot fail");
+    writer.write_all(bytes).expect("a vector write cannot fail");
 }
 
 /// The recipe of a root boundary.

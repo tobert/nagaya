@@ -377,6 +377,53 @@ fn check_clip(
 }
 
 #[test]
+fn packed_kv_writer_rounds_the_fp32_result_to_bf16() {
+    let mut card = Card::open();
+    let width = KV_HEADS * HEAD_DIM;
+    let n = 3;
+    let input = card.buf(&rows(813, n, width, 6.0));
+    let f32_out = card.zeros(n * width * 4);
+    let bf16_out = card.zeros(n * width * 2);
+    for clip in [
+        HeadClip::L2 {
+            scale: 0,
+            bound: QK_CLIP,
+        },
+        HeadClip::Rms,
+    ] {
+        card.run(&[
+            tasks::head_clip(
+                input.at(),
+                f32_out.at(),
+                n as u32,
+                KV_HEADS as u32,
+                HEAD_DIM as u32,
+                clip,
+                None,
+            ),
+            tasks::head_clip_bf16(
+                input.at(),
+                bf16_out.at(),
+                n as u32,
+                KV_HEADS as u32,
+                HEAD_DIM as u32,
+                clip,
+            ),
+        ]);
+        let f32_values: Vec<f32> = f32_out.read(card.card(), n * width);
+        let packed_bits: Vec<u16> = bf16_out.read(card.card(), n * width);
+        let expected: Vec<_> = f32_values
+            .iter()
+            .map(|&value| half::bf16::from_f32(value).to_bits())
+            .collect();
+        assert!(
+            packed_bits == expected,
+            "packed rows must match the rounded FP32 writer"
+        );
+    }
+}
+
+#[test]
 fn the_clips_on_the_card_give_the_host_form_in_any_block() {
     let mut card = Card::open();
     let qd = HEADS * HEAD_DIM;

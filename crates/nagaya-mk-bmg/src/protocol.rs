@@ -183,6 +183,10 @@ pub const FLAG_TILED: u16 = 1 << 14;
 /// `OP_INKLING2_ATTN` and `OP_INKLING2_ATTN_SUM`: the task is a batch of contexts of one position each, from a table
 /// (`tasks::Inkling2AttentionRows`).
 pub const FLAG_ATTN_ROWS: u16 = 1 << 1;
+/// `OP_INKLING2_ATTN`: both KV planes store native BF16.
+pub const FLAG_INKLING2_KV_BF16: u16 = 1 << 2;
+pub const FLAG_INKLING2_ORACLE: u16 = 1 << 3;
+pub const FLAG_INKLING2_COMPACT: u16 = 1 << 4;
 
 pub const NO_EVENT: u32 = u32::MAX;
 pub const NUM_EXPERTS: usize = 128;

@@ -184,7 +184,7 @@ fn content_json(m: &Message, index: usize, omni: bool, failed: bool) -> Result<O
                 .iter()
                 .map(|p| match p {
                     Part::Text { text } => text.as_str(),
-                    Part::Object { .. } => unreachable!("the guard keeps text parts only"),
+                    Part::Object { .. } | Part::Cartridge { .. } => unreachable!("the guard keeps text parts only"),
                 })
                 .collect();
             Some(Json::Str(format!("{prefix}{joined}")))
@@ -200,6 +200,12 @@ fn content_json(m: &Message, index: usize, omni: bool, failed: bool) -> Result<O
             for (j, p) in parts.iter().enumerate() {
                 list.push(match p {
                     Part::Text { text: t } => Json::Object(vec![pair("type", text("text")), pair("text", text(t))]),
+                    Part::Cartridge { .. } => {
+                        return Err(FamilyError::client_param(
+                            format!("messages[{index}].content[{j}]"),
+                            "LFM3 does not read cartridges",
+                        ));
+                    }
                     Part::Object { mime, .. } => {
                         let kind = media_kind(omni, m.role, index, j, mime)?;
                         Json::Object(vec![pair("type", text(kind.part_type()))])
@@ -279,7 +285,7 @@ pub(crate) fn message_strings(m: &Message) -> Vec<&str> {
         Some(Content::Text(s)) => out.push(s),
         Some(Content::Parts(parts)) => out.extend(parts.iter().filter_map(|p| match p {
             Part::Text { text } => Some(text.as_str()),
-            Part::Object { .. } => None,
+            Part::Object { .. } | Part::Cartridge { .. } => None,
         })),
         None => {}
     }

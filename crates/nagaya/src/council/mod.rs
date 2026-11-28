@@ -5,6 +5,7 @@
 //! calls on a blocking thread.
 
 pub mod build;
+mod cartridges;
 pub mod control;
 pub mod decisions;
 pub mod ensemble;
@@ -191,6 +192,7 @@ pub struct Built {
     pub from: Option<SnapshotId>,
     /// The tokens of the context, the tokens kept and the tokens fed.
     pub usage: Usage,
+    pub cartridge: Option<gogi_proto::context::CartridgeUsage>,
     /// The snapshots that the store holds at the boundaries when the build ends. A dry run lists none.
     pub snapshots: Vec<SnapshotInfo>,
     /// The recipe of the head. A dry run that finds no held head names the head with it (spec 11.3c).
@@ -788,7 +790,7 @@ impl Service {
             )
             .into());
         }
-        let rendering = self.family.render(context, false)?;
+        let (rendering, mounts) = self.render_cartridges(context, false)?;
         if rendering.end > self.config.context_tokens {
             return Err(ServiceError::past_context(rendering.end, self.config.context_tokens));
         }
@@ -814,7 +816,7 @@ impl Service {
             }
             false => (self.cuts(root, context, &rendering)?, None),
         };
-        let outcome = if dry_run {
+        let (outcome, cartridge) = if dry_run {
             let (tx, rx) = mpsc::channel();
             // A continuation's slot holds all its open rendering, and a dry run reports what the generation would.
             let room = if open {
@@ -835,7 +837,9 @@ impl Service {
                 nagaya_abi::Kind::Read,
                 Box::new(body),
             )?;
-            wait(&rx)?
+            let outcome = wait(&rx)?;
+            let usage = cartridges::usage(&mounts, outcome.kept);
+            (outcome, usage)
         } else {
             let media = self.media_rows(&rendering)?;
             let shared = Arc::clone(&self.shared);
@@ -843,17 +847,21 @@ impl Service {
             let job = |tx| {
                 BuildBody::new(shared, tokens, recipes.clone(), tx)
                     .media(media)
+                    .cartridges(mounts)
                     .cuts(cuts)
                     .control(root, control, layer_loop, cycles)
             };
             let _claim = self.claim(&recipes);
-            self.run_context(job, schedule, None)?.outcome
+            let outcome = self.run_context(job, schedule, None)?.outcome;
+            let usage = outcome.cartridge.clone();
+            (outcome, usage)
         };
         let prompt = rendering_end as u64;
+        let kept = outcome.kept as u64 + cartridge.as_ref().map_or(0, |usage| usage.mounted);
         let usage = Usage {
             prompt,
-            kept: outcome.kept as u64,
-            fed: prompt - outcome.kept as u64,
+            kept,
+            fed: prompt - kept,
             completion: 0,
             reasoning: 0,
             media: read,
@@ -864,6 +872,7 @@ impl Service {
             self.infos(&held_boundaries(&outcome))
         };
         Ok(Built {
+            cartridge,
             context: match dry_run {
                 true => None,
                 false => Some(self.hold_record(context)?),
@@ -1312,7 +1321,10 @@ impl Service {
     /// refuses each object part with a `400`. Rule 4 is a `404`. The result counts each distinct object once, for
     /// `usage.media.read`, and it is `None` when the request names no object.
     pub(crate) fn check_objects(&self, objects: &[gogi_proto::objects::Named]) -> Result<MediaRead, ServiceError> {
-        let inputs = self.family.media_inputs();
+        let mut inputs = self.family.media_inputs();
+        if self.supports_cartridges() {
+            inputs.push(gogi_proto::objects::CARTRIDGE_MIME.to_owned());
+        }
         let mut read: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
         for named in objects {
             let (at, object) = (&named.at, &named.object);
@@ -1377,6 +1389,17 @@ impl Service {
     pub(crate) fn media_rows(&self, rendering: &Rendering) -> Result<Arc<[MediaInput]>, ServiceError> {
         if rendering.media.is_empty() {
             return Ok(Arc::from(Vec::new()));
+        }
+        if rendering
+            .media
+            .iter()
+            .any(|span| span.mime == gogi_proto::objects::CARTRIDGE_MIME)
+        {
+            let mut plain = rendering.clone();
+            plain
+                .media
+                .retain(|span| span.mime != gogi_proto::objects::CARTRIDGE_MIME);
+            return Ok(self.family.media_rows(&plain)?.into());
         }
         Ok(self.family.media_rows(rendering)?.into())
     }

@@ -21,11 +21,11 @@ use nagaya_store::{
 };
 use nagaya_telemetry::EngineState;
 
-use super::Clock;
 use super::control::{BindError, Checked, Claim, ControlTable};
 use super::error::ServiceError;
 use super::slots::{self, NoSlot, SlotLease, SlotPool};
 use super::staging::{self, Staging};
+use super::{Clock, cartridges};
 use crate::jobs::{JobBody, Ran};
 use crate::park;
 use crate::process::Ports;
@@ -106,6 +106,7 @@ pub struct JobControl {
 /// What a lookup or a build found and made.
 #[derive(Debug)]
 pub struct Outcome {
+    pub cartridge: Option<gogi_proto::context::CartridgeUsage>,
     /// The snapshot that the build started from.
     pub from: Option<ContentId>,
     /// The tokens of that snapshot.
@@ -303,6 +304,25 @@ fn highest(held: &[Option<ContentId>]) -> Option<usize> {
     held.iter().rposition(Option::is_some)
 }
 
+fn cartridge_room(room: usize) -> usize {
+    // The native mount restores only the live window. The slot must use wrapping rings.
+    #[cfg(feature = "xe")]
+    let room = room.max(nagaya_mk_inkling2_bmg::spec::RING_ROWS + 1);
+    room
+}
+
+fn require_cartridge_slots(shared: &Shared, engine: &mut dyn Engine, room: usize) -> Result<(), ServiceError> {
+    let pool = shared.pool.lock().expect("the slot pool lock is poisoned");
+    let fitting = (0..pool.len() as u32)
+        .filter(|slot| slots::fits(engine, &shared.limits, *slot, cartridge_room(room)))
+        .take(2)
+        .count();
+    if fitting < 2 {
+        return Err(too_large(room));
+    }
+    Ok(())
+}
+
 /// The job of a dry run: look up the prefixes and report. It restores and feeds nothing.
 pub struct LookupBody {
     shared: Arc<Shared>,
@@ -369,8 +389,18 @@ impl LookupBody {
     }
 
     fn look(&self, engine: &mut dyn Engine) -> Result<Outcome, ServiceError> {
+        let cartridge = self
+            .media
+            .iter()
+            .any(|span| span.mime == gogi_proto::objects::CARTRIDGE_MIME);
+        let room = if cartridge {
+            require_cartridge_slots(&self.shared, engine, self.room)?;
+            cartridge_room(self.room)
+        } else {
+            self.room
+        };
         let pool = self.shared.pool.lock().expect("the slot pool lock is poisoned");
-        let Some(slot) = slots::lowest_fitting(engine, &self.shared.limits, &pool, self.room) else {
+        let Some(slot) = slots::lowest_fitting(engine, &self.shared.limits, &pool, room) else {
             return Err(too_large(self.room));
         };
         drop(pool);
@@ -382,6 +412,7 @@ impl LookupBody {
             let mut inserted = inserted(&self.recipes, &extension.chain);
             inserted.extend(extension.seals.iter().map(|seal| seal.boundary));
             return Ok(Outcome {
+                cartridge: None,
                 from: Some(id),
                 kept: seam.boundary.tokens,
                 held,
@@ -393,9 +424,12 @@ impl LookupBody {
         let start = highest(&held);
         let above = start.map_or(0, |index| recipes[index].boundary.tokens);
         // A build restores an interval copy above the highest held boundary, so a dry run reports it (spec 6.13).
-        if let Some((position, id, ..)) = best_copy(&self.shared, self.root, &recipes, &self.tokens, &self.media, above)
+        if !cartridge
+            && let Some((position, id, ..)) =
+                best_copy(&self.shared, self.root, &recipes, &self.tokens, &self.media, above)
         {
             return Ok(Outcome {
+                cartridge: None,
                 from: Some(id),
                 kept: position,
                 held,
@@ -404,6 +438,7 @@ impl LookupBody {
             });
         }
         Ok(Outcome {
+            cartridge: None,
             from: start.and_then(|index| held[index]),
             kept: above,
             held,
@@ -600,6 +635,7 @@ struct Feeding {
 
 /// What the body does in one of its later quanta.
 enum Unit {
+    Mount(usize),
     /// A step of the build.
     Build(Step),
     /// A pass over the tokens `start..end` of the feed that runs. With `row`, it gives the row of its last token.
@@ -661,6 +697,7 @@ pub struct ContextBody<T: Then> {
     tokens: Arc<[u32]>,
     /// The input of the engine for each media span of the context, in the order of the positions (spec 11.11).
     media: Arc<[MediaInput]>,
+    mounts: Vec<cartridges::Mount>,
     recipes: Vec<BoundaryRecipe>,
     /// The cuts where the job may start, from the highest down.
     cuts: Vec<Cut>,
@@ -753,6 +790,7 @@ impl<T: Then> ContextBody<T> {
             lens: None,
             tokens,
             media: Arc::from(Vec::new()),
+            mounts: Vec::new(),
             recipes,
             cuts: Vec::new(),
             extension: None,
@@ -785,6 +823,11 @@ impl<T: Then> ContextBody<T> {
     /// holds a position of a span sends the span whole (spec 11.11, "Media through the council").
     pub fn media(mut self, media: Arc<[MediaInput]>) -> Self {
         self.media = media;
+        self
+    }
+
+    pub(super) fn cartridges(mut self, mounts: Vec<cartridges::Mount>) -> Self {
+        self.mounts = mounts;
         self
     }
 
@@ -1010,6 +1053,7 @@ impl<T: Then> ContextBody<T> {
     fn finish(&mut self) -> Ran {
         let finished = Finished {
             outcome: Outcome {
+                cartridge: cartridges::usage(&self.mounts, self.kept),
                 from: self.from,
                 kept: self.kept,
                 held: std::mem::take(&mut self.held),
@@ -1024,8 +1068,14 @@ impl<T: Then> ContextBody<T> {
 
     /// The first quantum: take a slot, look up the prefixes, restore the longest, and plan the rest.
     fn start(&mut self, engine: &mut dyn Engine) -> Result<Ran, ServiceError> {
+        let room = if self.mounts.is_empty() {
+            self.room
+        } else {
+            require_cartridge_slots(&self.shared, engine, self.room)?;
+            cartridge_room(self.room)
+        };
         let lease =
-            slots::take(&self.shared.pool, engine, &self.shared.limits, self.room).map_err(|reason| match reason {
+            slots::take(&self.shared.pool, engine, &self.shared.limits, room).map_err(|reason| match reason {
                 NoSlot::TooLarge => too_large(self.room),
                 NoSlot::Busy => ServiceError::Busy(format!(
                     "every slot that holds {} tokens is in use; try again, or send the request as batch",
@@ -1063,7 +1113,7 @@ impl<T: Then> ContextBody<T> {
         let last = self.recipes.len() - 1;
         let mut candidate = highest(&self.held);
         let above = candidate.map_or(0, |index| self.recipes[index].boundary.tokens);
-        if self.restore_copy(engine, above)? {
+        if self.mounts.is_empty() && self.restore_copy(engine, above)? {
             candidate = None;
         }
         while let Some(index) = candidate {
@@ -1109,16 +1159,65 @@ impl<T: Then> ContextBody<T> {
                 }
             }
         }
+        if !self.mounts.is_empty() {
+            self.copies = false;
+        }
         self.track(engine)?;
         let boundaries: Vec<_> = self.recipes.iter().map(|recipe| recipe.boundary).collect();
-        let steps = plan_steps(self.kept, &boundaries, self.shared.chunk);
-        if steps.is_empty() {
+        self.units = if self.mounts.is_empty() {
+            plan_steps(self.kept, &boundaries, self.shared.chunk)
+                .into_iter()
+                .map(Unit::Build)
+                .collect()
+        } else {
+            if self
+                .mounts
+                .iter()
+                .any(|mount| mount.first < self.kept && self.kept < mount.first + mount.count)
+            {
+                return Err(ServiceError::internal("the retained prefix cuts a cartridge"));
+            }
+            let mut units = VecDeque::new();
+            let mut at = self.kept;
+            let mut mounts = self
+                .mounts
+                .iter()
+                .enumerate()
+                .filter(|(_, mount)| mount.first >= self.kept)
+                .peekable();
+            for (boundary, seal) in boundaries
+                .iter()
+                .enumerate()
+                .filter(|(_, seal)| seal.tokens > self.kept)
+            {
+                while at < seal.tokens {
+                    if let Some(&(index, mount)) = mounts.peek()
+                        && mount.first == at
+                    {
+                        units.push_back(Unit::Mount(index));
+                        at += mount.count;
+                        if at > seal.tokens {
+                            return Err(ServiceError::internal("a snapshot boundary cuts a cartridge"));
+                        }
+                        mounts.next();
+                    } else {
+                        let next = mounts
+                            .peek()
+                            .map_or(seal.tokens, |(_, mount)| mount.first.min(seal.tokens));
+                        let to = next.min(at + self.shared.chunk);
+                        units.push_back(Unit::Build(Step::Feed { from: at, to }));
+                        at = to;
+                    }
+                }
+                units.push_back(Unit::Build(Step::Snapshot { boundary }));
+            }
+            units
+        };
+        if self.units.is_empty() {
             let got = self.built();
             return self.next_want(engine, got);
         }
-        let kinds = steps.iter().map(Step::kind).collect();
-        self.units = steps.into_iter().map(Unit::Build).collect();
-        Ok(Ran::More(kinds))
+        Ok(Ran::More(self.units.iter().map(|unit| self.kind_of(unit)).collect()))
     }
 
     /// Ask the work for its next want, and plan the quanta of the want.
@@ -1243,9 +1342,48 @@ impl<T: Then> ContextBody<T> {
         match unit {
             Unit::Build(step) => step.kind(),
             Unit::Feed { .. } => self.feeding.as_ref().expect("a pass belongs to a feed").kind,
-            Unit::Mark | Unit::Rewind | Unit::Snapshot(..) | Unit::Interval => Kind::Copy,
+            Unit::Mount(_) | Unit::Mark | Unit::Rewind | Unit::Snapshot(..) | Unit::Interval => Kind::Copy,
             Unit::Frame(_) | Unit::CodecEnd => Kind::Decode,
         }
+    }
+
+    #[cfg(not(feature = "xe"))]
+    fn mount_cartridge(&mut self, _index: usize, _engine: &mut dyn Engine) -> Result<(), ServiceError> {
+        Err(ServiceError::internal("this build has no cartridge engine"))
+    }
+
+    #[cfg(feature = "xe")]
+    fn mount_cartridge(&mut self, index: usize, engine: &mut dyn Engine) -> Result<(), ServiceError> {
+        let prefix = self.slot();
+        let lease = slots::take(
+            &self.shared.pool,
+            engine,
+            &self.shared.limits,
+            cartridge_room(self.room),
+        )
+        .map_err(|reason| match reason {
+            NoSlot::TooLarge => too_large(self.room),
+            NoSlot::Busy => ServiceError::Busy("mounting a cartridge needs a second free slot".into()),
+        })?;
+        let dest = lease.slot();
+        let mount = &mut self.mounts[index];
+        if self.fed.len() != mount.first {
+            return Err(ServiceError::internal("cartridge is out of order in the context"));
+        }
+        let _charge = Staging::take(&self.shared.ports, &self.shared.engine_name, cartridges::staging(mount))?;
+        if engine.slots().expect("the engine has slots").slot_clear(dest) != WriteResult::Ok {
+            return Err(ServiceError::internal("could not clear the cartridge destination slot"));
+        }
+        let mounted =
+            nagaya_mk_inkling2_bmg::cartridge::mount(engine, prefix, dest, &mount.source_digest, &mut mount.artifact)
+                .map_err(ServiceError::internal)?;
+        let end = mount.first + mount.count;
+        if mounted.positions as usize != end {
+            return Err(ServiceError::internal("cartridge published the wrong position"));
+        }
+        self.fed.extend_from_slice(&self.tokens[mount.first..end]);
+        self.lease = Some(lease);
+        Ok(())
     }
 
     /// One later quantum: a step of the build, or a unit of the work.
@@ -1279,6 +1417,10 @@ impl<T: Then> ContextBody<T> {
         }
         let got = match unit {
             Unit::Build(Step::Feed { .. }) | Unit::Feed { .. } => unreachable!("a pass begins above"),
+            Unit::Mount(index) => {
+                self.mount_cartridge(index, engine)?;
+                None
+            }
             Unit::Build(Step::Snapshot { boundary }) => {
                 let recipe = self.recipes[boundary].recipe;
                 let reason = if boundary + 1 == self.recipes.len() {

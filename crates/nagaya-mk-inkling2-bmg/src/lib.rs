@@ -13,6 +13,8 @@
 
 pub mod bound;
 #[cfg(feature = "xe")]
+pub mod cartridge;
+#[cfg(feature = "xe")]
 pub mod device;
 #[cfg(feature = "xe")]
 pub mod engine;

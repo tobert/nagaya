@@ -5382,3 +5382,30 @@ so that the search is more targeted?
 19\. How much does a CPU group quantum slow a GPU pass on a machine with unified memory (3.2c, "No pause")? Compare
 `nagaya.quantum.run.duration` of Qwen3.8 `decode` quanta with and without `beats` quanta on the Strix Halo machine,
 and on the DGX Spark machine.
+
+### Ordered cartridge inputs
+
+**Proposed.** A native Inkling 2 BMG service with an object store and at least
+two slots advertises `application/vnd.nagaya.cartridge` in its model inputs. A user or tool message may name a
+whole artifact with `{"type":"cartridge","id":"blake3:…","source_digest":"blake3:…"}`. The object was put
+with the cartridge MIME. The source digest is of the rendered excerpt passed to the compiler. The context
+uses three cycles and closed messages, with no control vectors or layer loop.
+
+Before a job feeds tokens, the service verifies each object and its source digest, producer identity, native
+layout, length and position count. The rendered span carries the artifact id in the Recipe. A copy Quantum
+mounts each span in order, moving the job to a new slot, and the job feeds surrounding text normally. The
+Ledger charges one native part buffer on the host for the mount. A mount needs a second slot that holds the
+context. Snapshots at message boundaries use the normal store. Interval copies and reply heads are deferred for
+cartridge contexts. A generation can restore a matching context head before feeding its question.
+
+For an FP32 live cache, the artifact manifest may name `global_format` as `f16` or `bf16`. An absent
+value means FP32. The compact formats round global K and V to nearest even and leave the sliding rings
+and fixed parts native. Mount widens the global planes into the FP32 slot. A BF16 live cache exports
+and mounts global and sliding K and V in their native BF16 representation with `global_format = bf16`.
+Fixed parts keep their native types. Mount still requires a matching producer engine identity. The
+artifact ContentId distinguishes the encodings so the Recipe distinguishes results that can differ in their bits.
+
+The build's optional `cartridge` member reports mounted positions, payload bytes and peak staging bytes.
+Mounted positions count in `usage.kept`. A span that the build restores from a held head adds no mount cost.
+A dry run verifies the objects and projects the same accounting for the chosen prefix. The response holds no
+new context record or snapshot. A missing object is a 404. An incompatible artifact is a 400 at its part.

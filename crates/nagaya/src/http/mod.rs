@@ -561,7 +561,10 @@ impl Council {
             // A family that reads media lists its types, and a model that speaks writes `audio/wav` beside its text
             // (spec 11.11). Its replies hold text.
             media: {
-                let inputs = service.family().media_inputs();
+                let mut inputs = service.family().media_inputs();
+                if service.supports_cartridges() {
+                    inputs.push(gogi_proto::objects::CARTRIDGE_MIME.to_owned());
+                }
                 let outputs: Vec<String> = config.speech.iter().map(|_| speech_out::WAV.to_owned()).collect();
                 (!inputs.is_empty() || !outputs.is_empty()).then_some(gogi_proto::identity::Media {
                     inputs,

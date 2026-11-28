@@ -64,7 +64,7 @@ fn text_of(content: &Option<Content>) -> String {
                 .into_iter()
                 .filter_map(|part| match part {
                     Part::Text { text } => Some(text),
-                    Part::Object { .. } => None,
+                    Part::Object { .. } | Part::Cartridge { .. } => None,
                 })
                 .collect::<Vec<_>>()
                 .join("")
@@ -195,6 +195,13 @@ pub fn check(
                     .enumerate()
                     .filter_map(|(j, part)| match part {
                         Part::Object { id, mime } => Some((j, ObjectRef { id, mime })),
+                        Part::Cartridge { id, .. } => Some((
+                            j,
+                            ObjectRef {
+                                id,
+                                mime: gogi_proto::objects::CARTRIDGE_MIME.into(),
+                            },
+                        )),
                         Part::Text { .. } => None,
                     })
                     .collect();

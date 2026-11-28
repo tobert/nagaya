@@ -1,0 +1,578 @@
+//! Local discovery round using the native artifact API and an exclusive B70.
+#![cfg(feature = "xe")]
+
+mod common;
+
+use common::{Which, card};
+use nagaya_abi::{Engine, PartKind, Slots, State};
+use nagaya_family_inkling2::tokenizer::Tokenizer;
+use nagaya_mk_inkling2_bmg::{
+    Inkling2Engine, cartridge,
+    spec::{Config, DEFAULT_EXTRA_RUNS, DEFAULT_MAX_BLOCK, KvFormat, WINDOW},
+};
+use nagaya_store::{
+    Restored,
+    cartridge::{Artifact, GlobalFormat, publish},
+    snapshot_from_engine, write_snapshots,
+};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+
+const CAPACITY: usize = 16_384;
+
+fn feed(engine: &mut Inkling2Engine, slot: u32, mut from: u64, ids: &[u32]) -> u64 {
+    for block in ids.chunks(DEFAULT_MAX_BLOCK) {
+        card::pass(engine, slot, from, block, &[]);
+        from += block.len() as u64;
+    }
+    from
+}
+
+fn library() -> tempfile::TempDir {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    std::fs::create_dir_all(&root).unwrap();
+    tempfile::tempdir_in(root).unwrap()
+}
+
+#[test]
+#[ignore = "needs an exclusively available B70 card and Inkling 2 Mini weights"]
+fn native_artifact_refusals_and_snapshot_replay() {
+    check_native_artifact(KvFormat::F32);
+}
+
+#[test]
+#[ignore = "needs an exclusively available B70 card and Inkling 2 Mini weights"]
+fn packed_live_bf16_mount_and_snapshot_replay_are_bit_exact() {
+    check_native_artifact(KvFormat::Bf16);
+}
+
+fn open_cache(cache: KvFormat, slots: Vec<usize>) -> Inkling2Engine {
+    Inkling2Engine::open(
+        Config {
+            model_dir: card::model_dir(Which::Mini),
+            slots,
+            max_block: DEFAULT_MAX_BLOCK,
+            extra_runs: DEFAULT_EXTRA_RUNS,
+            cache,
+        },
+        &nagaya_mk_bmg::test_cards::card(),
+    )
+    .unwrap()
+}
+
+fn check_native_artifact(cache: KvFormat) {
+    assert!(!common::model_absent(Which::Mini));
+    let tokenizer = Tokenizer::from_file(&card::model_dir(Which::Mini).join("tokenizer.json")).unwrap();
+    let mut engine = open_cache(cache, vec![CAPACITY; 3]);
+    let lib = library();
+    let source = include_str!("xe_bits.rs");
+    let source_digest = *blake3::hash(source.as_bytes()).as_bytes();
+    let cartridge_id = cartridge::compile(&mut engine, 0, &tokenizer, source, lib.path()).unwrap();
+    let mut artifact = Artifact::open(lib.path(), cartridge_id).unwrap();
+    assert_eq!(engine.slot_high(0), 0);
+    let mut prefix = tokenizer
+        .encode_content("Beginning of an independent source file.\n")
+        .unwrap();
+    prefix.truncate(8);
+    let at = feed(&mut engine, 1, 0, &prefix);
+
+    let edited = *blake3::hash([source.as_bytes(), b"\n// edit"].concat().as_slice()).as_bytes();
+    assert!(
+        cartridge::mount(&mut engine, 1, 2, &edited, &mut artifact)
+            .unwrap_err()
+            .contains("source digest")
+    );
+    let mut alien = artifact.manifest().clone();
+    alien.producer[0] ^= 1;
+    let id = publish(lib.path(), &alien, |_| Ok(())).unwrap();
+    let mut alien = Artifact::open(lib.path(), id).unwrap();
+    assert!(
+        cartridge::mount(&mut engine, 1, 2, &source_digest, &mut alien)
+            .unwrap_err()
+            .contains("incompatible")
+    );
+    let id = publish(lib.path(), artifact.manifest(), |_| Ok(())).unwrap();
+    let mut truncated = Artifact::open(lib.path(), id).unwrap();
+    assert!(
+        cartridge::mount(&mut engine, 1, 2, &source_digest, &mut truncated)
+            .unwrap_err()
+            .contains("length")
+    );
+    assert_eq!(engine.slot_high(2), 0);
+    assert_eq!(engine.slot_high(1), at);
+
+    let mounted = cartridge::mount(&mut engine, 1, 2, &source_digest, &mut artifact).unwrap();
+    let rows: Vec<_> = engine
+        .limits()
+        .parts
+        .iter()
+        .enumerate()
+        .filter_map(|(id, part)| match part.kind {
+            PartKind::Cells => Some((id, 0, mounted.positions)),
+            PartKind::Ring => Some((id, mounted.positions - WINDOW as u64, WINDOW as u64)),
+            _ => None,
+        })
+        .collect();
+    let snapshot = snapshot_from_engine(&mut engine, State::Slot(2), &rows).unwrap();
+    assert!(matches!(
+        write_snapshots(&mut engine, State::Slot(0), &[snapshot]).unwrap(),
+        Restored::Done
+    ));
+    let end = feed(&mut engine, 1, at, &tokenizer.encode_content(source).unwrap());
+    assert_eq!(end, mounted.positions);
+    let suffix = tokenizer.encode_content("\nWhat do these tests check?").unwrap();
+    let row = end + suffix.len() as u64 - 1;
+    let reference = card::pass(&mut engine, 1, end, &suffix, &[row]).remove(0);
+    for slot in [0, 2] {
+        let answer = card::pass(&mut engine, slot, end, &suffix, &[row]).remove(0);
+        assert_eq!(card::other_bits(&reference, &answer).0, 0);
+    }
+    eprintln!(
+        "artifact {}: same-prefix mount and canonical snapshot replay kept all logit bits",
+        cartridge_id.hex()
+    );
+}
+
+struct Evidence {
+    id: &'static str,
+    path: &'static str,
+    prompt: &'static str,
+    source: &'static str,
+}
+
+fn excerpt(source: &'static str, start: &str, end: &str) -> &'static str {
+    let tail = &source[source.find(start).unwrap()..];
+    &tail[..tail.find(end).unwrap()]
+}
+
+fn answer(
+    engine: &mut Inkling2Engine,
+    tokenizer: &Tokenizer,
+    slot: u32,
+    at: u64,
+    question: &str,
+    limit: usize,
+) -> (String, Duration) {
+    let (text, first, _) = answer_with_first_logits(engine, tokenizer, slot, at, question, limit);
+    (text, first)
+}
+
+fn answer_with_first_logits(
+    engine: &mut Inkling2Engine,
+    tokenizer: &Tokenizer,
+    slot: u32,
+    at: u64,
+    question: &str,
+    limit: usize,
+) -> (String, Duration, Vec<f32>) {
+    let mut finish = tokenizer.encode_content(question).unwrap();
+    finish.extend(
+        tokenizer
+            .encode("<|end_message|><|message_model|><|content_text|>")
+            .unwrap(),
+    );
+    let next = at + finish.len() as u64;
+    let started = Instant::now();
+    let mut row = card::pass(engine, slot, at, &finish, &[next - 1]).remove(0);
+    let first = started.elapsed();
+    let first_logits = row.clone();
+    let stop = ["<|content_model_end_sampling|>", "<|end_message|>"].map(|s| tokenizer.token_id(s).unwrap());
+    let mut ids = Vec::new();
+    for next in (next..).take(limit) {
+        let token = row
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .unwrap()
+            .0 as u32;
+        if stop.contains(&token) {
+            break;
+        }
+        ids.push(token);
+        row = card::pass(engine, slot, next, &[token], &[next]).remove(0);
+    }
+    let mut text = tokenizer.decode_lossy(&ids).unwrap();
+    for marker in tokenizer.markers() {
+        text = text.replace(marker, "");
+    }
+    (text.trim().to_owned(), first, first_logits)
+}
+
+fn advise_cold(path: &Path) {
+    let status = std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import os,sys; f=open(sys.argv[1], 'rb'); os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)",
+        ])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+#[ignore = "needs an exclusively available B70 card and Inkling 2 Mini weights"]
+fn open_ended_discovery_from_raw_and_packed_cartridges() {
+    assert!(!common::model_absent(Which::Mini));
+    let tokenizer = Tokenizer::from_file(&card::model_dir(Which::Mini).join("tokenizer.json")).unwrap();
+    let mut engine = card::open(Which::Mini, vec![CAPACITY; 3], DEFAULT_MAX_BLOCK);
+    let lib = library();
+    let evidence = [
+        Evidence {
+            id: "E1",
+            path: "crates/nagaya-mk-inkling2-bmg/src/engine.rs",
+            prompt: "Explain the steps of cells_write and what it records. Reply in at most two sentences and cite [E1].",
+            source: excerpt(
+                include_str!("../src/engine.rs"),
+                "    fn read_rows(",
+                "impl Slots for Inkling2Engine",
+            ),
+        },
+        Evidence {
+            id: "E2",
+            path: "crates/nagaya-mk-inkling2-bmg/src/spec.rs",
+            prompt: "Summarize the write-coverage and ring checks in check_set_n in at most 40 words. Cite [E2].",
+            source: excerpt(
+                include_str!("../src/spec.rs"),
+                "    pub fn check_cells_write(",
+                "    pub fn coverage(",
+            ),
+        },
+        Evidence {
+            id: "E3",
+            path: "crates/nagaya-mk-inkling2-bmg/src/spec/tests.rs",
+            prompt: "Name the test for publishing the row count only after each part is written. Cite [E3].",
+            source: excerpt(
+                include_str!("../src/spec/tests.rs"),
+                "fn a_ring_holds_its_last_rows",
+                "fn table_header(",
+            ),
+        },
+    ];
+    for item in &evidence {
+        let current =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(item.path)).unwrap();
+        assert!(
+            current.contains(item.source),
+            "{} no longer contains the pinned excerpt",
+            item.path
+        );
+    }
+    let header = tokenizer.encode("<|message_system|><|content_text|>Thinking effort level: none<|end_message|><|message_user|><|content_text|>").unwrap();
+    for (mode, format) in [
+        ("text", None),
+        ("fp32", Some(GlobalFormat::F32)),
+        ("fp16", Some(GlobalFormat::F16)),
+        ("bf16", Some(GlobalFormat::Bf16)),
+    ] {
+        let ids = format.map(|format| {
+            let started = Instant::now();
+            let ids = evidence.each_ref().map(|e| {
+                cartridge::compile_with_format(&mut engine, 0, &tokenizer, e.source, lib.path(), format).unwrap()
+            });
+            eprintln!("{mode} library compile, seal and sync {:?}", started.elapsed());
+            ids
+        });
+        let mut findings = String::new();
+        for (index, item) in evidence.iter().enumerate() {
+            let started = Instant::now();
+            card::clear(&mut engine, 1);
+            card::clear(&mut engine, 2);
+            let at = feed(&mut engine, 1, 0, &header);
+            let at = feed(
+                &mut engine,
+                1,
+                at,
+                &tokenizer
+                    .encode_content(&format!("Source [{}] {}\n", item.id, item.path))
+                    .unwrap(),
+            );
+            let question = format!("\nEnd of source [{}].\n{}", item.id, item.prompt);
+            let (text, first) = if let Some(ids) = ids {
+                let id = ids[index];
+                let prefix_time = started.elapsed();
+                let source = *blake3::hash(item.source.as_bytes()).as_bytes();
+                advise_cold(&lib.path().join(id.hex()));
+                let try_mount = |engine: &mut Inkling2Engine| {
+                    let started = Instant::now();
+                    let mut artifact = Artifact::open(lib.path(), id).unwrap();
+                    let mounted = cartridge::mount(engine, 1, 2, &source, &mut artifact).unwrap();
+                    (mounted, started.elapsed())
+                };
+                let (cold, cold_setup) = try_mount(&mut engine);
+                let (_, cold_readout) = answer(&mut engine, &tokenizer, 2, cold.positions, &question, 0);
+                card::clear(&mut engine, 2);
+                let (warm, warm_setup) = try_mount(&mut engine);
+                let (text, warm_readout) = answer(&mut engine, &tokenizer, 2, warm.positions, &question, 96);
+                eprintln!(
+                    "{mode}/{} {} artifact bytes, {} staging bytes, mount cold {cold_setup:?}, warm {warm_setup:?}, cold first readout {:?}",
+                    item.id,
+                    warm.artifact_bytes,
+                    warm.staging_bytes,
+                    prefix_time + cold_setup + cold_readout
+                );
+                (text, prefix_time + warm_setup + warm_readout)
+            } else {
+                let end = feed(&mut engine, 1, at, &tokenizer.encode_content(item.source).unwrap());
+                let setup = started.elapsed();
+                let (text, readout) = answer(&mut engine, &tokenizer, 1, end, &question, 96);
+                (text, setup + readout)
+            };
+            eprintln!("{mode}/{} first readout {first:?}: {text}", item.id);
+            use std::fmt::Write as _;
+            writeln!(findings, "[{}] {} — {text}", item.id, item.path).unwrap();
+        }
+        card::clear(&mut engine, 1);
+        let at = feed(&mut engine, 1, 0, &header);
+        let (plan, _) = answer(
+            &mut engine,
+            &tokenizer,
+            1,
+            at,
+            &format!(
+                "Reviewer findings:\n{findings}\nStart with a concise two-step instrumentation plan. Then explain why a successful ring write cannot publish the restore alone and name the regression test. Use at most 100 words and cite [E1], [E2], [E3]."
+            ),
+            320,
+        );
+        let cited: std::collections::BTreeSet<_> = plan
+            .split("[E")
+            .skip(1)
+            .filter_map(|value| value.split_once(']'))
+            .map(|(id, _)| id)
+            .collect();
+        assert!(
+            cited
+                .iter()
+                .all(|id| evidence.iter().any(|item| item.id.strip_prefix('E') == Some(id))),
+            "unresolvable citation: {plan}"
+        );
+        eprintln!("{mode} synthesis resolved {}/3 evidence IDs: {plan}", cited.len());
+    }
+}
+
+#[test]
+#[ignore = "needs an exclusively available B70 card and Inkling 2 Mini weights"]
+fn packed_live_bf16_compares_decode_and_exact_recall_at_depth() {
+    assert!(!common::model_absent(Which::Mini));
+    let tokenizer = Tokenizer::from_file(&card::model_dir(Which::Mini).join("tokenizer.json")).unwrap();
+    let header = tokenizer.encode("<|message_system|><|content_text|>Thinking effort level: none<|end_message|><|message_user|><|content_text|>").unwrap();
+    let evidence = tokenizer
+        .encode_content("Remember this label for the end: cobalt-613.\n")
+        .unwrap();
+    let body = tokenizer.encode_content(include_str!("xe_bits.rs")).unwrap();
+    let payload: Vec<_> = header
+        .into_iter()
+        .chain(evidence)
+        .chain(body.into_iter().cycle().take(12_000))
+        .collect();
+    let question = "\nQuestion: What exact label did I ask you to remember? Reply with only the label.";
+    let forced = tokenizer.encode_content(" cobalt-613").unwrap();
+    for cache in [KvFormat::F32, KvFormat::Bf16] {
+        let mut engine = open_cache(cache, vec![CAPACITY; 2]);
+        let limit = engine.limits();
+        let started = Instant::now();
+        let pos = feed(&mut engine, 0, 0, &payload);
+        let prefill = started.elapsed();
+        let (text, _) = answer(&mut engine, &tokenizer, 0, pos, question, 24);
+        let pos = engine.slot_high(0);
+        // Measure one-token decode passes on the same explicit inputs for each format.
+        let started = Instant::now();
+        for d in 0..32 {
+            let at = pos + d;
+            card::pass(&mut engine, 0, at, &[forced[d as usize % forced.len()]], &[at]);
+        }
+        let elapsed = started.elapsed() / 32;
+        eprintln!(
+            "{cache:?}: {} bytes per slot, {prefill:?} prefill, {elapsed:?}/token at {pos}, recall {text:?}",
+            limit.slots[0].bytes
+        );
+        assert!(
+            text.contains("cobalt-613"),
+            "{cache:?} missed the exact label: {text:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs an exclusively available B70 card and Inkling 2 Mini weights"]
+fn packed_live_bf16_batched_decode_matches_single_rows() {
+    assert!(!common::model_absent(Which::Mini));
+    let mut engine = open_cache(KvFormat::Bf16, vec![4096; 4]);
+    let tokenizer = Tokenizer::from_file(&card::model_dir(Which::Mini).join("tokenizer.json")).unwrap();
+    let source = tokenizer.encode_content(include_str!("xe_bits.rs")).unwrap();
+    let positions = [41, 2289];
+    let input: Vec<_> = source.into_iter().cycle().take(positions[1] + 1).collect();
+    for (slot, &pos) in positions.iter().enumerate() {
+        for duplicate in [slot, slot + positions.len()] {
+            feed(&mut engine, duplicate as u32, 0, &input[..pos]);
+        }
+    }
+
+    let segments: Vec<_> = positions
+        .iter()
+        .enumerate()
+        .map(|(slot, &pos)| card::segment(slot as u32, pos as u64, &input[pos..pos + 1], &[pos as u64]))
+        .collect();
+    let joined = engine.pass(&segments, &[]).unwrap();
+    for (slot, &pos) in positions.iter().enumerate() {
+        let pos64 = pos as u64;
+        let separate = card::pass(
+            &mut engine,
+            (slot + positions.len()) as u32,
+            pos64,
+            &input[pos..pos + 1],
+            &[pos64],
+        );
+        assert_eq!(
+            card::other_bits(&card::floats(&joined.outputs[slot].bytes), &separate[0]).0,
+            0
+        );
+    }
+}
+
+#[cfg(feature = "oracle-pages")]
+#[test]
+#[ignore = "exclusive B70 and Inkling 2 Mini weights"]
+fn oracle_pages_preserve_cross_file_recall_at_original_positions() {
+    assert!(!common::model_absent(Which::Mini));
+    let tokenizer = Tokenizer::from_file(&card::model_dir(Which::Mini).join("tokenizer.json")).unwrap();
+    let mut engine = open_cache(KvFormat::Bf16, vec![CAPACITY; 3]);
+    let mut input = tokenizer.encode("<|message_system|><|content_text|>Thinking effort level: none<|end_message|><|message_user|><|content_text|>").unwrap();
+    let filler = tokenizer.encode_content(include_str!("xe_bits.rs")).unwrap();
+    for (position, source) in [
+        (
+            64,
+            "\n// File: src/registry.rs\npub const ORCHID_ROUTE: &str = \"vireo\";\n",
+        ),
+        (
+            8192,
+            "\n// File: src/routes.rs\n// Route vireo dispatches to the function archive_heliotrope.\n",
+        ),
+        (15040, "\nEnd of source files.\n"),
+    ] {
+        input.extend(filler.iter().copied().cycle().take(position - input.len()));
+        input.extend(tokenizer.encode_content(source).unwrap());
+    }
+    let question = "\nIn the files above, what is the exact constant in src/registry.rs and which function does its route dispatch to? Give both identifiers.";
+    let mut answers = Vec::new();
+    for slot in 0..3 {
+        let end = feed(&mut engine, slot, 0, &input);
+        if slot > 0 {
+            engine.set_oracle_page_windows(slot, [0, 128]).unwrap();
+        }
+        if slot == 2 {
+            let (bytes, elapsed) = engine.roundtrip_oracle_pages_via_host(slot).unwrap();
+            engine.enable_compact_oracle(slot).unwrap();
+            let moved = engine.move_compact_oracle_history_to_ram(slot).unwrap();
+            assert_eq!(moved, 8 * CAPACITY * 2 * 2048);
+            eprintln!(
+                "RAM to VRAM: {bytes} bytes across full-attention runs in {elapsed:?}; moved {moved} bytes of history to RAM"
+            );
+        }
+        let (result, first, logits) = answer_with_first_logits(&mut engine, &tokenizer, slot, end, question, 40);
+        let pos = engine.slot_high(slot);
+        let forced = &input[64..80];
+        let started = Instant::now();
+        for (i, &token) in forced.iter().enumerate() {
+            let at = pos + i as u64;
+            card::pass(&mut engine, slot, at, &[token], &[at]);
+        }
+        let decode = started.elapsed() / forced.len() as u32;
+        eprintln!("slot {slot} first readout {first:?}, forced decode {decode:?}/token: {result:?}");
+        answers.push((result, logits));
+    }
+    assert_eq!(card::other_bits(&answers[1].1, &answers[2].1).0, 0);
+    assert_eq!(answers[1].0, answers[2].0);
+    for (result, _) in answers {
+        assert!(
+            result.contains("ORCHID_ROUTE") && result.contains("archive_heliotrope"),
+            "{result:?}"
+        );
+    }
+}
+
+#[cfg(feature = "oracle-pages")]
+#[test]
+#[ignore = "exclusive B70 and Inkling 2 Mini weights"]
+fn cartridge_mounts_directly_into_ram_history() {
+    assert!(!common::model_absent(Which::Mini));
+    let dir = card::model_dir(Which::Mini);
+    let tokenizer = Tokenizer::from_file(&dir.join("tokenizer.json")).unwrap();
+    let lib = library();
+    let source = include_str!("xe_bits.rs").repeat(3);
+    let mut engine = Inkling2Engine::open_with_ram_cartridge_slots(
+        Config {
+            model_dir: dir,
+            slots: vec![CAPACITY, CAPACITY, 131_072, 131_072],
+            max_block: DEFAULT_MAX_BLOCK,
+            extra_runs: DEFAULT_EXTRA_RUNS,
+            cache: KvFormat::Bf16,
+        },
+        &nagaya_mk_bmg::test_cards::card(),
+        &[2, 3],
+    )
+    .unwrap();
+    let host = engine
+        .limits()
+        .memory
+        .mandatory
+        .into_iter()
+        .find(|t| t.name == "kv.host")
+        .unwrap();
+    assert_eq!(host.bytes, 8 * 1024 * 1024 * 1024);
+    assert_eq!(host.tier, nagaya_abi::Tier::Host);
+
+    let id = cartridge::compile(&mut engine, 0, &tokenizer, &source, lib.path()).unwrap();
+    let digest = *blake3::hash(source.as_bytes()).as_bytes();
+    let mut mounts = Vec::new();
+    for slot in [1, 2] {
+        let mut artifact = Artifact::open(lib.path(), id).unwrap();
+        let started = Instant::now();
+        let mounted = if slot == 2 {
+            engine.mount_into_ram_slot(0, slot, &digest, &mut artifact)
+        } else {
+            cartridge::mount(&mut engine, 0, slot, &digest, &mut artifact)
+        };
+        mounts.push(mounted.unwrap());
+        eprintln!("mount into slot {slot}: {:?}", started.elapsed());
+    }
+    assert_eq!(mounts[0].positions, mounts[1].positions);
+    let end = mounts[0].positions;
+    let mut second = Artifact::open(lib.path(), id).unwrap();
+    let chained = engine.mount_into_ram_slot(2, 3, &digest, &mut second).unwrap();
+    assert_eq!(chained.positions, 2 * end);
+    assert_eq!(engine.slot_high(2), end);
+    assert_eq!(engine.slot_high(3), 2 * end);
+    let suffix = tokenizer
+        .encode_content("\nWhich fixture checks bits across blocks?")
+        .unwrap();
+    let last = end + suffix.len() as u64 - 1;
+    for slot in [1, 2] {
+        engine.set_oracle_page_windows(slot, [0, 32]).unwrap();
+    }
+    engine.enable_compact_oracle(2).unwrap();
+    let expected = card::pass(&mut engine, 1, end, &suffix, &[last]).remove(0);
+    let actual = card::pass(&mut engine, 2, end, &suffix, &[last]).remove(0);
+    assert_eq!(card::other_bits(&expected, &actual).0, 0);
+    assert_eq!(engine.slot_clear(2), nagaya_abi::WriteResult::Ok);
+    let mut artifact = Artifact::open(lib.path(), id).unwrap();
+    engine.mount_into_ram_slot(0, 2, &digest, &mut artifact).unwrap();
+    let restored = card::pass(&mut engine, 2, end, &suffix, &[last]).remove(0);
+    assert_eq!(card::other_bits(&actual, &restored).0, 0);
+    let at = last + 1;
+    let ring = nagaya_mk_inkling2_bmg::spec::RING_ROWS as u64;
+    let next = (at / ring + 1) * ring;
+    let continuation: Vec<_> = suffix.iter().copied().cycle().take((next + 15 - at) as usize).collect();
+    for slot in [1, 2] {
+        feed(&mut engine, slot, at, &continuation);
+    }
+    let at = next + 15;
+    let expected = card::pass(&mut engine, 1, at, &suffix[..1], &[at]).remove(0);
+    let actual = card::pass(&mut engine, 2, at, &suffix[..1], &[at]).remove(0);
+    assert_eq!(card::other_bits(&expected, &actual).0, 0);
+    eprintln!(
+        "mounted {end} positions directly into the RAM-backed slot and retained all logit bits across the recent ring wrap"
+    );
+}

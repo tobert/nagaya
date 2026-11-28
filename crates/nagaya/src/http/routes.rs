@@ -187,6 +187,7 @@ async fn contexts(State(council): Shared, Extension(id): Id, body: Body) -> Resp
             dry_run,
             context: built.context,
             snapshots: built.snapshots,
+            cartridge: built.cartridge,
         })
     }
     .await;

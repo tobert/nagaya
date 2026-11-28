@@ -1970,13 +1970,16 @@ with the ops of `kernels/inkling2_ops.cl`, in a binary of its own (`MK_INKLING2`
 
 **The host spec.** `src/spec.rs` holds the rules of the engine that need no card. These rules are **Proposed**.
 
-- **The config.** The kind is `mk-inkling2-bmg`, and its config has four keys:
+- **The config.** The kind is `mk-inkling2-bmg`, and its config has five keys:
   - `model_dir` names the model folder. It has no default, because one kind serves two models.
   - `slots` is a count of slots of 32,768 positions, or a list of the positions of each slot, from short to long.
     A slot holds 1 to 1,048,576 positions, the `model_max_length` of the config.
   - `max_block` is the feed block: 512 when the key is absent, and 1 to 512.
   - `extra_runs` is the reserve of each slot: 24 when the key is absent, and 24, 36 or 48. Reason: a reserve of
     less than 24 cannot run the default of 3 cycles.
+  - `cache` chooses the live K and V representation. `bf16` is the default and `f32` is available explicitly.
+    BF16 packs global and sliding rows at write time, feeds packed values into DPAS, and keeps attention
+    accumulation in FP32. The cache format is part of the engine identity.
 - **The model.** The open reads `config.json` and checks each field that the ops read, with its value. Another
   value is refused, and the message names the field and the value. `loop_config.is_varloop` is false for Mini and
   true for the research model. The two configs differ in no other field that the engine reads.
@@ -1988,9 +1991,10 @@ with the ops of `kernels/inkling2_ops.cl`, in a binary of its own (`MK_INKLING2`
   - **Proposed**: the ring in a short slot. Reason: `OP_INKLING2_ATTN` applies the
     window only to a ring, and it finds the value plane at 3,072 rows after the key plane. A short slot of cells
     would attend to keys past the window.
-  - A slot of 2,048 positions takes 1,144,684,544 bytes with a reserve of 24.
-  - A slot of 32,768 positions takes 3,157,950,464 bytes with a reserve of 24, and 4,736,925,696 with 48.
-  - A slot of 262,144 positions takes 18,190,336,000 bytes with a reserve of 24.
+  - With FP32 cache, a slot of 2,048 positions takes 1,144,684,544 bytes with a reserve of 24.
+  - With FP32 cache, a slot of 32,768 positions takes 3,157,950,464 bytes with a reserve of 24, and
+    4,736,925,696 with 48.
+  - With FP32 cache, a slot of 262,144 positions takes 18,190,336,000 bytes with a reserve of 24.
 - **A restore of a ring part** must hold the last 1,024 positions, the window of a sliding layer.
 - **The probe of the oracle** (8.3) runs from position 0 of a slot that it empties. Its check comes first, so a probe
   that the check refuses changes nothing (`Held::check_probe`).

@@ -507,7 +507,7 @@ fn object_ids(body: &[u8]) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
     let named = parts
         .into_iter()
-        .filter(|part| part["type"] == "object")
+        .filter(|part| part["type"] == "object" || part["type"] == "cartridge")
         .chain(value["case_media"].as_array().into_iter().flatten())
         .filter_map(|part| part["id"].as_str());
     for id in named {

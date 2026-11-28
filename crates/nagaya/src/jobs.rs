@@ -685,6 +685,7 @@ mod inkling2_join_tests {
             slots: vec![2_048; 12],
             max_block: spec::DEFAULT_MAX_BLOCK,
             extra_runs: spec::DEFAULT_EXTRA_RUNS,
+            cache: spec::KvFormat::F32,
         };
         let limits = spec::limits(&config, 18_880_455_680);
         assert!(joins_decode(&limits), "the engine joins its decode rows");

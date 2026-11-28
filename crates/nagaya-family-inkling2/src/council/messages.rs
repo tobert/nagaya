@@ -76,7 +76,7 @@ fn content_json(m: &Message, index: usize, failed: bool) -> Result<Option<Json>,
                 .iter()
                 .map(|p| match p {
                     Part::Text { text } => text.as_str(),
-                    Part::Object { .. } => unreachable!("the guard keeps text parts only"),
+                    Part::Object { .. } | Part::Cartridge { .. } => unreachable!("the guard keeps text parts only"),
                 })
                 .collect();
             Some(Json::Str(format!("{prefix}{joined}")))
@@ -94,6 +94,7 @@ fn content_json(m: &Message, index: usize, failed: bool) -> Result<Option<Json>,
             for (j, p) in parts.iter().enumerate() {
                 list.push(match p {
                     Part::Text { text: t } => Json::Object(vec![pair("type", text("text")), pair("text", text(t))]),
+                    Part::Cartridge { .. } => Json::Object(vec![pair("type", text("image"))]),
                     Part::Object { mime, .. } => {
                         check_image(m.role, index, j, mime)?;
                         Json::Object(vec![pair("type", text("image"))])
@@ -162,15 +163,20 @@ pub(crate) fn image_parts(messages: &[Message]) -> Result<Vec<ImagePart>, Family
             continue;
         };
         for (j, p) in parts.iter().enumerate() {
-            if let Part::Object { id, mime } = p {
-                check_image(m.role, i, j, mime)?;
-                out.push(ImagePart {
-                    message: i,
-                    part: j,
-                    id: id.clone(),
-                    mime: mime.clone(),
-                });
-            }
+            let (id, mime) = match p {
+                Part::Object { id, mime } => {
+                    check_image(m.role, i, j, mime)?;
+                    (id, mime.as_str())
+                }
+                Part::Cartridge { id, .. } => (id, gogi_proto::objects::CARTRIDGE_MIME),
+                Part::Text { .. } => continue,
+            };
+            out.push(ImagePart {
+                message: i,
+                part: j,
+                id: id.clone(),
+                mime: mime.to_owned(),
+            });
         }
     }
     Ok(out)

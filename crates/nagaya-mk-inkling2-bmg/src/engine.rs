@@ -33,6 +33,8 @@ pub struct Inkling2Engine {
     config: Config,
     limits: Limits,
     identity: Identity,
+    #[cfg(feature = "oracle-pages")]
+    dense_cartridge_producer: [u8; 32],
     last_error: Option<String>,
     cluster: L0Cluster,
     ring: Ring,
@@ -261,23 +263,207 @@ fn read_file(dir: &std::path::Path, name: &str) -> Result<Vec<u8>, String> {
 }
 
 impl Inkling2Engine {
+    /// Enable two 1,024-token far windows on a slot in the offline oracle probe.
+    #[cfg(feature = "oracle-pages")]
+    pub fn set_oracle_page_windows(&mut self, slot: SlotId, windows: [u16; 2]) -> Result<(), String> {
+        let memory = self.slots.get_mut(slot as usize).ok_or("unknown oracle slot")?;
+        if memory.cache != spec::KvFormat::Bf16
+            || usize::from(windows[0]) + 16 > usize::from(windows[1])
+            || (u64::from(windows[1]) + 16) * 64 > self.held.n[slot as usize]
+        {
+            return Err("oracle windows need two ordered and already written BF16 spans".into());
+        }
+        memory.oracle_windows = Some(windows);
+        self.identity
+            .numbers
+            .insert(format!("oracle.slot.{slot}"), format!("{},{}", windows[0], windows[1]));
+        Ok(())
+    }
+
+    /// Allocate one compact plane pair reused by all full-attention runs of the offline probe.
+    #[cfg(feature = "oracle-pages")]
+    pub fn enable_compact_oracle(&mut self, slot: SlotId) -> Result<(), String> {
+        let memory = self.slots.get_mut(slot as usize).ok_or("unknown oracle slot")?;
+        let windows = memory
+            .oracle_windows
+            .ok_or("set the oracle windows before allocating the compact planes")?;
+        let tail = self.held.n[slot as usize].saturating_sub(spec::WINDOW as u64 - 1) / 32 * 32;
+        if (u64::from(windows[1]) + 16) * 64 > tail {
+            return Err("compact oracle windows must end before the aligned recent tail".into());
+        }
+        let before = self.device.bytes;
+        Self::allocate_oracle_buffers(memory, &mut self.device, &self.cluster.cards[0], self.config.max_block);
+        let added = (self.device.bytes - before) as u64;
+        Self::charge_oracle_work(&mut self.limits, added);
+        memory.oracle_active = true;
+        self.identity
+            .numbers
+            .insert(format!("oracle.compact.slot.{slot}"), "bf16".into());
+        self.refresh_oracle_recent(slot as usize);
+        Ok(())
+    }
+
+    #[cfg(feature = "oracle-pages")]
+    fn allocate_oracle_buffers(memory: &mut SlotMemory, device: &mut Device, card: &B70Card, max_block: usize) {
+        if memory.oracle_staging.is_none() {
+            let rows = 3 * spec::WINDOW + 31 + max_block;
+            let bytes = 2 * rows * memory.cache.row_bytes() as usize;
+            memory.oracle_staging = Some(device.zeros(card, bytes));
+        }
+        if memory.oracle_host_history && memory.oracle_recent.is_empty() {
+            let bytes = 2 * spec::RING_ROWS * memory.cache.row_bytes() as usize;
+            memory.oracle_recent = (0..memory.planes.len())
+                .map(|state| {
+                    if crate::host::weights::is_full(spec::state_layer(state)) {
+                        device.zeros(card, bytes)
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+        }
+    }
+
+    #[cfg(feature = "oracle-pages")]
+    fn charge_oracle_work(limits: &mut Limits, bytes: u64) {
+        limits
+            .memory
+            .mandatory
+            .iter_mut()
+            .find(|t| t.name == "work")
+            .expect("work memory term")
+            .bytes += bytes;
+    }
+
+    #[cfg(feature = "oracle-pages")]
+    fn refresh_oracle_recent(&self, slot: usize) {
+        let memory = &self.slots[slot];
+        let end = self.held.n[slot] as usize;
+        let from = end.saturating_sub(spec::RING_ROWS);
+        let row_bytes = memory.cache.row_bytes();
+        for (state, &base) in memory.oracle_recent.iter().enumerate().filter(|(_, addr)| **addr != 0) {
+            for (plane, value) in [false, true].into_iter().enumerate() {
+                for (offset, row, len) in model::recent_runs(from, end - from) {
+                    let dst = base + (plane * spec::RING_ROWS + row) as u64 * row_bytes;
+                    let src = memory.row(state, value, from + offset);
+                    self.card()
+                        .memcpy_sync(dst as *mut _, src as *const _, len * row_bytes as usize);
+                }
+            }
+        }
+    }
+
+    /// Move the full-attention planes to pinned RAM after dense prefill. Sliding state stays in VRAM.
+    #[cfg(feature = "oracle-pages")]
+    pub fn move_compact_oracle_history_to_ram(&mut self, slot: SlotId) -> Result<usize, String> {
+        let memory = self.slots.get_mut(slot as usize).ok_or("unknown oracle slot")?;
+        if memory.oracle_staging.is_none() {
+            return Err("enable compact attention before moving the history to RAM".into());
+        }
+        if memory.oracle_host_history {
+            return Ok(0);
+        }
+        let bytes = 2 * memory.seq * memory.cache.row_bytes() as usize;
+        let old_device_bytes = self.device.bytes;
+        for (state, plane) in memory.planes.iter_mut().enumerate() {
+            if crate::host::weights::is_full(spec::state_layer(state)) {
+                *plane = self.device.move_to_host(&self.cluster.cards[0], *plane, bytes);
+            }
+        }
+        memory.oracle_host_history = true;
+        Ok(old_device_bytes - self.device.bytes)
+    }
+
+    /// Exercise the selected-page transfer on real model state before the offline oracle readout.
+    #[cfg(feature = "oracle-pages")]
+    pub fn roundtrip_oracle_pages_via_host(&self, slot: SlotId) -> Result<(usize, std::time::Duration), String> {
+        let memory = self.slots.get(slot as usize).ok_or("unknown oracle slot")?;
+        let windows = memory.oracle_windows.ok_or("set the oracle windows before staging")?;
+        if (u64::from(windows[1]) + 16) * 64 > self.held.n[slot as usize] {
+            return Err("the oracle windows are no longer held in the slot".into());
+        }
+        let runs = self.runs_of(self.held.count(slot as usize) as usize);
+        let mut addresses = Vec::new();
+        for run in runs {
+            if crate::host::weights::is_full(run.layer) {
+                for value in [false, true] {
+                    for start in windows {
+                        addresses.push(memory.row(run.state, value, usize::from(start) * 64) as *mut std::ffi::c_void);
+                    }
+                }
+            }
+        }
+        let span_bytes = 1024 * memory.cache.row_bytes() as usize;
+        let total = addresses.len() * span_bytes;
+        let card = self.card();
+        let host = card.alloc_host_usm::<u8>(total);
+        // SAFETY: each span was checked against the written extent, and the pinned slab holds all spans.
+        for (i, &device) in addresses.iter().enumerate() {
+            card.memcpy_sync(unsafe { host.add(i * span_bytes) }.cast(), device, span_bytes);
+            card.fill_zero_sync(device, span_bytes);
+        }
+        let started = Instant::now();
+        for (i, &device) in addresses.iter().enumerate() {
+            card.memcpy_sync(device, unsafe { host.add(i * span_bytes) }.cast(), span_bytes);
+        }
+        let elapsed = started.elapsed();
+        card.free(host.cast());
+        Ok((total, elapsed))
+    }
+
     /// Open the card at the PCI address `pci`, and upload the text model and the vision tower of the model folder of
     /// `config`.
     ///
     /// The open checks the config, `config.json` and every tensor before it opens the card. Its device bytes must
     /// equal the plan.
     pub fn open(config: Config, pci: &str) -> Result<Self, String> {
-        Self::open_with(config, pci, ENGINE_KERNEL)
+        Self::open_with(config, pci, ENGINE_KERNEL, &[])
     }
 
     /// Open as [`Inkling2Engine::open`] does, with the profile binary. Each launch then records
     /// the clocks of each task, and [`Inkling2Engine::take_profile`] gives them. The ops are those of the engine
     /// binary, so each pass gives the same bits. The identity names the profile binary. Only a profile test opens it.
     pub fn open_profiled(config: Config, pci: &str) -> Result<Self, String> {
-        Self::open_with(config, pci, PROFILE_KERNEL)
+        Self::open_with(config, pci, PROFILE_KERNEL, &[])
     }
 
-    fn open_with(config: Config, pci: &str, kernel: Kernel) -> Result<Self, String> {
+    /// Open with selected slots whose full-attention planes are allocated in RAM before mounting cartridges.
+    #[cfg(feature = "oracle-pages")]
+    pub fn open_with_ram_cartridge_slots(config: Config, pci: &str, slots: &[SlotId]) -> Result<Self, String> {
+        if config.cache != spec::KvFormat::Bf16
+            || slots.iter().any(|&slot| slot as usize >= config.slots.len())
+            || slots.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err("RAM cartridge slots must be distinct, ordered BF16 slot indices".into());
+        }
+        Self::open_with(config, pci, ENGINE_KERNEL, slots)
+    }
+
+    /// Mount an artifact from this engine's dense BF16 producer into the RAM cartridge slot.
+    #[cfg(feature = "oracle-pages")]
+    pub fn mount_into_ram_slot(
+        &mut self,
+        prefix: SlotId,
+        destination: SlotId,
+        source_digest: &[u8; 32],
+        artifact: &mut nagaya_store::cartridge::Artifact,
+    ) -> Result<crate::cartridge::Mount, String> {
+        if !self
+            .slots
+            .get(destination as usize)
+            .is_some_and(|slot| slot.oracle_host_history)
+        {
+            return Err("the cartridge destination is not a RAM slot".into());
+        }
+        let prefix_slot = self.slots.get(prefix as usize).ok_or("unknown cartridge prefix slot")?;
+        if prefix_slot.oracle_windows.is_some() && self.held.n[prefix as usize] != 0 {
+            return Err("a dense cartridge requires a dense live prefix".into());
+        }
+        let producer = self.dense_cartridge_producer;
+        crate::cartridge::mount_with_producer(self, prefix, destination, source_digest, artifact, &producer)
+    }
+
+    fn open_with(config: Config, pci: &str, kernel: Kernel, ram_slots: &[SlotId]) -> Result<Self, String> {
         config.check()?;
         let dir = config.model_dir.clone();
         let model = Model::read(&dir)?;
@@ -358,19 +544,75 @@ impl Inkling2Engine {
         let tap_bufs = TapBufs::new(&mut |bytes| device.zeros(card, bytes), config.extra_runs);
         let control_limit = spec::control_limit();
         let control = (device.zeros(card, control_limit.table_bytes() as usize), control_limit);
+        let mut host_kv = 0u64;
         let slots: Vec<SlotMemory> = config
-            .seqs()
+            .slots
             .iter()
-            .map(|seq| SlotMemory::new(&mut |bytes| device.zeros(card, bytes), *seq, config.extra_runs))
+            .enumerate()
+            .map(|(slot, &seq)| {
+                let in_ram = ram_slots.contains(&(slot as SlotId));
+                let memory = SlotMemory::with_allocations(
+                    &mut |bytes, full_attention| {
+                        if in_ram && full_attention {
+                            host_kv += spec::rounded(bytes) as u64;
+                            device.host_zeros(card, bytes)
+                        } else {
+                            device.zeros(card, bytes)
+                        }
+                    },
+                    seq,
+                    config.extra_runs,
+                    config.cache,
+                );
+                #[cfg(feature = "oracle-pages")]
+                let memory = SlotMemory {
+                    oracle_host_history: in_ram,
+                    ..memory
+                };
+                memory
+            })
             .collect();
-        let limits = spec::limits(&config, planned_weights);
+        let mut limits = spec::limits(&config, planned_weights);
+        #[cfg(feature = "oracle-pages")]
+        let (slots, oracle_work) = {
+            let mut slots = slots;
+            let before = device.bytes;
+            for &slot in ram_slots {
+                Self::allocate_oracle_buffers(&mut slots[slot as usize], &mut device, card, config.max_block);
+            }
+            let bytes = (device.bytes - before) as u64;
+            Self::charge_oracle_work(&mut limits, bytes);
+            (slots, bytes)
+        };
+        #[cfg(not(feature = "oracle-pages"))]
+        let oracle_work = 0;
+        if host_kv > 0 {
+            let term = limits
+                .memory
+                .mandatory
+                .iter_mut()
+                .find(|t| t.name == "kv")
+                .expect("KV memory term");
+            term.bytes -= host_kv;
+            limits.memory.mandatory.push(nagaya_abi::MandatoryTerm {
+                name: "kv.host".into(),
+                tier: nagaya_abi::Tier::Host,
+                bytes: host_kv,
+                lifetime: nagaya_abi::Lifetime::Engine,
+                kinds: vec![
+                    nagaya_abi::Kind::Decode,
+                    nagaya_abi::Kind::Prefill,
+                    nagaya_abi::Kind::Read,
+                    nagaya_abi::Kind::Copy,
+                ],
+            });
+        }
         limits.check()?;
-        let planned = planned_weights
-            + vision::WEIGHTS_BYTES as u64
-            + config.slots_bytes()
+        let planned = planned_weights + vision::WEIGHTS_BYTES as u64 + config.slots_bytes() - host_kv
             + spec::bufs_bytes(config.max_block)
             + PassBufs::bytes(config.max_block)
             + spec::tap_bytes(config.extra_runs)
+            + oracle_work
             + control_limit.table_bytes();
         if device.bytes as u64 != planned {
             return Err(format!(
@@ -412,11 +654,13 @@ impl Inkling2Engine {
 
         let identity = identity_of(model, checkpoint_digest, facts, &config, pci, driver, kernel)?;
         let runs = (1..=usize::from(limits_cycles_max(&limits))).map(spec::runs).collect();
-        let held = Held::new(&config.seqs(), config.extra_runs);
+        let held = Held::with_cache(&config.seqs(), config.extra_runs, config.cache);
         Ok(Self {
             model,
             config,
             limits,
+            #[cfg(feature = "oracle-pages")]
+            dense_cartridge_producer: nagaya_store::identity_digest(&identity),
             identity,
             last_error: None,
             cluster,
@@ -718,12 +962,20 @@ impl Inkling2Engine {
 
     /// Read the rows `rows` of a row part of `slot` into `out`.
     fn read_rows(&self, slot: usize, part: Part, rows: std::ops::Range<u64>, out: &mut [u8]) {
-        let row = spec::ROW_BYTES as usize;
+        let row = self.held.cache.row_bytes() as usize;
         let mut at = 0usize;
         let value = matches!(part, Part::V(_));
         let runs = self.slots[slot].runs(part.state(), value, rows.start as usize..rows.end as usize);
         for (src, n) in runs {
-            self.device.read_into(self.card(), src, &mut out[at..at + n * row]);
+            let output = &mut out[at..at + n * row];
+            #[cfg(feature = "oracle-pages")]
+            if self.slots[slot].oracle_host_history && crate::host::weights::is_full(spec::state_layer(part.state())) {
+                // SAFETY: Held checked the span against the part. Engine calls wait for GPU work before returning.
+                unsafe { std::ptr::copy_nonoverlapping(src as *const u8, output.as_mut_ptr(), output.len()) };
+                at += n * row;
+                continue;
+            }
+            self.device.read_into(self.card(), src, output);
             at += n * row;
         }
     }
@@ -876,12 +1128,33 @@ impl Engine for Inkling2Engine {
     fn pass(&mut self, segments: &[Segment], taps: &[Tap]) -> Result<PassOut, PassError> {
         self.last_error = None;
         if segments.len() > 1 {
+            #[cfg(feature = "oracle-pages")]
+            if self
+                .slots
+                .iter()
+                .any(|slot| slot.oracle_windows.is_some() || slot.oracle_host_history)
+            {
+                return Err(self.fail(refused("the offline oracle probe requires single-slot passes".into())));
+            }
             return self.pass_batch(segments, taps);
         }
         let (block, named) = match self.check_block(segments, taps) {
             Ok(found) => found,
             Err(error) => return Err(self.fail(error)),
         };
+        #[cfg(feature = "oracle-pages")]
+        if self.slots[block.slot].oracle_host_history && !self.slots[block.slot].oracle_active {
+            return Err(self.fail(refused(
+                "activate compact attention after mounting the RAM cartridge".into(),
+            )));
+        }
+        #[cfg(feature = "oracle-pages")]
+        if self.slots[block.slot].oracle_staging.is_some()
+            && let Some(windows) = self.slots[block.slot].oracle_windows
+            && (usize::from(windows[1]) + 16) * 64 > block.pos0.saturating_sub(spec::WINDOW - 1) / 32 * 32
+        {
+            return Err(self.fail(refused("compact oracle windows overlap the aligned recent tail".into())));
+        }
         let control = self.control_of(&block);
         let start = Instant::now();
         let places = self.encode(&segments[0], &block);
@@ -968,7 +1241,7 @@ impl Parts for Inkling2Engine {
             (_, Source::Count(count)) => out.copy_from_slice(&count.to_le_bytes()),
             (Part::Conv(s), Source::Device) => self.device.read_into(self.card(), self.slots[slot].conv[s], out),
             (_, Source::Device) => {
-                let rows = out.len() as u64 / spec::ROW_BYTES;
+                let rows = out.len() as u64 / self.held.cache.row_bytes();
                 self.read_rows(slot, which, from..from + rows, out);
             }
         }
@@ -1014,12 +1287,20 @@ impl Parts for Inkling2Engine {
             Ok(found) => found,
             Err(message) => return self.refuse(message),
         };
-        let row = spec::ROW_BYTES as usize;
+        let row = self.held.cache.row_bytes() as usize;
         let mut at = ((kept.start - from) as usize) * row;
         let value = matches!(which, Part::V(_));
         let runs = self.slots[slot].runs(which.state(), value, kept.start as usize..kept.end as usize);
         for (dst, rows) in runs {
-            self.device.write(self.card(), dst, &bytes[at..at + rows * row]);
+            let input = &bytes[at..at + rows * row];
+            #[cfg(feature = "oracle-pages")]
+            if self.slots[slot].oracle_host_history && crate::host::weights::is_full(spec::state_layer(which.state())) {
+                // SAFETY: Held checked the span against the part. Engine calls wait for GPU work before returning.
+                unsafe { std::ptr::copy_nonoverlapping(input.as_ptr(), dst as *mut u8, input.len()) };
+                at += rows * row;
+                continue;
+            }
+            self.device.write(self.card(), dst, input);
             at += rows * row;
         }
         self.held.wrote(slot, part, Some(from..from + n), zeros(bytes));
@@ -1034,6 +1315,8 @@ impl Parts for Inkling2Engine {
                     self.zero_conv(slot);
                 }
                 self.held.set_n(slot, n);
+                #[cfg(feature = "oracle-pages")]
+                self.refresh_oracle_recent(slot);
                 WriteResult::Ok
             }
             Err(message) => self.refuse(message),

@@ -56,6 +56,7 @@ fn the_folders_give_their_model_and_the_bytes_of_the_weights() {
             slots: vec![32_768; 3],
             max_block: spec::DEFAULT_MAX_BLOCK,
             extra_runs: spec::DEFAULT_EXTRA_RUNS,
+            cache: nagaya_mk_inkling2_bmg::spec::KvFormat::F32,
         };
         let limits = spec::plan(&config).unwrap();
         limits.check().unwrap();

@@ -51,3 +51,18 @@ inline uint2 inkling2_attn_chunks(uint n, uint p0, uint chunk_keys, uint ring) {
     uint first = inkling2_lowest_key(p0, ring) / chunk_keys;
     return (uint2)(first, (p0 + n - 1) / chunk_keys - first + 1);
 }
+
+// A packed KV tile has one BF16 component. Keep the order of the three nonzero products.
+inline float8 inkling2_dpas_packed(short8 ah, short8 am, short8 al, int8 b, float8 acc) {
+    acc = intel_sub_group_bf16_bf16_matrix_mad_k16(al, b, acc);
+    acc = intel_sub_group_bf16_bf16_matrix_mad_k16(am, b, acc);
+    return intel_sub_group_bf16_bf16_matrix_mad_k16(ah, b, acc);
+}
+
+// Fixed far windows followed by the aligned tail, with the original position kept for scoring.
+inline uint inkling2_compact_row(uint pos, uint first, uint second, uint recent) {
+    if (pos >= recent) return 2048u + pos - recent;
+    if (pos >= first && pos - first < 1024u) return pos - first;
+    if (pos >= second && pos - second < 1024u) return 1024u + pos - second;
+    return 0xffffffffu;
+}

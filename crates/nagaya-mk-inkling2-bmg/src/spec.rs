@@ -540,6 +540,10 @@ pub fn part_list(extra: usize) -> Vec<Part> {
 /// The parts of a state, as the ABI declares them. A full layer holds cells, a sliding layer holds a ring, and each
 /// state holds a fixed conv part of 3 rows of 6,656 values, oldest first.
 pub fn parts(extra: usize) -> Vec<PartLimits> {
+    parts_with_cache(extra, KvFormat::F32)
+}
+
+pub fn parts_with_cache(extra: usize, cache: KvFormat) -> Vec<PartLimits> {
     part_list(extra)
         .into_iter()
         .map(|part| {
@@ -568,7 +572,11 @@ pub fn parts(extra: usize) -> Vec<PartLimits> {
             PartLimits {
                 name: format!("{prefix}.{}", state_name(s)),
                 kind,
-                dtype: Dtype::F32,
+                dtype: if kind == PartKind::Fixed {
+                    Dtype::F32
+                } else {
+                    cache.dtype()
+                },
                 shape,
                 block_format: None,
                 stage: 0,
@@ -582,11 +590,41 @@ pub fn rounded(bytes: usize) -> usize {
     bytes.max(64).next_multiple_of(64)
 }
 
+/// On-device layout of the key and value planes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KvFormat {
+    F32,
+    #[default]
+    Bf16,
+}
+
+impl KvFormat {
+    pub const fn dtype(self) -> Dtype {
+        match self {
+            Self::F32 => Dtype::F32,
+            Self::Bf16 => Dtype::BF16,
+        }
+    }
+
+    pub const fn row_bytes(self) -> u64 {
+        match self {
+            Self::F32 => ROW_BYTES,
+            Self::Bf16 => ROW_BYTES / 2,
+        }
+    }
+}
+
 /// The device bytes of one slot of `seq` positions with a reserve of `extra` runs: the key and value planes and the
 /// conv part of each state.
 pub fn slot_bytes(seq: usize, extra: usize) -> u64 {
+    slot_bytes_with_cache(seq, extra, KvFormat::F32)
+}
+
+fn slot_bytes_with_cache(seq: usize, extra: usize, cache: KvFormat) -> u64 {
     (0..LAYERS + extra)
-        .map(|s| (rounded(2 * plane_rows(seq, s) * KV_ROW * 4) + rounded(CONV_ROWS * CONV_ROW * 4)) as u64)
+        .map(|s| {
+            (rounded(2 * plane_rows(seq, s) * cache.row_bytes() as usize) + rounded(CONV_ROWS * CONV_ROW * 4)) as u64
+        })
         .sum()
 }
 
@@ -601,6 +639,7 @@ pub struct Config {
     pub max_block: usize,
     /// The entries of the reserve of each slot: the runs of the cycles after the first.
     pub extra_runs: usize,
+    pub cache: KvFormat,
 }
 
 impl Config {
@@ -652,7 +691,10 @@ impl Config {
 
     /// The device bytes of all the slots.
     pub fn slots_bytes(&self) -> u64 {
-        self.slots.iter().map(|seq| slot_bytes(*seq, self.extra_runs)).sum()
+        self.slots
+            .iter()
+            .map(|seq| slot_bytes_with_cache(*seq, self.extra_runs, self.cache))
+            .sum()
     }
 }
 
@@ -671,7 +713,7 @@ pub fn cycles_limit(extra_runs: usize) -> CyclesLimit {
 /// The numbers of the identity that come from the config (spec 12.1). `max_block` sets the bits, and `extra_runs`
 /// sets the parts of a state. Thus two configs that differ in either never share a recipe (spec 6.2).
 pub fn identity_numbers(config: &Config) -> BTreeMap<String, String> {
-    [
+    let mut numbers: BTreeMap<String, String> = [
         ("max_block", config.max_block.to_string()),
         ("ring_rows", RING_ROWS.to_string()),
         ("cycles", DEFAULT_CYCLES.to_string()),
@@ -680,17 +722,25 @@ pub fn identity_numbers(config: &Config) -> BTreeMap<String, String> {
     ]
     .into_iter()
     .map(|(name, value)| (name.to_owned(), value))
-    .collect()
+    .collect();
+    if config.cache == KvFormat::Bf16 {
+        numbers.insert("kv".into(), "bf16".into());
+    }
+    numbers
 }
 
 /// The slot classes of the config: each run of equal sizes is one class.
 pub fn slot_limits(slots: &[usize], extra: usize) -> Vec<SlotLimit> {
+    slot_limits_with_cache(slots, extra, KvFormat::F32)
+}
+
+fn slot_limits_with_cache(slots: &[usize], extra: usize, cache: KvFormat) -> Vec<SlotLimit> {
     let mut classes: Vec<SlotLimit> = Vec::new();
     for &seq in slots {
         match classes.last_mut() {
             Some(class) if class.tokens == seq as u64 => class.count += 1,
             _ => classes.push(SlotLimit {
-                bytes: slot_bytes(seq, extra),
+                bytes: slot_bytes_with_cache(seq, extra, cache),
                 count: 1,
                 tokens: seq as u64,
             }),
@@ -797,7 +847,7 @@ pub fn limits(config: &Config, weights: u64) -> Limits {
             Capability::Cycles,
             Capability::Control,
         ],
-        parts: parts(config.extra_runs),
+        parts: parts_with_cache(config.extra_runs, config.cache),
         // Both models hold the tower, so both take the rows of images.
         inputs: Inputs::TokensAndRows,
         devices: vec![0],
@@ -806,7 +856,7 @@ pub fn limits(config: &Config, weights: u64) -> Limits {
         max_segments: MAX_SEGMENTS.min(config.max_block as u32),
         max_pass_inputs: config.max_block as u32,
         max_logit_rows: MAX_LOGIT_ROWS as u32,
-        slots: slot_limits(&config.seqs(), config.extra_runs),
+        slots: slot_limits_with_cache(&config.seqs(), config.extra_runs, config.cache),
         max_quantum_ms: MAX_QUANTUM_MS,
         // The tower of a large image runs in a long pass (engine-abi D8, "The time of a large image").
         max_long_quantum_ms: std::num::NonZeroU32::new(crate::bound::MAX_LONG_QUANTUM_MS),
@@ -1088,6 +1138,7 @@ impl Block {
 /// first LFM3 binding", "No way back").
 #[derive(Clone, Debug)]
 pub struct Held {
+    pub cache: KvFormat,
     pub list: Vec<Part>,
     /// The positions of each slot.
     pub seqs: Vec<usize>,
@@ -1123,7 +1174,12 @@ pub const CONV_BYTES: u64 = (CONV_ROWS * CONV_ROW * 4) as u64;
 impl Held {
     /// The rules of slots of `seqs` positions, each with a reserve of `extra` runs.
     pub fn new(seqs: &[usize], extra: usize) -> Self {
+        Self::with_cache(seqs, extra, KvFormat::F32)
+    }
+
+    pub fn with_cache(seqs: &[usize], extra: usize, cache: KvFormat) -> Self {
         Self {
+            cache,
             list: part_list(extra),
             seqs: seqs.to_vec(),
             n: vec![0; seqs.len()],
@@ -1396,10 +1452,11 @@ impl Held {
     ) -> Result<(usize, Part, Source), String> {
         let (slot, part) = self.row_part(state, id)?;
         let base = self.base(slot, part.state());
-        if len as u64 != n * ROW_BYTES || from < base || from + n > self.n[slot] {
+        let row_bytes = self.cache.row_bytes();
+        if len as u64 != n * row_bytes || from < base || from + n > self.n[slot] {
             return Err(format!(
                 "a read of rows {from} to {} of part {id} in {len} bytes does not fit: slot {slot} holds rows {base} to \
-                 {} of {ROW_BYTES} bytes",
+                 {} of {row_bytes} bytes",
                 from + n,
                 self.n[slot],
             ));
@@ -1418,11 +1475,12 @@ impl Held {
             Part::Cycles if len == 4 => Ok((slot, part, 0, Source::Count(self.count(slot)))),
             Part::Cycles => Err(format!("part {id} is the count of cycles, 4 bytes, not {len}")),
             _ => {
-                if !(len as u64).is_multiple_of(ROW_BYTES) {
-                    return Err(format!("{len} bytes are not whole rows of {ROW_BYTES} bytes"));
+                let row_bytes = self.cache.row_bytes();
+                if !(len as u64).is_multiple_of(row_bytes) {
+                    return Err(format!("{len} bytes are not whole rows of {row_bytes} bytes"));
                 }
                 let from = self.base(slot, part.state());
-                let (_, _, source) = self.check_read(state, id, from, len as u64 / ROW_BYTES, len)?;
+                let (_, _, source) = self.check_read(state, id, from, len as u64 / row_bytes, len)?;
                 Ok((slot, part, from, source))
             }
         }
@@ -1449,7 +1507,7 @@ impl Held {
     ) -> Result<(usize, Part, Range<u64>), String> {
         let (slot, part) = self.row_part(state, id)?;
         let seq = self.seqs[slot];
-        if len as u64 != n * ROW_BYTES || from + n > seq as u64 {
+        if len as u64 != n * self.cache.row_bytes() || from + n > seq as u64 {
             return Err(format!(
                 "rows {from} to {} of part {id} in {len} bytes do not fit slot {slot} of {seq} positions",
                 from + n
@@ -1652,7 +1710,7 @@ impl Held {
                 CoverageSpan {
                     part: id,
                     start,
-                    end: start + bytes.len() as u64 / ROW_BYTES,
+                    end: start + bytes.len() as u64 / self.cache.row_bytes(),
                 }
             }
             _ => CoverageSpan {

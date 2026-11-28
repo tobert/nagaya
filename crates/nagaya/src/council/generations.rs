@@ -1206,7 +1206,7 @@ impl Service {
             .map_err(|error| Invalid::param("sample", error.to_string()))?;
         let context = &request.context;
         // An open message renders in place of the generation prompt, and the family checks its seams.
-        let rendering = self.family.render(context, true)?;
+        let (rendering, mounts) = self.render_cartridges(context, true)?;
         let prompt = rendering.tokens.len();
         if let Some(plan) = &latent {
             self.check_latent(plan, tracing.is_some())?;
@@ -1269,6 +1269,7 @@ impl Service {
             // A head names the tokens of the slot, and a latent row is not a token. So latent steps hold no head.
             heads: match (&latent, &self.shared.limits.feed) {
                 (Some(_), _) => Heads::None,
+                (None, _) if !mounts.is_empty() => Heads::None,
                 (None, None) => Heads::Boundary,
                 (None, Some(_)) => Heads::Decoded,
             },
@@ -1293,6 +1294,7 @@ impl Service {
             drawn: None,
         };
         let parts = JobParts {
+            mounts,
             shared: Arc::clone(&self.shared),
             tokens,
             recipes,
@@ -1326,7 +1328,7 @@ impl Service {
         let reply = finished.then.reply();
         let mut held = super::held_boundaries(&finished.outcome);
         held.extend(reply.head);
-        let kept = finished.outcome.kept as u64;
+        let kept = finished.outcome.kept as u64 + finished.outcome.cartridge.as_ref().map_or(0, |usage| usage.mounted);
         let snapshots = self.infos(&held);
         // The store can evict the head before the list is read. A response names only a head that it lists.
         let head = reply
@@ -1380,6 +1382,7 @@ pub(crate) struct Facts {
 
 /// What the body of a generation job takes, other than its work.
 pub(crate) struct JobParts {
+    mounts: Vec<super::cartridges::Mount>,
     shared: Arc<Shared>,
     tokens: Arc<[u32]>,
     recipes: Vec<BoundaryRecipe>,
@@ -1398,6 +1401,7 @@ impl JobParts {
     pub(crate) fn body<T: Then>(self, then: T, tx: Sender<Result<Finished<T>, ServiceError>>) -> ContextBody<T> {
         ContextBody::with(self.shared, self.tokens, self.recipes, self.room, then, tx)
             .media(self.media)
+            .cartridges(self.mounts)
             .cuts(self.cuts)
             .extension(self.extension)
             .control(self.root, self.control, self.layer_loop, self.cycles)

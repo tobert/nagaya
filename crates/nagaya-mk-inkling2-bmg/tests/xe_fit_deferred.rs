@@ -26,6 +26,7 @@ fn config(slots: Vec<usize>) -> Config {
         slots,
         max_block: 512,
         extra_runs: 48,
+        cache: nagaya_mk_inkling2_bmg::spec::KvFormat::F32,
     }
 }
 

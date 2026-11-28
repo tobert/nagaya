@@ -175,6 +175,7 @@ fn config(slots: Vec<usize>) -> Config {
         slots,
         max_block: DEFAULT_MAX_BLOCK,
         extra_runs: DEFAULT_EXTRA_RUNS,
+        cache: KvFormat::F32,
     }
 }
 
@@ -830,6 +831,7 @@ fn the_identity_numbers_name_the_reserve_and_the_block() {
     for (extra, block) in [(36, 512), (48, 512), (24, 256)] {
         let other = Config {
             extra_runs: extra,
+            cache: KvFormat::F32,
             max_block: block,
             ..base.clone()
         };

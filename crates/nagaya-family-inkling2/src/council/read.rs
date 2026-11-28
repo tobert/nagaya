@@ -454,7 +454,12 @@ fn expand_read(
         control_text: Vec::new(),
         media: Vec::new(),
     };
-    let expanded = expand(placeholders, parts, &grids)?;
+    let expanded = expand(
+        placeholders,
+        parts,
+        &grids.iter().map(|grid| grid.tokens()).collect::<Vec<_>>(),
+        None,
+    )?;
     if !expanded.tokens.starts_with(context) {
         return Err(FamilyError::internal(
             "the read does not extend the rendering of its context. The rendering is not the context's.",

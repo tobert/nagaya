@@ -1506,6 +1506,24 @@ pub enum HeadClip {
 /// the position of row 0 when the rows take the log scale of a full layer (host `log_scale`); with a token table,
 /// each row takes the position of its entry. `y` may be `x`.
 pub fn head_clip(x: u64, y: u64, n: u32, heads: u32, d: u32, clip: HeadClip, log_p0: Option<u32>) -> MkTaskDescriptor {
+    head_clip_as(x, y, n, heads, d, clip, (log_p0, false))
+}
+
+/// Clip or normalize a KV row and write BF16, rounding to nearest even.
+pub fn head_clip_bf16(x: u64, y: u64, n: u32, heads: u32, d: u32, clip: HeadClip) -> MkTaskDescriptor {
+    head_clip_as(x, y, n, heads, d, clip, (None, true))
+}
+
+fn head_clip_as(
+    x: u64,
+    y: u64,
+    n: u32,
+    heads: u32,
+    d: u32,
+    clip: HeadClip,
+    output: (Option<u32>, bool),
+) -> MkTaskDescriptor {
+    let (log_p0, packed) = output;
     assert!(
         n >= 1 && heads >= 1,
         "OP_HEAD_CLIP takes at least one head of one position, and it got {heads} heads of {n} positions"
@@ -1515,9 +1533,10 @@ pub fn head_clip(x: u64, y: u64, n: u32, heads: u32, d: u32, clip: HeadClip, log
         "OP_HEAD_CLIP sums heads in steps of 16 values, and it got heads of {d}"
     );
     let rows = rows_span(x, n, heads * d, heads * d);
-    let out = rows_span(y, n, heads * d, heads * d);
+    let bytes = u64::from(n) * u64::from(heads) * u64::from(d) * if packed { 2 } else { 4 };
+    let out = y..y + bytes;
     assert!(
-        y == x || disjoint(&out, &rows),
+        (!packed && y == x) || disjoint(&out, &rows),
         "OP_HEAD_CLIP: the output overlaps the input, and it is not the input"
     );
     let (scale, bound, mode) = match clip {
@@ -1547,6 +1566,7 @@ pub fn head_clip(x: u64, y: u64, n: u32, heads: u32, d: u32, clip: HeadClip, log
         k: d,
         p0: log_p0.unwrap_or(0),
         layer: mode | if log_p0.is_some() { 256 } else { 0 },
+        flags: if packed { FLAG_INKLING2_KV_BF16 } else { 0 },
         ..task(OP_HEAD_CLIP)
     }
 }
@@ -1867,6 +1887,42 @@ impl Inkling2Attention {
             },
         ]
     }
+
+    /// Read 16-bit K and V planes directly. The queries, bias, and reductions keep their native precision.
+    pub fn tasks_bf16(&self) -> [MkTaskDescriptor; 2] {
+        let mut tasks = self.tasks();
+        tasks[0].flags |= FLAG_INKLING2_KV_BF16;
+        tasks
+    }
+}
+
+impl Inkling2Attention {
+    /// Apply the original-position oracle mask to dense BF16 planes.
+    pub fn tasks_oracle_bf16(&self, windows: [u16; 2]) -> [MkTaskDescriptor; 2] {
+        assert_eq!(self.ring, 0);
+        assert!(u32::from(windows[0]) + 16 <= u32::from(windows[1]));
+        let mut tasks = self.tasks_bf16();
+        tasks[0].flags |= FLAG_INKLING2_ORACLE;
+        tasks[0].layer = u32::from(windows[0]) | (u32::from(windows[1]) << 16);
+        tasks
+    }
+
+    /// First logical row of the compact tail, aligned for the 32-row key subgroup.
+    pub fn compact_tail(&self) -> u32 {
+        self.p0.saturating_sub(INKLING2_WINDOW - 1) / 32 * 32
+    }
+
+    /// Compact BF16 planes store two 1,024-row far windows followed by the aligned recent tail.
+    /// The descriptor keeps the logical positions and the dense chunk/merge order.
+    pub fn tasks_compact_bf16(&self, windows: [u16; 2], compact_kv: u64) -> [MkTaskDescriptor; 2] {
+        let mut tasks = self.tasks_oracle_bf16(windows);
+        let recent = self.compact_tail();
+        assert!((u32::from(windows[1]) + 16) * 64 <= recent);
+        tasks[0].flags |= FLAG_INKLING2_COMPACT;
+        tasks[0].b = compact_kv;
+        tasks[0].m = 2 * INKLING2_WINDOW + self.p0 + self.n - recent;
+        tasks
+    }
 }
 
 /// The attention of one run of Inkling 2 over a batch of contexts, one query position each (`FLAG_ATTN_ROWS` on
@@ -1967,6 +2023,13 @@ impl Inkling2AttentionRows {
                 ..base
             },
         ]
+    }
+
+    /// Read packed BF16 planes for each decode context in the table.
+    pub fn tasks_bf16(&self) -> [MkTaskDescriptor; 2] {
+        let mut tasks = self.tasks();
+        tasks[0].flags |= FLAG_INKLING2_KV_BF16;
+        tasks
     }
 }
 
