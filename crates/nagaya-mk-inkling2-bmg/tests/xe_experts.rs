@@ -482,3 +482,86 @@ fn the_time_of_the_expert_ops_for_each_count_of_tokens() {
     up.free(card);
     down.free(card);
 }
+
+#[test]
+#[ignore = "exclusive B70 and Inkling 2 weights"]
+fn grouped_expert_decode_matches_row_bits() {
+    assert!(!common::absent());
+    let w = Weights::open(&common::weights_path()).unwrap();
+    let cluster = L0Cluster::init_test(INKLING2_KERNEL, KERNEL_ENTRY);
+    let card = &cluster.cards[0];
+    let mut ring = Ring::new(card, 1 << 16);
+    for layer in [0usize, 20] {
+        let (up, down, mx) = slabs(&w, layer);
+        let (up, down) = (Buf::of(card, &up), Buf::of(card, &down));
+        for n in [2, 4, 8] {
+            for overlap in [false, true] {
+                let (base, baseline) = expert_group_probe(card, &mut ring, [&up, &down], mx, n, overlap, false);
+                let (grouped, candidate) = expert_group_probe(card, &mut ring, [&up, &down], mx, n, overlap, true);
+                assert!(
+                    bits(&baseline) == bits(&candidate),
+                    "layer {layer}, {n} rows, overlap {overlap}"
+                );
+                eprintln!("layer {layer}, rows {n}, overlap {overlap}: {base:.1} -> {grouped:.1} us");
+            }
+        }
+        up.free(card);
+        down.free(card);
+    }
+    ring.free(card);
+}
+
+fn expert_group_probe(
+    card: &B70Card,
+    ring: &mut Ring,
+    [up, down]: [&Buf; 2],
+    mx: bool,
+    n: usize,
+    overlap: bool,
+    grouped: bool,
+) -> (f64, Vec<f32>) {
+    use nagaya_mk_bmg::protocol::FLAG_INKLING2_EXPERT_GROUP;
+    let x: Vec<_> = (0..n).flat_map(token_row).collect();
+    let routes: Vec<_> = (0..n)
+        .map(|t| {
+            let mut decision = disjoint_route(if overlap { 0 } else { t });
+            decision.token = t as u32;
+            decision
+        })
+        .collect();
+    let x = Buf::of(card, &bytes_of(&x));
+    let routes = Buf::of(card, &bytes_of(&routes));
+    let plan = Buf::zeros(card, MOE_PLAN_BYTES);
+    let gathered = Buf::zeros(card, n * TOP_K * HIDDEN * 4);
+    let act = Buf::zeros(card, n * TOP_K * INTERMEDIATE * 4);
+    let slots = Buf::zeros(card, n * TOP_K * HIDDEN * 4);
+    let out = Buf::zeros(card, n * HIDDEN * 4);
+    let (n32, h, i) = (n as u32, HIDDEN as u32, INTERMEDIATE as u32);
+    let mut up = tasks::expert_up(gathered.at(), up.at(), act.at(), plan.at(), i, h, mx);
+    let mut down = tasks::expert_down(act.at(), down.at(), slots.at(), plan.at(), h, i, mx);
+    if grouped {
+        up.flags |= FLAG_INKLING2_EXPERT_GROUP;
+        down.flags |= FLAG_INKLING2_EXPERT_GROUP;
+    }
+    ring.set(&[
+        tasks::moe_plan(routes.at(), plan.at(), n32),
+        tasks::moe_gather(x.at(), gathered.at(), plan.at(), n32, h),
+        up,
+        down,
+        tasks::expert_sum(slots.at(), out.at(), n32, h),
+    ]);
+    let mut samples = Vec::new();
+    for _ in 0..=31 {
+        let started = std::time::Instant::now();
+        // SAFETY: all buffers hold the declared tensor dimensions for this plan.
+        unsafe { ring.run(card) };
+        samples.push(started.elapsed().as_secs_f64() * 1e6);
+    }
+    samples.remove(0);
+    samples.sort_by(f64::total_cmp);
+    let result = out.read_f32(card, n * HIDDEN);
+    for buffer in [x, routes, plan, gathered, act, slots, out] {
+        buffer.free(card);
+    }
+    (samples[samples.len() / 2], result)
+}

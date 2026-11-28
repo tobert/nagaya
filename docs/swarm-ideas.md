@@ -462,3 +462,20 @@ memory reduction stays at about 50%. These are single-run timings. Explicit
 producer engine identity, so rebuild artifacts for the new engine. The optimized
 path retained exact cartridge replay and matched separate decode rows bit for
 bit when batched at positions 41 and 2,289.
+
+**B70 grouped expert decode probe.** The existing row kernel reuses an expert
+weight tile across two routed rows. The grouped decode path widens that reuse
+to eight while preserving the FP32 accumulation order. With eight rows and
+fully overlapping routes, expert-stage latency fell from 736 to 407 µs for
+NVFP4 and from 650 to 430 µs for MXFP8. Disjoint routes were effectively flat.
+All 12 microbench configurations matched the row reference bit for bit.
+
+| Batched BF16 decode at about 1K positions | Existing | Wider reuse |
+| ---: | ---: | ---: |
+| 2 rows | 47.72 ms | 47.63 ms |
+| 4 rows | 69.83 ms | 68.80 ms |
+| 8 rows | 111.36 ms | 106.09 ms |
+
+The full Mini model matched every compared logit bit across the 2-, 4-, and
+8-row cases. Timings are medians of 16 steps per case after one warm-up,
+measured on one B70. Wider reuse is enabled for batched decode.

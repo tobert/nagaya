@@ -598,3 +598,57 @@ fn cartridge_mounts_directly_into_ram_history() {
         "mounted {end} positions directly into the RAM-backed slot and retained all logit bits across the recent ring wrap"
     );
 }
+
+#[test]
+#[ignore = "exclusive B70 and Inkling 2 Mini weights"]
+fn grouped_decode_compares_full_model_batches() {
+    assert!(!common::model_absent(Which::Mini));
+    let mut engine = open_cache(KvFormat::Bf16, vec![2048; 8]);
+    let tokenizer = Tokenizer::from_file(&card::model_dir(Which::Mini).join("tokenizer.json")).unwrap();
+    let input = tokenizer.encode_content(include_str!("xe_bits.rs")).unwrap();
+    let mut baselines = Vec::new();
+    for group in [false, true] {
+        for slot in 0..8 {
+            card::clear(&mut engine, slot);
+            let offset = slot as usize * 7;
+            feed(&mut engine, slot, 0, &input[offset..offset + 1024]);
+        }
+        engine.set_grouped_expert_probe(group);
+        let mut at = [1024u64; 8];
+        for (index, n) in [2usize, 4, 8].into_iter().enumerate() {
+            let mut times = Vec::new();
+            let mut signatures = Vec::new();
+            for step in 0..17 {
+                let segments: Vec<_> = (0..n)
+                    .map(|slot| {
+                        card::segment(
+                            slot as u32,
+                            at[slot],
+                            &input[1024 + 7 * slot + step..][..1],
+                            &[at[slot]],
+                        )
+                    })
+                    .collect();
+                let started = Instant::now();
+                let pass = engine.pass(&segments, &[]).unwrap();
+                if step != 0 {
+                    times.push(started.elapsed());
+                }
+                for (slot, row) in pass.outputs.iter().enumerate() {
+                    at[slot] += 1;
+                    signatures.push(blake3::hash(&row.bytes));
+                }
+            }
+            times.sort_unstable();
+            if group {
+                assert_eq!(signatures, baselines[index], "{n} rows");
+            } else {
+                baselines.push(signatures);
+            }
+            eprintln!(
+                "grouped={group}, rows={n}: {:?} median decode step",
+                times[times.len() / 2]
+            );
+        }
+    }
+}

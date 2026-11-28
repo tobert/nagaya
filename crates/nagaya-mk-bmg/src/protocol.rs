@@ -187,6 +187,7 @@ pub const FLAG_ATTN_ROWS: u16 = 1 << 1;
 pub const FLAG_INKLING2_KV_BF16: u16 = 1 << 2;
 pub const FLAG_INKLING2_ORACLE: u16 = 1 << 3;
 pub const FLAG_INKLING2_COMPACT: u16 = 1 << 4;
+pub const FLAG_INKLING2_EXPERT_GROUP: u16 = 1 << 4;
 
 pub const NO_EVENT: u32 = u32::MAX;
 pub const NUM_EXPERTS: usize = 128;

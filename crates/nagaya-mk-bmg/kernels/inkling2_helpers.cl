@@ -228,8 +228,8 @@ inline void inkling2_mxfp8_weights(uint4 words, uint scale_code, float* w) {
 // fixed: 4 sums, sum i takes the columns i, i + 4, ... of the steps in order, with a fused multiply-add, and the
 // result is (sum 0 + sum 1) + (sum 2 + sum 3). The weights have the bits of inkling2_expert_step. `tab` is the local
 // memory of the subgroup, 256 floats: the first 128 hold the table of a step of NVFP4.
-inline void inkling2_part_dots(__global const uchar* slab, uint e, uint rows, uint k, uint tile, uint s_lo,
-                               uint s_hi, __global const float* x, uint qn, uint lane, bool mx, __local float* tab) {
+__attribute__((always_inline)) inline void inkling2_part_dots(__global const uchar* slab, uint e, uint rows, uint k, uint tile, uint s_lo,
+                               uint s_hi, __global const float* x, uint qn, uint lane, bool mx, __local float* tab, uint chunk) {
 #pragma OPENCL FP_CONTRACT OFF
     ulong words = inkling2_code_words(rows, k, mx), scales = inkling2_scale_bytes(rows, k, mx);
     uint steps = k / 16u, per_step = mx ? 4u : 2u;
@@ -239,10 +239,10 @@ inline void inkling2_part_dots(__global const uchar* slab, uint e, uint rows, ui
                                + (ulong)tile * (mx ? steps / 2u : steps) * 16u + lane;
     float factor = mx ? 1.0f : ((__global const float*)(slab + NUM_EXPERTS * (words * 4u + scales)))[e];
     __attribute__((opencl_unroll_hint(1)))
-    for (uint j0 = 0; j0 < qn; j0 += INKLING2_ROW_CHUNK) {
-        uint jn = min((uint)INKLING2_ROW_CHUNK, qn - j0);
-        float a[INKLING2_ROW_CHUNK][4];
-        for (uint j = 0; j < INKLING2_ROW_CHUNK; j++) {
+    for (uint j0 = 0; j0 < qn; j0 += chunk) {
+        uint jn = min(chunk, qn - j0);
+        float a[INKLING2_ROW_TOKENS][4];
+        for (uint j = 0; j < chunk; j++) {
             for (uint i = 0; i < 4; i++) a[j][i] = 0.0f;
         }
         for (uint step = s_lo; step < s_hi; step++) {
@@ -258,14 +258,14 @@ inline void inkling2_part_dots(__global const uchar* slab, uint e, uint rows, ui
                 inkling2_nvfp4_table(code, factor, tab, lane);
                 inkling2_nvfp4_weights(raw.x, raw.y, tab, lane, w);
             }
-            for (uint j = 0; j < INKLING2_ROW_CHUNK; j++) {
+            for (uint j = 0; j < chunk; j++) {
                 if (j < jn) {
                     float16 xv = vload16(step, x + (ulong)(j0 + j) * k);
                     for (uint i = 0; i < 16; i++) a[j][i % 4u] = fma(w[i], xv[i], a[j][i % 4u]);
                 }
             }
         }
-        for (uint j = 0; j < INKLING2_ROW_CHUNK; j++) {
+        for (uint j = 0; j < chunk; j++) {
             if (j < jn) tab[128u + (j0 + j) * 16u + lane] = (a[j][0] + a[j][1]) + (a[j][2] + a[j][3]);
         }
     }

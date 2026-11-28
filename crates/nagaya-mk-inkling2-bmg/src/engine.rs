@@ -57,6 +57,7 @@ pub struct Inkling2Engine {
     runs: Vec<Vec<Run>>,
     /// The most tasks of one launch. A test sets fewer to cut a pass at each run.
     launch_tasks: usize,
+    grouped_experts: bool,
     /// The launches of the last ring.
     last_launches: usize,
     /// The buffer of clocks and the launches since the last take, for an open of the profile binary.
@@ -702,6 +703,7 @@ impl Inkling2Engine {
             held,
             runs,
             launch_tasks: LAUNCH_TASKS,
+            grouped_experts: true,
             last_launches: 0,
             profile,
         })
@@ -714,6 +716,11 @@ impl Inkling2Engine {
     /// The model of the folder.
     pub fn model(&self) -> Model {
         self.model
+    }
+
+    /// Switch between the grouped and reference expert paths for batched decode tests.
+    pub fn set_grouped_expert_probe(&mut self, enabled: bool) {
+        self.grouped_experts = enabled;
     }
 
     /// The most tasks of one launch. A test cuts a pass at each run with a small count; a cut changes no bit.
@@ -880,7 +887,7 @@ impl Inkling2Engine {
     fn forward_batch(&mut self, blocks: &[Block], control: &[model::Control]) {
         let cycles = blocks[0].cycles;
         let rows: Vec<(&SlotMemory, usize)> = blocks.iter().map(|b| (&self.slots[b.slot], b.pos0)).collect();
-        let pass = model::batch(
+        let mut pass = model::batch(
             &self.weights,
             &self.bufs,
             Batch {
@@ -889,6 +896,14 @@ impl Inkling2Engine {
                 control,
             },
         );
+        if self.grouped_experts {
+            use nagaya_mk_bmg::protocol::{FLAG_INKLING2_EXPERT_GROUP, OP_EXPERT_DOWN, OP_EXPERT_UP};
+            for task in pass.runs.iter_mut().flatten() {
+                if matches!(task.opcode, OP_EXPERT_UP | OP_EXPERT_DOWN) {
+                    task.flags |= FLAG_INKLING2_EXPERT_GROUP;
+                }
+            }
+        }
         let launches = pass.launches(self.launch_tasks);
         self.last_launches = launches.len();
         for block in blocks {

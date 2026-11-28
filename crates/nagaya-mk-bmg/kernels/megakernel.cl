@@ -53,6 +53,7 @@
 #define FLAG_INKLING2_KV_BF16      4u
 #define FLAG_INKLING2_ORACLE       8u
 #define FLAG_INKLING2_COMPACT      16u
+#define FLAG_INKLING2_EXPERT_GROUP 16u
 #if defined(MK_LFM3) || defined(MK_INKLING2)
 #define ONE_ROW_PATH(flags) (((flags) & FLAG_TILED) == 0)
 #else

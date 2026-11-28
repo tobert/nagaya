@@ -65,7 +65,11 @@
                     }
                     // The 256 floats of local memory of the subgroup: the table of a step, then the part of each entry.
                     __local float* own = (__local float*)slm_part + sg_id * 256u;
-                    inkling2_part_dots(slab, e, rows, K, t, s_lo, s_hi, X + (ulong)q0 * K, qn, lane, mx, own);
+                    if ((flags & FLAG_INKLING2_EXPERT_GROUP) && qn > INKLING2_ROW_CHUNK) {
+                        inkling2_part_dots(slab, e, rows, K, t, s_lo, s_hi, X + (ulong)q0 * K, qn, lane, mx, own, INKLING2_ROW_TOKENS);
+                    } else {
+                        inkling2_part_dots(slab, e, rows, K, t, s_lo, s_hi, X + (ulong)q0 * K, qn, lane, mx, own, INKLING2_ROW_CHUNK);
+                    }
                     barrier(CLK_LOCAL_MEM_FENCE);
                     if (part == 0 && (t & 1u) == 0) {
                         for (uint j = 0; j < qn; j++) {
@@ -128,7 +132,11 @@
                     }
                     // The 256 floats of local memory of the subgroup: the table of a step, then the part of each entry.
                     __local float* own = (__local float*)slm_part + sg_id * 256u;
-                    inkling2_part_dots(slab, e, rows, K, t, s_lo, s_hi, X + (ulong)q0 * K, qn, lane, mx, own);
+                    if ((flags & FLAG_INKLING2_EXPERT_GROUP) && qn > INKLING2_ROW_CHUNK) {
+                        inkling2_part_dots(slab, e, rows, K, t, s_lo, s_hi, X + (ulong)q0 * K, qn, lane, mx, own, INKLING2_ROW_TOKENS);
+                    } else {
+                        inkling2_part_dots(slab, e, rows, K, t, s_lo, s_hi, X + (ulong)q0 * K, qn, lane, mx, own, INKLING2_ROW_CHUNK);
+                    }
                     barrier(CLK_LOCAL_MEM_FENCE);
                     if (part == 0) {
                         for (uint j = 0; j < qn; j++) {

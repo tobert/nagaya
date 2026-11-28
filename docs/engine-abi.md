@@ -2074,7 +2074,8 @@ Each rule is **Proposed**.
     slots of their own, and they have one control list and one count of cycles. A batch names no tap. Any other
     batch is refused before a slot changes (`Held::check_batch`).
   - The ops of the weights run once over the rows. The matmuls take the tiled path, and each other op takes the
-    rows one at a time inside its task. The expert ops take the row path for 1 to 8 tokens.
+    rows one at a time inside its task. The expert ops take the row path for 1 to 8 tokens. Batched decode
+    reuses each expert weight tile across up to eight routed rows in that path.
   - The ops of a slot run for each row on its own slot. They are the four convolutions, the clips of the key and the
     value, and the log clips of a full layer.
   - The rows share one attention task of each run, with `FLAG_ATTN_ROWS` (`tasks::Inkling2AttentionRows`). A table
