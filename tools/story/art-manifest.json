@@ -1,0 +1,75 @@
+{
+ "note": "Images live outside the repository (kaibo's content store, by digest, and a local art directory). Prompts: art.json (style + the item's line).",
+ "portraits": {
+  "odile": {
+   "image": "c5eed4ac3778985c0e2fd9e3ba7273c6ab8ca049435a584bead8f5805a201c2e",
+   "model": "wan/wan2.7-image",
+   "cutout": "5a81c1f4d93dabf73d586150bfad603a8850f38e5f87c99021300291f2310a54",
+   "cutout_model": "stability edit/remove-background"
+  },
+  "gritt": {
+   "image": "0f2b7c37eaac5a27e306529d942d1049eeef4c274fdbdd8401299b568483b7e8",
+   "model": "wan/wan2.7-image",
+   "cutout": "4935b7a16d648a66523b2ebb124e00f6535b6312735ec0f449c0aa947cd84a22",
+   "cutout_model": "stability edit/remove-background"
+  },
+  "bix": {
+   "image": "fad072085aa127053ec0adb0a5a15eaf645031ebca8550f73797de997e5f8426",
+   "model": "wan/wan2.7-image",
+   "cutout": "1a3daae01a5d9646c35715e7df8b5af61773d7f5d622ff5e657fa968694e29e5",
+   "cutout_model": "stability edit/remove-background"
+  },
+  "mireille": {
+   "image": "834f3186dd85c034bfa6608341f3f7189d3066553932eebae33c15573ba9e9a0",
+   "model": "wan/wan2.7-image",
+   "cutout": "98db238aaeaa19e1d3ff39486596297c93b155929da439cf6d41e4acb665922e",
+   "cutout_model": "stability edit/remove-background"
+  },
+  "tobiah": {
+   "image": "9b4d9ba8b6f5093bc9fb0577b16a3b272ba2f4c832aaca260035338f2fae5d30",
+   "model": "wan/wan2.7-image",
+   "cutout": "4252ab77d506e48a9a1dd3387a40a4483930c35909233de0056147645105e744",
+   "cutout_model": "stability edit/remove-background"
+  },
+  "quill": {
+   "image": "ab6337daf0094d5e371ade9355f1050253301db5bb7d4b00a21663f48f70e6dd",
+   "model": "wan/wan2.7-image",
+   "cutout": "e42dabdbfb6c73cdcfeffb927be28f90f93afa47a294192e3f92463c7fe03c62",
+   "cutout_model": "stability edit/remove-background"
+  },
+  "haruto": {
+   "image": "7d97f7259d3dd531bc507936cd87dfe89bdf082f6968fb70cafb3c92de46b061",
+   "model": "wan/wan2.7-image",
+   "cutout": "d31f3641dcb4b36416ab2e4516f1c3fe15da919071e44853c645ae6b38399d06",
+   "cutout_model": "stability edit/remove-background"
+  },
+  "absalom": {
+   "image": "1d9b4fdebde7f5e90361ee60a0c3f0c99a5710f43754d38e7d7d277e03eb91c2",
+   "model": "wan/wan2.7-image",
+   "cutout": "d59a39b4164869382a6fb364146f8d5596296c54ae00a578c26feef94c545923",
+   "cutout_model": "stability edit/remove-background"
+  }
+ },
+ "backgrounds": {
+  "saltline": {
+   "image": "f2b736e7fb4f4a71efa676c81aedf5ad49e120494f124be59aeb0e2dfe2055fe",
+   "model": "wan/wan2.7-image",
+   "size": "2048*1152"
+  },
+  "lanternmarket": {
+   "image": "9fd45f3ec0ecac7f8b10a1ec73b431ab800fc45e81a1f723f572da179d3d70f3",
+   "model": "wan/wan2.7-image",
+   "size": "2048*1152"
+  },
+  "observatory": {
+   "image": "ec552ffab6a297c11e9f7bb0268dcbf48d78a58a2988ac22bf514e0e63274f59",
+   "model": "wan/wan2.7-image",
+   "size": "2048*1152"
+  },
+  "frostfair": {
+   "image": "5ddd048ed55aac099ff01037fa158640fee28cbd7129a8eb70764c960809dade",
+   "model": "wan/wan2.7-image",
+   "size": "2048*1152"
+  }
+ }
+}

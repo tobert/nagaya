@@ -1,0 +1,122 @@
+[
+  {
+    "id": "odile",
+    "kind": "character",
+    "name": "Odile Varga",
+    "writer_cast": "anthropic",
+    "writer_model": "claude-sonnet-5-5",
+    "words": 834,
+    "checks_passed": true,
+    "notes": ""
+  },
+  {
+    "id": "bix",
+    "kind": "character",
+    "name": "Benedikt \"Bix\" Aurel",
+    "writer_cast": "gemini",
+    "writer_model": "gemini-pro-latest",
+    "words": 800,
+    "checks_passed": true,
+    "notes": "Trailing \"### Reasoning\" commentary removed. Secret section is a bold line, not a Markdown heading. Rival named Silas (also Silas Vane in gritt)."
+  },
+  {
+    "id": "mireille",
+    "kind": "character",
+    "name": "Sister Mireille of the Dust",
+    "writer_cast": "gpt",
+    "writer_model": "gpt-6.2-sol",
+    "words": 816,
+    "checks_passed": true,
+    "notes": "Regenerated with gpt on 2026-11-29; the anthropic version is sheets/alt/mireille.anthropic.md."
+  },
+  {
+    "id": "tobiah",
+    "kind": "character",
+    "name": "Tobiah Fenn",
+    "writer_cast": "deepseek",
+    "writer_model": "deepseek-flash",
+    "words": 798,
+    "checks_passed": true,
+    "notes": "Assistant is named Mireille Quist, which collides with Sister Mireille; rival Ottilie Vane."
+  },
+  {
+    "id": "quill",
+    "kind": "character",
+    "name": "Quill",
+    "writer_cast": "qwen",
+    "writer_model": "qwen4-max-preview",
+    "words": 843,
+    "checks_passed": true,
+    "notes": ""
+  },
+  {
+    "id": "haruto",
+    "kind": "character",
+    "name": "Dr. Haruto Ilves",
+    "writer_cast": "anthropic",
+    "writer_model": "claude-sonnet-5-5",
+    "words": 854,
+    "checks_passed": true,
+    "notes": "Places the Hollow Observatory in a dry sink between two canals with an iron ladder-tower, which contradicts the observatory setting sheet (inside an extinct volcano). Mentor named Odile Marrenwick collides with Odile Varga."
+  },
+  {
+    "id": "gritt",
+    "kind": "character",
+    "name": "Marguerite \"Gritt\" Okonkwo-Lind",
+    "writer_cast": "gemini",
+    "writer_model": "gemini-pro-latest",
+    "words": 810,
+    "checks_passed": true,
+    "notes": "Trailing \"### Reasoning\" commentary removed. Minor character Silas Vane overlaps names in bix (Silas, Master Vane) and tobiah (Ottilie Vane)."
+  },
+  {
+    "id": "absalom",
+    "kind": "character",
+    "name": "Lord Absalom Thrane",
+    "writer_cast": "gpt",
+    "writer_model": "gpt-6.2-sol",
+    "words": 796,
+    "checks_passed": true,
+    "notes": "Regenerated with gpt on 2026-11-29; the anthropic version is sheets/alt/absalom.anthropic.md."
+  },
+  {
+    "id": "saltline",
+    "kind": "setting",
+    "name": "The Saltline Night Express",
+    "writer_cast": "deepseek",
+    "writer_model": "deepseek-flash",
+    "words": 1820,
+    "checks_passed": true,
+    "notes": ""
+  },
+  {
+    "id": "lanternmarket",
+    "kind": "setting",
+    "name": "The Lanternmarket of Quell",
+    "writer_cast": "anthropic",
+    "writer_model": "claude-sonnet-5-5",
+    "words": 1669,
+    "checks_passed": true,
+    "notes": ""
+  },
+  {
+    "id": "observatory",
+    "kind": "setting",
+    "name": "The Hollow Observatory",
+    "writer_cast": "qwen",
+    "writer_model": "qwen4-max-preview",
+    "words": 1750,
+    "checks_passed": true,
+    "notes": ""
+  },
+  {
+    "id": "frostfair",
+    "kind": "setting",
+    "name": "The Frost Fair at Kessel Ford",
+    "writer_cast": "gpt",
+    "writer_model": "gpt-6.2-sol",
+    "words": 1706,
+    "checks_passed": true,
+    "notes": "Regenerated with gpt on 2026-11-29; the anthropic version is sheets/alt/frostfair.anthropic.md."
+  }
+]
