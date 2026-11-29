@@ -62,6 +62,11 @@ struct Chat {
 
 impl Chat {
     fn start() -> Option<Self> {
+        Self::start_with(nagaya_abi::Inputs::TokensAndRows)
+    }
+
+    /// A chat whose engine declares `inputs`: tokens only is an engine with no tower, as the GB10 engine today.
+    fn start_with(inputs: nagaya_abi::Inputs) -> Option<Self> {
         let dir = folder()?;
         let objects = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(
@@ -75,6 +80,7 @@ impl Chat {
         let seen = Seen::default();
         let factory = TermFactory {
             seen: Some(seen.clone()),
+            inputs,
             ..TermFactory::toy()
         };
         let mut fixture = Fixture::with_family(
@@ -179,6 +185,44 @@ fn a_chat_with_an_image_part_becomes_the_placeholders_the_record_and_the_rows_of
         "the span crosses a pass boundary: {with_rows} passes with rows"
     );
     assert_eq!(covered, 90, "the passes fill each position of the span once");
+}
+
+/// An engine that takes tokens only has no tower, so the service reads text only, whatever its family reads. The
+/// identity lists no image type, and a context with an image part is a 400 that names the part, before any pass: the
+/// engine would refuse the pass, and a refused pass stops the process (spec 8.5). The GB10 engine declares tokens
+/// until it runs the tower (milestone 37 step 13).
+#[test]
+fn an_engine_that_takes_tokens_only_reads_text_only_and_an_image_part_runs_no_pass() {
+    let Some(towered) = Chat::start() else {
+        return;
+    };
+    assert!(
+        towered.fixture.service.media_inputs().iter().any(|m| m == "image/png"),
+        "an engine with rows reads the images of its family"
+    );
+    drop(towered);
+    let chat = Chat::start_with(nagaya_abi::Inputs::Tokens).unwrap();
+    assert_eq!(chat.fixture.service.media_inputs(), Vec::<String>::new());
+    let id = chat.put(&png(80, 40), "image/png");
+    let context: Context = serde_json::from_value(json!({"thinking": false, "messages": [
+        {"role": "user", "content": [{"type": "text", "text": "What is in this picture?"},
+                                     {"type": "object", "id": id, "mime": "image/png"}]}]}))
+    .unwrap();
+    let error = chat
+        .fixture
+        .service
+        .build(&context, false, Schedule::default())
+        .map(|_| ())
+        .unwrap_err();
+    let nagaya::council::error::ServiceError::Invalid(invalid) = &error else {
+        panic!("a 400, not {error:?}");
+    };
+    let text = format!("{invalid:?}");
+    assert!(
+        text.contains("messages[0].content[1]") && text.contains("reads text only"),
+        "{text}"
+    );
+    assert!(chat.seen.take().is_empty(), "no pass ran");
 }
 
 /// The opener of the process gives the family the objects of the process, so a render reads an image part. With no
