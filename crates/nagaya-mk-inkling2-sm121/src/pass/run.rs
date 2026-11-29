@@ -78,6 +78,9 @@ pub struct RunEnv<'a, 'd> {
     pub format: CacheFormat,
     /// The device address of the message queries of the layer (`f32`, `[4][2304]`), or 0 for a layer with none.
     pub message_queries: u64,
+    /// The device holds a block cubin, so a call of more than `BLOCK_KERNEL_ROWS_ABOVE` rows runs in its kernel, and
+    /// its tasks can have the forms that only that kernel takes.
+    pub block_kernel: bool,
 }
 
 impl RunEnv<'_, '_> {
@@ -610,6 +613,7 @@ pub fn run_tasks(
             format,
             rows,
             desc::down_tiles_per_item(rows),
+            env.block_kernel && rows > BLOCK_KERNEL_ROWS_ABOVE,
             &ExpertAddrs {
                 input: a.addr(Buf::Actq),
                 bank: bank.down.ptr(),

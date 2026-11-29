@@ -970,7 +970,7 @@ __device__ __forceinline__ void exb_pass(const MkTaskDescriptor& task, uint32_t 
 // warp for about a microsecond. Only the last tile of an item loads the pair of the next item.
 template <typename F, uint32_t MODE>
 __device__ __forceinline__ void exb_prefetch_next(
-    const MkTaskDescriptor& task, uint32_t item, uint32_t item_tiles, uint32_t tpi, uint32_t in_item) {
+    const MkTaskDescriptor& task, uint32_t item, uint32_t item_tiles, uint32_t tpi, uint32_t in_item, uint32_t pair_items) {
     const uint32_t tiles = task.n / MK_EXPERT_TILE_ROWS;
     if ((worker_id() & 31) != 0) {
         return;
@@ -979,7 +979,8 @@ __device__ __forceinline__ void exb_prefetch_next(
     uint32_t next_expert = exb_ld(static_cast<uint32_t>(__cvta_generic_to_shared(mk_smem)) + ExbShape<F, MODE>::FACTS_AT);
     if (in_item + 1 == tpi) {
         const uint32_t next = mk_next_item();
-        if (next >= task.items || next / item_tiles >= live_pairs(task)) {
+        // An item after the items of the pairs is a finisher item: it reads no weights.
+        if (next >= pair_items || next / item_tiles >= live_pairs(task)) {
             return;
         }
         const PairRef pair{pair_at(task, next / item_tiles)};
@@ -1003,6 +1004,43 @@ __device__ __forceinline__ void exb_prefetch_next(
     bulk_prefetch_l2(at, (last - first) * F::RECORD_BYTES);
 }
 
+// The finisher items of the down op. In the first form, the item that arrives last at a tile runs the finisher of the
+// tile in its block: at 512 rows the blocks that hold the last items of a task each run the finishers of their 3 tiles,
+// one after the other, while the other blocks wait (about 0.4 ms of a run). With finisher items, a task has one item
+// for each tile after the items of the pairs. An item of a pair only counts its pairs at the counter of its tiles. The
+// finisher item of a tile waits until the counter holds each live pair, sets it back to 0, and runs the finisher, so
+// the blocks share the 36 finishers. It cannot deadlock: the interpreter gives out the items in order, so a block
+// holds each item of a pair, which never waits, before any block holds a finisher item (the rule of the finisher items
+// of OP_OUT_MIX). The finisher of a tile and the row finisher after it are those of the first form.
+
+// Count `pairs` pairs at the counter of a tile. The caller has run a barrier of the consumers after its last store, so
+// the release of the add publishes the stores of the block.
+__device__ __forceinline__ void exb_down_arrive(uint32_t* counter, uint32_t pairs) {
+    if (worker_id() == 0) {
+        atom_acq_rel_gpu_add_u32(counter, pairs);
+    }
+}
+
+__device__ __forceinline__ void exb_down_finisher_item(const MkTaskDescriptor& task, const MkTaskTable* table, uint32_t tile, uint32_t live) {
+    if (live == 0) {
+        __trap();  // A task with finisher items has a pair: with none, no finisher runs, and the item would not know it.
+    }
+    uint32_t* counter = reinterpret_cast<uint32_t*>(task.f) + tile;
+    if (worker_id() == 0) {
+        // The wait may depend only on items that never wait: the items of the pairs.
+        uint64_t polls = 0;
+        while (ld_acquire_gpu_u32(counter) < live) {
+            if (++polls >= MK_SPIN_LIMIT) {
+                __trap();
+            }
+        }
+        // Each pair has arrived, and only this item reads the counter: it leaves the counter at 0 for the next task.
+        asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" ::"l"(counter), "r"(0u) : "memory");
+    }
+    worker_sync();
+    down_finish_tile(task, table, tile);
+}
+
 // An item of the block form. The checks and the cut of the items are those of `op_expert_mode`.
 template <typename F, uint32_t MODE>
 __device__ __forceinline__ void op_expert_block(const MkTaskDescriptor& task, const MkTaskTable* table, uint32_t item) {
@@ -1011,8 +1049,21 @@ __device__ __forceinline__ void op_expert_block(const MkTaskDescriptor& task, co
     const uint32_t tpi = task.pos0 == 0 ? 1 : task.pos0;
     const uint32_t item_tiles = tiles / tpi;
     const uint32_t live = live_pairs(task);
-    if ((task.e & 15) != 0 || tiles % tpi != 0 || task.items % item_tiles != 0 || live > task.items / item_tiles) {
+    // The finisher items of the down op: `group_items` is their count, 0 or one for each tile. They come after the items
+    // of the pairs (`exb_down_finisher_item`).
+    const uint32_t finisher_items = MODE == EX_DOWN ? task.group_items : 0;
+    if ((finisher_items != 0 && finisher_items != tiles) || task.items < finisher_items) {
         __trap();
+    }
+    const uint32_t pair_items = task.items - finisher_items;
+    if ((task.e & 15) != 0 || tiles % tpi != 0 || pair_items % item_tiles != 0 || live > pair_items / item_tiles) {
+        __trap();
+    }
+    if constexpr (MODE == EX_DOWN) {
+        if (item >= pair_items) {
+            exb_down_finisher_item(task, table, item - pair_items, live);
+            return;
+        }
     }
     const uint32_t pair_index = item / item_tiles;
     const uint32_t first_tile = (item % item_tiles) * tpi;
@@ -1038,7 +1089,7 @@ __device__ __forceinline__ void op_expert_block(const MkTaskDescriptor& task, co
         before = other_expert == expert && other_count != 0;
     }
     bool after = lane_i == 0;
-    if (lane_i >= 1 && lane_i < Shape::PAIRS && pair_index + lane_i < task.items / item_tiles) {
+    if (lane_i >= 1 && lane_i < Shape::PAIRS && pair_index + lane_i < pair_items / item_tiles) {
         const PairRef other{pair_at(task, pair_index + lane_i)};
         const uint32_t other_expert = other.expert();
         const uint32_t other_count = other.count();
@@ -1066,7 +1117,9 @@ __device__ __forceinline__ void op_expert_block(const MkTaskDescriptor& task, co
         if constexpr (MODE == EX_DOWN) {
             for (uint32_t j = 0; j < tpi; ++j) {
                 worker_sync();  // Every consumer has read the flag of the arrival before: the next one writes it.
-                if (expert_arrive(reinterpret_cast<uint32_t*>(task.f) + first_tile + j, live)) {
+                if (finisher_items != 0) {
+                    exb_down_arrive(reinterpret_cast<uint32_t*>(task.f) + first_tile + j, 1);
+                } else if (expert_arrive(reinterpret_cast<uint32_t*>(task.f) + first_tile + j, live)) {
                     down_finish_tile(task, table, first_tile + j);
                 }
             }
@@ -1082,15 +1135,20 @@ __device__ __forceinline__ void op_expert_block(const MkTaskDescriptor& task, co
         if (j > 0) {
             worker_sync();  // The tile before has read the sums of shared memory.
         }
-        exb_prefetch_next<F, MODE>(task, item, item_tiles, tpi, j);
+        exb_prefetch_next<F, MODE>(task, item, item_tiles, tpi, j, pair_items);
         exb_pass<F, MODE>(task, first_tile + j);
         if constexpr (MODE == EX_DOWN) {
             // One arrival at the tile for each pair of the run: the finisher of a tile waits for each live pair.
+            if (finisher_items != 0) {
+                worker_sync();  // The stores of the pass come before the release of the arrival.
+                exb_down_arrive(reinterpret_cast<uint32_t*>(task.f) + first_tile + j, run);
+            } else {
 #pragma unroll 1
-            for (uint32_t q = 0; q < run; ++q) {
-                worker_sync();
-                if (expert_arrive(reinterpret_cast<uint32_t*>(task.f) + first_tile + j, live_pairs(task))) {
-                    down_finish_tile(task, table, first_tile + j);
+                for (uint32_t q = 0; q < run; ++q) {
+                    worker_sync();
+                    if (expert_arrive(reinterpret_cast<uint32_t*>(task.f) + first_tile + j, live_pairs(task))) {
+                        down_finish_tile(task, table, first_tile + j);
+                    }
                 }
             }
         }
