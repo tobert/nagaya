@@ -189,3 +189,49 @@ fn the_time_of_a_block_of_many_rows() {
         }
     }
 }
+
+/// The prompts of the third report, in tokens.
+const PROMPTS: [usize; 5] = [2048, 4096, 16384, 27136, 35328];
+
+/// GPU report: the time of a whole prefill of a prompt of PG-19 text, in blocks of 512 rows from position 0, with each
+/// cache format. It is the rate of the engine for a prompt, with no service around it: the cost of the full runs grows
+/// with the position, so the rate falls with the length of the prompt.
+#[test]
+#[ignore = "a GPU report; run with --ignored"]
+fn the_time_of_a_prefill_of_a_whole_prompt() {
+    let require = std::env::var_os("NAGAYA_REQUIRE_MODELS").is_some();
+    let dir = match std::env::var_os("INKLING2_MODEL_DIR") {
+        Some(d) if PathBuf::from(&d).join(spec::WEIGHTS_FILE).exists() => PathBuf::from(d),
+        _ => {
+            assert!(
+                !require,
+                "INKLING2_MODEL_DIR has no checkpoint and NAGAYA_REQUIRE_MODELS is set"
+            );
+            eprintln!("cuda_block_cost: skipped, INKLING2_MODEL_DIR has no checkpoint");
+            return;
+        }
+    };
+    let most = PROMPTS[PROMPTS.len() - 1];
+    let (ids, source) = text_ids(&dir, most);
+    for format in [CacheFormat::F32, CacheFormat::Bf16, CacheFormat::E4m3] {
+        let dev = common::gpu::open_cache(format);
+        let weights = DeviceWeights::load(&dev, &dir, |_| {}).unwrap_or_else(|e| panic!("{e}"));
+        let mut pass = Pass::with_cache_format(&dev, &weights, most, 512, 3, format).unwrap_or_else(|e| panic!("{e}"));
+        eprintln!("cache {format:?}, 3 cycles, text: {source}, blocks of 512 rows from position 0");
+        eprintln!("  prompt tokens | s | tokens/s | the last block ms");
+        // A warm-up, so that the first prompt does not pay the first launch of each shape.
+        pass.slots[0].zero().unwrap();
+        pass.run(&ids[..512], 1).unwrap_or_else(|e| panic!("{e}"));
+        for prompt in PROMPTS {
+            pass.slots[0].zero().unwrap();
+            let started = std::time::Instant::now();
+            let mut last = 0.0;
+            for block in ids[..prompt].chunks(512) {
+                pass.run(block, 1).unwrap_or_else(|e| panic!("{e}"));
+                last = pass.launches[0].wall.as_secs_f64() * 1e3;
+            }
+            let s = started.elapsed().as_secs_f64();
+            eprintln!("  {prompt:>6} | {s:>7.2} | {:>6.0} | {last:>7.1}", prompt as f64 / s);
+        }
+    }
+}
