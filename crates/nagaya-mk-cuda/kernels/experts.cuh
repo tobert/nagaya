@@ -504,6 +504,20 @@ __device__ __forceinline__ void down_finish_tile(const MkTaskDescriptor& task, c
 #else
 #define MK_EXPERT_NB 1
 #endif
+// The block cubin keeps the facts of the tokens of a pass in shared memory, after the sums of the down finisher: 16
+// bytes for each of the 4 tokens of a consumer.
+constexpr uint32_t EX_FACTS_OFFSET = EX_FINISH_OFFSET + EX_DOWN_SMEM_BYTES;
+
+__device__ __forceinline__ uint32_t exs_ld_u32(uint32_t addr) {
+    uint32_t v;
+    asm volatile("ld.shared.u32 %0, [%1];" : "=r"(v) : "r"(addr) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ void exs_st_u32(uint32_t addr, uint32_t v) {
+    asm volatile("st.shared.u32 [%0], %1;" ::"r"(addr), "r"(v) : "memory");
+}
+
 template <typename F, uint32_t MODE>
 __device__ __forceinline__ void expert_pass(
     const MkTaskDescriptor& task, const MkTaskTable* table, uint32_t tile, const PairRef pair, uint32_t token_base) {
@@ -551,6 +565,112 @@ __device__ __forceinline__ void expert_pass(
         sum_groups<F, NB>(acc, l, stream, split, groups);
     }
 
+#ifdef MK_BLOCK
+    // The block cubin: the epilogue of the other cubins below, with the loads of the facts of the tokens moved before
+    // the barrier of the join. Each value has the same operations in the same order.
+    const uint32_t t = lane & 3;
+    // The amax of the row of x of the column `token` of the pair (NVFP4).
+    const auto x_amax_of = [&](uint32_t token) {
+        return __ldcg(reinterpret_cast<const float*>(x_base + static_cast<uint64_t>(task.rows) * (F::code_bytes(k) + F::scale_bytes(k))) +
+                      pair_x_row<MODE>(pair, token));
+    };
+    // The facts of the tokens of this lane: the two columns `2t` and `2t + 1` of each n8 tile. The first half loads them
+    // all here, before the barrier of the join, so that the loads are in flight together and during the barrier. Each is
+    // a load from L2, which takes about a microsecond, and the epilogue would wait for one after the other. The facts
+    // wait in shared memory, 4 words for each token, so that they hold no register across the barrier.
+    const uint32_t facts = static_cast<uint32_t>(__cvta_generic_to_shared(mk_smem)) + EX_FACTS_OFFSET + worker_id() * (NB * 2 * 16);
+    if (half == 0) {
+        if (dynamic_smem_bytes() < EX_FACTS_OFFSET + MK_CONSUMER_THREADS * (NB * 2 * 16)) {
+            __trap();
+        }
+        const uint32_t live = pair.count();
+#pragma unroll
+        for (uint32_t nb = 0; nb < NB; ++nb) {
+#pragma unroll
+            for (uint32_t e = 0; e < 2; ++e) {
+                const uint32_t token = token_base + nb * 8 + 2 * t + e;
+                const uint32_t at = facts + (nb * 2 + e) * 16;
+                // A token that the pair does not have names no row: its place in the pair holds what an earlier layer
+                // left, and the epilogue does not read its facts.
+                const bool has = token < live;
+                exs_st_u32(at, has ? 1u : 0u);
+                exs_st_u32(at + 4, pair.y_row(token));
+                exs_st_u32(at + 8, MODE == EX_UP ? __float_as_uint(pair.weight(token)) : 0u);
+                exs_st_u32(at + 12, F::STEPS == 2 && has ? __float_as_uint(x_amax_of(token)) : 0u);
+            }
+        }
+    }
+    const auto tok_live = [&](uint32_t nb, uint32_t e) { return exs_ld_u32(facts + (nb * 2 + e) * 16) != 0; };
+    const auto tok_slot = [&](uint32_t nb, uint32_t e) { return exs_ld_u32(facts + (nb * 2 + e) * 16 + 4); };
+    const auto tok_weight = [&](uint32_t nb, uint32_t e) { return __uint_as_float(exs_ld_u32(facts + (nb * 2 + e) * 16 + 8)); };
+    const auto tok_amax = [&](uint32_t nb, uint32_t e) { return __uint_as_float(exs_ld_u32(facts + (nb * 2 + e) * 16 + 12)); };
+
+    // The second half goes to shared memory. The first half adds it to its own sum, and it writes the result.
+    float* part = reinterpret_cast<float*>(mk_smem);
+    if (half == 1) {
+#pragma unroll
+        for (uint32_t nb = 0; nb < NB; ++nb) {
+            *reinterpret_cast<float4*>(part + ((mt * 2 + nb) * 32 + lane) * 4) =
+                make_float4(acc[nb][0], acc[nb][1], acc[nb][2], acc[nb][3]);
+        }
+    }
+    worker_sync();
+    if (half == 0) {
+        const uint32_t col = tile * MK_EXPERT_TILE_ROWS + mt * 16 + (lane >> 2);
+        const float expert_scale = task.p0;
+        float* y = reinterpret_cast<float*>(task.c);
+        float w_amax = 0.0f;
+        float inverse_row_scale = 0.0f;
+        if constexpr (F::STEPS == 2) {
+            w_amax = reinterpret_cast<const float*>(table->ptr[MK_EXPERT_TABLE_AMAX])[pair.expert()];
+            inverse_row_scale = ex_reciprocal(1536.0f * task.p1);
+        }
+        // The value of a result of the token `2t + e` of the n8 tile `nb`: the total, the expert scale, and for NVFP4
+        // the row scale.
+        auto scaled = [&](float total, uint32_t nb, uint32_t e) {
+            float value = total * expert_scale;
+            if constexpr (F::STEPS == 2) {
+                value = value * ((tok_amax(nb, e) * w_amax) * inverse_row_scale);
+            }
+            return value;
+        };
+#pragma unroll
+        for (uint32_t nb = 0; nb < NB; ++nb) {
+            const float4 second = *reinterpret_cast<const float4*>(part + ((mt * 2 + nb) * 32 + lane) * 4);
+            const float total[4] = {acc[nb][0] + second.x, acc[nb][1] + second.y, acc[nb][2] + second.z, acc[nb][3] + second.w};
+            if constexpr (MODE == EX_UP) {
+                // The row g holds the gate `i` and the row g + 8 holds the up `i` of the activation column `i`. The
+                // activation is the SwiGLU times the route weight (the weight comes before the quantizer, as the binding
+                // says).
+#pragma unroll
+                for (uint32_t e = 0; e < 2; ++e) {
+                    if (tok_live(nb, e)) {
+                        const uint32_t slot = tok_slot(nb, e);
+                        if (slot >= 8 * task.kt) {
+                            __trap();
+                        }
+                        const float gate = scaled(total[e], nb, e);
+                        const float up = scaled(total[2 + e], nb, e);
+                        __stcg(y + static_cast<uint64_t>(slot) * (n / 2) + tile * EXPERT_UP_TILE_COLUMNS + mt * 8 + (lane >> 2),
+                               ex_swiglu(gate, up) * tok_weight(nb, e));
+                    }
+                }
+            } else {
+#pragma unroll
+                for (uint32_t i = 0; i < 4; ++i) {
+                    // d0, d1: the row g, the columns 2t and 2t + 1. d2, d3: the row g + 8.
+                    if (tok_live(nb, i & 1)) {
+                        const uint32_t slot = tok_slot(nb, i & 1);
+                        if (MODE == EX_DOWN && slot >= 8 * task.kt) {
+                            __trap();
+                        }
+                        y[static_cast<uint64_t>(slot) * n + col + (i >> 1) * 8] = scaled(total[i], nb, i & 1);
+                    }
+                }
+            }
+        }
+    }
+#else
     // The second half goes to shared memory. The first half adds it to its own sum, and it writes the result.
     float* part = reinterpret_cast<float*>(mk_smem);
     if (half == 1) {
@@ -621,6 +741,7 @@ __device__ __forceinline__ void expert_pass(
             }
         }
     }
+#endif
 }
 
 // The warps ask L2 for the bytes that they read in the next tile of this block, so the first loads of that tile do not
