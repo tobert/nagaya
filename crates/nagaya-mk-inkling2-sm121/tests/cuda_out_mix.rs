@@ -14,14 +14,17 @@
 mod common;
 mod dense_support;
 
-use common::gpu::{GRIDS, download, open, open_profile, run_with_watchdog, upload};
+use common::gpu::{
+    CONV_BYTES, GRIDS, RowSlot, download, open, open_cache, open_profile, run_with_watchdog, upload, upload_row_table,
+};
 use dense_support::*;
+use nagaya_mk_cuda::attn::CacheFormat;
 use nagaya_mk_cuda::driver::{CUdeviceptr, CudaDevice};
 use nagaya_mk_cuda::outmix::{
     self, K, OutMixBuffers, OutMixShape, OutMixTable, WIDTH, out_floats, out_offsets, scratch_floats,
 };
-use nagaya_mk_cuda::protocol::PROFILE_WORDS;
-use nagaya_mk_cuda::repack::repack_bf16;
+use nagaya_mk_cuda::protocol::{FLAG_ROWS, MkTaskTable, OUT_MIX_TABLE_STATE, PROFILE_WORDS, ROW_CONV_OFFSET_ATTN};
+use nagaya_mk_cuda::repack::{DenseFormat, repack_bf16, repack_mxfp8_from_bf16};
 use nagaya_mk_cuda::ring::{Ring, Task};
 use nagaya_mk_inkling2_bmg::host::ops;
 
@@ -135,16 +138,38 @@ struct Rig<'d> {
     ring: Ring<'d>,
     shared: u32,
     owned: Vec<CUdeviceptr>,
+    /// The task table that the rig built, for a run of the rows form that changes its slot of the state.
+    host_table: MkTaskTable,
+    dense: DenseFormat,
 }
 
 impl<'d> Rig<'d> {
     fn new(dev: &'d CudaDevice, layer: &'d Layer, case: Case, inputs: &Inputs, max_rows: usize, profile: bool) -> Self {
+        Self::new_dense(dev, layer, case, inputs, max_rows, profile, DenseFormat::Bf16)
+    }
+
+    fn new_dense(
+        dev: &'d CudaDevice,
+        layer: &'d Layer,
+        case: Case,
+        inputs: &Inputs,
+        max_rows: usize,
+        profile: bool,
+        dense: DenseFormat,
+    ) -> Self {
         let owned = std::cell::RefCell::new(Vec::new());
         let up = |p: CUdeviceptr| {
             owned.borrow_mut().push(p);
             p
         };
-        let packed = up(upload(dev, &repack_bf16(&layer.wo, &outmix::shape()).unwrap()));
+        let packed = up(upload(
+            dev,
+            &match dense {
+                DenseFormat::Bf16 => repack_bf16(&layer.wo, &outmix::shape()),
+                DenseFormat::Mxfp8 => repack_mxfp8_from_bf16(&layer.wo, &outmix::shape()),
+            }
+            .unwrap(),
+        ));
         let attn = up(dev.alloc_device(max_rows * K * 4).unwrap());
         let x = up(upload(dev, &inputs.x));
         let r = up(dev.alloc_device(max_rows * WIDTH * 4).unwrap());
@@ -171,6 +196,7 @@ impl<'d> Rig<'d> {
         }
         .table()
         .unwrap();
+        let host_table = table;
         let table = up(upload(dev, &[table]));
         let ring = Ring::new(dev, scratch_floats(max_rows), profile).unwrap();
         ring.zero_device().unwrap();
@@ -188,6 +214,8 @@ impl<'d> Rig<'d> {
             ring,
             shared: dev.max_dynamic_shared_bytes().unwrap(),
             owned: owned.into_inner(),
+            host_table,
+            dense,
         }
     }
 
@@ -221,6 +249,8 @@ impl<'d> Rig<'d> {
                 table: self.table,
             })
             .unwrap();
+        let mut desc = desc;
+        desc.item_bytes = outmix::shape().item_bytes_for(self.dense) as u32;
         let mut task = Task::with_items(desc)
             .reads(self.attn + (row0 * K * 4) as u64, rows * K * 4)
             .reads(self.packed, outmix::shape().packed_bytes())
@@ -1029,4 +1059,121 @@ fn the_speed_of_the_task() {
         "OUT_MIX at one row reads {worst_at_one:.1} GB/s, under {:.0}% of {PEAK_GBPS} GB/s",
         OUT_MIX_GATE * 100.0
     );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The rows form (`FLAG_ROWS`): 1 to 8 rows, each one token of its own context, with its own conv state 2. Each row must have
+// the bits of the same token as a block of one row alone on its own slot.
+
+impl Rig<'_> {
+    /// One launch of the rows form: row `r` has the conv buffer of `slots[r]`. The rig reads its inputs `inputs` (one row for
+    /// each slot).
+    fn run_rows(&mut self, inputs: &Inputs, slots: &[RowSlot], grid: u32) -> Out {
+        let rows = slots.len();
+        self.prepare(inputs, rows);
+        let (row_table, positions_ptr) = upload_row_table(self.dev, &vec![0; rows], slots);
+        let mut table = self.host_table;
+        table.ptr[OUT_MIX_TABLE_STATE] = row_table;
+        let table_ptr = upload(self.dev, &[table]);
+        let mut task = self.task_spread(rows, false);
+        task.desc.d = table_ptr;
+        task.desc.flags |= FLAG_ROWS;
+        self.ring.set(&[task]);
+        run_with_watchdog(&self.ring, grid, 288, self.shared);
+        assert!(self.ring.read_scoreboard().is_ok());
+        let out = self.collect(rows);
+        for p in [row_table, positions_ptr, table_ptr] {
+            self.dev.free_device(p).unwrap();
+        }
+        out
+    }
+}
+
+/// The rows `r` of every input of `inputs`, with the conv state `state`.
+fn lone_inputs(all: &Inputs, r: usize, state: Vec<f32>) -> Inputs {
+    slice_inputs(all, r, r + 1, state)
+}
+
+fn rows_gate(dev: &CudaDevice, ck: &Checkpoint, dense: DenseFormat, cases: &[Case]) {
+    for case in cases {
+        let layer = load_layer(ck, case.layer);
+        for n in [1usize, 2, 3, 8] {
+            let inputs = make_inputs(case, n, 1_700 + case.layer as u64 + n as u64);
+            // The conv buffer of each slot has random values in all 4 streams, so that a row that reads the wrong stream or the
+            // wrong slot shows.
+            let conv_of = |r: usize| -> Vec<f32> {
+                let mut rng = Rng::new(8_000 + 17 * r as u64 + case.layer as u64);
+                (0..CONV_BYTES / 4).map(|_| rng.value(2.0)).collect()
+            };
+            let at = ROW_CONV_OFFSET_ATTN / 4;
+            let lone: Vec<Out> = (0..n)
+                .map(|r| {
+                    let li = lone_inputs(&inputs, r, conv_of(r)[at..at + 3 * WIDTH].to_vec());
+                    let mut rig = Rig::new_dense(dev, &layer, *case, &li, 1, false, dense);
+                    let out = rig.run(&li, 1, 48);
+                    rig.free();
+                    out
+                })
+                .collect();
+            let mut rig = Rig::new_dense(dev, &layer, *case, &inputs, n, false, dense);
+            for grid in GRIDS {
+                let slots: Vec<RowSlot> = (0..n)
+                    .map(|r| RowSlot {
+                        conv: upload(dev, &conv_of(r)),
+                        k_plane: 0,
+                        v_plane: 0,
+                        plane_rows: 0,
+                    })
+                    .collect();
+                let got = rig.run_rows(&inputs, &slots, grid);
+                for r in 0..n {
+                    let label = format!("layer {}, {n} rows, row {r}, grid {grid}, {dense:?}", case.layer);
+                    assert_eq!(bits(row(&got.r, r)), bits(&lone[r].r), "{label}: r");
+                    assert_eq!(bits(row(&got.e, r)), bits(&lone[r].e), "{label}: e");
+                    assert_eq!(bits(row(&got.h, r)), bits(&lone[r].h), "{label}: h_e");
+                    assert_eq!(bits(&got.rf[r..r + 1]), bits(&lone[r].rf), "{label}: rf");
+                    let conv: Vec<f32> = download(dev, slots[r].conv, CONV_BYTES / 4);
+                    assert_eq!(
+                        bits(&conv[at..at + 3 * WIDTH]),
+                        bits(&lone[r].state),
+                        "{label}: the conv state 2"
+                    );
+                    let before = conv_of(r);
+                    assert_eq!(
+                        bits(&conv[..at]),
+                        bits(&before[..at]),
+                        "{label}: a stream before the state 2"
+                    );
+                    assert_eq!(
+                        bits(&conv[at + 3 * WIDTH..]),
+                        bits(&before[at + 3 * WIDTH..]),
+                        "{label}: a stream after"
+                    );
+                }
+                for s in &slots {
+                    dev.free_device(s.conv).unwrap();
+                }
+            }
+            eprintln!(
+                "cuda_out_mix rows: layer {} {dense:?}: {n} rows equal {n} blocks of one row at grids {GRIDS:?}",
+                case.layer
+            );
+            rig.free();
+        }
+    }
+}
+
+#[test]
+fn the_rows_form_equals_blocks_of_one_row_in_each_cubin() {
+    let Some(ck) = checkpoint("cuda_out_mix") else { return };
+    rows_gate(&open(), ck, DenseFormat::Bf16, &CASES);
+    for format in [CacheFormat::F32, CacheFormat::Bf16, CacheFormat::E4m3] {
+        rows_gate(&open_cache(format), ck, DenseFormat::Bf16, &CASES[..2]);
+        let dev = CudaDevice::open_by_pci(
+            &nagaya_mk_cuda::test_cards::card(),
+            format.cubin_for(DenseFormat::Mxfp8),
+        )
+        .expect("open the GPU with the MXFP8 dense cubin");
+        rows_gate(&dev, ck, DenseFormat::Mxfp8, &CASES[..3]);
+    }
 }
