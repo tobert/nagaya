@@ -536,24 +536,32 @@ __device__ __forceinline__ void down_finish_tile(const MkTaskDescriptor& task, c
 #else
 #define MK_EXPERT_NB 1
 #endif
-// The block cubin keeps the facts of the tokens of a pass in shared memory, after the sums of the down finisher: 16
-// bytes for each of the 4 tokens of a consumer.
+// The block cubin keeps the facts of the pair of an item in shared memory, after the sums of the down finisher
+// (`expert_stage_rows` writes them): 4 words of the pair (its expert, its count of columns, the amax of the weights
+// of the expert for NVFP4), and then 4 words for each of its 16 columns (1 when the pair has the column, the slot
+// `y_row`, the route weight for the up op, the amax of the row of x for NVFP4).
 constexpr uint32_t EX_FACTS_OFFSET = EX_FINISH_OFFSET + EX_DOWN_SMEM_BYTES;
+constexpr uint32_t EX_FACTS_BYTES = 16 + MK_EXPERT_MAX_ROWS * 16;
 
 #ifdef MK_BLOCK
 // The stage of the rows of x of a pair, in the block cubin, after the facts of the tokens: the codes of the 16 columns
 // of the pair, `code_bytes(k)` each, and then their scales. The rows of a pair are the same for each tile of an item
 // and for the 4 warps of a half, so the item copies them from L2 once, and each pass reads them here.
-constexpr uint32_t EX_ROWS_OFFSET = EX_FACTS_OFFSET + MK_CONSUMER_THREADS * (MK_EXPERT_NB * 2 * 16);
+constexpr uint32_t EX_ROWS_OFFSET = EX_FACTS_OFFSET + EX_FACTS_BYTES;
 
 __device__ __forceinline__ uint32_t ex_rows_smem_bytes(uint64_t code_bytes, uint64_t scale_bytes) {
     return EX_ROWS_OFFSET + static_cast<uint32_t>(MK_EXPERT_MAX_ROWS * (code_bytes + scale_bytes));
 }
 
-// Copy the rows of x of the pair to the stage. Every consumer calls this function before the first pass of an item, and it
-// ends with a barrier of the consumers. A column that the pair does not have is not copied, and no pass reads it.
+// Copy the rows of x of the pair to the stage, and write the facts of the pair. Every consumer calls this function before
+// the first pass of an item, and it ends with a barrier of the consumers. A column that the pair does not have is not
+// copied, and no pass reads it.
+//
+// The facts are loads from L2 of about a microsecond each, and some wait for another (the amax of a row waits for the
+// number of the row). A pass that loads them itself pays them for each tile: at 512 rows they were a third of the time
+// of the up op. They are the same for each tile of the item, so the item loads them once.
 template <typename F, uint32_t MODE>
-__device__ __forceinline__ void expert_stage_rows(const MkTaskDescriptor& task, const PairRef pair) {
+__device__ __forceinline__ void expert_stage_rows(const MkTaskDescriptor& task, const MkTaskTable* table, const PairRef pair) {
     const uint32_t k = task.k;
     const uint32_t code_bytes = static_cast<uint32_t>(F::code_bytes(k));
     const uint32_t scale_bytes = static_cast<uint32_t>(F::scale_bytes(k));
@@ -565,6 +573,34 @@ __device__ __forceinline__ void expert_stage_rows(const MkTaskDescriptor& task, 
     const uint8_t* x_base = reinterpret_cast<const uint8_t*>(task.a);
     const uint8_t* x_scale_base = x_base + static_cast<uint64_t>(task.rows) * code_bytes;
     const uint32_t count = pair.count();
+    const uint32_t facts = static_cast<uint32_t>(__cvta_generic_to_shared(mk_smem)) + EX_FACTS_OFFSET;
+    if (worker_id() == 0) {
+        const uint32_t expert = pair.expert();
+        ex_st_shared_u32(facts, expert);
+        ex_st_shared_u32(facts + 4, count);
+        float w_amax = 0.0f;
+        if constexpr (F::STEPS == 2) {
+            w_amax = reinterpret_cast<const float*>(table->ptr[MK_EXPERT_TABLE_AMAX])[expert];
+        }
+        ex_st_shared_u32(facts + 8, __float_as_uint(w_amax));
+    }
+    if (worker_id() < MK_EXPERT_MAX_ROWS) {
+        const uint32_t token = worker_id();
+        const uint32_t at = facts + 16 + token * 16;
+        // A column that the pair does not have names no row: its place in the pair holds what an earlier layer left.
+        const bool has = token < count;
+        float x_amax = 0.0f;
+        if constexpr (F::STEPS == 2) {
+            if (has) {
+                x_amax = __ldcg(reinterpret_cast<const float*>(x_scale_base + static_cast<uint64_t>(task.rows) * scale_bytes) +
+                                pair_x_row<MODE>(pair, token));
+            }
+        }
+        ex_st_shared_u32(at, has ? 1u : 0u);
+        ex_st_shared_u32(at + 4, pair.y_row(token));
+        ex_st_shared_u32(at + 8, MODE == EX_UP ? __float_as_uint(pair.weight(token)) : 0u);
+        ex_st_shared_u32(at + 12, __float_as_uint(x_amax));
+    }
     const uint32_t pieces = code_bytes / 16;
 #pragma unroll 1
     for (uint32_t p = worker_id(); p < MK_EXPERT_MAX_ROWS * pieces; p += MK_CONSUMER_THREADS) {
@@ -606,8 +642,17 @@ __device__ __forceinline__ void expert_pass(
     const uint32_t tiles = n / MK_EXPERT_TILE_ROWS;
     const uint32_t groups = k / MK_EXPERT_K_GROUP;
     const uint64_t item_bytes = static_cast<uint64_t>(4) * groups * F::RECORD_BYTES;
+#ifdef MK_BLOCK
+    // The facts of the pair, which the item staged (`expert_stage_rows`).
+    const uint32_t facts = static_cast<uint32_t>(__cvta_generic_to_shared(mk_smem)) + EX_FACTS_OFFSET;
+    const uint32_t pair_expert = ex_ld_shared_u32(facts);
+    const uint32_t pair_count = ex_ld_shared_u32(facts + 4);
+    const uint8_t* weights =
+        reinterpret_cast<const uint8_t*>(task.b) + (static_cast<uint64_t>(pair_expert) * tiles + tile) * item_bytes;
+#else
     const uint8_t* weights =
         reinterpret_cast<const uint8_t*>(task.b) + (static_cast<uint64_t>(pair.expert()) * tiles + tile) * item_bytes;
+#endif
 
     const uint32_t warp = worker_id() >> 5;
     const uint32_t lane = worker_id() & 31;
@@ -623,6 +668,15 @@ __device__ __forceinline__ void expert_pass(
 #pragma unroll
     for (uint32_t nb = 0; nb < NB; ++nb) {
         const uint32_t token = token_base + nb * 8 + (lane >> 2);
+#ifdef MK_BLOCK
+        // The stage checked the rows of the pair, and it holds them: the pass loads nothing of the pair from L2.
+        l.valid[nb] = token < pair_count;
+        l.x_codes[nb] = nullptr;
+        l.x_scales[nb] = nullptr;
+        const uint32_t stage = static_cast<uint32_t>(__cvta_generic_to_shared(mk_smem)) + EX_ROWS_OFFSET;
+        l.staged_codes[nb] = stage + token * static_cast<uint32_t>(F::code_bytes(k));
+        l.staged_scales[nb] = stage + static_cast<uint32_t>(MK_EXPERT_MAX_ROWS * F::code_bytes(k) + token * F::scale_bytes(k));
+#else
         l.valid[nb] = token < pair.count();
         const uint32_t x_row = l.valid[nb] ? pair_x_row<MODE>(pair, token) : 0;
         if (x_row >= task.rows) {
@@ -630,10 +684,6 @@ __device__ __forceinline__ void expert_pass(
         }
         l.x_codes[nb] = x_base + static_cast<uint64_t>(x_row) * F::code_bytes(k);
         l.x_scales[nb] = x_scale_base + static_cast<uint64_t>(x_row) * F::scale_bytes(k);
-#ifdef MK_BLOCK
-        const uint32_t stage = static_cast<uint32_t>(__cvta_generic_to_shared(mk_smem)) + EX_ROWS_OFFSET;
-        l.staged_codes[nb] = stage + token * static_cast<uint32_t>(F::code_bytes(k));
-        l.staged_scales[nb] = stage + static_cast<uint32_t>(MK_EXPERT_MAX_ROWS * F::code_bytes(k) + token * F::scale_bytes(k));
 #endif
     }
 
@@ -650,106 +700,91 @@ __device__ __forceinline__ void expert_pass(
     }
 
 #ifdef MK_BLOCK
-    // The block cubin: the epilogue of the other cubins below, with the loads of the facts of the tokens moved before
-    // the barrier of the join. Each value has the same operations in the same order.
+    // The block cubin: the epilogue of the other cubins below, in two changes. Each value has the same operations in the
+    // same order.
+    // - The two halves share the work. The first half finishes the n8 tile 0 and the second half the n8 tile 1: each
+    //   gives the other its sums of the other tile through shared memory, and the total is still the sum of the first
+    //   half plus the sum of the second. In the other cubins the first half finishes each tile, and the second half
+    //   waits: the SwiGLU of the up op is most of the time of the epilogue.
+    // - A lane reads the facts of its 2 tokens from the facts of the pair in shared memory, and loads none from L2.
+    static_assert(NB == 2, "the two halves of the block cubin finish one n8 tile each");
     const uint32_t t = lane & 3;
-    // The amax of the row of x of the column `token` of the pair (NVFP4).
-    const auto x_amax_of = [&](uint32_t token) {
-        return __ldcg(reinterpret_cast<const float*>(x_base + static_cast<uint64_t>(task.rows) * (F::code_bytes(k) + F::scale_bytes(k))) +
-                      pair_x_row<MODE>(pair, token));
-    };
-    // The facts of the tokens of this lane: the two columns `2t` and `2t + 1` of each n8 tile. The first half loads them
-    // all here, before the barrier of the join, so that the loads are in flight together and during the barrier. Each is
-    // a load from L2, which takes about a microsecond, and the epilogue would wait for one after the other. The facts
-    // wait in shared memory, 4 words for each token, so that they hold no register across the barrier.
-    const uint32_t facts = static_cast<uint32_t>(__cvta_generic_to_shared(mk_smem)) + EX_FACTS_OFFSET + worker_id() * (NB * 2 * 16);
-    if (half == 0) {
-        if (dynamic_smem_bytes() < EX_FACTS_OFFSET + MK_CONSUMER_THREADS * (NB * 2 * 16)) {
-            __trap();
-        }
-        const uint32_t live = pair.count();
-#pragma unroll
-        for (uint32_t nb = 0; nb < NB; ++nb) {
-#pragma unroll
-            for (uint32_t e = 0; e < 2; ++e) {
-                const uint32_t token = token_base + nb * 8 + 2 * t + e;
-                const uint32_t at = facts + (nb * 2 + e) * 16;
-                // A token that the pair does not have names no row: its place in the pair holds what an earlier layer
-                // left, and the epilogue does not read its facts.
-                const bool has = token < live;
-                ex_st_shared_u32(at, has ? 1u : 0u);
-                ex_st_shared_u32(at + 4, pair.y_row(token));
-                ex_st_shared_u32(at + 8, MODE == EX_UP ? __float_as_uint(pair.weight(token)) : 0u);
-                ex_st_shared_u32(at + 12, F::STEPS == 2 && has ? __float_as_uint(x_amax_of(token)) : 0u);
-            }
-        }
+    const uint32_t mine = half;  // the n8 tile that this lane finishes
+    // The facts of the tokens of this lane, the two columns `2t` and `2t + 1` of its n8 tile, from the facts of the pair.
+    if (token_base != 0) {
+        __trap();  // A pass of the block cubin takes the 16 columns of the pair.
     }
-    const auto tok_live = [&](uint32_t nb, uint32_t e) { return ex_ld_shared_u32(facts + (nb * 2 + e) * 16) != 0; };
-    const auto tok_slot = [&](uint32_t nb, uint32_t e) { return ex_ld_shared_u32(facts + (nb * 2 + e) * 16 + 4); };
-    const auto tok_weight = [&](uint32_t nb, uint32_t e) { return __uint_as_float(ex_ld_shared_u32(facts + (nb * 2 + e) * 16 + 8)); };
-    const auto tok_amax = [&](uint32_t nb, uint32_t e) { return __uint_as_float(ex_ld_shared_u32(facts + (nb * 2 + e) * 16 + 12)); };
+    const uint32_t mine_facts = facts + 16 + (mine * 8 + 2 * t) * 16;
+    const auto tok_live = [&](uint32_t e) { return ex_ld_shared_u32(mine_facts + e * 16) != 0; };
+    const auto tok_slot = [&](uint32_t e) { return ex_ld_shared_u32(mine_facts + e * 16 + 4); };
+    const auto tok_weight = [&](uint32_t e) { return __uint_as_float(ex_ld_shared_u32(mine_facts + e * 16 + 8)); };
+    const auto tok_amax = [&](uint32_t e) { return __uint_as_float(ex_ld_shared_u32(mine_facts + e * 16 + 12)); };
 
-    // The second half goes to shared memory. The first half adds it to its own sum, and it writes the result.
+    // A lane gives the sums of the n8 tile that it does not finish to the lane of the other half, in shared memory.
     float* part = reinterpret_cast<float*>(mk_smem);
-    if (half == 1) {
+    // The sums by a select, and not by an index that the lane computes: an indexed array would live on the stack.
+    float own[4];
+    {
+        const uint32_t other = 1 - mine;
 #pragma unroll
-        for (uint32_t nb = 0; nb < NB; ++nb) {
-            *reinterpret_cast<float4*>(part + ((mt * 2 + nb) * 32 + lane) * 4) =
-                make_float4(acc[nb][0], acc[nb][1], acc[nb][2], acc[nb][3]);
+        for (uint32_t i = 0; i < 4; ++i) {
+            own[i] = half == 0 ? acc[0][i] : acc[1][i];
         }
+        *reinterpret_cast<float4*>(part + ((mt * 2 + other) * 32 + lane) * 4) =
+            half == 0 ? make_float4(acc[1][0], acc[1][1], acc[1][2], acc[1][3])
+                      : make_float4(acc[0][0], acc[0][1], acc[0][2], acc[0][3]);
     }
     worker_sync();
-    if (half == 0) {
+    {
         const uint32_t col = tile * MK_EXPERT_TILE_ROWS + mt * 16 + (lane >> 2);
         const float expert_scale = task.p0;
         float* y = reinterpret_cast<float*>(task.c);
         float w_amax = 0.0f;
         float inverse_row_scale = 0.0f;
         if constexpr (F::STEPS == 2) {
-            w_amax = reinterpret_cast<const float*>(table->ptr[MK_EXPERT_TABLE_AMAX])[pair.expert()];
+            w_amax = __uint_as_float(ex_ld_shared_u32(facts + 8));
             inverse_row_scale = ex_reciprocal(1536.0f * task.p1);
         }
-        // The value of a result of the token `2t + e` of the n8 tile `nb`: the total, the expert scale, and for NVFP4
-        // the row scale.
-        auto scaled = [&](float total, uint32_t nb, uint32_t e) {
+        // The value of a result of the token `2t + e` of the n8 tile of this lane: the total, the expert scale, and for
+        // NVFP4 the row scale.
+        auto scaled = [&](float total, uint32_t e) {
             float value = total * expert_scale;
             if constexpr (F::STEPS == 2) {
-                value = value * ((tok_amax(nb, e) * w_amax) * inverse_row_scale);
+                value = value * ((tok_amax(e) * w_amax) * inverse_row_scale);
             }
             return value;
         };
+        // The sum of the first half plus the sum of the second half, in this order, for each half that finishes.
+        const float4 theirs = *reinterpret_cast<const float4*>(part + ((mt * 2 + mine) * 32 + lane) * 4);
+        // An IEEE sum does not depend on the order of its two terms, so one expression serves both halves.
+        const float total[4] = {own[0] + theirs.x, own[1] + theirs.y, own[2] + theirs.z, own[3] + theirs.w};
+        if constexpr (MODE == EX_UP) {
+            // The row g holds the gate `i` and the row g + 8 holds the up `i` of the activation column `i`. The
+            // activation is the SwiGLU times the route weight (the weight comes before the quantizer, as the binding
+            // says).
 #pragma unroll
-        for (uint32_t nb = 0; nb < NB; ++nb) {
-            const float4 second = *reinterpret_cast<const float4*>(part + ((mt * 2 + nb) * 32 + lane) * 4);
-            const float total[4] = {acc[nb][0] + second.x, acc[nb][1] + second.y, acc[nb][2] + second.z, acc[nb][3] + second.w};
-            if constexpr (MODE == EX_UP) {
-                // The row g holds the gate `i` and the row g + 8 holds the up `i` of the activation column `i`. The
-                // activation is the SwiGLU times the route weight (the weight comes before the quantizer, as the binding
-                // says).
-#pragma unroll
-                for (uint32_t e = 0; e < 2; ++e) {
-                    if (tok_live(nb, e)) {
-                        const uint32_t slot = tok_slot(nb, e);
-                        if (slot >= 8 * task.kt) {
-                            __trap();
-                        }
-                        const float gate = scaled(total[e], nb, e);
-                        const float up = scaled(total[2 + e], nb, e);
-                        __stcg(y + static_cast<uint64_t>(slot) * (n / 2) + tile * EXPERT_UP_TILE_COLUMNS + mt * 8 + (lane >> 2),
-                               ex_swiglu(gate, up) * tok_weight(nb, e));
+            for (uint32_t e = 0; e < 2; ++e) {
+                if (tok_live(e)) {
+                    const uint32_t slot = tok_slot(e);
+                    if (slot >= 8 * task.kt) {
+                        __trap();
                     }
+                    const float gate = scaled(total[e], e);
+                    const float up = scaled(total[2 + e], e);
+                    __stcg(y + static_cast<uint64_t>(slot) * (n / 2) + tile * EXPERT_UP_TILE_COLUMNS + mt * 8 + (lane >> 2),
+                           ex_swiglu(gate, up) * tok_weight(e));
                 }
-            } else {
+            }
+        } else {
 #pragma unroll
-                for (uint32_t i = 0; i < 4; ++i) {
-                    // d0, d1: the row g, the columns 2t and 2t + 1. d2, d3: the row g + 8.
-                    if (tok_live(nb, i & 1)) {
-                        const uint32_t slot = tok_slot(nb, i & 1);
-                        if (MODE == EX_DOWN && slot >= 8 * task.kt) {
-                            __trap();
-                        }
-                        y[static_cast<uint64_t>(slot) * n + col + (i >> 1) * 8] = scaled(total[i], nb, i & 1);
+            for (uint32_t i = 0; i < 4; ++i) {
+                // d0, d1: the row g, the columns 2t and 2t + 1. d2, d3: the row g + 8.
+                if (tok_live(i & 1)) {
+                    const uint32_t slot = tok_slot(i & 1);
+                    if (MODE == EX_DOWN && slot >= 8 * task.kt) {
+                        __trap();
                     }
+                    y[static_cast<uint64_t>(slot) * n + col + (i >> 1) * 8] = scaled(total[i], i & 1);
                 }
             }
         }
@@ -849,6 +884,21 @@ __device__ __forceinline__ void experts_prefetch_next(
     if ((worker_id() & 31) != 0) {
         return;
     }
+#ifdef MK_BLOCK
+    // The next tile of this item is of the pair of the item, whose expert is in the facts of the pair: no load from L2.
+    // A load here holds its whole warp for about a microsecond in each tile.
+    uint32_t next_expert = ex_ld_shared_u32(static_cast<uint32_t>(__cvta_generic_to_shared(mk_smem)) + EX_FACTS_OFFSET);
+    if (in_item + 1 == tpi) {
+        if (next_pair >= live_pairs(task)) {
+            return;
+        }
+        const PairRef pair{pair_at(task, next_pair)};
+        if (pair.count() == 0 || pair.count() > MK_EXPERT_MAX_ROWS) {
+            return;
+        }
+        next_expert = pair.expert();
+    }
+#else
     // The next item may be past the live pairs, or it may hold an empty pair. Then there is nothing to prefetch.
     if (next_pair >= live_pairs(task)) {
         return;
@@ -857,6 +907,8 @@ __device__ __forceinline__ void experts_prefetch_next(
     if (pair.count() == 0 || pair.count() > MK_EXPERT_MAX_ROWS) {
         return;
     }
+#define next_expert pair.expert()
+#endif
     const uint32_t groups = task.k / MK_EXPERT_K_GROUP;
     const uint64_t item_bytes = static_cast<uint64_t>(4) * groups * F::RECORD_BYTES;
     const uint32_t warp = worker_id() >> 5;
@@ -866,8 +918,11 @@ __device__ __forceinline__ void experts_prefetch_next(
     const uint32_t first = half == 0 ? 0 : split;
     const uint32_t last = half == 0 ? split : groups;
     const uint8_t* at = reinterpret_cast<const uint8_t*>(task.b) +
-                        (static_cast<uint64_t>(pair.expert()) * tiles + next_tile) * item_bytes +
+                        (static_cast<uint64_t>(next_expert) * tiles + next_tile) * item_bytes +
                         (static_cast<uint64_t>(mt) * groups + first) * F::RECORD_BYTES;
+#ifndef MK_BLOCK
+#undef next_expert
+#endif
     bulk_prefetch_l2(at, (last - first) * F::RECORD_BYTES);
 }
 
@@ -905,7 +960,7 @@ __device__ __forceinline__ void op_expert_mode(const MkTaskDescriptor& task, con
         return;
     }
 #ifdef MK_BLOCK
-    expert_stage_rows<F, MODE>(task, pair);
+    expert_stage_rows<F, MODE>(task, table, pair);
 #endif
 #pragma unroll 1
     for (uint32_t j = 0; j < tpi; ++j) {
