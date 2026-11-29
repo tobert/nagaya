@@ -59,6 +59,67 @@ What the table says:
 - A block of 512 rows is far from its floor. The next section gives the floor: about 190 ms.
 - The experts take 45% of a block, and `OUT_MIX` takes 26%. These two are the first work of a prefill.
 
+## The measure of 2026-11-29
+
+A lane of 2026-11-28 and 2026-11-29 (branch `gb10-prefill`) took the block of a prefill. The same test printed
+these times, with the profile cubins, an `f32` cache, 3 cycles and at most 1,024 positions. No bit moved.
+
+| call | 2026-11-27, `b657db49` | 2026-11-29 | tokens each second |
+|---|---:|---:|---:|
+| a decode step of 1 row | 27.6 ms | 27.3 ms | 36.6 |
+| a block of 16 rows | 65.9 ms | 66.1 ms | 242 |
+| a block of 512 rows, at position 512 | 620.8 ms | 441.0 ms | 1,161 |
+
+The times of each op of the block of 512 rows, in ms for the whole call:
+
+| op | `b657db49` | 2026-11-29 | what changed |
+|---|---:|---:|---|
+| `UP`, NVFP4 (44 runs) | 157.9 | 109.3 | the block cubin: 16 rows in a pass, the rows and the facts of a pair staged |
+| `DOWN`, NVFP4 (44 runs) | 131.4 | 76.5 | the same |
+| `UP` and `DOWN`, MXFP8 (4 runs each) | 43.1 | 25.3 | the same |
+| `OUT_MIX` | 74.0 | 30.7 | the split form: a block-form matmul task (21.7), then the rest (9.0) |
+| `PROJ` | 82.9 | 83.0 | nothing |
+| `ATTN` | 59.6 | 57.5 | nothing |
+| the four gate ops | 43.4 | 28.4 | the norm items of `GATE_UP_e` (20.9 to 5.1) |
+| `ROUTE`, `MIX`, `QUANT`, `HEAD` | 28.7 | 30.3 | nothing |
+| sum | 620.9 | 441.0 | |
+
+The same block on PG-19 text, with the cubins that an engine loads (no profile), after 1,024 positions, as the
+median of 5 calls (`the_time_of_a_block_of_many_rows` of `cuda_block_cost`):
+
+| rows | `f32` cache | tokens each second | `e4m3` cache | tokens each second |
+|---:|---:|---:|---:|---:|
+| 17 | 76.8 ms | 221 | 76.0 ms | 224 |
+| 64 | 121.4 ms | 527 | 120.1 ms | 533 |
+| 128 | 172.0 ms | 744 | 170.6 ms | 750 |
+| 256 | 271.7 ms | 942 | 264.6 ms | 968 |
+| 512 | 459.2 ms | 1,115 | 448.8 ms | 1,141 |
+
+A decode step of 1 row takes 26.0 to 26.4 ms with those cubins (37.9 to 38.4 tokens each second, 3 runs of
+`cuda_pass_cache`), and 16 rows give 225 to 227 tokens each second.
+
+What the lane measured about a block of many rows:
+
+- **The kernel of 288 threads has 168 registers because of one partition.** Its 9 warps put 3 in one of the 4
+  register partitions of a multiprocessor. A kernel in blocks of 256 threads puts 2 warps in each, and `ptxas` gives
+  it up to 255 registers. In that shape a decode step of 1 row takes 30.8 ms against 27.6 ms, because the producer
+  warp is gone. Thus the engine has two cubins: the first runs a call of 16 rows or fewer, and the block cubin runs
+  a call of more rows ("The register structure" of the binding).
+- **The expert ops of a block are not bound by DRAM.** A second pass over a tile that the block had just read
+  took the time of the first.
+- **They are not bound by the latency of one load.** With the weights of 4 groups in flight (`cp.async` into shared
+  memory), a pass took the same time. With the weights of 6 groups in registers before their MMAs, `UP` gained 5%
+  and `DOWN` lost 4%.
+- **`cp.async` of 16 bytes is not a way to more loads in flight.** A chunk of about 20 of them took 1.9 us for
+  each warp: the instructions cost more than the latency that they hide.
+- **A load from L2 takes about a microsecond, and a pass paid many that were the same for each tile.** The rows of
+  x, read by each of the 4 warps of a half for each of the 36 tiles. The expert, the count and the row numbers of
+  the pair, before the first weight. The slot, the route weight and the amax of each token, in the epilogue. The
+  pair of the next item, in the lead lane of each warp, for the prefetch. An item now loads each of these once.
+- **What is left in `UP` is the weights.** Worker 0 still waits 0.6 ms of a run at the join for the slowest warp.
+  A pass reads 83 KB of weights for 16 rows, and a pair of the same expert reads them again. At 512 rows on a text
+  that repeats, about 305 pairs read the weights of about 90 experts.
+
 ## The prefill
 
 ### What another engine does
@@ -114,6 +175,8 @@ These floors are estimates from counts, with no attention and no epilogue. A fai
   (was 4.01), and a block of 512 rows takes 615 ms (was 735): 832 tokens each second. 1 row is unchanged; no bits
   moved. The tile phase (about 1.4 ms at 512 rows) is the next part: the matmul, the merge of the 4 slices and the
   convolution.
+- Done (2026-11-29): the split form. A block of 28 rows or more runs the matmul as a block-form matmul task, and
+  `OUT_MIX` then has items for the convolution and the finisher. The two tasks take 0.64 ms a run at 512 rows.
 
 ### P2. The experts of a block read each weight tile many times
 
@@ -135,6 +198,16 @@ These floors are estimates from counts, with no attention and no epilogue. A fai
   `gb10-expblock`, not merged). The ring code spills 4 to 12 bytes at the bound of 168 registers when it shares a
   cubin with the decode paths; each form alone fits.
 - P2b: the finisher of `DOWN` runs as a tail of about 0.43 ms a run (about 19 ms of a block).
+- Done (2026-11-29), in another way than the ring: the block cubin ("The measure of 2026-11-29"). `UP` and `DOWN`
+  take 211 ms of a block of 512 rows (were 332). The ring of `gb10-expblock` is not needed for this: it staged
+  the weights with `cp.async`, which the measures above rule out, and the registers that it lacked are in the
+  block cubin.
+- Next: read the weights of an expert once for its pairs. A half tile of NVFP4 (18 vectors for each lane) fits in
+  the registers of the block cubin with no spill (`ptxas`: 254). An item can then hold the weights of a tile in
+  registers and run 2 to 4 pairs of the same expert against them, with the rows of those pairs in the stage. The
+  pairs of an expert are next to each other in the list. The gain is the weight reads of the later pairs: at most
+  about 60 ms of a block on a text that repeats, and less on a text with a flat route. Measure the pairs of each
+  expert on PG-19 first.
 
 ### P3. `PROJ` in the block form
 
@@ -150,6 +223,9 @@ These floors are estimates from counts, with no attention and no epilogue. A fai
 - Idea: the same as P1. Find the part of each op that one block runs for all rows, and give it to all SMs.
 - Gain: about 40 ms of 733 ms.
 - Bits: no change.
+- Done (2026-11-29) for `GATE_UP_e`: norm items write `h_e`, 8 rows each, after the row factors. The op takes
+  0.21 ms a run (was 0.85). Open: `ROUTE` (0.28 ms a run), `GATE_UP` (0.47), `GATE_DOWN` (0.34) and `MIX` (0.20),
+  42 ms of a block together. None was measured in parts.
 
 ### P5. A larger block
 
@@ -763,7 +839,9 @@ cycle dial on Inkling separately. A future engine with trained cross-loop memory
 
 ## The order
 
-1. P1, then P2: the two largest parts of a block. They move no bits, and the profile test shows each gain.
+1. P1, then P2: the two largest parts of a block. They move no bits, and the profile test shows each gain. Done
+   (2026-11-29) to 1,115 tokens each second on PG-19. What is left of a block of 512 rows: the experts 211 ms,
+   `PROJ` 83 ms, `ATTN` 58 ms, the gates and `ROUTE` and `MIX` 51 ms, `OUT_MIX` 31 ms.
 2. D1: steps 1 and 2 of "The draft head", then the go or stop of step 3. They need no kernel work, so they run
    beside item 1.
 3. P7 and L1 together: one staged step serves the prefill and the decode at depth.
@@ -779,3 +857,9 @@ cycle dial on Inkling separately. A future engine with trained cross-loop memory
   build, with `nagaya.service` stopped.
 - `cuda_latency` gives the times by position and format. `cuda_retrieval` gives the retrieval and the snapshots.
 - `cuda_probe_prefill` holds the probes of the block form.
+- `cuda_block_cost` prints the time of a block of 17 to 512 rows on PG-19 text (`--ignored`,
+  `the_time_of_a_block_of_many_rows`). `NAGAYA_TEST_NO_BLOCK_CUBIN=1` runs each block in the first cubin.
+- To time the parts of an op, add clocks behind a define of the profile build: worker 0 adds `%globaltimer` to
+  words of shared memory, and the flat shape writes them in place of the block stats. The lane of 2026-11-29 did
+  this for the up op and did not keep it. A read of the timer must depend on a value that the part before it
+  made, or it runs early (`globaltimer_after` of `megakernel.cu`).

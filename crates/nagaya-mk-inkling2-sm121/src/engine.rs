@@ -211,7 +211,9 @@ impl Inkling2Sm121Engine {
         // The plan reads the folder, the generation config and the header of the checkpoint. It gives the limits.
         let limits = spec::plan(&config)?;
         let model = Model::read(&dir)?;
-        let device = CudaDevice::open_by_pci(pci, config.cache.cubin())?;
+        let mut device = CudaDevice::open_by_pci(pci, config.cache.cubin())?;
+        // The kernel of the blocks of a prefill. Its hash is in the identity (`block_cubin_blake3`).
+        device.load_block_cubin(config.cache.block_cubin())?;
         let planned = device_bytes(&limits);
         let (before, total) = device.available_bytes()?;
         if planned > before.bytes {

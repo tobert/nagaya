@@ -173,7 +173,12 @@ extern __shared__ __align__(128) uint8_t mk_smem[];
 // The two shapes of a block. A block of MK_PRODUCER_THREADS threads has a producer warp (warp 0) and
 // MK_CONSUMER_THREADS consumer threads. A block of another width is flat: every thread is a consumer. An op runs on
 // the consumers only. It uses the functions below, so that it works in both shapes.
+#ifdef MK_BLOCK
+// The block cubin has the flat shape only (see the kernel at the end of this file).
+__device__ __forceinline__ bool has_producer() { return false; }
+#else
 __device__ __forceinline__ bool has_producer() { return blockDim.x == MK_PRODUCER_THREADS; }
+#endif
 
 // The index of the calling consumer among the consumers of the block.
 __device__ __forceinline__ uint32_t worker_id() { return has_producer() ? threadIdx.x - 32 : threadIdx.x; }
@@ -473,11 +478,15 @@ __device__ __forceinline__ void run_op(const MkTaskDescriptor& task, const MkTas
 block_form:
     // The block form of the matmul and of the projection (a prefill) runs in the producer shape only. Both ops share
     // one copy of the loop.
+#ifdef MK_BLOCK
+    op_block_form(task, table, item);
+#else
     if constexpr (PRODUCER) {
         op_block_form(task, table, item);
     } else {
         __trap();
     }
+#endif
 }
 
 // The parameters of the kernel, read again from the parameter bank at each use. The loops of the interpreter use these
@@ -643,6 +652,15 @@ __device__ __forceinline__ void run_flat_shape(
             clocks[3] = globaltimer_ns();
             // A block that has no item of the task does not wait. A wait on the task still sees every item done.
             if (!halt && blockIdx.x < count) {
+#ifdef MK_BLOCK
+                // A weight does not depend on the task before it, so the prefetch starts before the wait.
+                if (task.item_bytes != 0) {
+                    if ((task.item_bytes & 15u) != 0 || (task.b & 15u) != 0) {
+                        __trap();  // A bulk prefetch needs a size and an address of 16 bytes.
+                    }
+                    bulk_prefetch_l2(reinterpret_cast<const uint8_t*>(task.b) + static_cast<uint64_t>(blockIdx.x) * task.item_bytes, task.item_bytes);
+                }
+#endif
                 wait_for_task(task, mk_scoreboard(), mk_base_event());
             }
             clocks[4] = globaltimer_ns();
@@ -783,7 +801,17 @@ __device__ __forceinline__ void run_producer_shape(
 // The production shape sets the register budget. A block of 288 threads has 9 warps. A multiprocessor has 4 partitions
 // of 16,384 registers, and the warps go to them in turn, so one partition holds 3 warps: a thread has at most 168
 // registers (not 65,536 / 288). A flat shape has at most 288 threads. The build fails on a spill (build.rs).
-extern "C" __global__ void __launch_bounds__(288, 1) mk_persistent_interpreter(
+//
+// The block cubin (MK_BLOCK) is the kernel of a pass of many rows. It has the flat shape only, in blocks of 256 threads:
+// 8 warps put 2 in each partition, so a thread has up to 255 registers. Its ops can hold more in registers (the expert
+// ops take 16 rows in one pass there). A task of many rows is long, so the producer warp would gain little. Each op
+// gives the bits of the other cubins.
+#ifdef MK_BLOCK
+#define MK_LAUNCH_THREADS MK_CONSUMER_THREADS
+#else
+#define MK_LAUNCH_THREADS MK_PRODUCER_THREADS
+#endif
+extern "C" __global__ void __launch_bounds__(MK_LAUNCH_THREADS, 1) mk_persistent_interpreter(
     const MkTaskDescriptor* __restrict__ tasks,
     uint32_t num_tasks,
     uint32_t* __restrict__ scoreboard,
@@ -793,9 +821,16 @@ extern "C" __global__ void __launch_bounds__(288, 1) mk_persistent_interpreter(
     uint64_t* __restrict__ profile
 ) {
     (void)scratch;
+#ifdef MK_BLOCK
+    if (blockDim.x != MK_CONSUMER_THREADS) {
+        __trap();  // The block cubin has blocks of 256 threads only: a wider block does not have its registers.
+    }
+    run_flat_shape(tasks, num_tasks, scoreboard, base_event, stats, profile);
+#else
     if (has_producer()) {
         run_producer_shape(tasks, num_tasks, scoreboard, base_event, stats, profile);
     } else {
         run_flat_shape(tasks, num_tasks, scoreboard, base_event, stats, profile);
     }
+#endif
 }

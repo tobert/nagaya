@@ -503,12 +503,53 @@ __device__ __forceinline__ float rw_tree8(const float* s) {
 // once and runs the row tiles of 16 rows one after the other. The last item of a gate is the row finisher:
 // it adds the 36 partials in order and writes the row factors. With FLAG_NORM (one gate only) it also writes
 // `h_e = w * (u * rf)` to `c`, with `w` from the slot RW_GU_NORM, and `h_e` is the input of the router.
+//
+// The norm items. A task with FLAG_NORM can have `ceil(rows / MK_GATE_UP_NORM_ROWS)` items after the 36 of its gate.
+// Then the row finisher writes the row factors only, and it counts 1 in the word 1 of `f`. The norm item `36 + j` waits
+// for that word, and it writes `h_e` for the rows `j * N` to `min((j + 1) * N, rows) - 1` (`N` =
+// MK_GATE_UP_NORM_ROWS), so all the blocks share the rows. It cannot deadlock: the interpreter gives out the items in
+// order, so a block holds each of the 36 items of the gate, which never wait, before any block holds a norm item. The
+// norm items count themselves in the word 2, and the one that arrives last sets the word 1 back to 0: every other norm
+// item has read it by then. A task with FLAG_NORM has one gate, so the words 1 and 2 are free. Each value of `h_e`
+// has the operations of the one-block form, so the bits are the same. Such a task has `item_bytes` 0: the interpreter
+// would prefetch the first item of each block from it, and a block whose first item is a norm item has no weights.
+__device__ __forceinline__ void gu_norm_item(const MkTaskDescriptor& task, const MkTaskTable* table, uint32_t j, uint32_t norm_items) {
+    uint32_t* counters = reinterpret_cast<uint32_t*>(task.f);
+    if (worker_id() == 0) {
+        // The wait may depend only on items that never wait: the 36 items of the gate.
+        uint64_t polls = 0;
+        while (ld_acquire_gpu_u32(counters + 1) == 0) {
+            if (++polls >= MK_SPIN_LIMIT) {
+                __trap();
+            }
+        }
+    }
+    worker_sync();
+    const float* urow = reinterpret_cast<const float*>(table->ptr[RW_GU_U]);
+    const float* factors = reinterpret_cast<const float*>(table->ptr[RW_GU_U_RF]);
+    const float* w = reinterpret_cast<const float*>(table->ptr[RW_GU_NORM]);
+    float* out = reinterpret_cast<float*>(task.c);
+    const uint32_t first = j * MK_GATE_UP_NORM_ROWS;
+    const uint32_t end = first + MK_GATE_UP_NORM_ROWS < task.rows ? first + MK_GATE_UP_NORM_ROWS : task.rows;
+    for (uint32_t e = first * RW_HIDDEN + worker_id(); e < end * RW_HIDDEN; e += MK_WORKERS) {
+        out[e] = __ldg(w + e % RW_HIDDEN) * (__ldcg(urow + e) * __ldcg(factors + e / RW_HIDDEN));
+    }
+    worker_sync();
+    // The last norm item sets the word of the row factors back to 0 (the rule of `om_finisher_item`).
+    if (worker_id() == 0 && merge_arrive(counters + 2, norm_items)) {
+        asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" ::"l"(counters + 1), "r"(0u) : "memory");
+    }
+}
+
 __device__ __forceinline__ void op_gate_up(const MkTaskDescriptor& task, const MkTaskTable* table, uint32_t item) {
     const uint32_t rows = task.rows;
     const uint32_t gates = task.n;
     const bool norm = (task.flags & FLAG_NORM) != 0;
+    const uint32_t norm_items = (rows + MK_GATE_UP_NORM_ROWS - 1) / MK_GATE_UP_NORM_ROWS;
+    const bool spread = norm && task.items == RW_GU_TILES + norm_items;
     if (worker_count() != MK_WORKERS || table == nullptr || rows == 0 || rows > RW_GATE_MAX_ROWS || gates == 0 || gates > 3 ||
-        task.items != gates * RW_GU_TILES || task.k != RW_GD_RANK || task.item_bytes != RW_GU_ITEM_BYTES ||
+        (task.items != gates * RW_GU_TILES && !spread) || task.k != RW_GD_RANK ||
+        task.item_bytes != (spread ? 0u : RW_GU_ITEM_BYTES) ||
         (task.flags & ~FLAG_NORM) != 0 || (norm && (gates != 1 || table->ptr[RW_GU_NORM] == 0 || (task.c & 3) != 0)) ||
         dynamic_smem_bytes() < RW_SMEM_BYTES || (task.a & 7) != 0 || (task.b & 15) != 0 || (task.f & 3) != 0) {
         __trap();
@@ -518,6 +559,10 @@ __device__ __forceinline__ void op_gate_up(const MkTaskDescriptor& task, const M
             table->ptr[RW_GU_U_RF + i] == 0) {
             __trap();
         }
+    }
+    if (item >= gates * RW_GU_TILES) {
+        gu_norm_item(task, table, item - RW_GU_TILES, norm_items);
+        return;
     }
     float* scratch = reinterpret_cast<float*>(mk_smem);
     uint32_t* flag = reinterpret_cast<uint32_t*>(mk_smem + RW_SUM_FLOATS * 4);
@@ -530,7 +575,8 @@ __device__ __forceinline__ void op_gate_up(const MkTaskDescriptor& task, const M
     const uint32_t t = lane & 3;
     const uint8_t* weights = reinterpret_cast<const uint8_t*>(task.b);
     const uint64_t next = mk_next_item();
-    if (worker_id() == 0 && next < task.items) {
+    // A norm item has no weights to prefetch.
+    if (worker_id() == 0 && next < gates * RW_GU_TILES) {
         bulk_prefetch_l2(weights + next * RW_GU_ITEM_BYTES, RW_GU_ITEM_BYTES);
     }
     const uint8_t* mine = weights + static_cast<uint64_t>(item) * RW_GU_ITEM_BYTES + (warp * 4 * 32 + lane) * 16;
@@ -612,6 +658,15 @@ __device__ __forceinline__ void op_gate_up(const MkTaskDescriptor& task, const M
         const float total =
             rw_ordered_sum(partials + static_cast<uint64_t>(gate) * RW_GU_TILES * rows + r, RW_GU_TILES, rows);
         __stcg(factors + r, rw_factor(total, RW_HIDDEN));
+    }
+    if (spread) {
+        // The norm items write `h_e`. The barrier orders the stores of the row factors before the release add of
+        // worker 0, which publishes them and `u` to the norm items.
+        worker_sync();
+        if (worker_id() == 0) {
+            red_release_gpu_add_u32(reinterpret_cast<uint32_t*>(task.f) + 1, 1);
+        }
+        return;
     }
     if (norm) {
         worker_sync();

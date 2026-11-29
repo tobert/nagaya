@@ -1127,12 +1127,17 @@ tuning pass takes it.
 - **The `e4m3` attention at 49% of the peak, and `bf16` at 68%.** One step of 16 keys for each sync limits them.
 - **The register knife edge.** Each cache cubin keeps a pair of attention instances, because one instance spills
  . The peak sits in `quant.cuh` and `ops_moe.cuh`.
+  - Since 2026-11-29 a call of more than 16 rows runs in the block cubin, which has up to 255 registers ("The
+    register structure" of the binding). A change of an op at many rows goes there. The first cubin keeps 168
+    registers, and its text stays as it is.
 - **The register audit** (2026-11-23). The probe ops moved to cubins of their own, and the flags
   `FLAG_NORM` on `ROUTE` and `FLAG_NORM_UNWEIGHTED` are gone. The five row ops together
   set the peak: a natural demand of 226 registers, and 183 without them. No single op sets it, and removing
   `OUT_MIX` or `GATE_UP` alone spills.
   - The shared row finisher is the place to save.
-  - An open candidate: decode against block as two cubins. Measure the peak of ptxas before a cut.
+  - An open candidate: decode against block as two cubins. Measure the peak of ptxas before a cut. Done
+    (2026-11-29): the block cubin. Both cubins still hold each op, so the first cubin did not gain registers.
+    Open: take the block forms out of the first cubin, and the decode forms out of the block cubin.
 - **The attention prefill at depth.** 512 rows at 8,192 positions take 9.78 ms.
   - At depth, 60 to 70% of a step is the latency of one step of 16 keys. The two syncs take 14%, the score MMA 15
     to 18%, and `expf` 5 to 8%.
@@ -1143,7 +1148,19 @@ tuning pass takes it.
 - **The tail of 8% in the head.**
 - **The floor of 80% for the NVFP4 `UP` op.** The op runs at 82 to 88%, so the gate can flake.
 - **The tile phase of `OP_OUT_MIX` at many rows.** Since the finisher items (2026-11-27), `OP_OUT_MIX` takes 1.53 ms
-  at 512 rows (was 4.0); about 1.4 ms of it is the matmul, the merge of the 4 slices and the convolution.
+  at 512 rows (was 4.0); about 1.4 ms of it is the matmul, the merge of the 4 slices and the convolution. Since the
+  split form (2026-11-29) the matmul task takes 0.45 ms and the rest 0.19 ms.
+- **The expert ops at many rows** (2026-11-29, `docs/gb10-research.md`, "The measure of 2026-11-29"). In the block
+  cubin `UP` of NVFP4 takes 2.48 ms a run at 512 rows (was 3.59) and `DOWN` 1.74 ms (was 2.99). The weights bound
+  them now: a pair of the same expert reads its tiles again. The next step reads a tile once for 2 to 4 pairs.
+- **The loads of a pair in a decode step.** An expert pass of the first cubin loads the expert, the count and the
+  row of its pair before its first weight, and the slot, the route weight and the amax in its epilogue, for each
+  tile. Each is a load from L2 of about a microsecond. The block cubin loads them once for an item.
+  - Measured (2026-11-29), and not taken: the same stage of the facts in the first cubin. A decode step of 1 row
+    took 27.0 ms with the profile cubins (was 27.3): `UP` of NVFP4 112 us a run (was 118) and `DOWN` 68 us (was
+    71). At 1 row a pass waits for DRAM, so its loads of the pair overlap that wait. The engine cubins kept 167
+    registers, and the two probe cubins spilled 4 bytes, so the change needs a third form of the expert pass for
+    1% of a step.
 - **The block form of the matmul.** `OP_PROJ` takes 3.03 ms at 512 rows, against the design's 0.7 ms.
   - The copies and the MMAs do not overlap well. The causes: one sync for each stage, and the split and the A loads
     in the chain of each warp.

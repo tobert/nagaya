@@ -18,7 +18,9 @@ use nagaya_mk_cuda::protocol::{
     PROFILE_WORDS,
 };
 use nagaya_mk_cuda::ring::{DEFAULT_BLOCK_THREADS, Ring, Task};
-use nagaya_mk_cuda::rows::{GATE_UP_ITEM_BYTES, GATE_UP_TILES, gate_down_shape, gate_down_weights, repack_gate_up};
+use nagaya_mk_cuda::rows::{
+    GATE_UP_ITEM_BYTES, GATE_UP_TILES, gate_down_shape, gate_down_weights, gate_up_norm_items, repack_gate_up,
+};
 use nagaya_mk_inkling2_bmg::host::forward::Model;
 use nagaya_mk_inkling2_bmg::host::ops::{self, HIDDEN};
 
@@ -64,6 +66,11 @@ fn run_task(dev: &CudaDevice, desc: MkTaskDescriptor, scratch_floats: usize, gri
 /// Run tasks one after the other at `grid` blocks, with a zeroed ring. The `f` of a descriptor is the offset in floats
 /// from the start of the ring scratch, so each task has its own part.
 fn run_tasks(dev: &CudaDevice, descs: &[MkTaskDescriptor], scratch_floats: usize, grid: u32) {
+    run_tasks_scratch(dev, descs, scratch_floats, grid);
+}
+
+/// Like `run_tasks`. It returns the words of the ring scratch after the run: a test reads the counters of an op there.
+fn run_tasks_scratch(dev: &CudaDevice, descs: &[MkTaskDescriptor], scratch_floats: usize, grid: u32) -> Vec<u32> {
     let shared = dev.max_dynamic_shared_bytes().unwrap();
     let mut ring = Ring::new(dev, scratch_floats, false).unwrap();
     let scratch = ring.scratch();
@@ -80,7 +87,9 @@ fn run_tasks(dev: &CudaDevice, descs: &[MkTaskDescriptor], scratch_floats: usize
     ring.set(&list);
     ring.zero_device().unwrap();
     gpu::run_with_watchdog(&ring, grid, DEFAULT_BLOCK_THREADS, shared);
+    let words: Vec<u32> = gpu::download(dev, scratch, scratch_floats);
     ring.free().unwrap();
+    words
 }
 
 /// The sum of the squares of one tile, in the order of the kernel: 256 lanes, a butterfly in each warp, and the
@@ -1002,10 +1011,34 @@ fn the_mlp_gate_writes_h_e_as_the_host_form_does() {
                 ..Default::default()
             },
         ];
-        for grid in GRIDS {
-            run_tasks(&dev, &descs, down_scratch(rows) + up_scratch(rows), grid);
+        // The norm items: a task of more than 16 rows can give the rows of `h_e` to all the blocks. Its bits are those of
+        // the form where the last item of the gate writes `h_e` alone. The pass uses the count of `gate_up_norm_items`.
+        let norm_items = gate_up_norm_items(rows);
+        assert_eq!(norm_items != 0, rows > 16, "{rows} rows");
+        let mut spread = descs;
+        spread[1].items += norm_items as u32;
+        spread[1].item_bytes = 0;
+        for (form, grid) in [false, true]
+            .into_iter()
+            .flat_map(|form| GRIDS.map(|grid| (form, grid)))
+        {
+            if form && norm_items == 0 {
+                continue;
+            }
+            // `h_e` starts at zeros, so a norm item that does not wait for the row factors leaves a wrong row.
+            dev.memset_zero(h_e, rows * HIDDEN * 4).unwrap();
+            dev.memset_zero(u_rf, rows * 4).unwrap();
+            let tasks = if form { &spread } else { &descs };
+            let words = run_tasks_scratch(&dev, tasks, down_scratch(rows) + up_scratch(rows), grid);
+            // The op leaves its 4 counters at 0: the counter of the gate, the word of the row factors and the counter
+            // of the norm items. A later task of the pass finds them so, with no zero by the host.
+            assert_eq!(
+                words[down_scratch(rows)..down_scratch(rows) + 4],
+                [0u32; 4],
+                "the counters after the task at {rows} rows, grid {grid}, norm items {form}"
+            );
             let got: Vec<f32> = gpu::download(&dev, h_e, rows * HIDDEN);
-            if grid == GRIDS[0] {
+            if grid == GRIDS[0] && !form {
                 for r in (0..rows).filter(|r| checked(*r, rows)) {
                     let mut want_u = vec![0f32; HIDDEN];
                     let (h, mm) = (&a[0][r * HIDDEN..(r + 1) * HIDDEN], &m[0][r * HIDDEN..(r + 1) * HIDDEN]);
@@ -1033,7 +1066,7 @@ fn the_mlp_gate_writes_h_e_as_the_host_form_does() {
                 Some(want_bits) => assert_eq!(
                     key[..],
                     want_bits[..rows * HIDDEN],
-                    "h_e differs at {rows} rows, grid {grid}"
+                    "h_e differs at {rows} rows, grid {grid}, norm items {form}"
                 ),
             }
         }

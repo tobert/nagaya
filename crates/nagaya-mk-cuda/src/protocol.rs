@@ -29,6 +29,12 @@ pub const PROFILE_WORDS: usize = 3;
 /// consumer. Only the probes use the flat shape.
 pub const PRODUCER_BLOCK_THREADS: u32 = 288;
 
+/// Threads in a block of the block cubin (`MK_BLOCK`): 8 warps, all consumers, in the flat shape. A multiprocessor
+/// has 4 partitions of 16,384 registers, and 8 warps put 2 in each, so a thread can have up to 255 registers. The 9
+/// warps of the producer shape put 3 in one partition, so its kernel has 168. The block cubin runs the passes of many
+/// rows, where a task is long and the producer warp gains little.
+pub const BLOCK_KERNEL_THREADS: u32 = CONSUMER_THREADS;
+
 /// The consumers of a block of the producer shape. They do the work of the items.
 pub const CONSUMER_THREADS: u32 = 256;
 
@@ -221,6 +227,13 @@ pub const EXPERT_MXFP8_RECORD_BYTES: usize = 4 * 512 + 64;
 /// The dynamic shared bytes that an expert op needs, at offset 0: the partial sums of the second half of K.
 pub const EXPERT_SMEM_BYTES: usize = 4 * 2 * 32 * 4 * 4;
 
+/// The dynamic shared memory that the expert ops need in the block cubin, for each format and mode: the partial sums,
+/// the flag, the sums of the down finisher, the facts of a pair, and the stage of the rows of a pair at its largest
+/// (16 rows of MXFP8 for the up op: 2,304 bytes of codes and 72 of scales each). `kernels/experts.cuh` has the layout,
+/// and a `static_assert` there holds this number to it. A launch of the block kernel with less traps in the kernel, so
+/// the host checks the size first ([`crate::ring::Ring::run_block_grid`]).
+pub const EXPERT_BLOCK_SMEM_BYTES: usize = EXPERT_SMEM_BYTES + 16 + 67 * 64 * 4 + (16 + 16 * 16) + 16 * (2304 + 72);
+
 /// One pair of an expert op: an expert and the rows that it takes. `x_row[i]` is the row of the quantized rows that
 /// the row `i` of the expert reads, `y_row[i]` is the row of the output that it writes, and `weight[i]` is the route
 /// weight of the row. Only the first `count` entries count. A pair with `count` 0 is empty, and the op does nothing
@@ -336,6 +349,7 @@ pub const DENSE_CONSTANTS: &[(&str, usize)] = &[
     ("OUT_MIX_TABLE_OUT", OUT_MIX_TABLE_OUT),
     ("OUT_MIX_TABLE_QUERY", OUT_MIX_TABLE_QUERY),
     ("OUT_MIX_FINISH_ROWS", OUT_MIX_FINISH_ROWS),
+    ("GATE_UP_NORM_ROWS", GATE_UP_NORM_ROWS),
 ];
 
 /// The most rows of one `OP_MATMUL_BF16` task. The op loops over tiles of 16 rows.
@@ -384,6 +398,8 @@ pub const OUT_MIX_TABLE_OUT: usize = 13;
 pub const OUT_MIX_TABLE_QUERY: usize = 14;
 /// The rows that one finisher item of `OP_OUT_MIX` runs (the items after the 576 of the matmul).
 pub const OUT_MIX_FINISH_ROWS: usize = 2;
+/// The rows that one norm item of `OP_GATE_UP` runs (the items after the 36 of the gate, with `FLAG_NORM`).
+pub const GATE_UP_NORM_ROWS: usize = 8;
 
 define_u16_table! {
     FLAGS;
@@ -404,7 +420,9 @@ define_u16_table! {
     FLAG_FULL_LAYER = 1 << 9;
     // `OP_MATMUL_BF16` and `OP_PROJ` in the block form, for a prefill (`kernels/matmul_block.cuh`): an item is up to 128
     // columns and 32 rows with all of K. The bits of each row equal those of the decode form. `items` is the count
-    // of groups of tiles times the count of blocks of 32 rows.
+    // of groups of tiles times the count of blocks of 32 rows. On `OP_OUT_MIX` the flag marks the split form instead:
+    // the matmul of `wo` ran in an earlier block-form task, and this task has the convolution and the finisher items
+    // (`kernels/ops_out_mix.cuh`).
     FLAG_BLOCK_FORM = 1 << 10;
     // The cache of the attention holds bf16 values (2 bytes each), rounded to nearest even from the f32 value, with a unit
     // scale. A cache with `FLAG_F32` holds f32 values, and a cache with neither flag holds e4m3 values.

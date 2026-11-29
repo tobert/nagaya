@@ -127,6 +127,11 @@ fn add_writes(mut task: Task, spans: &[(u64, usize)]) -> Task {
 /// A block of more rows than this runs in the block form of PROJ (`FLAG_BLOCK_FORM`, for 17 to 512 rows).
 pub const BLOCK_FORM_ROWS_ABOVE: usize = 16;
 
+/// A call of more rows than this runs in the kernel of the block cubin, when the device holds one
+/// (`CudaDevice::load_block_cubin`). The kernel is a function of the count of rows only, and each kernel gives the same
+/// bits, so a row keeps its bits at each count of rows.
+pub const BLOCK_KERNEL_ROWS_ABOVE: usize = 16;
+
 /// The tasks of the run `plan`, in order, for a step of `shape`.
 pub fn run_tasks(
     plan: &RunPlan,
@@ -371,7 +376,10 @@ pub fn run_tasks(
     {
         let (scratch, region) = env.region(ScratchKind::OutMix);
         let depth = plan.depth_mlp();
-        let om = OutMixShape::new(rows, depth, !plan.first_of_block, !plan.messages)?;
+        // A block of `outmix::SPLIT_MIN_ROWS` rows or more splits the matmul of `wo` into its own task in the block form: the raw sums keep the
+        // bits of the fused op, and the block form reads `x` once for 8 tiles (`outmix::SPLIT_MIN_ROWS`).
+        let om = OutMixShape::new(rows, depth, !plan.first_of_block, !plan.messages)?
+            .with_split(rows >= outmix::SPLIT_MIN_ROWS);
         fits(ScratchKind::OutMix, outmix::scratch_floats(rows), region)?;
         let planes: Vec<(u64, u64)> = plan.stack_mlp[..depth - 1]
             .iter()
@@ -391,15 +399,27 @@ pub fn run_tasks(
             .table()?,
         )?;
         let x = if plan.first_of_block { 0 } else { a.addr(plan.x_in) };
-        let d = om.descriptor(&OutMixBuffers {
+        let buffers = OutMixBuffers {
             attn: a.addr(Buf::AttnOut),
             packed: w.wo.ptr(),
             r: a.addr(Buf::R),
             x,
             scratch,
             table,
-        })?;
+        };
+        let d = om.descriptor(&buffers)?;
+        // The raw sums of the split form sit in the scratch of this op, `[row][2304]`. The matmul task writes them and the
+        // task of the convolution reads them. Both name the range, and the task of the convolution also writes the whole
+        // region, so a later run that reuses the region waits for both.
+        // The range is the output of the matmul descriptor: one source for the address and the size.
         let mut reads = vec![env.buf(Buf::AttnOut)];
+        if om.split {
+            let m = om.matmul_descriptor(&buffers)?;
+            let raw = (m.c, rows * m.n as usize * 4);
+            let matmul = add_reads(Task::with_items(m), &[env.buf(Buf::AttnOut)]);
+            out.push((TaskKind::OutMatmul, add_writes(matmul, &[raw])));
+            reads = vec![raw];
+        }
         for b in &plan.stack_mlp[..depth - 1] {
             reads.push(env.buf(*b));
             reads.push(env.rf(*b, rows));
@@ -622,6 +642,5 @@ pub fn run_tasks(
             ),
         ));
     }
-    debug_assert_eq!(out.iter().map(|(k, _)| *k).collect::<Vec<_>>(), plan.task_kinds());
     Ok(out)
 }

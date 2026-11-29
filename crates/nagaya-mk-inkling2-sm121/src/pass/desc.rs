@@ -15,7 +15,7 @@ use nagaya_mk_cuda::protocol::{
     expert_pair_bound,
 };
 use nagaya_mk_cuda::repack::MatmulShape;
-use nagaya_mk_cuda::rows::{GATE_DOWN_ITEMS, GATE_UP_ITEM_BYTES, GATE_UP_TILES, gate_down_shape};
+use nagaya_mk_cuda::rows::{GATE_DOWN_ITEMS, GATE_UP_ITEM_BYTES, GATE_UP_TILES, gate_down_shape, gate_up_norm_items};
 
 use crate::spec::{HIDDEN, INTERMEDIATE, VOCAB};
 
@@ -334,10 +334,16 @@ pub fn gate_up(
     if let Some(out) = norm_out {
         aligned("h_e", out, 4)?;
     }
+    // A task that writes `h_e` for many rows has norm items after the items of its gate.
+    let norm_items = if norm_out.is_some() {
+        gate_up_norm_items(rows as usize)
+    } else {
+        0
+    };
     Ok(MkTaskDescriptor {
         opcode: OP_GATE_UP,
         flags: if norm_out.is_some() { FLAG_NORM } else { 0 },
-        items: count("count of items", gates * GATE_UP_TILES)?,
+        items: count("count of items", gates * GATE_UP_TILES + norm_items)?,
         rows,
         a: g,
         b: weights,
@@ -346,7 +352,9 @@ pub fn gate_up(
         f: scratch,
         n: gates as u32,
         k: 64,
-        item_bytes: GATE_UP_ITEM_BYTES as u32,
+        // The interpreter prefetches the first item of each block from `item_bytes`. A task with norm items has more
+        // items than weights, so it gives 0: no prefetch of an item that could lie past the weights of the gate.
+        item_bytes: if norm_items == 0 { GATE_UP_ITEM_BYTES as u32 } else { 0 },
         ..Default::default()
     })
 }

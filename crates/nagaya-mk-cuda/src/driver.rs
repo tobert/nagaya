@@ -10,6 +10,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::ptr;
 
 use crate::memory::{Available, available_bytes};
+use crate::protocol::BLOCK_KERNEL_THREADS;
 use crate::{KERNEL_ENTRY, match_addresses};
 
 type CUresult = c_int;
@@ -213,6 +214,8 @@ pub struct CudaDevice {
     ctx: CUcontext,
     module: CUmodule,
     kernel: CUfunction,
+    /// The block cubin and its kernel, when the engine loaded one ([`CudaDevice::load_block_cubin`]).
+    block: Option<(CUmodule, CUfunction)>,
     sm_count: u32,
     driver_version: i32,
     pci_address: String,
@@ -299,12 +302,52 @@ impl CudaDevice {
                 ctx,
                 module,
                 kernel,
+                block: None,
                 sm_count,
                 driver_version,
                 pci_address: matched_pci,
                 live_buffers: Cell::new(0),
             })
         }
+    }
+
+    /// Load the block cubin: a second module with the same entry, built with `MK_BLOCK`. It runs the passes of many
+    /// rows in the flat shape of [`BLOCK_KERNEL_THREADS`] threads ([`CudaDevice::launch_block_megakernel_shared`]).
+    /// The first cubin stays loaded, and it runs every other launch.
+    pub fn load_block_cubin(&mut self, cubin: &[u8]) -> Result<(), String> {
+        if self.block.is_some() {
+            return Err("this device has a block cubin already. Load one block cubin for each open".to_owned());
+        }
+        self.set_current()?;
+        unsafe {
+            let mut module: CUmodule = ptr::null_mut();
+            check(
+                cuModuleLoadData(&mut module, cubin.as_ptr().cast()),
+                "cuModuleLoadData(the block cubin)",
+            )?;
+            let entry = CString::new(KERNEL_ENTRY).expect("kernel entry has no NUL byte");
+            let mut kernel: CUfunction = ptr::null_mut();
+            if let Err(err) = check(
+                cuModuleGetFunction(&mut kernel, module, entry.as_ptr()),
+                "cuModuleGetFunction(the block cubin)",
+            ) {
+                let _ = cuModuleUnload(module);
+                return Err(err);
+            }
+            self.block = Some((module, kernel));
+        }
+        Ok(())
+    }
+
+    /// Whether [`CudaDevice::load_block_cubin`] loaded a block cubin.
+    pub fn has_block_kernel(&self) -> bool {
+        self.block.is_some()
+    }
+
+    fn block_kernel(&self) -> Result<CUfunction, String> {
+        self.block.map(|(_, kernel)| kernel).ok_or_else(|| {
+            "this device has no block cubin. Call `load_block_cubin` after the open, before a block launch".to_owned()
+        })
     }
 
     /// Number of streaming multiprocessors on this GPU.
@@ -445,11 +488,20 @@ impl CudaDevice {
     /// The most dynamic shared memory that a block of the kernel can have: the opt-in limit of a block, less the static
     /// shared memory of the kernel.
     pub fn max_dynamic_shared_bytes(&self) -> Result<u32, String> {
+        self.max_dynamic_shared_bytes_of(self.kernel)
+    }
+
+    /// Like [`Self::max_dynamic_shared_bytes`], for the kernel of the block cubin.
+    pub fn max_block_dynamic_shared_bytes(&self) -> Result<u32, String> {
+        self.max_dynamic_shared_bytes_of(self.block_kernel()?)
+    }
+
+    fn max_dynamic_shared_bytes_of(&self, kernel: CUfunction) -> Result<u32, String> {
         let optin = self.attribute(CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)?;
         let mut fixed: c_int = 0;
         unsafe {
             check(
-                cuFuncGetAttribute(&mut fixed, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, self.kernel),
+                cuFuncGetAttribute(&mut fixed, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, kernel),
                 "cuFuncGetAttribute(SHARED_SIZE_BYTES)",
             )?;
         }
@@ -457,11 +509,11 @@ impl CudaDevice {
     }
 
     /// Allow `bytes` of dynamic shared memory for the kernel. The launch then gives the size in its shape.
-    fn allow_dynamic_shared(&self, bytes: u32) -> Result<(), String> {
+    fn allow_dynamic_shared(&self, kernel: CUfunction, bytes: u32) -> Result<(), String> {
         if bytes == 0 {
             return Ok(());
         }
-        let limit = self.max_dynamic_shared_bytes()?;
+        let limit = self.max_dynamic_shared_bytes_of(kernel)?;
         if bytes > limit {
             return Err(format!(
                 "a launch asks for {bytes} bytes of dynamic shared memory, and a block of the kernel can have {limit} \
@@ -470,11 +522,7 @@ impl CudaDevice {
         }
         unsafe {
             check(
-                cuFuncSetAttribute(
-                    self.kernel,
-                    CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                    bytes as c_int,
-                ),
+                cuFuncSetAttribute(kernel, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, bytes as c_int),
                 "cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES)",
             )
         }
@@ -487,14 +535,18 @@ impl CudaDevice {
 
     /// Like [`Self::max_resident_blocks`], for blocks that each hold `shared_bytes` of dynamic shared memory.
     pub fn max_resident_blocks_with_shared(&self, block_threads: u32, shared_bytes: u32) -> Result<u32, String> {
+        self.max_resident_blocks_of(self.kernel, block_threads, shared_bytes)
+    }
+
+    fn max_resident_blocks_of(&self, kernel: CUfunction, block_threads: u32, shared_bytes: u32) -> Result<u32, String> {
         self.set_current()?;
-        self.allow_dynamic_shared(shared_bytes)?;
+        self.allow_dynamic_shared(kernel, shared_bytes)?;
         let threads = c_int::try_from(block_threads)
             .map_err(|_| format!("{block_threads} threads in a block is more than the driver takes"))?;
         let mut per_sm: c_int = 0;
         unsafe {
             check(
-                cuOccupancyMaxActiveBlocksPerMultiprocessor(&mut per_sm, self.kernel, threads, shared_bytes as usize),
+                cuOccupancyMaxActiveBlocksPerMultiprocessor(&mut per_sm, kernel, threads, shared_bytes as usize),
                 "cuOccupancyMaxActiveBlocksPerMultiprocessor",
             )?;
         }
@@ -556,8 +608,75 @@ impl CudaDevice {
         scratch_dev: CUdeviceptr,
         profile_dev: CUdeviceptr,
     ) -> Result<(), String> {
+        unsafe {
+            self.launch_kernel(
+                self.kernel,
+                grid_blocks,
+                block_threads,
+                shared_bytes,
+                tasks_dev,
+                num_tasks,
+                scoreboard_dev,
+                base_event,
+                stats_dev,
+                scratch_dev,
+                profile_dev,
+            )
+        }
+    }
+
+    /// Like [`Self::launch_megakernel_shared`], with the kernel of the block cubin, in blocks of
+    /// [`BLOCK_KERNEL_THREADS`] threads. The device must hold a block cubin ([`Self::load_block_cubin`]).
+    ///
+    /// # Safety
+    /// The same rules as [`Self::launch_megakernel`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_block_megakernel_shared(
+        &self,
+        grid_blocks: u32,
+        shared_bytes: u32,
+        tasks_dev: CUdeviceptr,
+        num_tasks: u32,
+        scoreboard_dev: CUdeviceptr,
+        base_event: u32,
+        stats_dev: CUdeviceptr,
+        scratch_dev: CUdeviceptr,
+        profile_dev: CUdeviceptr,
+    ) -> Result<(), String> {
+        unsafe {
+            self.launch_kernel(
+                self.block_kernel()?,
+                grid_blocks,
+                BLOCK_KERNEL_THREADS,
+                shared_bytes,
+                tasks_dev,
+                num_tasks,
+                scoreboard_dev,
+                base_event,
+                stats_dev,
+                scratch_dev,
+                profile_dev,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_kernel(
+        &self,
+        kernel: CUfunction,
+        grid_blocks: u32,
+        block_threads: u32,
+        shared_bytes: u32,
+        tasks_dev: CUdeviceptr,
+        num_tasks: u32,
+        scoreboard_dev: CUdeviceptr,
+        base_event: u32,
+        stats_dev: CUdeviceptr,
+        scratch_dev: CUdeviceptr,
+        profile_dev: CUdeviceptr,
+    ) -> Result<(), String> {
         self.set_current()?;
-        let resident = self.max_resident_blocks_with_shared(block_threads, shared_bytes)?;
+        let resident = self.max_resident_blocks_of(kernel, block_threads, shared_bytes)?;
         residency_problem(grid_blocks, block_threads, resident / self.sm_count, self.sm_count)?;
         let mut p_tasks = tasks_dev;
         let mut p_num = num_tasks;
@@ -578,7 +697,7 @@ impl CudaDevice {
         unsafe {
             check(
                 cuLaunchCooperativeKernel(
-                    self.kernel,
+                    kernel,
                     grid_blocks,
                     1,
                     1,
@@ -600,6 +719,9 @@ impl Drop for CudaDevice {
     fn drop(&mut self) {
         unsafe {
             let _ = cuCtxSetCurrent(self.ctx);
+            if let Some((module, _)) = self.block {
+                let _ = cuModuleUnload(module);
+            }
             let _ = cuModuleUnload(self.module);
             let _ = cuDevicePrimaryCtxRelease(self.device);
         }
