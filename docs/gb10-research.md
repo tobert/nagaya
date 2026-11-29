@@ -695,6 +695,87 @@ larger code tasks. Before enabling automatic selection, measure answer
 quality with evidence spread across the prefix and include ranking and
 transfer costs in end-to-end latency.
 
+**64K distractor gate.** Two questions required matching a production
+constant to a dispatch target in a distant file. Each had lookalike mock
+entries. All selected paths had two 1,024-token windows plus the recent
+window. The BF16 extrema sketch normalized far-page scores within each
+head, then summed scores across heads to choose the two windows.
+
+| Mode | Exact answers | Evidence pages found | Restore to answer |
+| --- | ---: | ---: | ---: |
+| Dense | 2/2 | 4/4 | 687–692 ms |
+| Pinned | 2/2 | 4/4 | 605–608 ms |
+| Exact attention mass | 2/2 | 3/4 | 1,109–1,115 ms |
+| BF16 extrema sketch | 0/2 | 1/4 | 1,101–1,104 ms |
+
+The automatic totals include a separate dense restore and query capture
+(493–495 ms), ranking, and the selected replay. Sketch construction took
+6.0–8.2 ms and scoring took 0.63–0.76 ms. The sketch chose the same two
+windows for both questions, starting at pages 0 and 63. Exact attention
+mass found both dispatch targets but missed the second production
+constant. The second answer was still correct, so answer accuracy alone
+would overstate evidence coverage. The sketch failed the 64K quality
+gate.
+
+**64K source-index replay.** Build a fixture index from production
+declarations and dispatch annotations with token offsets. Look up the exact
+identifier in the question, follow its route key, and select one window per
+source location. The lookup used neither the expected answer nor a dense
+query capture. Both answers were exact and all four evidence pages were
+present. The index selected windows at pages 1 and 128 for ORCHID_ROUTE
+and 512 and 896 for IRIS_ROUTE.
+
+| Mode | Exact answers | Evidence pages found | Restore to answer including selection |
+| --- | ---: | ---: | ---: |
+| Dense | 2/2 | 4/4 | 686–696 ms |
+| Pinned | 2/2 | 4/4 | 606–609 ms |
+| Source index | 2/2 | 4/4 | 608–609 ms |
+
+Lookup took 1.7–2.0 µs on this two-binding fixture. Index construction
+took 5.5 µs and ran before the timed requests. This measures selection
+from explicit relations in synthetic source. To test repository discovery,
+build the index from actual Rust source and use questions whose answers
+require following references across files.
+
+**64K real-source replay.** Place four unchanged function excerpts from
+three Nagaya Rust files at distant offsets in a mixed source prefix. A
+lexical index selects a named caller and its unique cross-file callee
+among those excerpts. With the same two-window budget, the index found
+all four evidence windows. Dense, pinned, and indexed replay all gave
+the exact answers.
+
+| Question | Indexed pages | Dense | Pinned | Indexed |
+| --- | --- | ---: | ---: | ---: |
+| Budget tiers inserted by the store constructor called by `open_store` | 1, 512 | 740 ms | 638 ms | 637 ms |
+| Method used to publish the row count by the snapshot writer called by `rewind` | 128, 896 | 634 ms | 564 ms | 564 ms |
+
+Times include restore and answer generation. Indexed times also include
+lookup, which took 3.1–3.9 µs. The corpus uses curated excerpts in repeated
+source filler. The index only resolves exact names and unique cross-file
+calls among indexed excerpts. A repository-scale test should index whole
+files and measure resolution with duplicate names, aliases, and missing
+or ambiguous references.
+
+**Whole-file replay.** Index complete `park.rs`, `council/build.rs`, and
+`nagaya-store/src/lib.rs` source files and map definition lines to BF16
+cache pages. The three files filled 72,687 tokens. Resolve the named caller,
+follow explicit imports and qualified calls, and select one window per
+definition. The probe rejects multiple candidate callers or callees.
+Host tests cover an import alias, same-name exports in two namespaces,
+an ambiguous caller, an ambiguous callee, and missing symbols.
+
+| Question | Indexed pages | Dense | Pinned | Indexed |
+| --- | --- | ---: | ---: | ---: |
+| Budget tiers inserted by the constructor called by `open_store` | 14, 732 | 769 ms | 660 ms | 660 ms |
+| Row-count method used by the snapshot writer called by `rewind` | 446, 569 | 664 ms | 582 ms | 582 ms |
+
+All modes answered both questions exactly. The index selected the same
+four evidence windows as the pinned control. Index construction took
+0.52 ms offline. Indexed times include lookup (10–15 µs), restore, and
+generation. This lexical probe covers three files and two named callers.
+It does not perform Rust name resolution for arbitrary modules, macros,
+traits, or re-exports.
+
 ## Memory
 
 ### M1. Slots that grow
