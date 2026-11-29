@@ -540,6 +540,10 @@ pub fn identity_numbers(config: &Config) -> BTreeMap<String, String> {
             "cubin_blake3".to_owned(),
             blake3::hash(config.cache.cubin()).to_hex().to_string(),
         );
+        map.insert(
+            "block_cubin_blake3".to_owned(),
+            blake3::hash(config.cache.block_cubin()).to_hex().to_string(),
+        );
     }
     map
 }
@@ -809,7 +813,7 @@ mod tests {
         let nums = identity_numbers(&cfg);
         let host: Vec<(&str, &str)> = nums
             .iter()
-            .filter(|(key, _)| !matches!(key.as_str(), "nvcc" | "cubin_blake3"))
+            .filter(|(key, _)| !matches!(key.as_str(), "nvcc" | "cubin_blake3" | "block_cubin_blake3"))
             .map(|(key, value)| (key.as_str(), value.as_str()))
             .collect();
         // The B70 identity holds the same keys, except `quant`, which only this engine has.
@@ -827,6 +831,7 @@ mod tests {
         );
         assert_eq!(nums.contains_key("nvcc"), cfg!(feature = "cuda"));
         assert_eq!(nums.contains_key("cubin_blake3"), cfg!(feature = "cuda"));
+        assert_eq!(nums.contains_key("block_cubin_blake3"), cfg!(feature = "cuda"));
     }
 
     fn config_of(cache: CacheFormat) -> Config {
@@ -905,6 +910,10 @@ mod tests {
             let nums = identity_numbers(&config_of(format));
             let want = blake3::hash(format.cubin()).to_hex().to_string();
             assert_eq!(nums["cubin_blake3"], want, "{}", cache_name(format));
+            // The block cubin of the format runs the blocks of a prefill, so its hash is in the identity too.
+            let want_block = blake3::hash(format.block_cubin()).to_hex().to_string();
+            assert_eq!(nums["block_cubin_blake3"], want_block, "{}", cache_name(format));
+            assert_ne!(want, want_block, "the two cubins of {} differ", cache_name(format));
             seen.push(want);
         }
         seen.sort();

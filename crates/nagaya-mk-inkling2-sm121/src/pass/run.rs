@@ -127,6 +127,11 @@ fn add_writes(mut task: Task, spans: &[(u64, usize)]) -> Task {
 /// A block of more rows than this runs in the block form of PROJ (`FLAG_BLOCK_FORM`, for 17 to 512 rows).
 pub const BLOCK_FORM_ROWS_ABOVE: usize = 16;
 
+/// A call of more rows than this runs in the kernel of the block cubin, when the device holds one
+/// (`CudaDevice::load_block_cubin`). The kernel is a function of the count of rows only, and each kernel gives the same
+/// bits, so a row keeps its bits at each count of rows.
+pub const BLOCK_KERNEL_ROWS_ABOVE: usize = 16;
+
 /// The tasks of the run `plan`, in order, for a step of `shape`.
 pub fn run_tasks(
     plan: &RunPlan,

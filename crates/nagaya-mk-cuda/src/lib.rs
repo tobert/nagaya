@@ -48,6 +48,37 @@ pub const INKLING2_PROFILE_CACHE_BF16_CUBIN: &[u8] = include_bytes!(concat!(
     "/megakernel_inkling2_profile_sm121_cache_bf16.cubin"
 ));
 
+/// The block cubins (`MK_BLOCK`): the kernel of a pass of many rows, in blocks of
+/// [`protocol::BLOCK_KERNEL_THREADS`] threads. One for each cubin above that an engine or a pass test loads.
+#[cfg(feature = "cuda")]
+pub const INKLING2_BLOCK_CUBIN: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/megakernel_inkling2_block_sm121.cubin"));
+#[cfg(feature = "cuda")]
+pub const INKLING2_BLOCK_PROFILE_CUBIN: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/megakernel_inkling2_block_profile_sm121.cubin"
+));
+#[cfg(feature = "cuda")]
+pub const INKLING2_BLOCK_CACHE_F32_CUBIN: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/megakernel_inkling2_block_sm121_cache_f32.cubin"
+));
+#[cfg(feature = "cuda")]
+pub const INKLING2_BLOCK_CACHE_BF16_CUBIN: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/megakernel_inkling2_block_sm121_cache_bf16.cubin"
+));
+#[cfg(feature = "cuda")]
+pub const INKLING2_BLOCK_CACHE_E4M3_CUBIN: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/megakernel_inkling2_block_sm121_cache_e4m3.cubin"
+));
+#[cfg(feature = "cuda")]
+pub const INKLING2_BLOCK_PROFILE_CACHE_BF16_CUBIN: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/megakernel_inkling2_block_profile_sm121_cache_bf16.cubin"
+));
+
 /// Compiled `sm_121a` `.cubin` for Inkling 2 profiling (`MK_PROFILE`).
 #[cfg(feature = "cuda")]
 pub const INKLING2_PROFILE_CUBIN: &[u8] =

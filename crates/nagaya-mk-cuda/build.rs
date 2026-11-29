@@ -217,6 +217,8 @@ fn main() {
     // - A probe cubin (`MK_PROBES`) holds the probe ops that measure the GB10. No engine cubin holds them, and a probe
     //   opcode traps there. The probe cubin with the profile also records the time of each task.
     // - The spin cubin has a small spin limit, so that a test can prove that a wait that never ends traps.
+    // - A block cubin (`MK_BLOCK`) is the kernel of a pass of many rows: blocks of 256 threads in the flat shape, which
+    //   can hold 255 registers for each thread. An engine loads it beside the cubin of its cache format.
     let jobs: &[(&str, &[&str])] = &[
         ("megakernel_inkling2_sm121.cubin", &[]),
         ("megakernel_inkling2_profile_sm121.cubin", &["MK_PROFILE"]),
@@ -232,6 +234,28 @@ fn main() {
         (
             "megakernel_inkling2_probe_profile_sm121.cubin",
             &["MK_PROBES", "MK_PROFILE"],
+        ),
+        // The block cubins (`MK_BLOCK`): the same ops in blocks of 256 threads, for the passes of many rows.
+        ("megakernel_inkling2_block_sm121.cubin", &["MK_BLOCK"]),
+        (
+            "megakernel_inkling2_block_profile_sm121.cubin",
+            &["MK_BLOCK", "MK_PROFILE"],
+        ),
+        (
+            "megakernel_inkling2_block_sm121_cache_f32.cubin",
+            &["MK_BLOCK", "MK_CACHE_F32"],
+        ),
+        (
+            "megakernel_inkling2_block_sm121_cache_bf16.cubin",
+            &["MK_BLOCK", "MK_CACHE_BF16"],
+        ),
+        (
+            "megakernel_inkling2_block_sm121_cache_e4m3.cubin",
+            &["MK_BLOCK", "MK_CACHE_E4M3"],
+        ),
+        (
+            "megakernel_inkling2_block_profile_sm121_cache_bf16.cubin",
+            &["MK_BLOCK", "MK_PROFILE", "MK_CACHE_BF16"],
         ),
     ];
     std::thread::scope(|scope| {

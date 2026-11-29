@@ -497,10 +497,17 @@ __device__ __forceinline__ void down_finish_tile(const MkTaskDescriptor& task, c
 // of 9 to 16 rows takes two passes that read the weights twice (the second time from L2). The two-tile form of wave A
 // held 4 more registers for the second tile, and the kernel has no room for them (168 registers, and the build fails on a
 // spill). A column of the MMA is independent of the others, so the bits do not change.
+//
+// The block cubin has the registers: there a pass takes `MK_EXPERT_NB` n8 tiles, so the 16 rows of a pair are one pass.
+#ifdef MK_BLOCK
+#define MK_EXPERT_NB 2
+#else
+#define MK_EXPERT_NB 1
+#endif
 template <typename F, uint32_t MODE>
 __device__ __forceinline__ void expert_pass(
     const MkTaskDescriptor& task, const MkTaskTable* table, uint32_t tile, const PairRef pair, uint32_t token_base) {
-    constexpr uint32_t NB = 1;
+    constexpr uint32_t NB = MK_EXPERT_NB;
     const uint32_t n = task.n;
     const uint32_t k = task.k;
     const uint32_t tiles = n / MK_EXPERT_TILE_ROWS;
@@ -699,10 +706,12 @@ __device__ __forceinline__ void op_expert_mode(const MkTaskDescriptor& task, con
         }
         experts_prefetch_next<F>(task, item, item_tiles, tpi, j);
         expert_pass<F, MODE>(task, table, first_tile + j, pair, 0);
+#if MK_EXPERT_NB == 1
         if (pair.count() > 8) {
             worker_sync();  // The first pass has read the partial sums of shared memory.
             expert_pass<F, MODE>(task, table, first_tile + j, pair, 8);
         }
+#endif
         if constexpr (MODE == EX_DOWN) {
             // The finisher reads the task again, and it does not keep `pair` or `live` across the MMAs: the registers of
             // the main loop are all in use (168), and a build with a spill fails.

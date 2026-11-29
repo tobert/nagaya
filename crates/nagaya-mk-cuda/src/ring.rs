@@ -335,6 +335,20 @@ impl<'d> Ring<'d> {
     /// # Safety
     /// The same rules as [`Ring::run`].
     pub unsafe fn run_grid(&self, grid: u32, block_threads: u32, shared_bytes: u32) -> Result<(), String> {
+        unsafe { self.run_kernel(grid, Some(block_threads), shared_bytes) }
+    }
+
+    /// Like [`Ring::run_grid`], with the kernel of the block cubin of the device, in its blocks of
+    /// [`crate::protocol::BLOCK_KERNEL_THREADS`] threads. The bits of an op are those of the other kernel.
+    ///
+    /// # Safety
+    /// The same rules as [`Ring::run`].
+    pub unsafe fn run_block_grid(&self, grid: u32, shared_bytes: u32) -> Result<(), String> {
+        unsafe { self.run_kernel(grid, None, shared_bytes) }
+    }
+
+    /// `block_threads` is the width of a block of the first kernel, or `None` for the kernel of the block cubin.
+    unsafe fn run_kernel(&self, grid: u32, block_threads: Option<u32>, shared_bytes: u32) -> Result<(), String> {
         if grid == 0 || grid > self.grid_blocks {
             return Err(format!(
                 "a grid of {grid} blocks is not from 1 to {}, the width that this ring has room for. Use a grid in that range",
@@ -358,18 +372,31 @@ impl<'d> Ring<'d> {
             )?;
             self.last_prep_ns
                 .store(prep.elapsed().as_nanos() as u64, Ordering::SeqCst);
-            dev.launch_megakernel_shared(
-                grid,
-                block_threads,
-                shared_bytes,
-                self.dev_tasks,
-                count as u32,
-                self.scoreboard,
-                0,
-                self.dev_stats,
-                self.scratch,
-                self.profile,
-            )
+            match block_threads {
+                Some(block_threads) => dev.launch_megakernel_shared(
+                    grid,
+                    block_threads,
+                    shared_bytes,
+                    self.dev_tasks,
+                    count as u32,
+                    self.scoreboard,
+                    0,
+                    self.dev_stats,
+                    self.scratch,
+                    self.profile,
+                ),
+                None => dev.launch_block_megakernel_shared(
+                    grid,
+                    shared_bytes,
+                    self.dev_tasks,
+                    count as u32,
+                    self.scoreboard,
+                    0,
+                    self.dev_stats,
+                    self.scratch,
+                    self.profile,
+                ),
+            }
         }
     }
 

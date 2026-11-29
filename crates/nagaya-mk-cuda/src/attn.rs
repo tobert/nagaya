@@ -77,6 +77,25 @@ impl CacheFormat {
         }
     }
 
+    /// The block cubin of this format: the kernel of a pass of many rows.
+    #[cfg(feature = "cuda")]
+    pub fn block_cubin(self) -> &'static [u8] {
+        match self {
+            CacheFormat::F32 => crate::INKLING2_BLOCK_CACHE_F32_CUBIN,
+            CacheFormat::E4m3 => crate::INKLING2_BLOCK_CACHE_E4M3_CUBIN,
+            CacheFormat::Bf16 => crate::INKLING2_BLOCK_CACHE_BF16_CUBIN,
+        }
+    }
+
+    /// The block cubin that records the time of each task, for this format.
+    #[cfg(feature = "cuda")]
+    pub fn block_profile_cubin(self) -> &'static [u8] {
+        match self {
+            CacheFormat::Bf16 => crate::INKLING2_BLOCK_PROFILE_CACHE_BF16_CUBIN,
+            CacheFormat::F32 | CacheFormat::E4m3 => crate::INKLING2_BLOCK_PROFILE_CUBIN,
+        }
+    }
+
     /// The flags of the task for this format.
     pub fn flags(self) -> u16 {
         match self {

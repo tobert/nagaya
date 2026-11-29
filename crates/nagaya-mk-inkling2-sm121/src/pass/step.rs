@@ -19,7 +19,7 @@ use super::arena::Arena;
 use super::desc::{self, MixTable};
 use super::dev::Dev;
 use super::layout::{Buf, LOGIT_COLUMNS, MAX_CYCLES, RunPlan, ScratchKind, ScratchLayout, TaskKind, runs};
-use super::run::{BLOCK_FORM_ROWS_ABOVE, RunEnv, StepShape, TableSet, run_tasks};
+use super::run::{BLOCK_FORM_ROWS_ABOVE, BLOCK_KERNEL_ROWS_ABOVE, RunEnv, StepShape, TableSet, run_tasks};
 use super::slot::Slot;
 use super::weights::DeviceWeights;
 use crate::spec::{CYCLE_LAYERS, CYCLE_START, HIDDEN, LOGITS, MAX_LOGIT_ROWS};
@@ -217,6 +217,8 @@ pub struct Pass<'d> {
     pub launches: Vec<Launch>,
     /// The count of PROJ tasks of the last call that ran in the block form (a block of more than 16 rows).
     pub proj_block_form: usize,
+    /// Whether the last launch ran in the kernel of the block cubin.
+    pub block_kernel: bool,
     tags: Vec<OpTag>,
     profiled: bool,
     /// The lists of the shapes that the pass has run. The list of the shape in `loaded` is in the ring.
@@ -334,6 +336,7 @@ impl<'d> Pass<'d> {
             grid: dev.sm_count(),
             launches: Vec::new(),
             proj_block_form: 0,
+            block_kernel: false,
             tags: Vec::new(),
             profiled: profile,
             built: HashMap::new(),
@@ -348,14 +351,20 @@ impl<'d> Pass<'d> {
         self.max_cycles
     }
 
-    fn launch(&mut self, what: &str, slot: usize) -> Result<(), String> {
+    /// Launch the loaded ring. A call of more than `BLOCK_KERNEL_ROWS_ABOVE` rows runs in the kernel of the block
+    /// cubin, when the device holds one.
+    fn launch(&mut self, what: &str, slot: usize, rows: usize) -> Result<(), String> {
         let started = Instant::now();
-        let result = unsafe {
-            self.ring.run_grid(
-                self.grid,
-                nagaya_mk_cuda::ring::DEFAULT_BLOCK_THREADS,
-                self.dev.max_dynamic_shared_bytes()?,
-            )
+        self.block_kernel = rows > BLOCK_KERNEL_ROWS_ABOVE && self.dev.has_block_kernel();
+        let result = if self.block_kernel {
+            let shared = self.dev.max_block_dynamic_shared_bytes()?;
+            unsafe { self.ring.run_block_grid(self.grid, shared) }
+        } else {
+            let shared = self.dev.max_dynamic_shared_bytes()?;
+            unsafe {
+                self.ring
+                    .run_grid(self.grid, nagaya_mk_cuda::ring::DEFAULT_BLOCK_THREADS, shared)
+            }
         };
         if let Err(e) = result {
             self.slots[slot].poisoned = true;
@@ -496,7 +505,7 @@ impl<'d> Pass<'d> {
         }
         self.clock += 1;
         self.built.get_mut(&key).expect("the shape is loaded").used = self.clock;
-        self.launch("the pass", slot)?;
+        self.launch("the pass", slot, rows)?;
         if logit_span == 0 {
             return Ok(Vec::new());
         }

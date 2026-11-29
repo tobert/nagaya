@@ -82,32 +82,55 @@ pub mod gpu {
     use nagaya_mk_cuda::driver::{CUdeviceptr, CudaDevice};
     use nagaya_mk_cuda::ring::Ring;
     use nagaya_mk_cuda::{
-        INKLING2_CUBIN, INKLING2_PROBE_CUBIN, INKLING2_PROBE_PROFILE_CUBIN, INKLING2_PROFILE_CUBIN, test_cards,
+        INKLING2_BLOCK_CUBIN, INKLING2_BLOCK_PROFILE_CUBIN, INKLING2_CUBIN, INKLING2_PROBE_CUBIN,
+        INKLING2_PROBE_PROFILE_CUBIN, INKLING2_PROFILE_CUBIN, test_cards,
     };
+
+    /// Load the block cubin beside the first cubin, as the engine does: a pass of many rows then runs in its kernel.
+    /// `NAGAYA_TEST_NO_BLOCK_CUBIN=1` leaves it out, so that a gate can run the block forms of the first cubin.
+    fn with_block(mut dev: CudaDevice, block: &[u8]) -> CudaDevice {
+        if std::env::var_os("NAGAYA_TEST_NO_BLOCK_CUBIN").is_none() {
+            dev.load_block_cubin(block).expect("load the block cubin");
+        }
+        dev
+    }
 
     /// The grid widths of a gate: the width of the GPU, and widths that divide no count of items.
     pub const GRIDS: [u32; 4] = [48, 24, 7, 1];
 
     /// Open the GPU that `NAGAYA_TEST_CARDS` names, with the interpreter.
     pub fn open() -> CudaDevice {
-        CudaDevice::open_by_pci(&test_cards::card(), INKLING2_CUBIN).expect("open the GPU")
+        with_block(
+            CudaDevice::open_by_pci(&test_cards::card(), INKLING2_CUBIN).expect("open the GPU"),
+            INKLING2_BLOCK_CUBIN,
+        )
     }
 
     /// Open the GPU with the interpreter that holds only the cache format `format`.
     pub fn open_cache(format: nagaya_mk_cuda::attn::CacheFormat) -> CudaDevice {
-        CudaDevice::open_by_pci(&test_cards::card(), format.cubin()).expect("open the GPU with the cubin of the format")
+        with_block(
+            CudaDevice::open_by_pci(&test_cards::card(), format.cubin())
+                .expect("open the GPU with the cubin of the format"),
+            format.block_cubin(),
+        )
     }
 
     /// Open the GPU with the profile interpreter that holds the cache format `format`.
     pub fn open_profile_cache(format: nagaya_mk_cuda::attn::CacheFormat) -> CudaDevice {
-        CudaDevice::open_by_pci(&test_cards::card(), format.profile_cubin())
-            .expect("open the GPU with the profile cubin of the format")
+        with_block(
+            CudaDevice::open_by_pci(&test_cards::card(), format.profile_cubin())
+                .expect("open the GPU with the profile cubin of the format"),
+            format.block_profile_cubin(),
+        )
     }
 
     /// Open the GPU with the interpreter that writes a profile of each task.
     pub fn open_profile() -> CudaDevice {
-        CudaDevice::open_by_pci(&test_cards::card(), INKLING2_PROFILE_CUBIN)
-            .expect("open the GPU with the profile cubin")
+        with_block(
+            CudaDevice::open_by_pci(&test_cards::card(), INKLING2_PROFILE_CUBIN)
+                .expect("open the GPU with the profile cubin"),
+            INKLING2_BLOCK_PROFILE_CUBIN,
+        )
     }
 
     /// Open the GPU with the probe interpreter. It holds the probe ops, and no engine cubin does.

@@ -29,6 +29,12 @@ pub const PROFILE_WORDS: usize = 3;
 /// consumer. Only the probes use the flat shape.
 pub const PRODUCER_BLOCK_THREADS: u32 = 288;
 
+/// Threads in a block of the block cubin (`MK_BLOCK`): 8 warps, all consumers, in the flat shape. A multiprocessor
+/// has 4 partitions of 16,384 registers, and 8 warps put 2 in each, so a thread can have up to 255 registers. The 9
+/// warps of the producer shape put 3 in one partition, so its kernel has 168. The block cubin runs the passes of many
+/// rows, where a task is long and the producer warp gains little.
+pub const BLOCK_KERNEL_THREADS: u32 = CONSUMER_THREADS;
+
 /// The consumers of a block of the producer shape. They do the work of the items.
 pub const CONSUMER_THREADS: u32 = 256;
 
