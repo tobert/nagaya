@@ -192,6 +192,10 @@ struct ExportRequest {
     model: String,
     snapshot: String,
     after: String,
+    #[serde(default)]
+    drop_start: u64,
+    #[serde(default)]
+    drop_end: u64,
 }
 
 async fn cartridges(State(council): Shared, Extension(id): Id, body: Body) -> Response {
@@ -214,7 +218,12 @@ async fn cartridges(State(council): Shared, Extension(id): Id, body: Body) -> Re
         council
             .call(move || {
                 #[cfg(feature = "xe")]
-                return served.service.export_cartridge(&request.snapshot, &request.after);
+                return served.service.export_cartridge(
+                    &request.snapshot,
+                    &request.after,
+                    request.drop_start,
+                    request.drop_end,
+                );
                 #[cfg(not(feature = "xe"))]
                 {
                     let _ = (served, request);

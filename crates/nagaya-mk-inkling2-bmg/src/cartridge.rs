@@ -330,8 +330,22 @@ fn snapshot_end(layout: &[PartLimits], snapshot: &Snapshot, which: &str) -> Resu
     end.ok_or_else(|| format!("the {which} snapshot holds no cells part"))
 }
 
+/// The positions that an export drops at the edges of a span. A chat template writes a header before the content of a
+/// message and an end marker after it, and a span of the content alone mounts as content (`docs/lab.md`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Trim {
+    pub start: u64,
+    pub end: u64,
+}
+
+impl Trim {
+    pub const NONE: Trim = Trim { start: 0, end: 0 };
+}
+
 /// Seal the positions of the held snapshot `child` after its prefix, the held snapshot `parent`, as a span cartridge
-/// in `library`. Both are whole snapshots of the engine of `identity` (`ChainLimits::max_depth` 0). The parent must be
+/// in `library`. `trim` drops positions at the edges. A drop at the start is exact: the rows after it are those of
+/// the child. A drop at the end is not: the state of the convolutions is that of the end of the child, so the first
+/// `CONV_TAPS - 1` positions after a mount read the inputs of the dropped positions. Both are whole snapshots of the engine of `identity` (`ChainLimits::max_depth` 0). The parent must be
 /// a prefix of the child: each cells part holds the same bytes for the positions of the parent. The span keeps the
 /// rows of its own positions and the state of the sliding runs and the convolutions at the end of the child. It runs
 /// on the host and reads no card.
@@ -340,20 +354,23 @@ pub fn export_span(
     limits: &nagaya_abi::Limits,
     child: (&ContentId, &Snapshot),
     parent: (&ContentId, &Snapshot),
+    trim: Trim,
     library: &Path,
 ) -> Result<ContentId, String> {
     let layout = layout(limits)?;
-    let end = snapshot_end(layout, child.1, "child")?;
-    let from = snapshot_end(layout, parent.1, "parent")?;
-    if from >= end {
+    let child_end = snapshot_end(layout, child.1, "child")?;
+    let parent_end = snapshot_end(layout, parent.1, "parent")?;
+    if parent_end >= child_end {
         return Err(format!(
-            "the child snapshot ({end} positions) does not extend its parent ({from} positions)"
+            "the child snapshot ({child_end} positions) does not extend its parent ({parent_end} positions)"
         ));
     }
-    let n = end - from;
+    let from = parent_end.saturating_add(trim.start);
+    let end = child_end.saturating_sub(trim.end);
+    let n = end.saturating_sub(from);
     if n < MIN_SPAN_TOKENS || end > crate::spec::MAX_SLOT_TOKENS as u64 {
         return Err(format!(
-            "a span holds at least {MIN_SPAN_TOKENS} positions and ends by {}; this one is {from}..{end}",
+            "a span holds at least {MIN_SPAN_TOKENS} positions after its trim and ends by {}; this one is {from}..{end}",
             crate::spec::MAX_SLOT_TOKENS
         ));
     }
@@ -362,9 +379,9 @@ pub fn export_span(
         .enumerate()
         .filter(|(id, part)| active(*id, part) && part.kind == PartKind::Cells)
     {
-        if rows(tensor(child.1, part)?, part, 0, from)? != rows(tensor(parent.1, part)?, part, 0, from)? {
+        if rows(tensor(child.1, part)?, part, 0, parent_end)? != rows(tensor(parent.1, part)?, part, 0, parent_end)? {
             return Err(format!(
-                "the parent snapshot is not a prefix of the child: part {} differs before position {from}",
+                "the parent snapshot is not a prefix of the child: part {} differs before position {parent_end}",
                 part.name
             ));
         }
@@ -703,7 +720,14 @@ mod tests {
     fn export(limits: &nagaya_abi::Limits, from: u64, end: u64) -> Result<(tempfile::TempDir, ContentId), String> {
         let dir = tempfile::tempdir().unwrap();
         let (child, parent) = (snapshot(limits, end), snapshot(limits, from));
-        let id = export_span(&[5; 32], limits, (&id(1), &child), (&id(2), &parent), dir.path())?;
+        let id = export_span(
+            &[5; 32],
+            limits,
+            (&id(1), &child),
+            (&id(2), &parent),
+            Trim::NONE,
+            dir.path(),
+        )?;
         Ok((dir, id))
     }
 
@@ -756,7 +780,15 @@ mod tests {
         let mut parent = snapshot(&limits, 40);
         let cells = parent.tensors.iter_mut().find(|t| t.kind == PartKind::Cells).unwrap();
         cells.data[7] ^= 1;
-        let error = export_span(&[5; 32], &limits, (&id(1), &child), (&id(2), &parent), dir.path()).unwrap_err();
+        let error = export_span(
+            &[5; 32],
+            &limits,
+            (&id(1), &child),
+            (&id(2), &parent),
+            Trim::NONE,
+            dir.path(),
+        )
+        .unwrap_err();
         assert!(error.contains("prefix"), "{error}");
         let error = export(&limits, 50, 40).unwrap_err();
         assert!(error.contains("extend"), "{error}");
@@ -770,10 +802,52 @@ mod tests {
             &limits,
             (&id(1), &alien),
             (&id(2), &snapshot(&limits, 40)),
+            Trim::NONE,
             dir.path(),
         )
         .unwrap_err();
         assert!(error.contains("cycles"), "{error}");
+    }
+
+    #[test]
+    fn a_trimmed_span_holds_the_rows_inside_its_edges_and_the_state_at_the_end_of_the_child() {
+        let limits = limits();
+        let dir = tempfile::tempdir().unwrap();
+        let (child, parent) = (snapshot(&limits, 60), snapshot(&limits, 40));
+        let trim = Trim { start: 2, end: 1 };
+        let exported = export_span(&[5; 32], &limits, (&id(1), &child), (&id(2), &parent), trim, dir.path()).unwrap();
+        let mut artifact = Artifact::open(dir.path(), exported).unwrap();
+        let digest = Manifest::span_digest(id_bytes(1), 42, 59);
+        assert_eq!(validate(&[5; 32], &limits, &digest, &mut artifact).unwrap(), 17);
+        assert_eq!(artifact.manifest().prefix_tokens, 42);
+        let mut payload = Vec::new();
+        artifact.payload().unwrap().read_to_end(&mut payload).unwrap();
+        let mut at = 0;
+        for (part, limits) in limits.parts.iter().enumerate().filter(|(id, part)| active(*id, part)) {
+            let elems = limits.shape.iter().product::<u64>() as usize;
+            let expected: Vec<u8> = match limits.kind {
+                PartKind::Cells | PartKind::Ring => (42..59)
+                    .flat_map(|p| (0..elems).flat_map(move |e| value(part, p, e).to_le_bytes()))
+                    .collect(),
+                _ if limits.name == "cycles" => u32::from(CYCLES).to_le_bytes().to_vec(),
+                // The convolutions keep the state at the end of the child (position 60), not at the cut.
+                _ => (0..elems).flat_map(|e| value(part, 60, e).to_le_bytes()).collect(),
+            };
+            assert_eq!(payload[at..at + expected.len()], expected[..], "part {}", limits.name);
+            at += expected.len();
+        }
+        assert_eq!(at, payload.len());
+        let too_much = Trim { start: 10, end: 8 };
+        let error = export_span(
+            &[5; 32],
+            &limits,
+            (&id(1), &child),
+            (&id(2), &parent),
+            too_much,
+            dir.path(),
+        )
+        .unwrap_err();
+        assert!(error.contains("at least"), "{error}");
     }
 
     #[test]

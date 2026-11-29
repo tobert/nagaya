@@ -110,8 +110,15 @@ fn a_span_mounted_behind_its_own_prefix_gives_the_bits_of_its_context() {
         let parent = whole(&mut engine, 0, from);
         let end = feed(&mut engine, 0, from, &span);
         let child = whole(&mut engine, 0, end);
-        let exported =
-            cartridge::export_span(&identity, &limits, (&id(1), &child), (&id(2), &parent), lib.path()).unwrap();
+        let exported = cartridge::export_span(
+            &identity,
+            &limits,
+            (&id(1), &child),
+            (&id(2), &parent),
+            cartridge::Trim::NONE,
+            lib.path(),
+        )
+        .unwrap();
         let mut artifact = Artifact::open(lib.path(), exported).unwrap();
         let digest = Manifest::span_digest(id(1).as_bytes(), from, end);
 

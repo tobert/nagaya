@@ -181,7 +181,15 @@ impl Service {
     /// hold it in the object store with the cartridge media type (milestone 29 step 5, **Proposed**). Both snapshots
     /// must be live entries of this engine with the served identity. The export reads the store and no card, so it
     /// runs beside the jobs of the engine.
-    pub fn export_cartridge(&self, snapshot: &str, after: &str) -> Result<Exported, ServiceError> {
+    /// `drop_start` and `drop_end` drop positions at the edges of the span, such as the header and the end marker
+    /// that a chat template writes around the content of a message (`export_span`, `Trim`).
+    pub fn export_cartridge(
+        &self,
+        snapshot: &str,
+        after: &str,
+        drop_start: u64,
+        drop_end: u64,
+    ) -> Result<Exported, ServiceError> {
         if !self.supports_cartridges() {
             return Err(Invalid::param("model", "nothing ran: this model does not read cartridges").into());
         }
@@ -235,6 +243,10 @@ impl Service {
                 &self.shared.limits,
                 (&child_id, &child),
                 (&parent_id, &parent),
+                nagaya_mk_inkling2_bmg::cartridge::Trim {
+                    start: drop_start,
+                    end: drop_end,
+                },
                 &dir,
             )
             .map_err(|e| Invalid::param("snapshot", format!("nothing ran: {e}")))?;
