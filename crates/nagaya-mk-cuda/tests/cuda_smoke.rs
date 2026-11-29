@@ -361,7 +361,7 @@ fn the_block_cubin_copies_the_same_bits_and_refuses_a_launch_that_would_trap() {
     ring.set(&tasks);
     ring.zero_device().unwrap();
     let small = unsafe { ring.run_block_grid(dev.sm_count(), 4112) }.unwrap_err();
-    assert!(small.contains("too small") && small.contains("59552"), "{small}");
+    assert!(small.contains("too small") && small.contains("88864"), "{small}");
     for grid in [dev.sm_count(), 24, 7, 1] {
         dev.memset_zero(dev_dst, bytes).unwrap();
         unsafe { ring.run_block_grid(grid, shared).unwrap() };
