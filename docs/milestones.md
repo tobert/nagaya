@@ -680,7 +680,7 @@ The experts take 33.2 ms, 11 times their floor of about 3 ms. Two small ops run 
    other sizes for a decode step and for a prefill. A new size changes bits.
 4. **Reuse of an expanded tile in a prefill: 450 ms of a block.** A block of 512 tokens has about 32 picks for each
    expert. Expand a tile of an expert once into local memory, and run many tiles of tokens against it. The review
-   asked for it. The expert ops take 56% of a block.
+   asked for it. The expert ops take 56% of a block. The GB10 form of it is item 23.
 5. **The balance of the matmuls of a block: 57.5 ms of spread.** The matmuls of a block take 84.6 ms, and 57.5 ms
    of it is spread. The matmul of 3,072 rows takes 345 us, and its work-groups end about 170 us apart on average.
    Give the work-groups tiles of equal work.
@@ -748,7 +748,8 @@ The experts take 33.2 ms, 11 times their floor of about 3 ms. Two small ops run 
     names it as a feature to grow.
 14. **The register spills.** The megakernel spills about 6.8 KB of scratch for each work item at 128 GRF (5.8 KB
     before item 2). A work-group of 1,024 threads cannot use the large GRF. Thus the time of each op depends on the
-    compiler. Find the ops that spill most, and measure a binary with fewer threads in each work-group.
+    compiler. Find the ops that spill most, and measure a binary with fewer threads in each work-group. The GB10
+    took that step for blocks of many rows (item 22).
 
 **What the GB10 engine teaches** (2026-11-24). The GB10 engine of milestone 37 runs the same model. A decode step at
 one row takes 26.5 ms there, at 252 GB/s, and 32.0 ms here, at 608 GB/s. Thus it reads at about 85% of its peak,
@@ -772,7 +773,8 @@ lessons, and each one says what changes for an Xe2 core.
       spread in its matmuls (item 5), and the projections of a run can overlap there.
 16. **Claimed items, to cut the tails.** The GB10 gives the items past the first round by an atomic claim. Its tails
     fell from 9.9 ms to 5.1 ms of a step. Here the ops take their rows by a fixed stride. A claim
-    needs ops that know their items, so it comes after item 15, one op at a time.
+    needs ops that know their items, so it comes after item 15, one op at a time. Item 24 shares the tail work of an
+    op the same way.
 17. **Prefetch of the next weights during a wait.** A weight never depends on the task before it. One subgroup polls
     the scoreboard, and 63 subgroups wait at the barrier. They can prefetch the first weights of the next task.
     Check first that the OpenCL C of `ocloc` gives a prefetch of Xe2.
@@ -791,6 +793,35 @@ lessons, and each one says what changes for an Xe2 core.
 Two lessons do not carry over. The GB10 runs one path on its tensor cores for 1 to 16 rows, because its MMA takes
 NVFP4 in hardware. Here the expansion of NVFP4 sets the cost of one row (item 1), and a cheaper expansion is the
 fix. The split of an `f32` row into three `bf16` terms came from this engine: the GB10 took it from here.
+
+**What the GB10 prefill lane teaches** (2026-11-29). A lane of 2026-11-28 and 2026-11-29 took a GB10 block of 512
+rows from 620.8 ms to 405.8 ms, and a decode step did not move (`docs/gb10-research.md`, "The measure of
+2026-11-29"). No bit moved there. Here a change of the order of a sum moves bits and the engine identity, by the
+rules of each item above. Keep each column's sums in their order where the change allows it.
+
+22. **A second binary for blocks of many rows.** The GB10 kernel of 288 threads had 168 registers, because its 9
+    warps put 3 in one register partition. A block cubin of 256 threads gets up to 255 (214 with no spill), and a
+    call of more than 16 rows runs in it. A decode step stays in the first cubin: in the block shape it took 30.8
+    ms against 27.6 ms (engine-abi "The block cubin"). Here that is item 14: a prefill binary with fewer threads in
+    each work-group and the large GRF, chosen by the count of rows. Measure its spills with the report of `ocloc`
+    (item 19), and keep the decode binary as it is.
+23. **Runs of pairs against one read of a tile.** The GB10 block form stages the rows and the facts of each pair
+    in shared memory once for an item. The item of the first pair of a run of 3 pairs of one expert (2 for MXFP8)
+    runs all of them against one read of each weight tile. At 512 rows `UP` of NVFP4 takes 2.09 ms a run (was
+    3.59), and `DOWN`, with the stage and runs of one pair, 1.43 ms (was 2.99). This is item 4, in SLM. Here an
+    expanded NVFP4 tile costs more than its read (item 1), so one expansion for a run saves arithmetic as well as
+    reads. Measure the width of a run for each op: wider runs of `DOWN` were slower on the GB10, because the other
+    costs of a pass grow with the columns.
+24. **Finisher items and norm items.** Tail work that the last block to arrive ran is now items after the main
+    items of a task, so all blocks share it. The items that never wait are handed out first, so the waits cannot
+    deadlock. `GATE_UP` with its norm takes 0.21 ms at 512 rows (was 0.85), and `DOWN` 1.43 ms a run (was 1.73).
+    Here it goes with item 16: the B70 prefill profile has 57.5 ms of spread in `MATMUL` and 14.6 ms in
+    `INKLING2_ATTN`.
+25. **What did not help, to save time here.** The GB10 expert ops at many rows were not bound by DRAM: a second
+    pass over a tile just read took the time of the first. They were not bound by the latency of one load: weights
+    of 4 groups in flight by `cp.async` gave the same time. The attention of a block at depth is bound by its MMA
+    count, so fewer barriers or more loads in flight did not cut it. Profile an Xe2 op for these causes before a
+    change of its loads.
 
 ## Milestone 37: Inkling 2 on GB10 (`sm_121`)
 
