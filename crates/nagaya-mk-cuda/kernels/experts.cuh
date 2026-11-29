@@ -1035,6 +1035,10 @@ __device__ __forceinline__ void exb_down_finisher_item(const MkTaskDescriptor& t
             }
         }
         // Each pair has arrived, and only this item reads the counter: it leaves the counter at 0 for the next task.
+        // The store is a plain relaxed store, and not a `merge_arrive`: one item reads each counter, so no second
+        // counter is needed (OP_OUT_MIX has one, because all its finisher items read one word). This thread signals
+        // the task after the store (`run_items`), and the next task that uses these words waits for that signal: each
+        // down task declares the scratch of the down op as written.
         asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" ::"l"(counter), "r"(0u) : "memory");
     }
     worker_sync();

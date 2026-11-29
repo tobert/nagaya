@@ -3049,7 +3049,7 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
       block of 288 threads put 3 in one of the 4 partitions of a multiprocessor. A block of 256 threads puts 2 in
       each, and its kernel can have 255 registers.
       - The block cubin (`MK_BLOCK`) is the same source in blocks of 256 threads, in the flat shape only. It has the
-        ops of the first cubin, and each op gives the same bits. `ptxas` gives it 207 registers with no spill.
+        ops of the first cubin, and each op gives the same bits. `ptxas` gives it 214 registers with no spill.
       - An engine loads it beside the cubin of its cache format (`CudaDevice::load_block_cubin`). The pass launches
         a call of more than 16 rows in it (`BLOCK_KERNEL_ROWS_ABOVE`, `pass/run.rs`), and each other call in the
         first cubin. The rule reads the count of rows only. Reason: with no producer warp a decode step of 1 row
@@ -3068,6 +3068,14 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
           do nothing. Each warp finds its place and its run from the 32 pairs before it and the pairs after it.
           The down op has runs of one pair.
         - The two halves of the warps share the epilogue: each finishes the n8 tiles of one parity.
+        - The finisher items of the down op. A down task that the block kernel runs has one item for each of the
+          36 tiles after the items of the pairs (`group_items` is their count). An item of a pair counts its pairs
+          at the counter of its tiles. The finisher item of a tile waits until the counter holds each live pair,
+          sets it back to 0, and runs the finisher of the tile. The wait cannot deadlock, by the rule of the
+          finisher items of `OP_OUT_MIX`. The pass gives a task these items when the device holds a block cubin
+          and the call has more than 16 rows (`RunEnv::block_kernel`).
+        - A block cuts the 36 tiles of a pair into items of 6 tiles for the up op and for the down op. A call of
+          16 rows or fewer keeps 9 and 3.
       - The expert ops of the block cubin need `EXPERT_BLOCK_SMEM_BYTES` (88,864) of dynamic shared memory.
         `Ring::run_block_grid` refuses a launch with less, because the kernel would trap.
       - A change that needs registers goes into the block cubin, behind `MK_BLOCK`. The text of the first cubin
