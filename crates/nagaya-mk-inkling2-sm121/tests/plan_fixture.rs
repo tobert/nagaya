@@ -61,6 +61,7 @@ fn config(dir: &Path, slots: Vec<usize>) -> Config {
         max_block: DEFAULT_MAX_BLOCK,
         extra_runs: DEFAULT_EXTRA_RUNS,
         cache: DEFAULT_CACHE,
+        dense: nagaya_mk_cuda::repack::DenseFormat::Bf16,
     }
 }
 

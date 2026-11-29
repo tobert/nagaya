@@ -477,8 +477,10 @@ __device__ __forceinline__ void run_op(const MkTaskDescriptor& task, const MkTas
     return;
 block_form:
     // The block form of the matmul and of the projection (a prefill) runs in the producer shape only. Both ops share
-    // one copy of the loop.
-#ifdef MK_BLOCK
+    // one copy of the loop. Under MK_DENSE_MXFP8, mm_item_partials handles all row counts directly.
+#if defined(MK_DENSE_MXFP8)
+    __trap();
+#elif defined(MK_BLOCK)
     op_block_form(task, table, item);
 #else
     if constexpr (PRODUCER) {

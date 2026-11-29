@@ -246,6 +246,26 @@ pub fn parse_cache(name: &str) -> Result<CacheFormat, String> {
         .ok_or_else(|| format!("cache is `{name}`; it must be `f32`, `bf16` or `e4m3`"))
 }
 
+/// The default dense weight format: `bf16`.
+pub const DEFAULT_DENSE: nagaya_mk_cuda::repack::DenseFormat = nagaya_mk_cuda::repack::DenseFormat::Bf16;
+
+/// The name of a dense weight format in the config and in the identity: `bf16` or `mxfp8`.
+pub fn dense_name(format: nagaya_mk_cuda::repack::DenseFormat) -> &'static str {
+    match format {
+        nagaya_mk_cuda::repack::DenseFormat::Bf16 => "bf16",
+        nagaya_mk_cuda::repack::DenseFormat::Mxfp8 => "mxfp8",
+    }
+}
+
+/// The dense weight format that `name` names.
+pub fn parse_dense(name: &str) -> Result<nagaya_mk_cuda::repack::DenseFormat, String> {
+    use nagaya_mk_cuda::repack::DenseFormat;
+    [DenseFormat::Bf16, DenseFormat::Mxfp8]
+        .into_iter()
+        .find(|&format| dense_name(format) == name)
+        .ok_or_else(|| format!("dense is `{name}`; it must be `bf16` or `mxfp8`"))
+}
+
 /// Configuration for one `mk-inkling2-sm121` engine instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -255,6 +275,8 @@ pub struct Config {
     pub extra_runs: usize,
     /// The format of the values in the cache. It defines the reference bits, and it selects the cubin.
     pub cache: CacheFormat,
+    /// The format of the dense weights (`J`, `wo`, `head`). Defaults to `Bf16`.
+    pub dense: nagaya_mk_cuda::repack::DenseFormat,
 }
 
 impl Config {
@@ -484,9 +506,9 @@ pub fn limits(config: &Config, llm_weights: u64) -> Limits {
     }
 }
 
-/// The bit settings of the identity (D11 rule 3). The block and the cache format define the reference bits.
+/// The bit settings of the identity (D11 rule 3). The block, cache format, and dense format define the reference bits.
 pub fn bit_settings(config: &Config) -> Vec<BitSetting> {
-    vec![
+    let mut settings = vec![
         BitSetting {
             name: "feed.block".to_owned(),
             value: config.max_block.to_string(),
@@ -497,7 +519,15 @@ pub fn bit_settings(config: &Config) -> Vec<BitSetting> {
             value: cache_name(config.cache).to_owned(),
             class: BitClass::ReferenceDefining,
         },
-    ]
+    ];
+    if config.dense != nagaya_mk_cuda::repack::DenseFormat::Bf16 {
+        settings.push(BitSetting {
+            name: "dense".to_owned(),
+            value: dense_name(config.dense).to_owned(),
+            class: BitClass::ReferenceDefining,
+        });
+    }
+    settings
 }
 
 /// Plan `Limits` from `config.model_dir` without reading weight bytes (spec 2.4).
@@ -534,6 +564,9 @@ pub fn identity_numbers(config: &Config) -> BTreeMap<String, String> {
         nagaya_mk_cuda::attn::DECODE_MAX_CHUNKS.to_string(),
     );
     map.insert("cache".to_owned(), cache_name(config.cache).to_owned());
+    if config.dense != nagaya_mk_cuda::repack::DenseFormat::Bf16 {
+        map.insert("dense".to_owned(), dense_name(config.dense).to_owned());
+    }
     map.insert("cycles".to_owned(), DEFAULT_CYCLES.to_string());
     map.insert("extra_runs".to_owned(), config.extra_runs.to_string());
     map.insert("state".to_owned(), STATE_LAYOUT.to_string());
@@ -542,11 +575,13 @@ pub fn identity_numbers(config: &Config) -> BTreeMap<String, String> {
         map.insert("nvcc".to_owned(), nagaya_mk_cuda::NVCC_VERSION.to_owned());
         map.insert(
             "cubin_blake3".to_owned(),
-            blake3::hash(config.cache.cubin()).to_hex().to_string(),
+            blake3::hash(config.cache.cubin_for(config.dense)).to_hex().to_string(),
         );
         map.insert(
             "block_cubin_blake3".to_owned(),
-            blake3::hash(config.cache.block_cubin()).to_hex().to_string(),
+            blake3::hash(config.cache.block_cubin_for(config.dense))
+                .to_hex()
+                .to_string(),
         );
     }
     map
@@ -564,6 +599,7 @@ mod tests {
             max_block: DEFAULT_MAX_BLOCK,
             extra_runs: DEFAULT_EXTRA_RUNS,
             cache: DEFAULT_CACHE,
+            dense: nagaya_mk_cuda::repack::DenseFormat::Bf16,
         };
         assert!(base.check().is_ok());
         assert!(
@@ -755,6 +791,7 @@ mod tests {
             max_block: 512,
             extra_runs: 24,
             cache: DEFAULT_CACHE,
+            dense: nagaya_mk_cuda::repack::DenseFormat::Bf16,
         };
         // The sums of the Inkling 2 Mini header, with each tensor rounded up to 64 bytes.
         let lim = limits(&cfg, 18_889_360_896);
@@ -814,6 +851,7 @@ mod tests {
             max_block: 256,
             extra_runs: 36,
             cache: DEFAULT_CACHE,
+            dense: nagaya_mk_cuda::repack::DenseFormat::Bf16,
         };
         let nums = identity_numbers(&cfg);
         let host: Vec<(&str, &str)> = nums
@@ -847,6 +885,7 @@ mod tests {
             max_block: 256,
             extra_runs: 24,
             cache,
+            dense: nagaya_mk_cuda::repack::DenseFormat::Bf16,
         }
     }
 
@@ -863,6 +902,24 @@ mod tests {
         let error = parse_cache("fp8").unwrap_err();
         assert!(error.contains("`fp8`") && error.contains("`bf16`"), "{error}");
         assert_eq!(DEFAULT_CACHE, CacheFormat::F32);
+    }
+
+    #[test]
+    fn dense_format_round_trips_and_updates_identity_when_mxfp8() {
+        use nagaya_mk_cuda::repack::DenseFormat;
+        assert_eq!(parse_dense(dense_name(DenseFormat::Bf16)), Ok(DenseFormat::Bf16));
+        assert_eq!(parse_dense(dense_name(DenseFormat::Mxfp8)), Ok(DenseFormat::Mxfp8));
+        assert!(parse_dense("nvfp4").unwrap_err().contains("`mxfp8`"));
+        let mut cfg = config_of(CacheFormat::E4m3);
+        assert!(!identity_numbers(&cfg).contains_key("dense"));
+        assert!(bit_settings(&cfg).iter().all(|s| s.name != "dense"));
+        cfg.dense = DenseFormat::Mxfp8;
+        assert_eq!(identity_numbers(&cfg).get("dense").map(String::as_str), Some("mxfp8"));
+        assert!(
+            bit_settings(&cfg)
+                .iter()
+                .any(|s| s.name == "dense" && s.value == "mxfp8")
+        );
     }
 
     #[test]

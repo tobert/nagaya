@@ -3301,6 +3301,16 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
     The identity numbers hold `cache` and the `cubin_blake3` of that cubin.
   - `feed.block` and `cache` are `ReferenceDefining` bit settings. The dtype of the k and v parts is `F32`, `BF16`
     or `F8E4M3`.
+  - The config key `dense` is `bf16` (the default) or `mxfp8` (item D2 of `docs/gb10-research.md`). With `mxfp8`
+    the open quantizes `J`, `wo` and the head to `e4m3` with a `ue8m0` scale for each 32 values of a row
+    (`repack_mxfp8_from_bf16`, the rule of `quant::quantize_mxfp8_ue8m0`), and it loads the cubins built with
+    `MK_DENSE_MXFP8`. In them `mm_item_partials` quantizes each block of 32 values of a row of `x` the same way and
+    runs `mma.sync` `m16n8k32` `kind::mxf8f6f4` with block scales. An item is `16 * kt` code bytes and 512 scale
+    bytes. The weights take 17.83 GB, against 18.89. The MXFP8 cubins have no block form: PROJ and the matmul of
+    OUT_MIX run their decode form at every row count, and a block-form task traps. The identity numbers then hold
+    `dense`, the hashes are of the MXFP8 cubins, and `dense` is a `ReferenceDefining` bit setting. With `bf16` the
+    identity is unchanged. Gate: `cuda_dense_mxfp8_ops` (within 0.09 epsilons of the terms of the host model of both
+    quantizations; the bits of a row do not depend on the rows or the grid).
   - Until step 13 the limits hold no `Control`, no taps, no `TokensAndRows`, no `vision` or `control` term, and
     no work reserve of the tower.
   - The held-state rules mirror the B70 `Held`, with a ring of 1,536 rows, no spill, and tokens only (`held.rs`).

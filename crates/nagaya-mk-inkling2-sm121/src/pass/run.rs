@@ -8,6 +8,7 @@ use nagaya_mk_cuda::experts::{QuantRowsLayout, route_pair_list_bytes, route_pick
 use nagaya_mk_cuda::outmix::{self, OutMixBuffers, OutMixShape, OutMixTable};
 use nagaya_mk_cuda::proj::ProjLayout;
 use nagaya_mk_cuda::protocol::{MkTaskTable, expert_pair_bound};
+use nagaya_mk_cuda::repack::{DenseFormat, MatmulShape};
 use nagaya_mk_cuda::ring::Task;
 
 use super::arena::Arena;
@@ -76,6 +77,7 @@ pub struct RunEnv<'a, 'd> {
     pub scratch: u64,
     pub scratch_layout: &'a ScratchLayout,
     pub format: CacheFormat,
+    pub dense: DenseFormat,
     /// The device address of the message queries of the layer (`f32`, `[4][2304]`), or 0 for a layer with none.
     pub message_queries: u64,
     /// The device holds a block cubin, so a call of more than `BLOCK_KERNEL_ROWS_ABOVE` rows runs in its kernel, and
@@ -301,14 +303,14 @@ pub fn run_tasks(
             }
             .build()?,
         )?;
-        // A prefill block of 17 to 512 rows runs in the block form: the bits of each row are those of the decode form.
-        let build = if rows > BLOCK_FORM_ROWS_ABOVE {
+        // A prefill block of 17 to 512 rows runs in the block form in bf16; MXFP8 uses the unified mm_item_partials.
+        let build = if env.dense == DenseFormat::Bf16 && rows > BLOCK_FORM_ROWS_ABOVE {
             fits(ScratchKind::Proj, layout.block_scratch_floats(rows), region)?;
             ProjLayout::descriptor_block
         } else {
             ProjLayout::descriptor
         };
-        let d = build(
+        let mut d = build(
             &layout,
             rows,
             shape.pos0 as u32,
@@ -321,6 +323,7 @@ pub fn run_tasks(
             proj_rf[0],
             scratch,
         )?;
+        d.item_bytes = layout.shape().item_bytes_for(env.dense) as u32;
         let task = add_reads(Task::with_items(d), &proj_inputs);
         let writes = [
             env.buf(Buf::ProjOut),
@@ -382,7 +385,7 @@ pub fn run_tasks(
         // A block of `outmix::SPLIT_MIN_ROWS` rows or more splits the matmul of `wo` into its own task in the block form: the raw sums keep the
         // bits of the fused op, and the block form reads `x` once for 8 tiles (`outmix::SPLIT_MIN_ROWS`).
         let om = OutMixShape::new(rows, depth, !plan.first_of_block, !plan.messages)?
-            .with_split(rows >= outmix::SPLIT_MIN_ROWS);
+            .with_split(env.dense == DenseFormat::Bf16 && rows >= outmix::SPLIT_MIN_ROWS);
         fits(ScratchKind::OutMix, outmix::scratch_floats(rows), region)?;
         let planes: Vec<(u64, u64)> = plan.stack_mlp[..depth - 1]
             .iter()
@@ -410,7 +413,10 @@ pub fn run_tasks(
             scratch,
             table,
         };
-        let d = om.descriptor(&buffers)?;
+        let mut d = om.descriptor(&buffers)?;
+        if !om.split {
+            d.item_bytes = MatmulShape::new(HIDDEN, 3072)?.item_bytes_for(env.dense) as u32;
+        }
         // The raw sums of the split form sit in the scratch of this op, `[row][2304]`. The matmul task writes them and the
         // task of the convolution reads them. Both name the range, and the task of the convolution also writes the whole
         // region, so a later run that reuses the region waits for both.

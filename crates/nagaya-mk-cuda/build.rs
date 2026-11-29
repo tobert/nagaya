@@ -263,6 +263,31 @@ fn main() {
             "megakernel_inkling2_block_profile_sm121_cache_bf16.cubin",
             &["MK_BLOCK", "MK_PROFILE", "MK_CACHE_BF16"],
         ),
+        // MXFP8 dense cubins (`MK_DENSE_MXFP8`): J, wo, and head use block-scaled MXFP8 MMA.
+        (
+            "megakernel_inkling2_sm121_cache_f32_dense_mxfp8.cubin",
+            &["MK_CACHE_F32", "MK_DENSE_MXFP8"],
+        ),
+        (
+            "megakernel_inkling2_sm121_cache_bf16_dense_mxfp8.cubin",
+            &["MK_CACHE_BF16", "MK_DENSE_MXFP8"],
+        ),
+        (
+            "megakernel_inkling2_sm121_cache_e4m3_dense_mxfp8.cubin",
+            &["MK_CACHE_E4M3", "MK_DENSE_MXFP8"],
+        ),
+        (
+            "megakernel_inkling2_block_sm121_cache_f32_dense_mxfp8.cubin",
+            &["MK_BLOCK", "MK_CACHE_F32", "MK_DENSE_MXFP8"],
+        ),
+        (
+            "megakernel_inkling2_block_sm121_cache_bf16_dense_mxfp8.cubin",
+            &["MK_BLOCK", "MK_CACHE_BF16", "MK_DENSE_MXFP8"],
+        ),
+        (
+            "megakernel_inkling2_block_sm121_cache_e4m3_dense_mxfp8.cubin",
+            &["MK_BLOCK", "MK_CACHE_E4M3", "MK_DENSE_MXFP8"],
+        ),
     ];
     std::thread::scope(|scope| {
         let handles: Vec<_> = jobs

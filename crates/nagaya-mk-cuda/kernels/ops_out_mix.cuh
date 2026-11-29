@@ -136,7 +136,7 @@ __device__ __forceinline__ void om_check(const MkTaskDescriptor& task, const MkT
         task.k != OM_K || task.kt != 768 || task.group_items != 4 ||
         !(split ? task.items == OM_TILES + finisher_items && finisher_items != 0
                 : (task.items == OM_TILE_ITEMS || task.items == OM_TILE_ITEMS + finisher_items)) ||
-        task.item_bytes != (split ? 0 : MM_TILE * 768 * 2) || dynamic_smem_bytes() < MM_SMEM_BYTES || task.layer < 2 ||
+        task.item_bytes != (split ? 0 : mm_item_bytes(768)) || (!split && !mm_dense_shape_ok(768, task.a)) || dynamic_smem_bytes() < MM_SMEM_BYTES || task.layer < 2 ||
         task.layer > RW_MAX_STACK || (task.flags & ~(FLAG_ACCUMULATE | FLAG_NORM | FLAG_BLOCK_FORM)) != 0 ||
         (task.a & 7) != 0 || (split ? task.b != 0 || task.a != om_raw_address(task) : (task.b & 15) != 0) || (task.c & 15) != 0 || (task.f & 15) != 0 || task.a == 0 || task.c == 0 || task.f == 0 ||
         accumulate != (task.e != 0) || (task.e & 15) != 0 || !(task.p0 > 0.0f) ||

@@ -60,10 +60,19 @@ impl CacheFormat {
     /// The cubin that holds only this format. It traps on a task of another format.
     #[cfg(feature = "cuda")]
     pub fn cubin(self) -> &'static [u8] {
-        match self {
-            CacheFormat::F32 => crate::INKLING2_CACHE_F32_CUBIN,
-            CacheFormat::E4m3 => crate::INKLING2_CACHE_E4M3_CUBIN,
-            CacheFormat::Bf16 => crate::INKLING2_CACHE_BF16_CUBIN,
+        self.cubin_for(crate::repack::DenseFormat::Bf16)
+    }
+
+    /// The cubin for this cache format and dense weight format.
+    #[cfg(feature = "cuda")]
+    pub fn cubin_for(self, dense: crate::repack::DenseFormat) -> &'static [u8] {
+        match (self, dense) {
+            (CacheFormat::F32, crate::repack::DenseFormat::Bf16) => crate::INKLING2_CACHE_F32_CUBIN,
+            (CacheFormat::E4m3, crate::repack::DenseFormat::Bf16) => crate::INKLING2_CACHE_E4M3_CUBIN,
+            (CacheFormat::Bf16, crate::repack::DenseFormat::Bf16) => crate::INKLING2_CACHE_BF16_CUBIN,
+            (CacheFormat::F32, crate::repack::DenseFormat::Mxfp8) => crate::INKLING2_CACHE_F32_DENSE_MXFP8_CUBIN,
+            (CacheFormat::E4m3, crate::repack::DenseFormat::Mxfp8) => crate::INKLING2_CACHE_E4M3_DENSE_MXFP8_CUBIN,
+            (CacheFormat::Bf16, crate::repack::DenseFormat::Mxfp8) => crate::INKLING2_CACHE_BF16_DENSE_MXFP8_CUBIN,
         }
     }
 
@@ -80,10 +89,23 @@ impl CacheFormat {
     /// The block cubin of this format: the kernel of a pass of many rows.
     #[cfg(feature = "cuda")]
     pub fn block_cubin(self) -> &'static [u8] {
-        match self {
-            CacheFormat::F32 => crate::INKLING2_BLOCK_CACHE_F32_CUBIN,
-            CacheFormat::E4m3 => crate::INKLING2_BLOCK_CACHE_E4M3_CUBIN,
-            CacheFormat::Bf16 => crate::INKLING2_BLOCK_CACHE_BF16_CUBIN,
+        self.block_cubin_for(crate::repack::DenseFormat::Bf16)
+    }
+
+    /// The block cubin for this cache format and dense weight format.
+    #[cfg(feature = "cuda")]
+    pub fn block_cubin_for(self, dense: crate::repack::DenseFormat) -> &'static [u8] {
+        match (self, dense) {
+            (CacheFormat::F32, crate::repack::DenseFormat::Bf16) => crate::INKLING2_BLOCK_CACHE_F32_CUBIN,
+            (CacheFormat::E4m3, crate::repack::DenseFormat::Bf16) => crate::INKLING2_BLOCK_CACHE_E4M3_CUBIN,
+            (CacheFormat::Bf16, crate::repack::DenseFormat::Bf16) => crate::INKLING2_BLOCK_CACHE_BF16_CUBIN,
+            (CacheFormat::F32, crate::repack::DenseFormat::Mxfp8) => crate::INKLING2_BLOCK_CACHE_F32_DENSE_MXFP8_CUBIN,
+            (CacheFormat::E4m3, crate::repack::DenseFormat::Mxfp8) => {
+                crate::INKLING2_BLOCK_CACHE_E4M3_DENSE_MXFP8_CUBIN
+            }
+            (CacheFormat::Bf16, crate::repack::DenseFormat::Mxfp8) => {
+                crate::INKLING2_BLOCK_CACHE_BF16_DENSE_MXFP8_CUBIN
+            }
         }
     }
 

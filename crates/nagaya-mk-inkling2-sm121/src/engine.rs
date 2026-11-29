@@ -62,10 +62,10 @@ impl Owner {
         unsafe { self.device.as_ref().expect("the device was released") }
     }
 
-    fn load_weights(&mut self, dir: &Path) -> Result<(), String> {
+    fn load_weights(&mut self, dir: &Path, dense: nagaya_mk_cuda::repack::DenseFormat) -> Result<(), String> {
         // SAFETY: the device lives until `release`, and `release` drops the weights first (see the type).
         let device: &'static CudaDevice = unsafe { &*self.device };
-        let weights = DeviceWeights::load(device, dir, |_| {})?;
+        let weights = DeviceWeights::load_with_dense(device, dir, dense, |_| {})?;
         self.weights = Box::into_raw(Box::new(weights));
         Ok(())
     }
@@ -211,9 +211,9 @@ impl Inkling2Sm121Engine {
         // The plan reads the folder, the generation config and the header of the checkpoint. It gives the limits.
         let limits = spec::plan(&config)?;
         let model = Model::read(&dir)?;
-        let mut device = CudaDevice::open_by_pci(pci, config.cache.cubin())?;
+        let mut device = CudaDevice::open_by_pci(pci, config.cache.cubin_for(config.dense))?;
         // The kernel of the blocks of a prefill. Its hash is in the identity (`block_cubin_blake3`).
-        device.load_block_cubin(config.cache.block_cubin())?;
+        device.load_block_cubin(config.cache.block_cubin_for(config.dense))?;
         let planned = device_bytes(&limits);
         let (before, total) = device.available_bytes()?;
         if planned > before.bytes {
@@ -229,7 +229,7 @@ impl Inkling2Sm121Engine {
         let digest_ms = digest_start.elapsed().as_millis() as u64;
 
         let mut owner = Owner::new(device);
-        owner.load_weights(&dir)?;
+        owner.load_weights(&dir, config.dense)?;
         let planned_weights = limits
             .memory
             .mandatory

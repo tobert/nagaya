@@ -632,6 +632,7 @@ impl<'d> Pass<'d> {
                 scratch: self.ring.scratch(),
                 scratch_layout: &self.scratch_layout,
                 format: slot.format,
+                dense: w.dense,
                 message_queries: if plan.messages {
                     w.message_queries[plan.layer - CYCLE_START].ptr()
                 } else {
@@ -643,11 +644,15 @@ impl<'d> Pass<'d> {
             // The order of the list orders the tasks (a task waits on the tasks before it), so a list that differs from the
             // plan's, in the place of the matmul task of OUT_MIX too, is an error and not a wrong result.
             let kinds = tasks.iter().map(|(k, _)| *k).collect::<Vec<TaskKind>>();
-            if kinds != plan.task_kinds_for(rows) {
+            let expected_kinds = if w.dense == nagaya_mk_cuda::repack::DenseFormat::Mxfp8 {
+                plan.task_kinds()
+            } else {
+                plan.task_kinds_for(rows)
+            };
+            if kinds != expected_kinds {
                 return Err(format!(
-                    "the tasks built for run {} ({rows} rows) are {kinds:?}, and the plan lists {:?}. Fix `run_tasks`",
+                    "the tasks built for run {} ({rows} rows) are {kinds:?}, and the plan lists {expected_kinds:?}. Fix `run_tasks`",
                     plan.run,
-                    plan.task_kinds_for(rows)
                 ));
             }
             for (kind, task) in tasks {
@@ -715,6 +720,8 @@ impl<'d> Pass<'d> {
                 arena.addr(Buf::Logits),
                 scratch,
             )?;
+            head_desc.item_bytes = nagaya_mk_cuda::repack::MatmulShape::new(crate::pass::layout::LOGIT_COLUMNS, HIDDEN)?
+                .item_bytes_for(w.dense) as u32;
             head_desc.d = head_table;
             list.push(
                 Task::with_items(head_desc)

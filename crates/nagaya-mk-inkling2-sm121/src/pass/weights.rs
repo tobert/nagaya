@@ -8,7 +8,7 @@ use std::path::Path;
 use nagaya_mk_cuda::driver::CudaDevice;
 use nagaya_mk_cuda::experts::{ExpertFormat, repack_expert, repack_expert_up};
 use nagaya_mk_cuda::proj::{ProjLayout, SINKS, Segment, join};
-use nagaya_mk_cuda::repack::{MatmulShape, repack_bf16};
+use nagaya_mk_cuda::repack::{DenseFormat, MatmulShape, repack_bf16, repack_mxfp8_from_bf16};
 use nagaya_mk_cuda::rows::{gate_down_weights, repack_gate_up};
 
 use super::dev::{Checkpoint, Dev};
@@ -91,6 +91,8 @@ pub struct LayerWeights<'d> {
 
 /// The weights of the whole model.
 pub struct DeviceWeights<'d> {
+    /// The format of the dense matrices (`j`, `wo`, `head`).
+    pub dense: DenseFormat,
     /// The embedding `[201024][2304]` (`bf16`) and its norm (`f32`).
     pub embed: Dev<'d>,
     pub embed_norm: Dev<'d>,
@@ -209,7 +211,19 @@ fn experts<'d>(dev: &'d CudaDevice, ck: &mut Checkpoint, l: usize) -> Result<Exp
     })
 }
 
-fn layer<'d>(dev: &'d CudaDevice, ck: &mut Checkpoint, l: usize) -> Result<LayerWeights<'d>, String> {
+fn repack_dense(bf16: &[u8], shape: &MatmulShape, dense: DenseFormat) -> Result<Vec<u8>, String> {
+    match dense {
+        DenseFormat::Bf16 => repack_bf16(bf16, shape),
+        DenseFormat::Mxfp8 => repack_mxfp8_from_bf16(bf16, shape),
+    }
+}
+
+fn layer<'d>(
+    dev: &'d CudaDevice,
+    ck: &mut Checkpoint,
+    l: usize,
+    dense: DenseFormat,
+) -> Result<LayerWeights<'d>, String> {
     let full = is_full(l);
     let p = |name: &str| format!("model.llm.layers.{l}.{name}");
     let llm = |name: &str| format!("model.llm.{name}");
@@ -244,7 +258,7 @@ fn layer<'d>(dev: &'d CudaDevice, ck: &mut Checkpoint, l: usize) -> Result<Layer
         parts.push((Segment::TapsV, tv));
     }
     let joined = join(&layout, &parts)?;
-    let j = Dev::upload(dev, &repack_bf16(&joined, &layout.shape())?)?;
+    let j = Dev::upload(dev, &repack_dense(&joined, &layout.shape(), dense)?)?;
     drop((joined, wq, wr, sink, gate, wk, wv, taps));
 
     let norm_names: &[&str] = if full {
@@ -265,7 +279,7 @@ fn layer<'d>(dev: &'d CudaDevice, ck: &mut Checkpoint, l: usize) -> Result<Layer
         Dev::upload(dev, &bytes)
     };
     let wo = bf(ck, &p("attn.wo_ud.weight"), &[HIDDEN, Q_WIDTH])?;
-    let wo = Dev::upload(dev, &repack_bf16(&wo, &MatmulShape::new(HIDDEN, Q_WIDTH)?)?)?;
+    let wo = Dev::upload(dev, &repack_dense(&wo, &MatmulShape::new(HIDDEN, Q_WIDTH)?, dense)?)?;
     let mlp_conv = ck.f32s(&p("mlp_sconv.weight"), &[HIDDEN, 1, CONV_TAPS])?;
     let router = bf(ck, &p("mlp.gate.weight"), &[EXPERTS, HIDDEN])?;
     let router = Dev::upload(dev, &repack_bf16(&router, &MatmulShape::new(EXPERTS, HIDDEN)?)?)?;
@@ -322,7 +336,17 @@ fn layer<'d>(dev: &'d CudaDevice, ck: &mut Checkpoint, l: usize) -> Result<Layer
 impl<'d> DeviceWeights<'d> {
     /// Read the checkpoint in the folder `dir` and upload every weight of the 24 layers, the embedding and the head.
     /// `progress` gets one line for each layer.
-    pub fn load(dev: &'d CudaDevice, dir: &Path, mut progress: impl FnMut(&str)) -> Result<Self, String> {
+    pub fn load(dev: &'d CudaDevice, dir: &Path, progress: impl FnMut(&str)) -> Result<Self, String> {
+        Self::load_with_dense(dev, dir, DenseFormat::Bf16, progress)
+    }
+
+    /// Like [`DeviceWeights::load`], repacking `J`, `wo`, and `head` in `dense`.
+    pub fn load_with_dense(
+        dev: &'d CudaDevice,
+        dir: &Path,
+        dense: DenseFormat,
+        mut progress: impl FnMut(&str),
+    ) -> Result<Self, String> {
         let mut ck = Checkpoint::open(dir)?;
         let llm = |name: &str| format!("model.llm.{name}");
         let embed_bytes = ck.bytes(&llm("embed.weight"), "BF16", &[VOCAB, HIDDEN])?;
@@ -335,7 +359,10 @@ impl<'d> DeviceWeights<'d> {
             0,
             LOGIT_COLUMNS * HIDDEN * 2,
         )?;
-        let head = Dev::upload(dev, &repack_bf16(&unembed, &MatmulShape::new(LOGIT_COLUMNS, HIDDEN)?)?)?;
+        let head = Dev::upload(
+            dev,
+            &repack_dense(&unembed, &MatmulShape::new(LOGIT_COLUMNS, HIDDEN)?, dense)?,
+        )?;
         drop(unembed);
         let queries = ck.f32s(&llm("middle_cycle_cross_pass_queries"), &[2 * CYCLE_RUNS, HIDDEN])?;
         let kv_queries = ck.f32s(&llm("middle_cycle_cross_pass_kv_queries"), &[2 * CYCLE_RUNS, HIDDEN])?;
@@ -344,6 +371,7 @@ impl<'d> DeviceWeights<'d> {
             .collect::<Result<Vec<_>, _>>()?;
         let norm = ck.bytes(&llm("norm.weight"), "BF16", &[HIDDEN])?;
         let mut weights = Self {
+            dense,
             embed,
             embed_norm: Dev::upload_f32(
                 dev,
@@ -356,7 +384,7 @@ impl<'d> DeviceWeights<'d> {
             layers: Vec::with_capacity(LAYERS),
         };
         for l in 0..LAYERS {
-            weights.layers.push(layer(dev, &mut ck, l)?);
+            weights.layers.push(layer(dev, &mut ck, l, dense)?);
             progress(&format!("layer {l} loaded"));
         }
         Ok(weights)

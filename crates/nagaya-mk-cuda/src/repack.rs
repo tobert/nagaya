@@ -61,6 +61,16 @@ pub fn k_slice(k: usize) -> Result<usize, String> {
     })
 }
 
+/// The format of dense weights (`J`, `wo`, `head`) in `OP_PROJ`, `OP_OUT_MIX`, and `OP_MATMUL_BF16`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DenseFormat {
+    /// Original `bf16` weights with 3-term `bf16` MMA (default).
+    #[default]
+    Bf16,
+    /// Block-scaled MXFP8 (`e4m3` + `ue8m0` per 32 channels) with native `m16n8k32` MMA.
+    Mxfp8,
+}
+
 /// The cut of one matmul into work items. It comes from `N` and `K` only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MatmulShape {
@@ -101,14 +111,27 @@ impl MatmulShape {
         self.tiles() * self.slices()
     }
 
-    /// Bytes of one item.
+    /// Bytes of one item in `bf16`.
     pub fn item_bytes(&self) -> usize {
         COLUMN_TILE * self.kt * 2
     }
 
-    /// Bytes of the whole repacked weight: the bytes of `W`.
+    /// Bytes of one item in `dense`.
+    pub fn item_bytes_for(&self, dense: DenseFormat) -> usize {
+        match dense {
+            DenseFormat::Bf16 => self.item_bytes(),
+            DenseFormat::Mxfp8 => COLUMN_TILE * self.kt + 512,
+        }
+    }
+
+    /// Bytes of the whole repacked weight in `bf16`: the bytes of `W`.
     pub fn packed_bytes(&self) -> usize {
         self.items() * self.item_bytes()
+    }
+
+    /// Bytes of the whole repacked weight in `dense`.
+    pub fn packed_bytes_for(&self, dense: DenseFormat) -> usize {
+        self.items() * self.item_bytes_for(dense)
     }
 
     /// MMA steps of one item.
@@ -269,6 +292,137 @@ fn for_each_word(shape: &MatmulShape, mut f: impl FnMut(usize, usize)) {
     debug_assert_eq!(dst, shape.packed_bytes());
 }
 
+/// Decode an unsigned 7-bit E4M3FN magnitude code (`0..=126`) to `f32`.
+fn decode_e4m3_mag(code: u8) -> f32 {
+    let exp = u32::from((code >> 3) & 0xF);
+    let man = f32::from(code & 7);
+    if exp == 0 {
+        man * f32::from_bits(118u32 << 23)
+    } else {
+        (8.0 + man) * f32::from_bits((exp + 117) << 23)
+    }
+}
+
+/// Encode `f32` to E4M3FN (nearest even, saturated at ±448), matching `cvt.rn.satfinite.e4m3x2.f32`.
+fn encode_e4m3_rn(x: f32) -> u8 {
+    static TABLE: std::sync::OnceLock<[f32; 127]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| std::array::from_fn(|i| decode_e4m3_mag(i as u8)));
+    let sign = if x.is_sign_negative() { 0x80u8 } else { 0u8 };
+    let ax = x.abs();
+    if ax >= 448.0 {
+        return sign | 126;
+    }
+    let idx = table.partition_point(|&v| v < ax);
+    if idx == 0 {
+        return sign;
+    }
+    let lo = table[idx - 1];
+    let hi = table[idx];
+    let dl = ax - lo;
+    let dh = hi - ax;
+    let code = if dl < dh || (dl == dh && ((idx - 1) & 1) == 0) {
+        (idx - 1) as u8
+    } else {
+        idx as u8
+    };
+    sign | code
+}
+
+fn encode_ue8m0_ceil(amax: f32) -> u8 {
+    let raw = amax * f32::from_bits(0x3b12_4925);
+    if raw <= f32::from_bits(1u32 << 22) {
+        0
+    } else {
+        (((raw.to_bits() + 0x007f_ffff) & 0x7f80_0000) >> 23).min(254) as u8
+    }
+}
+
+fn ue8m0_inv(byte: u8) -> f32 {
+    if byte == 0 {
+        f32::from_bits(254u32 << 23)
+    } else {
+        1.0f32 / f32::from_bits(u32::from(byte) << 23)
+    }
+}
+
+/// Quantize a row-major `bf16` weight matrix `W[n, k]` to MXFP8 (`e4m3` + `ue8m0` per 32 channels) and repack into
+/// the item layout read by `mm_item_partials` under `MK_DENSE_MXFP8`.
+pub fn repack_mxfp8_from_bf16(bf16: &[u8], shape: &MatmulShape) -> Result<Vec<u8>, String> {
+    check_len("the weight", bf16, shape)?;
+    let steps_per_item = shape.kt / 32;
+    let steps_per_warp = steps_per_item / K_WARPS;
+    if !shape.kt.is_multiple_of(K_WARPS * 32) || steps_per_warp > 4 {
+        return Err(format!(
+            "MXFP8 dense repack requires kt to be a multiple of {} with at most 4 steps/warp; got kt={}",
+            K_WARPS * 32,
+            shape.kt
+        ));
+    }
+    let blocks_per_row = shape.k / 32;
+    let mut codes = vec![0u8; shape.n * shape.k];
+    let mut scales = vec![0u8; shape.n * blocks_per_row];
+    for row in 0..shape.n {
+        let row_bf16 = &bf16[row * shape.k * 2..(row + 1) * shape.k * 2];
+        let row_codes = &mut codes[row * shape.k..(row + 1) * shape.k];
+        let row_scales = &mut scales[row * blocks_per_row..(row + 1) * blocks_per_row];
+        for blk in 0..blocks_per_row {
+            let mut vals = [0.0f32; 32];
+            let mut amax = 0.0f32;
+            for (i, slot) in vals.iter_mut().enumerate() {
+                let off = (blk * 32 + i) * 2;
+                let u = u16::from_le_bytes([row_bf16[off], row_bf16[off + 1]]);
+                let v = f32::from_bits(u32::from(u) << 16);
+                *slot = v;
+                amax = amax.max(v.abs());
+            }
+            let sb = encode_ue8m0_ceil(amax);
+            let inv = ue8m0_inv(sb);
+            row_scales[blk] = sb;
+            for (i, &val) in vals.iter().enumerate() {
+                row_codes[blk * 32 + i] = encode_e4m3_rn(val * inv);
+            }
+        }
+    }
+    let item_bytes = shape.item_bytes_for(DenseFormat::Mxfp8);
+    let mut packed = vec![0u8; shape.packed_bytes_for(DenseFormat::Mxfp8)];
+    let slices = shape.slices();
+    for tile in 0..shape.tiles() {
+        for slice in 0..slices {
+            let item = tile * slices + slice;
+            let dst = &mut packed[item * item_bytes..(item + 1) * item_bytes];
+            let k_slice_base = slice * shape.kt;
+            for step in 0..steps_per_item {
+                let k_step_base = k_slice_base + step * 32;
+                for lane in 0..32 {
+                    let (g, t) = (lane / 4, lane % 4);
+                    for reg in 0..4 {
+                        let row = tile * COLUMN_TILE + g + 8 * (reg % 2);
+                        let word = t + 4 * (reg / 2);
+                        let src_off = row * shape.k + k_step_base + word * 4;
+                        let dst_off = step * 512 + lane * 16 + reg * 4;
+                        dst[dst_off..dst_off + 4].copy_from_slice(&codes[src_off..src_off + 4]);
+                    }
+                }
+            }
+            let scale_dst_base = COLUMN_TILE * shape.kt;
+            let blk_slice_base = k_slice_base / 32;
+            for warp in 0..K_WARPS {
+                for chunk in 0..16 {
+                    let g = chunk / 2;
+                    let t = chunk % 2;
+                    let row = tile * COLUMN_TILE + g + 8 * t;
+                    let dst_off = scale_dst_base + (warp * 16 + chunk) * 4;
+                    for j in 0..steps_per_warp {
+                        let blk = blk_slice_base + warp * steps_per_warp + j;
+                        dst[dst_off + j] = scales[row * blocks_per_row + blk];
+                    }
+                }
+            }
+        }
+    }
+    Ok(packed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,5 +579,21 @@ mod tests {
         assert!(shape.descriptor(513, 0x1000, 0x2000, 0x3000, 0x4000).is_err());
         let error = shape.descriptor(1, 0x1000, 0x2008, 0x3000, 0x4000).unwrap_err();
         assert!(error.contains("repacked weight") && error.contains("16"), "{error}");
+    }
+
+    #[test]
+    fn mxfp8_dense_repack_packs_item_bytes_and_scales_cleanly() {
+        let shape = MatmulShape::new(32, 2304).unwrap();
+        assert_eq!(shape.item_bytes_for(DenseFormat::Bf16), 24_576);
+        assert_eq!(shape.item_bytes_for(DenseFormat::Mxfp8), 12_800);
+        let bf16: Vec<u8> = (0..shape.n * shape.k).flat_map(|_| 0x3f80u16.to_le_bytes()).collect();
+        let packed = repack_mxfp8_from_bf16(&bf16, &shape).unwrap();
+        assert_eq!(packed.len(), shape.packed_bytes_for(DenseFormat::Mxfp8));
+        // Scale byte for amax = 1.0: raw = 1/448 -> ceil pow2 = 2^-8 -> biased exponent 119.
+        let item0_scales = &packed[COLUMN_TILE * shape.kt..shape.item_bytes_for(DenseFormat::Mxfp8)];
+        assert_eq!(item0_scales[0], 119);
+        assert_eq!(item0_scales[1], 119);
+        assert_eq!(item0_scales[2], 119);
+        assert_eq!(item0_scales[3], 0);
     }
 }

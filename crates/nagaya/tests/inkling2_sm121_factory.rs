@@ -73,6 +73,20 @@ fn config_reads_the_cache_format_and_refuses_a_bad_one() {
     table.insert("cache".to_owned(), toml::Value::Integer(16));
     let error = cache(&table).unwrap_err().message;
     assert!(error.contains("`cache`") && error.contains("16"), "{error}");
+
+    table.remove("cache");
+    let dense = |table: &toml::Table| {
+        inkling2_sm121::config(table).map(|config| nagaya_mk_inkling2_sm121::spec::dense_name(config.dense))
+    };
+    assert_eq!(dense(&table).unwrap(), "bf16");
+    for name in ["bf16", "mxfp8"] {
+        table.insert("dense".to_owned(), toml::Value::String(name.to_owned()));
+        assert_eq!(dense(&table).unwrap(), name);
+    }
+    table.insert("dense".to_owned(), toml::Value::String("int4".to_owned()));
+    assert!(dense(&table).unwrap_err().message.contains("`mxfp8`"));
+    table.insert("dense".to_owned(), toml::Value::Integer(8));
+    assert!(dense(&table).unwrap_err().message.contains("`dense`"));
 }
 
 #[cfg(feature = "cuda")]

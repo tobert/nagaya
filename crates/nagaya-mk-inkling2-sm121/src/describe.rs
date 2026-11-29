@@ -51,7 +51,7 @@ mod gpu {
         let dir = &config.model_dir;
         let limits = spec::plan(config)?;
         let model = Model::read(dir)?;
-        let device = CudaDevice::open_by_pci(pci, config.cache.cubin())?;
+        let device = CudaDevice::open_by_pci(pci, config.cache.cubin_for(config.dense))?;
         let config_path = dir.join("config.json");
         let config_text = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("cannot read `{}`: {e}", config_path.display()))?;
@@ -74,7 +74,7 @@ mod gpu {
     pub fn open_problem(config: &Config, pci: &str, freed_bytes: u64) -> Option<String> {
         let check = || -> Result<Option<String>, String> {
             let limits = spec::plan(config)?;
-            let device = CudaDevice::open_by_pci(pci, config.cache.cubin())?;
+            let device = CudaDevice::open_by_pci(pci, config.cache.cubin_for(config.dense))?;
             let (available, total) = device.available_bytes()?;
             Ok(open_memory_problem(
                 device_bytes(&limits),

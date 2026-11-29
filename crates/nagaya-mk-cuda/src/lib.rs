@@ -79,6 +79,38 @@ pub const INKLING2_BLOCK_PROFILE_CACHE_BF16_CUBIN: &[u8] = include_bytes!(concat
     "/megakernel_inkling2_block_profile_sm121_cache_bf16.cubin"
 ));
 
+/// Compiled `sm_121a` `.cubin`s with MXFP8 dense weights (`J`, `wo`, `head`).
+#[cfg(feature = "cuda")]
+pub const INKLING2_CACHE_F32_DENSE_MXFP8_CUBIN: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/megakernel_inkling2_sm121_cache_f32_dense_mxfp8.cubin"
+));
+#[cfg(feature = "cuda")]
+pub const INKLING2_CACHE_BF16_DENSE_MXFP8_CUBIN: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/megakernel_inkling2_sm121_cache_bf16_dense_mxfp8.cubin"
+));
+#[cfg(feature = "cuda")]
+pub const INKLING2_CACHE_E4M3_DENSE_MXFP8_CUBIN: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/megakernel_inkling2_sm121_cache_e4m3_dense_mxfp8.cubin"
+));
+#[cfg(feature = "cuda")]
+pub const INKLING2_BLOCK_CACHE_F32_DENSE_MXFP8_CUBIN: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/megakernel_inkling2_block_sm121_cache_f32_dense_mxfp8.cubin"
+));
+#[cfg(feature = "cuda")]
+pub const INKLING2_BLOCK_CACHE_BF16_DENSE_MXFP8_CUBIN: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/megakernel_inkling2_block_sm121_cache_bf16_dense_mxfp8.cubin"
+));
+#[cfg(feature = "cuda")]
+pub const INKLING2_BLOCK_CACHE_E4M3_DENSE_MXFP8_CUBIN: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/megakernel_inkling2_block_sm121_cache_e4m3_dense_mxfp8.cubin"
+));
+
 /// Compiled `sm_121a` `.cubin` for Inkling 2 profiling (`MK_PROFILE`).
 #[cfg(feature = "cuda")]
 pub const INKLING2_PROFILE_CUBIN: &[u8] =

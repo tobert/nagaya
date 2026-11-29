@@ -264,6 +264,7 @@ impl<'d> Rig<'d> {
                 scratch: scratch.ptr(),
                 scratch_layout: &scratch_layout,
                 format: CacheFormat::F32,
+                dense: self.weights.dense,
                 message_queries: if plan.messages {
                     self.weights.message_queries[plan.layer - 6].ptr()
                 } else {

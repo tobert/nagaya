@@ -265,7 +265,8 @@ __device__ __forceinline__ void pr_check(const MkTaskDescriptor& task, const MkT
                                     2 * static_cast<uint64_t>(rows) * PR_TAPS;
     if (worker_count() != MK_WORKERS || table == nullptr || rows == 0 || rows > MM_MAX_ROWS || task.kt != 768 ||
         task.k != 2304 || task.group_items != 3 || tiles != pr_tiles(full).end || task.items != tiles * 3 ||
-        task.item_bytes != MM_TILE * 768 * 2 || dynamic_smem_bytes() < MM_SMEM_BYTES ||
+        task.item_bytes != mm_item_bytes(768) || !mm_dense_shape_ok(768, task.a) ||
+        !mm_dense_shape_ok(768, table->ptr[MK_PROJ_TABLE_X_K]) || !mm_dense_shape_ok(768, table->ptr[MK_PROJ_TABLE_X_V]) || dynamic_smem_bytes() < MM_SMEM_BYTES ||
         (task.flags & ~(FLAG_NORM | FLAG_FULL_LAYER | FLAG_F32 | FLAG_BF16)) != 0 || !cache_flags_ok(task.flags) ||
         task.layer == 0 || task.layer % 64 != 0 || (full ? task.pos0 + rows > task.layer : rows > task.layer) ||
         (table->ptr[MK_PROJ_TABLE_K_OUT] & 15) != 0 || (table->ptr[MK_PROJ_TABLE_V_OUT] & 15) != 0 || (task.flags & FLAG_NORM) == 0 || (task.a & 7) != 0 ||
