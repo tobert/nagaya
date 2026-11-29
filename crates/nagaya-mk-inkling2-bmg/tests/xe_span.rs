@@ -11,7 +11,7 @@ use nagaya_abi::{Engine, PartKind, Slots, State};
 use nagaya_family_inkling2::tokenizer::Tokenizer;
 use nagaya_mk_inkling2_bmg::{
     Inkling2Engine, cartridge,
-    spec::{Config, DEFAULT_EXTRA_RUNS, DEFAULT_MAX_BLOCK, KvFormat},
+    spec::{Config, DEFAULT_EXTRA_RUNS, DEFAULT_MAX_BLOCK, KvFormat, WINDOW},
 };
 use nagaya_store::{
     ContentId, Snapshot, cartridge::Artifact, cartridge::Manifest, identity_digest, snapshot_from_engine,
@@ -94,14 +94,23 @@ fn a_span_mounted_behind_its_own_prefix_gives_the_bits_of_its_context() {
     let prose = "A short note from one member of a swarm: the packer should keep the largest items for the end, \
                  and it should test each bin from the fullest to the emptiest before it opens a new one.";
     let other = "A different preamble of another length. The summarizer reads the notes of two members below.\n";
-    let prefix = tokenizer
+    let short_prefix = tokenizer
         .encode_content("The task: pack items into bins of size 1.\n")
         .unwrap();
+    // A prefix longer than one sliding window: a short span behind it takes ring rows from the middle of the prefix's
+    // window, not from position 0.
+    let long_prefix = tokenizer.encode_content(include_str!("xe_layer_ops.rs")).unwrap();
+    assert!(long_prefix.len() > WINDOW + 64);
     let suffix = tokenizer.encode_content("\nWhat does the note say?").unwrap();
     // A span shorter than one window, and a span longer than one.
-    for (label, span) in [
-        ("short", tokenizer.encode_content(prose).unwrap()),
-        ("long", tokenizer.encode_content(source).unwrap()),
+    for (label, prefix, span) in [
+        ("short", &short_prefix, tokenizer.encode_content(prose).unwrap()),
+        ("long", &short_prefix, tokenizer.encode_content(source).unwrap()),
+        (
+            "short behind a long prefix",
+            &long_prefix,
+            tokenizer.encode_content(prose).unwrap(),
+        ),
     ] {
         for slot in 0..3 {
             assert_eq!(engine.slot_clear(slot), nagaya_abi::WriteResult::Ok);

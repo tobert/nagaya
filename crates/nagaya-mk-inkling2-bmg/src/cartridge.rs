@@ -528,10 +528,12 @@ pub(crate) fn mount_with_producer(
     let layout = layout(&limits)?;
     fits(engine, layout, destination_slot, end)?;
     for (part, limits) in layout.iter().enumerate().filter(|(_, limits)| limits.is_row()) {
+        // A ring span must cover the whole window before its end (`Coverage::fits`). The live prefix holds its last
+        // window, and the rows that the mount reads, `ring_start..prefix`, lie inside it.
         let start = match limits.kind {
             PartKind::Cells => 0,
             _ if ring_head == 0 => continue,
-            _ => ring_start,
+            _ => prefix.saturating_sub(WINDOW as u64),
         };
         engine.coverage().ok_or("engine has no coverage capability")?.fits(
             &CoverageSpan {
