@@ -2,6 +2,9 @@
 #![cfg(feature = "xe")]
 
 mod common;
+#[cfg(feature = "oracle-pages")]
+#[path = "common/page_bounds.rs"]
+mod page_bounds;
 
 use common::{Which, card};
 use nagaya_abi::{Engine, PartKind, Slots, State};
@@ -657,6 +660,18 @@ fn grouped_decode_compares_full_model_batches() {
 #[test]
 #[ignore = "exclusive B70 and Inkling 2 Mini weights"]
 fn page_selection_answers_at_depth() {
+    page_selection_study(false);
+}
+
+#[cfg(feature = "oracle-pages")]
+#[test]
+#[ignore = "exclusive B70 and Inkling 2 Mini weights"]
+fn page_selection_with_distractors() {
+    page_selection_study(true);
+}
+
+#[cfg(feature = "oracle-pages")]
+fn page_selection_study(distractors: bool) {
     assert!(!common::model_absent(Which::Mini));
     let depth = std::env::var("NAGAYA_PAGE_STUDY_DEPTH").map_or(65_536, |value| value.parse().unwrap());
     assert!([16_384, 65_536, 131_072].contains(&depth));
@@ -680,19 +695,61 @@ fn page_selection_answers_at_depth() {
     };
     let mut corpus = tokenizer.encode("<|message_system|><|content_text|>Thinking effort level: none<|end_message|><|message_user|><|content_text|>").unwrap();
     let filler = tokenizer.encode_content(include_str!("xe_bits.rs")).unwrap();
-    for (position, text) in [
-        (
-            64,
-            "\n// File: src/registry.rs\npub const ORCHID_ROUTE: &str = \"vireo\";\n",
-        ),
-        (
-            8192,
-            "\n// File: src/routes.rs\n// Route vireo dispatches to the function archive_heliotrope.\n",
-        ),
-        (depth - 16, "\nEnd of source files.\n"),
-    ] {
+    let sources: &[(usize, &str)] = if distractors {
+        assert!(depth >= 65_536);
+        &[
+            (64, "\n// src/registry.rs\npub const ORCHID_ROUTE: &str = \"vireo\";\n"),
+            (
+                4096,
+                "\n// tests/mock_registry.rs\npub const ORCHID_ROUTE: &str = \"mock_vireo\";\n",
+            ),
+            (
+                8192,
+                "\n// src/routes.rs\n// Route vireo dispatches to archive_heliotrope.\n",
+            ),
+            (
+                16384,
+                "\n// tests/mock_routes.rs\n// Routes mock_vireo and mock_kestrel dispatch to archive_mock.\n",
+            ),
+            (32768, "\n// src/config.rs\npub const IRIS_ROUTE: &str = \"kestrel\";\n"),
+            (
+                40960,
+                "\n// tests/mock_config.rs\npub const IRIS_ROUTE: &str = \"mock_kestrel\";\n",
+            ),
+            (
+                57344,
+                "\n// src/dispatch.rs\n// Route kestrel dispatches to persist_marigold.\n",
+            ),
+        ]
+    } else {
+        &[
+            (
+                64,
+                "\n// File: src/registry.rs\npub const ORCHID_ROUTE: &str = \"vireo\";\n",
+            ),
+            (
+                8192,
+                "\n// File: src/routes.rs\n// Route vireo dispatches to the function archive_heliotrope.\n",
+            ),
+        ]
+    };
+    for (position, text) in sources
+        .iter()
+        .copied()
+        .chain([(depth - 16, "\nEnd of source files.\n")])
+    {
         corpus.extend(filler.iter().copied().cycle().take(position - corpus.len()));
         corpus.extend(tokenizer.encode_content(text).unwrap());
+    }
+    let index_start = Instant::now();
+    let source_index = distractors.then(|| RouteSourceIndex::from_files(sources));
+    let index_build = index_start.elapsed();
+    if let Some(index) = &source_index {
+        eprintln!(
+            "source index build {index_build:?}, {} bindings, {} dispatch sites",
+            index.bindings.len(),
+            index.dispatch.len()
+        );
     }
     let started = Instant::now();
     let end = feed(&mut engine, 0, 0, &corpus);
@@ -722,39 +779,85 @@ fn page_selection_answers_at_depth() {
         );
     };
     let mut dense_passes = 0;
-    for (question, expected) in [
-        (
-            "\nWhat exact constant is declared in src/registry.rs? Reply with the identifier.",
-            "ORCHID_ROUTE",
-        ),
-        (
-            "\nWhich exact function does ORCHID_ROUTE dispatch to? Reply with the function identifier.",
-            "archive_heliotrope",
-        ),
-    ] {
+    let mut indexed_passes = 0;
+    let questions = if distractors {
+        [
+            (
+                "\nWhich exact function does the production ORCHID_ROUTE dispatch to? Reply with only the function identifier.",
+                "archive_heliotrope",
+                [0, 128],
+            ),
+            (
+                "\nWhich exact function does the production IRIS_ROUTE dispatch to? Reply with only the function identifier.",
+                "persist_marigold",
+                [512, 896],
+            ),
+        ]
+    } else {
+        [
+            (
+                "\nWhat exact constant is declared in src/registry.rs? Reply with the identifier.",
+                "ORCHID_ROUTE",
+                [0, 128],
+            ),
+            (
+                "\nWhich exact function does ORCHID_ROUTE dispatch to? Reply with the function identifier.",
+                "archive_heliotrope",
+                [0, 128],
+            ),
+        ]
+    };
+    for (question, expected, pinned) in questions {
+        let lookup_start = Instant::now();
+        let indexed = source_index.as_ref().map(|index| {
+            index
+                .windows(question)
+                .expect("the source index must resolve the production route")
+        });
+        let lookup = lookup_start.elapsed();
+        if let Some(windows) = indexed {
+            eprintln!("indexed windows {windows:?}; source lookup {lookup:?}");
+        }
         let mut cue = tokenizer.encode_content(question).unwrap();
         cue.extend(
             tokenizer
                 .encode("<|end_message|><|message_model|><|content_text|>")
                 .unwrap(),
         );
+        let capture_start = Instant::now();
         restore(&mut engine, 0);
         let (&last, body) = cue.split_last().unwrap();
         feed(&mut engine, 0, end, body);
         let capture = engine.capture_full_attention(0, last, 7).unwrap();
+        let capture_time = capture_start.elapsed();
         let ranking_start = Instant::now();
         let auto = exact_mass_windows(&capture, end as usize);
+        let exact_time = ranking_start.elapsed();
+        eprintln!("dense restore and query capture {capture_time:?}; exact windows {auto:?}; ranking {exact_time:?}");
+        let sketch = distractors.then(|| sketch_windows(&capture, end as usize));
         drop(capture);
-        eprintln!("automatic windows {auto:?}; host ranking {:?}", ranking_start.elapsed());
 
         let mut modes = vec![
             ("dense", 0, None),
-            ("pinned", 0, Some([0, 128])),
+            ("pinned", 0, Some(pinned)),
             ("automatic", 0, Some(auto)),
         ];
+        if let Some((windows, build, rank)) = sketch {
+            eprintln!("sketch windows {windows:?}; bounds build {build:?}; ranking {rank:?}");
+            modes.push(("sketch", 0, Some(windows)));
+        }
+        if let Some(windows) = indexed {
+            modes.push(("source-index", 0, Some(windows)));
+        }
         if ram {
-            modes.push(("pinned-ram", 1, Some([0, 128])));
+            modes.push(("pinned-ram", 1, Some(pinned)));
             modes.push(("automatic-ram", 1, Some(auto)));
+            if let Some(windows) = indexed {
+                modes.push(("source-index-ram", 1, Some(windows)));
+            }
+            if let Some((windows, _, _)) = sketch {
+                modes.push(("sketch-ram", 1, Some(windows)));
+            }
         }
         for (mode, slot, windows) in modes {
             let staging = Instant::now();
@@ -764,7 +867,9 @@ fn page_selection_answers_at_depth() {
                 engine.enable_compact_oracle(slot).unwrap();
             }
             let staging = staging.elapsed();
+            let readout_start = Instant::now();
             let (reply, first) = answer(&mut engine, &tokenizer, slot, end, question, 96);
+            let readout = readout_start.elapsed();
             let mut step_times = Vec::new();
             for &token in &filler[..16] {
                 let pos = engine.slot_high(slot);
@@ -774,16 +879,50 @@ fn page_selection_answers_at_depth() {
             }
             step_times.sort_unstable();
             let decode = step_times[step_times.len() / 2];
-            let correct = reply.contains(expected);
+            let correct = if distractors {
+                reply.trim().trim_matches('`') == expected
+            } else {
+                reply.contains(expected)
+            };
             if mode == "dense" {
                 dense_passes += usize::from(correct);
             }
+            let hits = windows.map_or(2, |windows| {
+                let evidence = [pinned[0] + u16::from(pinned[0] == 0), pinned[1]];
+                evidence
+                    .into_iter()
+                    .filter(|page| {
+                        windows
+                            .iter()
+                            .any(|&start| (start..start + (WINDOW / 64) as u16).contains(page))
+                    })
+                    .count()
+            });
+            if mode == "source-index" {
+                indexed_passes += usize::from(correct && hits == 2);
+            }
+            let selection = match mode {
+                "automatic" | "automatic-ram" => capture_time + exact_time,
+                "sketch" | "sketch-ram" => {
+                    let (_, build, rank) = sketch.unwrap();
+                    capture_time + build + rank
+                }
+                "source-index" | "source-index-ram" => lookup,
+                _ => Duration::ZERO,
+            };
+            let total = selection + staging + readout;
             eprintln!(
-                "{mode}: exact {correct}, restore {staging:?}, first {first:?}, median decode {decode:?}, expected {expected}, answer {reply:?}"
+                "{mode}: evidence {hits}/2, total {total:?}, exact {correct}, restore {staging:?}, first {first:?}, median decode {decode:?}, expected {expected}, answer {reply:?}"
             );
         }
     }
     assert_eq!(dense_passes, 2, "the dense control must pass before judging selection");
+    if distractors {
+        assert_eq!(
+            indexed_passes, 2,
+            "the source index must recover both evidence pages and the exact answer"
+        );
+    }
 }
 
 #[cfg(feature = "oracle-pages")]
@@ -792,7 +931,6 @@ fn exact_mass_windows(capture: &nagaya_mk_inkling2_bmg::engine::FullAttentionCap
     use nagaya_mk_inkling2_bmg::host::ops::{HEAD_DIM, HEADS, KV_HEADS, REL_EXTENT, relative_logits};
     use rayon::prelude::*;
     const PAGE: usize = 64;
-    const SPAN: usize = WINDOW / PAGE;
     let kv_rows = capture.keys.as_chunks::<{ KV_HEADS * HEAD_DIM }>().0;
     let far_pages = ((prefix - (WINDOW - 1)) / 32 * 32) / PAGE;
     let projection: Vec<_> = capture
@@ -839,6 +977,62 @@ fn exact_mass_windows(capture: &nagaya_mk_inkling2_bmg::engine::FullAttentionCap
     let page: Vec<f64> = (0..far_pages)
         .map(|i| per_head.iter().map(|head| head[i]).sum())
         .collect();
+    best_window_pair(&page)
+}
+
+#[cfg(feature = "oracle-pages")]
+fn sketch_windows(
+    capture: &nagaya_mk_inkling2_bmg::engine::FullAttentionCapture,
+    prefix: usize,
+) -> ([u16; 2], Duration, Duration) {
+    use half::bf16;
+    use nagaya_mk_inkling2_bmg::host::ops::{HEAD_DIM, HEADS, KV_HEADS};
+    use rayon::prelude::*;
+    const PAGE: usize = 64;
+    const GROUP: usize = HEADS / KV_HEADS;
+    let started = Instant::now();
+    let far_pages = ((prefix - (WINDOW - 1)) / 32 * 32) / PAGE;
+    let rows = capture.keys.as_chunks::<{ KV_HEADS * HEAD_DIM }>().0;
+    let bounds: Vec<Vec<_>> = (0..KV_HEADS)
+        .into_par_iter()
+        .map(|kv_head| {
+            rows.as_chunks::<PAGE>().0[..far_pages]
+                .iter()
+                .map(|page| {
+                    let keys: [[bf16; HEAD_DIM]; PAGE] = std::array::from_fn(|row| {
+                        std::array::from_fn(|dim| bf16::from_bits(page[row][kv_head * HEAD_DIM + dim]))
+                    });
+                    page_bounds::Bounds::for_page(&keys)
+                })
+                .collect()
+        })
+        .collect();
+    let build = started.elapsed();
+    let started = Instant::now();
+    let scale = (HEAD_DIM as f32).sqrt().recip();
+    let per_head: Vec<Vec<f64>> = (0..HEADS)
+        .into_par_iter()
+        .map(|head| {
+            let q = &capture.queries.as_chunks::<HEAD_DIM>().0[head];
+            let scores: Vec<_> = bounds[head / GROUP].iter().map(|page| page.score(q) * scale).collect();
+            let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut weights: Vec<_> = scores.iter().map(|&score| f64::from(score - max).exp()).collect();
+            let total = weights.iter().sum::<f64>();
+            weights.iter_mut().for_each(|weight| *weight /= total);
+            weights
+        })
+        .collect();
+    // Give each head equal weight when combining its far-page bounds.
+    let page: Vec<f64> = (0..far_pages)
+        .map(|i| per_head.iter().map(|head| head[i]).sum())
+        .collect();
+    let windows = best_window_pair(&page);
+    (windows, build, started.elapsed())
+}
+
+#[cfg(feature = "oracle-pages")]
+fn best_window_pair(page: &[f64]) -> [u16; 2] {
+    const SPAN: usize = WINDOW / 64;
     let windows: Vec<f64> = page.windows(SPAN).map(|span| span.iter().sum()).collect();
     let mut best = (f64::NEG_INFINITY, [0, SPAN as u16]);
     for (i, &left) in windows.iter().enumerate() {
@@ -849,4 +1043,72 @@ fn exact_mass_windows(capture: &nagaya_mk_inkling2_bmg::engine::FullAttentionCap
         }
     }
     best.1
+}
+
+/// Index the declarations and dispatch annotations in the synthetic source fixture.
+#[cfg(feature = "oracle-pages")]
+#[derive(Default)]
+struct RouteSourceIndex<'a> {
+    bindings: std::collections::HashMap<&'a str, (&'a str, u16)>,
+    dispatch: std::collections::HashMap<&'a str, u16>,
+}
+
+#[cfg(feature = "oracle-pages")]
+impl<'a> RouteSourceIndex<'a> {
+    fn from_files(files: &[(usize, &'a str)]) -> Self {
+        let mut index = Self::default();
+        for &(position, text) in files {
+            let page = u16::try_from(position / 64).unwrap();
+            let mut lines = text.trim().lines();
+            if !lines.next().is_some_and(|header| header.starts_with("// src/")) {
+                continue;
+            }
+            for line in lines {
+                if let Some(decl) = line.strip_prefix("pub const ")
+                    && let Some((symbol, value)) = decl.split_once(": &str = \"")
+                    && let Some(route) = value.strip_suffix("\";")
+                {
+                    assert!(
+                        index.bindings.insert(symbol, (route, page)).is_none(),
+                        "duplicate binding {symbol}"
+                    );
+                }
+                if let Some(dispatch) = line.strip_prefix("// Route ")
+                    && let Some((route, _)) = dispatch.split_once(" dispatches to ")
+                {
+                    assert!(
+                        index.dispatch.insert(route, page).is_none(),
+                        "duplicate dispatch {route}"
+                    );
+                }
+            }
+        }
+        index
+    }
+
+    fn windows(&self, question: &str) -> Option<[u16; 2]> {
+        let (route, declaration) = question
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .find_map(|word| self.bindings.get(word))?;
+        let mut windows = [*declaration, *self.dispatch.get(route)?];
+        windows.sort_unstable();
+        (usize::from(windows[1] - windows[0]) >= WINDOW / 64).then_some(windows)
+    }
+}
+
+#[cfg(feature = "oracle-pages")]
+#[test]
+fn source_index_follows_the_production_route() {
+    let files = [
+        (64, "\n// tests/mock.rs\npub const LIVE_ROUTE: &str = \"mock\";\n"),
+        (
+            8192,
+            "\n// src/dispatch.rs\n// Route kestrel_backup dispatches to backup.\n",
+        ),
+        (16384, "\n// src/config.rs\npub const LIVE_ROUTE: &str = \"kestrel\";\n"),
+        (32768, "\n// src/dispatch.rs\n// Route kestrel dispatches to real.\n"),
+    ];
+    let index = RouteSourceIndex::from_files(&files);
+    assert_eq!(index.windows("Where does LIVE_ROUTE dispatch?"), Some([256, 512]));
+    assert_eq!(index.windows("Where does LIVE_ROUTE_BACKUP dispatch?"), None);
 }

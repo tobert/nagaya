@@ -619,6 +619,48 @@ larger code tasks. Before enabling automatic selection, measure answer
 quality with evidence spread across the prefix and include ranking and
 transfer costs in end-to-end latency.
 
+**64K distractor gate.** Two questions required matching a production
+constant to a dispatch target in a distant file. Each had lookalike mock
+entries. All selected paths had two 1,024-token windows plus the recent
+window. The BF16 extrema sketch normalized far-page scores within each
+head, then summed scores across heads to choose the two windows.
+
+| Mode | Exact answers | Evidence pages found | Restore to answer |
+| --- | ---: | ---: | ---: |
+| Dense | 2/2 | 4/4 | 687–692 ms |
+| Pinned | 2/2 | 4/4 | 605–608 ms |
+| Exact attention mass | 2/2 | 3/4 | 1,109–1,115 ms |
+| BF16 extrema sketch | 0/2 | 1/4 | 1,101–1,104 ms |
+
+The automatic totals include a separate dense restore and query capture
+(493–495 ms), ranking, and the selected replay. Sketch construction took
+6.0–8.2 ms and scoring took 0.63–0.76 ms. The sketch chose the same two
+windows for both questions, starting at pages 0 and 63. Exact attention
+mass found both dispatch targets but missed the second production
+constant. The second answer was still correct, so answer accuracy alone
+would overstate evidence coverage. The sketch failed the 64K quality
+gate.
+
+**64K source-index replay.** Build a fixture index from production
+declarations and dispatch annotations with token offsets. Look up the exact
+identifier in the question, follow its route key, and select one window per
+source location. The lookup used neither the expected answer nor a dense
+query capture. Both answers were exact and all four evidence pages were
+present. The index selected windows at pages 1 and 128 for ORCHID_ROUTE
+and 512 and 896 for IRIS_ROUTE.
+
+| Mode | Exact answers | Evidence pages found | Restore to answer including selection |
+| --- | ---: | ---: | ---: |
+| Dense | 2/2 | 4/4 | 686–696 ms |
+| Pinned | 2/2 | 4/4 | 606–609 ms |
+| Source index | 2/2 | 4/4 | 608–609 ms |
+
+Lookup took 1.7–2.0 µs on this two-binding fixture. Index construction
+took 5.5 µs and ran before the timed requests. This measures selection
+from explicit relations in synthetic source. To test repository discovery,
+build the index from actual Rust source and use questions whose answers
+require following references across files.
+
 ## Memory
 
 ### M1. Slots that grow

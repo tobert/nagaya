@@ -9,35 +9,9 @@ const D: usize = 128;
 const PAGES: usize = 1024;
 const RECENT: usize = 16;
 
-struct Bounds {
-    low: [bf16; D],
-    high: [bf16; D],
-}
-
-impl Bounds {
-    fn for_page(rows: &[[bf16; D]]) -> Self {
-        let mut low = rows[0];
-        let mut high = rows[0];
-        for row in &rows[1..] {
-            for (i, &value) in row.iter().enumerate() {
-                low[i] = low[i].min(value);
-                high[i] = high[i].max(value);
-            }
-        }
-        Self { low, high }
-    }
-
-    fn score(&self, query: &[f32; D]) -> f32 {
-        query
-            .iter()
-            .enumerate()
-            .map(|(i, &q)| {
-                let edge = if q < 0.0 { self.low[i] } else { self.high[i] };
-                q * edge.to_f32()
-            })
-            .sum()
-    }
-}
+#[path = "common/page_bounds.rs"]
+mod page_bounds;
+use page_bounds::Bounds;
 
 fn key_score(query: &[f32; D], key: &[bf16; D]) -> f32 {
     query.iter().zip(key).map(|(&q, &k)| q * k.to_f32()).sum()
