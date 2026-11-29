@@ -43,6 +43,15 @@ use nagaya_mk_inkling2_bmg::host::ops;
 
 const K: usize = 1152;
 
+/// The kernel and the form of the task of `run_down`. The tests run with one thread, and a test that sets this sets it
+/// back. 0: the first kernel, as each test before the block cubin. 1: the kernel of the block cubin, the same task. 2:
+/// the kernel of the block cubin, with a finisher item for each tile after the items of the pairs.
+static KERNEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn kernel_mode() -> u8 {
+    KERNEL.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// The tiles of a pair that one item covers (a pair has 36).
 const TPI: usize = 6;
 const BOUND: f64 = 4.0e-7;
@@ -163,7 +172,8 @@ fn down_task(
             ExpertFormat::Mxfp8 => OP_EXPERT_MXFP8,
         },
         flags: FLAG_PAIRS | FLAG_DOWN,
-        items: (bound * N / 64 / tpi) as u32,
+        items: (bound * N / 64 / tpi + if kernel_mode() == 2 { N / 64 } else { 0 }) as u32,
+        group_items: if kernel_mode() == 2 { (N / 64) as u32 } else { 0 },
         rows: (8 * tokens) as u32,
         a: x,
         b: bank.ptr,
@@ -240,12 +250,18 @@ fn run_down(
                 .unwrap();
         }
         ring.zero_device().unwrap();
-        run_with_watchdog(
-            &ring,
-            grid,
-            DEFAULT_BLOCK_THREADS,
-            dev.max_dynamic_shared_bytes().unwrap(),
-        );
+        if kernel_mode() == 0 {
+            run_with_watchdog(
+                &ring,
+                grid,
+                DEFAULT_BLOCK_THREADS,
+                dev.max_dynamic_shared_bytes().unwrap(),
+            );
+        } else {
+            // A lost arrival traps at the spin limit of the kernel, so the launch ends without a watchdog.
+            unsafe { ring.run_block_grid(grid, dev.max_block_dynamic_shared_bytes().unwrap()) }
+                .unwrap_or_else(|e| panic!("the launch in the block kernel: {e}"));
+        }
     }
     let result = DownRun {
         slots: download(dev, slots, 8 * tokens * N),
@@ -758,4 +774,60 @@ fn speed_of_the_down_op_for_8_experts_with_1_and_16_rows() {
     }
     dev.free_device(flush).unwrap();
     dev.free_device(checks).unwrap();
+}
+
+/// The block form of the down op (the kernel of the block cubin) gives the bits of the first form, with and without the
+/// finisher items, at each grid and at two cuts of the items. The list of one case has an empty pair, which counts at
+/// each tile and writes nothing. Each run leaves the counters of the tiles and of the row finisher at 0, and the second
+/// run in the same ring finds them so.
+#[test]
+fn the_block_form_and_its_finisher_items_give_the_bits_of_the_first_form() {
+    let Some(matrices) = matrices() else { return };
+    if std::env::var_os("NAGAYA_TEST_NO_BLOCK_CUBIN").is_some() {
+        eprintln!("cuda_down: the block form is skipped, NAGAYA_TEST_NO_BLOCK_CUBIN is set");
+        return;
+    }
+    let dev = open();
+    for m in &matrices {
+        let bank = upload_bank(&dev, m, false);
+        for (tokens, with_empty) in [(40usize, false), (16, true), (7, false)] {
+            let inp = inputs(m, tokens);
+            let mut pairs = pairs_of(tokens);
+            if with_empty {
+                pairs.insert(
+                    pairs.len() / 2,
+                    ExpertPair {
+                        expert: pairs[0].expert,
+                        count: 0,
+                        ..Default::default()
+                    },
+                );
+            }
+            for tpi in [3usize, 6] {
+                KERNEL.store(0, std::sync::atomic::Ordering::SeqCst);
+                let reference = run_down(&dev, m, &bank, &inp, tokens, &pairs, pairs.len(), 48, 1, false, tpi);
+                for mode in [1u8, 2] {
+                    for grid in GRIDS {
+                        KERNEL.store(mode, std::sync::atomic::Ordering::SeqCst);
+                        let got = run_down(&dev, m, &bank, &inp, tokens, &pairs, pairs.len(), grid, 2, false, tpi);
+                        KERNEL.store(0, std::sync::atomic::Ordering::SeqCst);
+                        let what = format!(
+                            "{}: {tokens} tokens, {tpi} tiles for an item, grid {grid}, the block kernel{}",
+                            m.name,
+                            if mode == 2 { " with finisher items" } else { "" }
+                        );
+                        assert_eq!(bits(&got.slots), bits(&reference.slots), "{what}: the slots");
+                        assert_eq!(bits(&got.out), bits(&reference.out), "{what}: the output");
+                        assert_eq!(bits(&got.state), bits(&reference.state), "{what}: the state");
+                        assert_eq!(bits(&got.rf), bits(&reference.rf), "{what}: the row factors");
+                        assert!(
+                            got.counters.iter().all(|c| *c == 0),
+                            "{what}: the counters {:?}",
+                            got.counters
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

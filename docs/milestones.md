@@ -1123,7 +1123,8 @@ tuning pass takes it.
 - **`PROJ` at 188 us, against the budget of 165 us.**
 - **`MIX` at 4 us, and the gates at 12 to 13 us.** Latency chains limit them.
 - **`ROUTE` at 8 us.** Three serial merges limit it.
-- **The tail of the finisher of `DOWN`.**
+- **The tail of the finisher of `DOWN`.** Done for a block (2026-11-29): finisher items in the block form. At
+  1 row the finisher of a tile is still in the block that arrives last.
 - **The `e4m3` attention at 49% of the peak, and `bf16` at 68%.** One step of 16 keys for each sync limits them.
 - **The register knife edge.** Each cache cubin keeps a pair of attention instances, because one instance spills
  . The peak sits in `quant.cuh` and `ops_moe.cuh`.
@@ -1151,7 +1152,7 @@ tuning pass takes it.
   at 512 rows (was 4.0); about 1.4 ms of it is the matmul, the merge of the 4 slices and the convolution. Since the
   split form (2026-11-29) the matmul task takes 0.45 ms and the rest 0.19 ms.
 - **The expert ops at many rows** (2026-11-29, `docs/gb10-research.md`, "The measure of 2026-11-29"). In the block
-  cubin `UP` of NVFP4 takes 2.18 ms a run at 512 rows (was 3.59) and `DOWN` 1.73 ms (was 2.99). The weights bound
+  cubin `UP` of NVFP4 takes 2.09 ms a run at 512 rows (was 3.59) and `DOWN` 1.43 ms (was 2.99). The weights bound
   `UP`: it reads a tile once for a run of 3 pairs of an expert, and the shared memory of a block bounds the run.
   Item P2 of the research doc has the ideas for the next step.
 - **The loads of a pair in a decode step.** An expert pass of the first cubin loads the expert, the count and the

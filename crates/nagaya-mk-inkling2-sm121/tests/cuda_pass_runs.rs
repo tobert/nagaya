@@ -269,6 +269,8 @@ impl<'d> Rig<'d> {
                 } else {
                     0
                 },
+                // This test launches each run in the first kernel.
+                block_kernel: false,
             };
             run_tasks(&plan, &shape, &env, &mut tables).unwrap_or_else(|e| panic!("{e}"))
         };

@@ -118,6 +118,8 @@ struct ShapeKey {
     logit_first: usize,
     logit_span: usize,
     /// The block form of PROJ (more than `BLOCK_FORM_ROWS_ABOVE` rows) has other descriptors and other scratch.
+    /// A list also depends on whether the device holds a block cubin (the finisher items of the down op), which the
+    /// key does not hold: a device keeps or lacks its block cubin for the whole life of a pass.
     block: bool,
 }
 
@@ -634,6 +636,7 @@ impl<'d> Pass<'d> {
                 } else {
                     0
                 },
+                block_kernel: self.dev.has_block_kernel(),
             };
             let tasks = run_tasks(plan, &shape, &env, &mut tables)?;
             // The order of the list orders the tasks (a task waits on the tasks before it), so a list that differs from the

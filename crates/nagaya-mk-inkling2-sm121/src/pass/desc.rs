@@ -46,13 +46,20 @@ pub const MIX_MAX_STACK: usize = 5;
 /// a pair: a decode step of 8 pairs has 32 items, and the claim of the later items balances their tails. The pick comes
 /// from the sweep of lane E. It is a host rule and not part of the identity: the bits of the op
 /// do not depend on it.
-pub fn up_tiles_per_item(_tokens: usize) -> usize {
-    9
+///
+/// A block of more than 16 rows takes 6 tiles. Sweep of 2026-11-29, a block of 512 rows in the block cubin: 6 tiles
+/// gave 93.8 ms for the 44 runs of NVFP4, 9 gave 95.6, 12 gave 96.4 and 18 gave 99.6.
+pub fn up_tiles_per_item(tokens: usize) -> usize {
+    if tokens > 16 { 6 } else { 9 }
 }
 
 /// The tiles of an item of the down op of the experts for `tokens` tokens: 3 tiles, so a decode step has 96 items..
-pub fn down_tiles_per_item(_tokens: usize) -> usize {
-    3
+///
+/// A block of more than 16 rows takes 6 tiles. Sweep of 2026-11-29, a block of 512 rows in the block cubin with the
+/// finisher items: 6 tiles gave 62.8 ms for the 44 runs of NVFP4, 3 gave 65.5, 9 gave 65.8, 12 gave 70.8 and 18 gave
+/// 73.1.
+pub fn down_tiles_per_item(tokens: usize) -> usize {
+    if tokens > 16 { 6 } else { 3 }
 }
 
 /// The width of the up and the down matrix of an expert in rows: gate and up of 1,152 columns, and the 2,304 outputs.
@@ -551,11 +558,16 @@ pub fn down(
     format: ExpertFormat,
     tokens: usize,
     tiles_per_item: usize,
+    finisher_items: bool,
     a: &ExpertAddrs,
     denominator: f32,
 ) -> Result<MkTaskDescriptor, String> {
     rows_in("down", tokens, 512)?;
     let tiles = EXPERT_ROWS / 64;
+    // With `finisher_items`, the task has one item for each tile after the items of the pairs, and `group_items` is
+    // their count: the blocks share the finishers of the tiles. Only the block form of the block cubin takes them
+    // ("The block form" of `kernels/experts.cuh`).
+    let finishers = if finisher_items { tiles } else { 0 };
     if tiles_per_item == 0 || !tiles.is_multiple_of(tiles_per_item) {
         return Err(format!(
             "{tiles_per_item} tiles for an item do not divide the {tiles} tiles of a pair. Use a divisor of {tiles}"
@@ -568,7 +580,11 @@ pub fn down(
     Ok(MkTaskDescriptor {
         opcode: expert_opcode(format),
         flags: FLAG_PAIRS | FLAG_DOWN,
-        items: count("count of items", expert_pair_bound(tokens) * tiles / tiles_per_item)?,
+        items: count(
+            "count of items",
+            expert_pair_bound(tokens) * tiles / tiles_per_item + finishers,
+        )?,
+        group_items: finishers as u32,
         rows: (8 * tokens) as u32,
         a: a.input,
         b: a.bank,
@@ -907,7 +923,7 @@ mod tests {
                 (36 / tu, tu, 2304, 2304, tokens)
             );
             assert_eq!(u.flags, FLAG_PAIRS | FLAG_UP);
-            let d = down(ExpertFormat::Mxfp8, tokens, td, &a, 1.25).unwrap();
+            let d = down(ExpertFormat::Mxfp8, tokens, td, false, &a, 1.25).unwrap();
             assert_eq!((u.p0, u.p1, d.p0, d.p1), (1.0, 1.5, 1.0, 1.25));
             assert_eq!(d.items as usize, bound * 36 / td);
             assert_eq!(d.pos0 as usize, td);
@@ -917,7 +933,12 @@ mod tests {
         }
         // A token has 8 pairs at most, so a decode step has 8 pairs of 4 up items or 12 down items: 32 and 96.
         assert_eq!(up(ExpertFormat::Nvfp4, 1, 1, 9, &a, 1.0).unwrap().items, 32);
-        assert_eq!(down(ExpertFormat::Nvfp4, 1, 3, &a, 1.0).unwrap().items, 96);
+        assert_eq!(down(ExpertFormat::Nvfp4, 1, 3, false, &a, 1.0).unwrap().items, 96);
+        // With finisher items, a task has one more item for each of the 36 tiles, and `group_items` is their count.
+        let plain = down(ExpertFormat::Nvfp4, 512, 3, false, &a, 1.0).unwrap();
+        let spread = down(ExpertFormat::Nvfp4, 512, 3, true, &a, 1.0).unwrap();
+        assert_eq!((plain.group_items, spread.group_items), (0, 36));
+        assert_eq!(spread.items, plain.items + 36);
         // A count of tiles that does not divide the 36 tiles of a pair is an error.
         for bad in [0usize, 5, 7, 8, 72] {
             assert!(
@@ -926,7 +947,7 @@ mod tests {
                     .contains("do not divide")
             );
             assert!(
-                down(ExpertFormat::Nvfp4, 1, bad, &a, 1.0)
+                down(ExpertFormat::Nvfp4, 1, bad, false, &a, 1.0)
                     .unwrap_err()
                     .contains("do not divide")
             );
