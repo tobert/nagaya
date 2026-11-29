@@ -2997,6 +2997,31 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
 
       The cache layout moved the bits of the gate output of `OP_PROJ`, because `OP_ATTN` now applies the sigmoid.
 
+  - **The rows form** (milestone 37 step 12, a batch of decode rows). **Proposed**, built (`gb10-rows`, stage A).
+    `FLAG_ROWS` (bit 12) makes each row of `OP_PROJ`, `OP_OUT_MIX` or the down mode of the expert op one token of its
+    own context, on its own slot at its own position. A row gives the bits of the same op run alone on its slot as a
+    block of one token. Reason: those three ops chain the convolution state of a slot across the rows of a block, and
+    in a batch the rows are separate contexts. The other ops of a pass already give each row the same bits at 1 to 16
+    rows.
+    - **The table of rows** (`RowTable`, `protocol.rs`; `MkRowTable` in `megakernel.cu`, 16-byte aligned): the
+      address of the positions (`u32` each), the count of rows (1 to 8, equal to the rows of the task), then for each
+      row its `conv` state (the 4 streams of `RunSlot::conv`, at `ROW_CONV_OFFSET_*`), `k_plane`, `v_plane` and
+      `plane_rows`. Its `window` is not read yet.
+    - **Where an op finds it:** `OP_PROJ` table slot 15 (`PROJ_TABLE_ROWS`; slots 11 to 14 keep row 0's pointers,
+      and `pos0` is 0); `OP_OUT_MIX` the state slot 11; the down mode of the expert op its conv-state slot 4.
+    - **The arithmetic:** each row takes its lags from its own state, as the first row of a block, and pushes
+      `[s1, s2, raw]`. The expression of the convolution is the one of the plain form.
+    - **The checks trap** on: a table that is null or not 16-byte aligned; a count that is 0, over 8 or not the rows
+      of the task; a null or misaligned pointer of a row; `plane_rows` that is 0 or not a multiple of 64; on a full
+      layer a position at or past `plane_rows`; two rows on one conv state, or (`OP_PROJ`) on one plane;
+      `FLAG_ROWS` with `FLAG_BLOCK_FORM`, or with the up mode.
+    - **The block cubins have no rows form:** their flag masks leave `FLAG_ROWS` out, so they trap on it.
+    - **Registers:** the first cubins stay at 168, the MXFP8 cubins at 142 to 144, every cubin at 0 spill and 0
+      stack. The 1-row decode at 131,072 positions (`e4m3`, 3 cycles) takes 41 ms, against 42.0 before (measured
+      2026-11-29).
+    - **Gates:** `cuda_proj`, `cuda_out_mix` and `cuda_down` compare N = 1, 2, 3 and 8 rows on slots of other plane
+      lengths, at positions 0 to 3, past the window and past a ring wrap, with each row alone, bit for bit, at 4
+      grids, in each cache format and the MXFP8 dense cubins; the trap files hold each refusal above.
   - **The block form of the matmul** (a prefill). **Proposed**, built.
     `FLAG_BLOCK_FORM` puts `OP_MATMUL_BF16` or `OP_PROJ` into the form for many rows. The host picks the form. The
     form is not part of the engine identity, because it gives the bits of the decode form.
