@@ -176,4 +176,43 @@ pub mod gpu {
             done.store(true, Ordering::SeqCst);
         });
     }
+
+    /// The bytes of the conv buffer of a run: the 4 streams (k, v, attn, mlp), 3 rows of `f32` each.
+    pub const CONV_BYTES: usize = nagaya_mk_cuda::protocol::ROW_CONV_OFFSET_MLP + 3 * 2304 * 4;
+
+    /// One slot of the rows form: a conv buffer, two planes, and the plane rows. The planes of an op that has none (`OP_OUT_MIX`
+    /// and the down op) are 0.
+    #[derive(Clone, Copy)]
+    pub struct RowSlot {
+        pub conv: CUdeviceptr,
+        pub k_plane: CUdeviceptr,
+        pub v_plane: CUdeviceptr,
+        pub plane_rows: u32,
+    }
+
+    /// Upload the table of rows (`RowTable`) of `slots` with the positions `positions`. It returns the address of the table
+    /// and the address of the positions, which the caller frees.
+    pub fn upload_row_table(dev: &CudaDevice, positions: &[u32], slots: &[RowSlot]) -> (CUdeviceptr, CUdeviceptr) {
+        use nagaya_mk_cuda::protocol::{ROW_TABLE_MAX_ROWS, RowEntry, RowTable, RowTableHeader};
+        assert_eq!(positions.len(), slots.len());
+        let positions_ptr = upload(dev, positions);
+        let mut table = RowTable {
+            header: RowTableHeader {
+                positions: positions_ptr,
+                rows: slots.len() as u32,
+                reserved: 0,
+            },
+            entries: [RowEntry::default(); ROW_TABLE_MAX_ROWS],
+        };
+        for (entry, slot) in table.entries.iter_mut().zip(slots) {
+            *entry = RowEntry {
+                k_plane: slot.k_plane,
+                v_plane: slot.v_plane,
+                conv: slot.conv,
+                plane_rows: slot.plane_rows,
+                window: 0,
+            };
+        }
+        (upload(dev, &[table]), positions_ptr)
+    }
 }
