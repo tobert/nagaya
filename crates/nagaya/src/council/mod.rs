@@ -6,6 +6,7 @@
 
 pub mod build;
 mod cartridges;
+pub use cartridges::Exported;
 pub mod control;
 pub mod decisions;
 pub mod ensemble;
