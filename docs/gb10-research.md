@@ -548,6 +548,77 @@ the RAM-slot mount operation to explicit Council selection. Measure
 decode across longer contexts and varied repository questions before
 enabling query-aware page selection.
 
+**BF16 page ranking probe.** On a synthetic 64K context, a 512-byte BF16
+min/max sketch per 64-token page bounded every exact key score for one head
+and query. Scoring and ranking took about 0.12 ms on the host versus 3.4 ms
+for an exact K scan. With 32 far pages and a resident 1K tail, both planted
+needles were selected and 99.1% of dense attention mass was retained in that
+fixture. The diffuse fixture retained only 4.8% and selected 3 of its exact
+top 32 pages. This probe is offline and does not test model answers or
+transfer. It leaves the fixed-page model path in place.
+
+**Model-query replay.** The offline capture records the actual BF16 keys,
+queries, relative-bias projection and sinks of one dense Mini full-attention
+run. It recomputes attention mass on the host with the original positions,
+including the recent 1K tokens and the sink in every budget. The fixture has
+two source fragments separated by repository text. These are separate
+captures at different full-attention runs, with 24 heads per capture.
+
+| Context and run | Far pages | Sketch median mass | Best mass at same budget | Heads selecting both evidence pages |
+| --- | ---: | ---: | ---: | ---: |
+| 32K, first | 8 | 8.3% | 36.6% | 0/24 |
+| 32K, first | 32 | 22.8% | 58.5% | 2/24 |
+| 32K, first | 128 | 58.2% | 90.8% | 13/24 |
+| 64K, last | 8 | 32.5% | 66.9% | 1/24 |
+| 64K, last | 32 | 46.3% | 84.7% | 8/24 |
+| 64K, last | 128 | 82.8% | 94.7% | 17/24 |
+
+Median host sketch scoring and sorting took 0.053 ms/head at 32K and
+0.107 ms/head at 64K. At 128 pages the worst head retained only 30.3% and
+6.7%, respectively. Best mass uses the exact dense per-page sums, a
+reference for the budget rather than a candidate implementation.
+The probe measures coverage, not generated answers or transfer cost.
+
+**Quality gate for page selection.** Prefill the full BF16 code fixture once,
+save its snapshot, and restore the same bits before each answer. Compare dense
+attention, two pinned 1,024-token evidence spans, and two spans chosen using
+exact attention mass from a captured question query. Keep the newest 1,024
+tokens in the selected paths. Check an exact symbol and a cross-file answer
+separately. The automatic control uses one dense capture and a static page
+list, with no online ranking claim. If the dense control passes but pinned
+pages fail, revisit the budget or add recent and anchor coverage. If pinned
+pages pass but exact-mass selection fails, test evidence-aware ranking before
+spending time on a cheaper sketch or a 128K run. When all three pass, replay
+at 128K and measure scoring, staging, and decode separately.
+
+The gate passed both questions at 16K and at 65,527 tokens. The exact-mass
+selector chose 64-token page starts 0 and 24 for the constant question,
+and 0 and 128 for the cross-file question, at both depths. At 64K the
+question prefill to first logits was 205–210 ms dense, 178–182 ms pinned,
+and 180–182 ms with the selected windows. Computing the selection from the
+already-captured query and keys took 9.9–12.6 ms on the host. The selected
+readout timing excludes the dense pass and transfers used for capture.
+
+At 131,063 tokens on the B70, both answers passed in all five modes.
+The exact-mass selector chose page starts 0 and 128 for both questions.
+Each decode number is the median over 16 forced tokens, reported as a
+range across the two questions. Timings are in milliseconds.
+
+| Mode | Snapshot restore and activation | Question to first logits | Median decode per token |
+| --- | ---: | ---: | ---: |
+| Dense, VRAM | 397–398 | 241–248 | 68.6 |
+| Pinned pages, VRAM | 397–398 | 182–186 | 42.0 |
+| Exact-mass pages, VRAM | 396–398 | 182–186 | 42.0 |
+| Pinned pages, RAM | 257–258 | 193–198 | 45.2 |
+| Exact-mass pages, RAM | 257–258 | 194–198 | 45.1–45.2 |
+
+Host scoring took 17.8–21.5 ms after capture. The VRAM selection reduced
+decode time by about 39% and RAM-backed selection by about 34% versus
+dense VRAM. This fixture supports testing explicit page selection on
+larger code tasks. Before enabling automatic selection, measure answer
+quality with evidence spread across the prefix and include ranking and
+transfer costs in end-to-end latency.
+
 ## Memory
 
 ### M1. Slots that grow

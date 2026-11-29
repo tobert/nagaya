@@ -652,3 +652,201 @@ fn grouped_decode_compares_full_model_batches() {
         }
     }
 }
+
+#[cfg(feature = "oracle-pages")]
+#[test]
+#[ignore = "exclusive B70 and Inkling 2 Mini weights"]
+fn page_selection_answers_at_depth() {
+    assert!(!common::model_absent(Which::Mini));
+    let depth = std::env::var("NAGAYA_PAGE_STUDY_DEPTH").map_or(65_536, |value| value.parse().unwrap());
+    assert!([16_384, 65_536, 131_072].contains(&depth));
+    let tokenizer = Tokenizer::from_file(&card::model_dir(Which::Mini).join("tokenizer.json")).unwrap();
+    let ram = depth == 131_072;
+    let mut engine = if ram {
+        Inkling2Engine::open_with_ram_cartridge_slots(
+            Config {
+                model_dir: card::model_dir(Which::Mini),
+                slots: vec![depth + 512; 2],
+                max_block: DEFAULT_MAX_BLOCK,
+                extra_runs: DEFAULT_EXTRA_RUNS,
+                cache: KvFormat::Bf16,
+            },
+            &nagaya_mk_bmg::test_cards::card(),
+            &[1],
+        )
+        .unwrap()
+    } else {
+        open_cache(KvFormat::Bf16, vec![depth + 512])
+    };
+    let mut corpus = tokenizer.encode("<|message_system|><|content_text|>Thinking effort level: none<|end_message|><|message_user|><|content_text|>").unwrap();
+    let filler = tokenizer.encode_content(include_str!("xe_bits.rs")).unwrap();
+    for (position, text) in [
+        (
+            64,
+            "\n// File: src/registry.rs\npub const ORCHID_ROUTE: &str = \"vireo\";\n",
+        ),
+        (
+            8192,
+            "\n// File: src/routes.rs\n// Route vireo dispatches to the function archive_heliotrope.\n",
+        ),
+        (depth - 16, "\nEnd of source files.\n"),
+    ] {
+        corpus.extend(filler.iter().copied().cycle().take(position - corpus.len()));
+        corpus.extend(tokenizer.encode_content(text).unwrap());
+    }
+    let started = Instant::now();
+    let end = feed(&mut engine, 0, 0, &corpus);
+    eprintln!("dense prefix: {end} tokens in {:?}", started.elapsed());
+    let rows: Vec<_> = engine
+        .limits()
+        .parts
+        .iter()
+        .enumerate()
+        .filter_map(|(id, p)| match p.kind {
+            PartKind::Cells => Some((id, 0, end)),
+            PartKind::Ring => {
+                let ring = nagaya_mk_inkling2_bmg::spec::RING_ROWS as u64;
+                Some((id, end - ring, ring))
+            }
+            _ => None,
+        })
+        .collect();
+    let snapshot = snapshot_from_engine(&mut engine, State::Slot(0), &rows).unwrap();
+    let restore = |engine: &mut Inkling2Engine, slot| {
+        assert_eq!(engine.slot_clear(slot), nagaya_abi::WriteResult::Ok);
+        let outcome = write_snapshots(engine, State::Slot(slot), std::slice::from_ref(&snapshot)).unwrap();
+        assert!(
+            matches!(outcome, Restored::Done),
+            "restore did not publish the prefix: {outcome:?}; {:?}",
+            engine.last_error()
+        );
+    };
+    let mut dense_passes = 0;
+    for (question, expected) in [
+        (
+            "\nWhat exact constant is declared in src/registry.rs? Reply with the identifier.",
+            "ORCHID_ROUTE",
+        ),
+        (
+            "\nWhich exact function does ORCHID_ROUTE dispatch to? Reply with the function identifier.",
+            "archive_heliotrope",
+        ),
+    ] {
+        let mut cue = tokenizer.encode_content(question).unwrap();
+        cue.extend(
+            tokenizer
+                .encode("<|end_message|><|message_model|><|content_text|>")
+                .unwrap(),
+        );
+        restore(&mut engine, 0);
+        let (&last, body) = cue.split_last().unwrap();
+        feed(&mut engine, 0, end, body);
+        let capture = engine.capture_full_attention(0, last, 7).unwrap();
+        let ranking_start = Instant::now();
+        let auto = exact_mass_windows(&capture, end as usize);
+        drop(capture);
+        eprintln!("automatic windows {auto:?}; host ranking {:?}", ranking_start.elapsed());
+
+        let mut modes = vec![
+            ("dense", 0, None),
+            ("pinned", 0, Some([0, 128])),
+            ("automatic", 0, Some(auto)),
+        ];
+        if ram {
+            modes.push(("pinned-ram", 1, Some([0, 128])));
+            modes.push(("automatic-ram", 1, Some(auto)));
+        }
+        for (mode, slot, windows) in modes {
+            let staging = Instant::now();
+            restore(&mut engine, slot);
+            if let Some(windows) = windows {
+                engine.set_oracle_page_windows(slot, windows).unwrap();
+                engine.enable_compact_oracle(slot).unwrap();
+            }
+            let staging = staging.elapsed();
+            let (reply, first) = answer(&mut engine, &tokenizer, slot, end, question, 96);
+            let mut step_times = Vec::new();
+            for &token in &filler[..16] {
+                let pos = engine.slot_high(slot);
+                let step = Instant::now();
+                card::pass(&mut engine, slot, pos, &[token], &[pos]);
+                step_times.push(step.elapsed());
+            }
+            step_times.sort_unstable();
+            let decode = step_times[step_times.len() / 2];
+            let correct = reply.contains(expected);
+            if mode == "dense" {
+                dense_passes += usize::from(correct);
+            }
+            eprintln!(
+                "{mode}: exact {correct}, restore {staging:?}, first {first:?}, median decode {decode:?}, expected {expected}, answer {reply:?}"
+            );
+        }
+    }
+    assert_eq!(dense_passes, 2, "the dense control must pass before judging selection");
+}
+
+#[cfg(feature = "oracle-pages")]
+fn exact_mass_windows(capture: &nagaya_mk_inkling2_bmg::engine::FullAttentionCapture, prefix: usize) -> [u16; 2] {
+    use half::bf16;
+    use nagaya_mk_inkling2_bmg::host::ops::{HEAD_DIM, HEADS, KV_HEADS, REL_EXTENT, relative_logits};
+    use rayon::prelude::*;
+    const PAGE: usize = 64;
+    const SPAN: usize = WINDOW / PAGE;
+    let kv_rows = capture.keys.as_chunks::<{ KV_HEADS * HEAD_DIM }>().0;
+    let far_pages = ((prefix - (WINDOW - 1)) / 32 * 32) / PAGE;
+    let projection: Vec<_> = capture
+        .projection
+        .iter()
+        .map(|&bits| bf16::from_bits(bits).to_f32())
+        .collect();
+    let mut bias = vec![0.0; HEADS * REL_EXTENT];
+    relative_logits(&capture.relative, &projection, &mut bias);
+    let per_head: Vec<Vec<f64>> = (0..HEADS)
+        .into_par_iter()
+        .map(|head| {
+            let q = &capture.queries.as_chunks::<HEAD_DIM>().0[head];
+            let k0 = (head / (HEADS / KV_HEADS)) * HEAD_DIM;
+            let scale = (HEAD_DIM as f32).sqrt().recip();
+            let scores: Vec<_> = kv_rows
+                .iter()
+                .enumerate()
+                .map(|(pos, row)| {
+                    let distance = kv_rows.len() - pos - 1;
+                    let relative = if distance < REL_EXTENT {
+                        bias[head * REL_EXTENT + distance]
+                    } else {
+                        0.0
+                    };
+                    let dot: f32 = q
+                        .iter()
+                        .zip(&row[k0..k0 + HEAD_DIM])
+                        .map(|(&q, &bits)| q * bf16::from_bits(bits).to_f32())
+                        .sum();
+                    dot * scale + relative
+                })
+                .collect();
+            let sink = capture.sinks[head];
+            let max = scores.iter().copied().fold(sink, f32::max);
+            let masses: Vec<_> = scores.iter().map(|&score| f64::from(score - max).exp()).collect();
+            let denominator = masses.iter().sum::<f64>() + f64::from(sink - max).exp();
+            masses.as_chunks::<PAGE>().0[..far_pages]
+                .iter()
+                .map(|page| page.iter().sum::<f64>() / denominator)
+                .collect()
+        })
+        .collect();
+    let page: Vec<f64> = (0..far_pages)
+        .map(|i| per_head.iter().map(|head| head[i]).sum())
+        .collect();
+    let windows: Vec<f64> = page.windows(SPAN).map(|span| span.iter().sum()).collect();
+    let mut best = (f64::NEG_INFINITY, [0, SPAN as u16]);
+    for (i, &left) in windows.iter().enumerate() {
+        for (j, &right) in windows.iter().enumerate().skip(i + SPAN) {
+            if left + right > best.0 {
+                best = (left + right, [i as u16, j as u16]);
+            }
+        }
+    }
+    best.1
+}

@@ -62,6 +62,17 @@ pub struct Inkling2Engine {
     last_launches: usize,
     /// The buffer of clocks and the launches since the last take, for an open of the profile binary.
     profile: Option<Profile>,
+    #[cfg(feature = "oracle-pages")]
+    attention_capture: Option<(usize, Option<FullAttentionCapture>)>,
+}
+
+#[cfg(feature = "oracle-pages")]
+pub struct FullAttentionCapture {
+    pub queries: Vec<f32>,
+    pub keys: Vec<u16>,
+    pub relative: Vec<f32>,
+    pub projection: Vec<u16>,
+    pub sinks: Vec<f32>,
 }
 
 /// The clocks of a profiled open: the device buffer of the profile binary, and the launches that it recorded.
@@ -706,6 +717,8 @@ impl Inkling2Engine {
             grouped_experts: true,
             last_launches: 0,
             profile,
+            #[cfg(feature = "oracle-pages")]
+            attention_capture: None,
         })
     }
 
@@ -739,33 +752,136 @@ impl Inkling2Engine {
 
     fn run(&mut self, launches: &[Vec<MkTaskDescriptor>]) {
         for tasks in launches {
-            self.ring.set(tasks);
-            let card = &self.cluster.cards[0];
-            let Some(profile) = &mut self.profile else {
-                // SAFETY: each task points at the weights, the buffers or the slots of this engine, sized for the
-                // config.
-                unsafe { self.ring.run(card) };
+            #[cfg(feature = "oracle-pages")]
+            if let Some(i) = self.attention_capture_index(tasks) {
+                if i > 0 {
+                    self.run_launch(&tasks[..i]);
+                }
+                let sum = &tasks[i + 1];
+                assert_eq!(sum.opcode, nagaya_mk_bmg::protocol::OP_INKLING2_ATTN_SUM);
+                let capture = self.read_full_attention(&tasks[i], sum);
+                self.attention_capture.as_mut().expect("capture request").1 = Some(capture);
+                self.run_launch(&tasks[i..]);
                 continue;
-            };
-            let started = Instant::now();
-            // SAFETY: as above.
+            }
+            self.run_launch(tasks);
+        }
+    }
+
+    #[cfg(feature = "oracle-pages")]
+    fn attention_capture_index(&mut self, tasks: &[MkTaskDescriptor]) -> Option<usize> {
+        use nagaya_mk_bmg::protocol::{FLAG_INKLING2_KV_BF16, OP_INKLING2_ATTN};
+        let (remaining, result) = self.attention_capture.as_mut()?;
+        if result.is_some() {
+            return None;
+        }
+        tasks.iter().position(|task| {
+            if task.opcode != OP_INKLING2_ATTN || task.layer != 0 || task.n != 1 || task.flags != FLAG_INKLING2_KV_BF16
+            {
+                return false;
+            }
+            if *remaining == 0 {
+                return true;
+            }
+            *remaining -= 1;
+            false
+        })
+    }
+
+    fn run_launch(&mut self, tasks: &[MkTaskDescriptor]) {
+        self.ring.set(tasks);
+        let card = &self.cluster.cards[0];
+        let Some(profile) = &mut self.profile else {
+            // SAFETY: each task points at the weights, the buffers or the slots of this engine, sized for the
+            // config.
             unsafe { self.ring.run(card) };
-            let host_ns = started.elapsed().as_nanos() as u64;
-            let groups = MEGAKERNEL_GROUPS as usize;
-            let words = tasks.len() * groups * PROFILE_WORDS;
-            let bytes = self.device.read(card, profile.clocks as u64, words * 8);
-            profile.launches.push(Launch {
-                tasks: tasks.clone(),
-                clocks: bytes
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .map(|b| u64::from_le_bytes(*b))
-                    .collect(),
-                groups,
-                ticks_per_ns: f64::from(card.clock_mhz) / 1e3,
-                host_ns,
-            });
+            return;
+        };
+        let started = Instant::now();
+        // SAFETY: as above.
+        unsafe { self.ring.run(card) };
+        let host_ns = started.elapsed().as_nanos() as u64;
+        let groups = MEGAKERNEL_GROUPS as usize;
+        let words = tasks.len() * groups * PROFILE_WORDS;
+        let bytes = self.device.read(card, profile.clocks as u64, words * 8);
+        profile.launches.push(Launch {
+            tasks: tasks.to_vec(),
+            clocks: bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|b| u64::from_le_bytes(*b))
+                .collect(),
+            groups,
+            ticks_per_ns: f64::from(card.clock_mhz) / 1e3,
+            host_ns,
+        });
+    }
+
+    /// Feed one token and capture one full-attention run for the offline page-selection probe.
+    #[cfg(feature = "oracle-pages")]
+    pub fn capture_full_attention(
+        &mut self,
+        slot: SlotId,
+        token: u32,
+        ordinal: usize,
+    ) -> Result<FullAttentionCapture, String> {
+        let memory = self.slots.get(slot as usize).ok_or("unknown capture slot")?;
+        if memory.cache != spec::KvFormat::Bf16 || memory.oracle_host_history || memory.oracle_windows.is_some() {
+            return Err("attention capture requires a dense BF16 slot".into());
+        }
+        if self.profile.is_some() {
+            return Err("attention capture requires the unprofiled kernel".into());
+        }
+        let pos = self.slot_high(slot);
+        let segment = Segment {
+            state: State::Slot(slot),
+            inputs: nagaya_abi::SegmentInputs::Tokens(vec![token]),
+            positions: vec![pos],
+            meta: Vec::new(),
+            outputs: Default::default(),
+            layer_loop: None,
+            control: Vec::new(),
+            cycles: None,
+        };
+        let cycles = if pos == 0 {
+            spec::DEFAULT_CYCLES
+        } else {
+            self.held.count(slot as usize) as usize
+        };
+        let full_runs = self
+            .runs_of(cycles)
+            .iter()
+            .filter(|run| crate::host::weights::is_full(run.layer))
+            .count();
+        if ordinal >= full_runs {
+            return Err(format!("full-attention run {ordinal} is outside {full_runs} runs"));
+        }
+        self.attention_capture = Some((ordinal, None));
+        let result = self.pass(&[segment], &[]);
+        let capture = self.attention_capture.take().and_then(|(_, capture)| capture);
+        result.map_err(|error| error.message)?;
+        capture.ok_or_else(|| "the pass had no matching full-attention task".into())
+    }
+
+    #[cfg(feature = "oracle-pages")]
+    fn read_full_attention(&self, task: &MkTaskDescriptor, sum: &MkTaskDescriptor) -> FullAttentionCapture {
+        use crate::host::ops::{D_REL, HEAD_DIM, HEADS, REL_EXTENT};
+        let read_bf16 = |at, words| {
+            self.device
+                .read(self.card(), at, words * 2)
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&bytes| u16::from_le_bytes(bytes))
+                .collect()
+        };
+        FullAttentionCapture {
+            queries: self.read_f32(task.a, HEADS * HEAD_DIM),
+            keys: read_bf16(task.b, (task.p0 as usize + 1) * spec::KV_ROW),
+            relative: self.read_f32(task.c, HEADS * D_REL),
+            projection: read_bf16(task.x, D_REL * REL_EXTENT),
+            sinks: self.read_f32(sum.a, HEADS),
         }
     }
 
