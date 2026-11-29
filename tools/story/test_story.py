@@ -1,0 +1,44 @@
+"""Tests of the parts of run_story that need no nagaya: the script parser and the fact finder."""
+
+import pathlib
+import sys
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+import run_story  # noqa: E402
+
+SPEAKERS = ["ODILE", "QUILL"]
+GOOD = "ODILE|thoughtful|Since 1871 this table has not paused.\nNARRATOR|neutral|The lamps sway.\n" \
+       "CHOICE|Wait.\nCHOICE|Leave.\nCHOICE|Ask Quill."
+
+
+class Parser(unittest.TestCase):
+    def test_a_script_gives_its_lines_and_three_choices(self):
+        lines, choices = run_story.parse_script(GOOD, SPEAKERS)
+        self.assertEqual([l["speaker"] for l in lines], ["ODILE", "NARRATOR"])
+        self.assertEqual(choices, ["Wait.", "Leave.", "Ask Quill."])
+
+    def test_each_break_of_the_form_is_refused(self):
+        for bad in [
+            "",  # nothing
+            GOOD.replace("ODILE|thoughtful|", "ODILE: "),  # not three fields
+            GOOD.replace("ODILE|", "ABSALOM|"),  # a speaker not in the scene
+            GOOD.replace("|thoughtful|", "|furious|"),  # a mood not in the list
+            GOOD.replace("\nCHOICE|Ask Quill.", ""),  # two choices
+            GOOD + "\nODILE|neutral|After the choices.",  # a line after the choices
+        ]:
+            with self.assertRaises(run_story.ScriptError, msg=bad):
+                run_story.parse_script(bad, SPEAKERS)
+
+
+class Facts(unittest.TestCase):
+    def test_a_fact_is_found_on_its_line_as_a_whole_word(self):
+        lines, _ = run_story.parse_script(GOOD, SPEAKERS)
+        self.assertEqual(run_story.facts(lines, {"saltline": ["1871"], "odile": ["0417"]}),
+                         [{"line": 0, "cartridge": "saltline", "words": "1871"}])
+        self.assertEqual(run_story.facts([{"text": "In 18712 no."}], {"saltline": ["1871"]}), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
