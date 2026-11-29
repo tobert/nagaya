@@ -459,6 +459,15 @@ POST /nagaya/v1/lab/cartridges
 - **Errors.** A snapshot that the store does not hold, or one of another engine or identity, is a 404 that names
   `snapshot` or `after`. A parent that is not a prefix, a span of fewer than 3 positions, and a model that does not
   read cartridges are 400s. The export reads the store and no card.
+- **Chains, not siblings** (measured 2026-11-29). Cartridges of similar documents that never saw each other blend when
+  mounted together: two character sheets compiled alone read as one character, in either order. Keys carry no
+  position, so blocks of the same layout match a question alike. Compile such a set as one chain (each item after the
+  ones before it, in one context, each exported as its own span) and mount it in the chain's order; each then reads as
+  itself. Siblings of one shared preamble blend the same way.
+- **Small cartridges of a character.** After a character's sheet, a first-person introduction written by the model (a
+  continuation) and exported alone is about 250 positions against 1,100 to 1,250 for the sheet, and carries the voice.
+- **A continuation after cartridges.** A generation may continue an open assistant message after cartridges (spec
+  "Ordered cartridge inputs"). Inkling 2 then writes no reasoning: about 1 to 4 s for a line, against 17 s or more.
 
 ## `ensemble`: joined forks
 

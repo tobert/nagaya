@@ -70,6 +70,12 @@ The steps (**Proposed**):
 A merged context is not the bits of a contiguous prefill. It is a context of its own, named by the content ids of its
 cartridges and their order, as a context with cartridges is today.
 
+Progress of 2026-11-29: steps 1 to 3 are done (the lab route, short spans, `tools/demos` and `tools/story`). A merged
+summarizer used the private findings of two members, as the text baseline did. Step 4 has its first measures
+(`xe_span`: a mount behind its own prefix is bit-exact; behind another, mean KL 0.11 to 0.32 over 7 rows) and the
+lessons in `docs/lab.md` ("Chains, not siblings"). Similar cartridges compiled apart blend, so a merge of members
+with notes of the same shape wants each note exported from one chain, or notes distinct enough to tell apart.
+
 ## Milestone 30: Qwen3.8 batches and latent steps
 
 Several contexts of Qwen3.8 share one decode pass on the Strix Halo machine. A context can think in latent steps.
