@@ -9,8 +9,8 @@
 //!    over `Actq`.
 //! C. DOWN, with `r` of the tape. The gate compares the sum of the slots with `moe`, and the row after the run with `out`.
 //!
-//! The bits of every stage must not depend on the grid (48, 24, 7, 1), and a row of a run of 1 row must equal the same
-//! row of the run of 5 rows. The rows of the stack and of `Xw` that the run reads come from the tape, with their row
+//! The bits of every stage must not depend on the grid (48, 24, 7, 1). A run of 1 row (the 1-row path of OP_ATTN, whose
+//! sums differ from a block's) holds the same bounds of the tape, and its bits do not depend on the grid. The rows of the stack and of `Xw` that the run reads come from the tape, with their row
 //! factors computed on the host. A run with messages reads `P` and `y` from the tape too. The tape holds no rows of the messages or of the gates, so the gates
 //! of such a run are gated through the outputs of the run: `attn`, `r`, the picks and `out`.
 //!
@@ -601,25 +601,27 @@ fn the_runs_match_the_tape_stage_by_stage() {
         for (g, s) in grids.iter().zip(&snaps).skip(1) {
             compare_snaps(&format!("run {run}: grid {g} against grid 48"), &snaps[0], s);
         }
-        // A run of 1 row: its row 0 has the bits of the row 0 of the run of 5 rows.
-        let (_, one) = rig.exec(run, 1, &[48]);
-        let five = &snaps[0];
-        let one = &one[0];
-        let prefix = |snap: &Snap, name: &str, bytes: usize| -> Vec<u8> {
-            snap.iter().find(|(n, _)| *n == name).unwrap().1[..bytes].to_vec()
-        };
-        for (name, bytes) in [
-            ("attn", 3072 * 4),
-            ("r", HIDDEN * 4),
-            ("act", 8 * INTERMEDIATE * 4),
-            ("slots", 8 * HIDDEN * 4),
-            ("out", HIDDEN * 4),
-            ("out_rf", 4),
-        ] {
-            assert!(
-                prefix(five, name, bytes) == prefix(one, name, bytes),
-                "run {run}: row 0 of {name} differs between 1 and 5 rows"
-            );
-        }
+        // A run of 1 row (a decode step) runs the 1-row path of OP_ATTN, whose sums differ from those of a run of 5 rows
+        // (Decided 2026-11-29, engine-abi "OP_ATTN"). Its row 0 holds the bounds of the tape, and its bits do not
+        // depend on the grid.
+        let (one, one_snaps) = rig.exec(run, 1, &[48, 7]);
+        assert!(
+            one.attn.relative() < ATTN_BOUND,
+            "run {run}, 1 row: attn {:?}",
+            one.attn
+        );
+        assert!(one.r.relative() < R_BOUND, "run {run}, 1 row: r {:?}", one.r);
+        assert!(one.h_e.relative() < HE_BOUND, "run {run}, 1 row: h_e {:?}", one.h_e);
+        assert_eq!(
+            one.route_mismatch_rows, 0,
+            "run {run}, 1 row: the picks differ from the tape"
+        );
+        assert!(one.moe.relative() < MOE_BOUND, "run {run}, 1 row: moe {:?}", one.moe);
+        assert!(one.out.relative() < OUT_BOUND, "run {run}, 1 row: out {:?}", one.out);
+        compare_snaps(
+            &format!("run {run}, 1 row: grid 7 against grid 48"),
+            &one_snaps[0],
+            &one_snaps[1],
+        );
     }
 }
