@@ -312,6 +312,60 @@ pub struct MkTaskTable {
     pub ptr: [u64; TABLE_POINTERS],
 }
 
+/// The most rows of a table of rows.
+pub const ROW_TABLE_MAX_ROWS: usize = 8;
+
+/// The bytes of the header of a table of rows.
+pub const ROW_TABLE_HEADER_BYTES: usize = 16;
+
+/// The header of a [`RowTable`].
+///
+/// `positions` is the address of `rows` words of `u32`, the position of each row (written by the host before each launch).
+/// `rows` is the live count of rows, 1 to [`ROW_TABLE_MAX_ROWS`]; an op traps when it differs from the rows of its task.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowTableHeader {
+    pub positions: u64,
+    pub rows: u32,
+    pub reserved: u32,
+}
+
+/// The state of one row of a [`RowTable`]: the slot that the row decodes on.
+///
+/// `k_plane` and `v_plane` are the planes of the cache of the run (for `OP_PROJ`). `conv` is the address of the conv
+/// buffer of the run, which holds the 4 streams one after the other: the state of a stream is at `conv` plus its
+/// `ROW_CONV_OFFSET_*` bytes. `plane_rows` is the rows of a plane of the run, and `window` the window of the run (0 for a
+/// full run).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowEntry {
+    pub k_plane: u64,
+    pub v_plane: u64,
+    pub conv: u64,
+    pub plane_rows: u32,
+    pub window: u32,
+}
+
+/// The table of rows of an op with [`FLAG_ROWS`]. It is 272 bytes at a 16-byte aligned address. The address is in a slot
+/// of the task table of the op (`OP_PROJ` slot 15, `OP_OUT_MIX` slot 11, the down mode of the expert op slot 4).
+/// Row `r` of the task is the entry `r`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowTable {
+    pub header: RowTableHeader,
+    pub entries: [RowEntry; ROW_TABLE_MAX_ROWS],
+}
+
+/// The slot of the task table of `OP_PROJ` that holds the address of the [`RowTable`] under [`FLAG_ROWS`].
+pub const PROJ_TABLE_ROWS: usize = 15;
+
+/// The byte offsets of the 4 conv states in the conv buffer of a run (`RunSlot::conv`): k, v, attn, mlp. Each state is 3
+/// rows of `f32`, and the widths are 1,024, 1,024, 2,304 and 2,304.
+pub const ROW_CONV_OFFSET_K: usize = 0;
+pub const ROW_CONV_OFFSET_V: usize = 3 * 1024 * 4;
+pub const ROW_CONV_OFFSET_ATTN: usize = 6 * 1024 * 4;
+pub const ROW_CONV_OFFSET_MLP: usize = 6 * 1024 * 4 + 3 * 2304 * 4;
+
 /// The slot of the pointer to the amax of each expert (`f32`, 128 of them) in the table of `OP_EXPERT_NVFP4`.
 pub const EXPERT_TABLE_AMAX: usize = 0;
 
@@ -429,6 +483,10 @@ define_u16_table! {
     // The cache of the attention holds bf16 values (2 bytes each), rounded to nearest even from the f32 value, with a unit
     // scale. A cache with `FLAG_F32` holds f32 values, and a cache with neither flag holds e4m3 values.
     FLAG_BF16 = 1 << 11;
+    // `OP_PROJ`, `OP_OUT_MIX` and the down mode of the expert op, in the rows form: each row is one token of its own
+    // context (its own slot, at its own position), and the op reads the table of rows ([`RowTable`]) for the state of
+    // each row. A row has the bits of a block of one token. Only the first cubins know it: a block cubin traps on it.
+    FLAG_ROWS = 1 << 12;
     FLAG_MXFP8 = 1 << 15;
 }
 

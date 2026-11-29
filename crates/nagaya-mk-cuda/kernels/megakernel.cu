@@ -97,6 +97,35 @@ static_assert(sizeof(MkTaskTable) == MK_TABLE_BYTES, "MkTaskTable differs in siz
 static_assert(alignof(MkTaskTable) == MK_TABLE_ALIGN, "MkTaskTable differs in alignment from src/protocol.rs");
 MK_CHECK_OFFSET(MkTaskTable, ptr, MK_TABLE_OFF_ptr);
 
+// The table of rows of an op with FLAG_ROWS (`RowTable` of src/protocol.rs): the position and the state of each row, where
+// each row is one token of its own context.
+struct MkRowEntry {
+    uint64_t k_plane;
+    uint64_t v_plane;
+    uint64_t conv;
+    uint32_t plane_rows;
+    uint32_t window;
+};
+
+struct MkRowTable {
+    uint64_t positions;
+    uint32_t rows;
+    uint32_t reserved;
+    MkRowEntry entries[MK_ROW_TABLE_MAX_ROWS];
+};
+
+static_assert(sizeof(MkRowTable) == MK_ROW_TABLE_BYTES, "MkRowTable differs in size from src/protocol.rs");
+static_assert(sizeof(MkRowEntry) == MK_ROW_ENTRY_BYTES, "MkRowEntry differs in size from src/protocol.rs");
+MK_CHECK_OFFSET(MkRowTable, positions, MK_ROW_TABLE_OFF_header + MK_ROW_HEADER_OFF_positions);
+MK_CHECK_OFFSET(MkRowTable, rows, MK_ROW_TABLE_OFF_header + MK_ROW_HEADER_OFF_rows);
+MK_CHECK_OFFSET(MkRowTable, entries, MK_ROW_TABLE_OFF_entries);
+static_assert(MK_ROW_TABLE_OFF_entries == MK_ROW_TABLE_HEADER_BYTES, "the entries of MkRowTable follow its header");
+MK_CHECK_OFFSET(MkRowEntry, k_plane, MK_ROW_ENTRY_OFF_k_plane);
+MK_CHECK_OFFSET(MkRowEntry, v_plane, MK_ROW_ENTRY_OFF_v_plane);
+MK_CHECK_OFFSET(MkRowEntry, conv, MK_ROW_ENTRY_OFF_conv);
+MK_CHECK_OFFSET(MkRowEntry, plane_rows, MK_ROW_ENTRY_OFF_plane_rows);
+MK_CHECK_OFFSET(MkRowEntry, window, MK_ROW_ENTRY_OFF_window);
+
 struct BlockStats {
     uint32_t tasks_run;
     uint32_t pad;

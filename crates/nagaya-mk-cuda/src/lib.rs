@@ -169,7 +169,10 @@ mod tests {
     use std::mem::{align_of, offset_of, size_of};
 
     use super::*;
-    use crate::protocol::{self, BlockStats, ExpertPair, ExpertPairHeader, MkTaskDescriptor, MkTaskTable};
+    use crate::protocol::{
+        self, BlockStats, ExpertPair, ExpertPairHeader, MkTaskDescriptor, MkTaskTable, RowEntry, RowTable,
+        RowTableHeader,
+    };
     use crate::safetensors::SafeTensorsHeader;
 
     #[test]
@@ -229,6 +232,50 @@ mod tests {
             "#define MK_TABLE_POINTERS 16\n",
             "#define MK_TABLE_OFF_ptr 0\n",
             "#define MK_EXPERT_TABLE_AMAX 0\n",
+        ] {
+            assert!(header.contains(line), "{line:?} is not in the header");
+        }
+    }
+
+    #[test]
+    fn the_row_table_has_the_layout_that_the_kernel_checks() {
+        assert_eq!(size_of::<RowTableHeader>(), protocol::ROW_TABLE_HEADER_BYTES);
+        assert_eq!(offset_of!(RowTableHeader, positions), 0);
+        assert_eq!(offset_of!(RowTableHeader, rows), 8);
+        assert_eq!(size_of::<RowEntry>(), 32);
+        assert_eq!(offset_of!(RowEntry, k_plane), 0);
+        assert_eq!(offset_of!(RowEntry, v_plane), 8);
+        assert_eq!(offset_of!(RowEntry, conv), 16);
+        assert_eq!(offset_of!(RowEntry, plane_rows), 24);
+        assert_eq!(offset_of!(RowEntry, window), 28);
+        assert_eq!(size_of::<RowTable>(), 16 + 8 * 32);
+        assert_eq!(offset_of!(RowTable, header), 0);
+        assert_eq!(offset_of!(RowTable, entries), 16);
+        assert_eq!(protocol::ROW_TABLE_MAX_ROWS, 8);
+        // The 4 conv states of a run, 3 rows each, one after the other.
+        assert_eq!(protocol::ROW_CONV_OFFSET_K, 0);
+        assert_eq!(protocol::ROW_CONV_OFFSET_V, 12288);
+        assert_eq!(protocol::ROW_CONV_OFFSET_ATTN, 24576);
+        assert_eq!(protocol::ROW_CONV_OFFSET_MLP, 52224);
+        const {
+            assert!(
+                protocol::PROJ_TABLE_ROWS < protocol::TABLE_POINTERS
+                    && protocol::PROJ_TABLE_ROWS > protocol::PROJ_TABLE_V_OUT
+            )
+        };
+        let header = include_str!(concat!(env!("OUT_DIR"), "/mk_protocol.h"));
+        for line in [
+            "#define MK_ROW_TABLE_BYTES 272\n",
+            "#define MK_ROW_TABLE_HEADER_BYTES 16\n",
+            "#define MK_ROW_TABLE_MAX_ROWS 8\n",
+            "#define MK_ROW_ENTRY_BYTES 32\n",
+            "#define MK_ROW_TABLE_OFF_entries 16\n",
+            "#define MK_ROW_HEADER_OFF_rows 8\n",
+            "#define MK_ROW_ENTRY_OFF_plane_rows 24\n",
+            "#define MK_ROW_ENTRY_OFF_window 28\n",
+            "#define MK_ROW_CONV_OFFSET_MLP 52224\n",
+            "#define MK_PROJ_TABLE_ROWS 15\n",
+            "#define FLAG_ROWS 4096u\n",
         ] {
             assert!(header.contains(line), "{line:?} is not in the header");
         }
