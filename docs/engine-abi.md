@@ -2718,6 +2718,14 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
       - The last item of a gate is the row finisher. It adds the 36 partials in order and writes the factor of
         `u_i`. With `FLAG_NORM` and one gate it also writes `h_e = w * (u * rf)`, the input of the router.
         A quantizer task quantizes `h_e`: the op does not.
+      - The norm items (2026-11-29). A task with `FLAG_NORM` and more than 16 rows has `ceil(rows / 8)` items
+        after the 36 of its gate (`gate_up_norm_items`, `src/rows.rs`), and `item_bytes` 0. The row finisher
+        then writes the factors only, and it counts 1 in the word 1 of `f`. A norm item waits for that word and
+        writes `h_e` for 8 rows, so all the blocks share the rows. The norm items count themselves in the word 2,
+        and the last one sets the word 1 back to 0. The wait cannot deadlock, by the rule of the finisher items of
+        `OP_OUT_MIX`: the interpreter gives out the 36 items of the gate, which never wait, before a norm item.
+        Each value of `h_e` has the operations of the one-block form. At 512 rows the task takes 0.21 ms (was
+        0.85).
       - Fields: `a` is the output of `OP_GATE_DOWN`, `b` the repacked weights, and `c` the rows of `h_e`. `f` holds 4
         counters, then a partial of `rows` floats for each item.
       - Table: slots 0 to 2 hold `a_i`, 3 to 5 `m_i`, 6 to 8 `u_i`, and 9 to 11 the factors of `u_i`. Slot 12 holds
@@ -3037,6 +3045,26 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
       - the boundary 809 ns (producer shape) and 1,013 ns (flat shape).
 
       185 GPU tests passed with the model required.
+    - **The block cubin** (2026-11-29). The cap of 168 registers comes from one register partition: the 9 warps of a
+      block of 288 threads put 3 in one of the 4 partitions of a multiprocessor. A block of 256 threads puts 2 in
+      each, and its kernel can have 255 registers.
+      - The block cubin (`MK_BLOCK`) is the same source in blocks of 256 threads, in the flat shape only. It has the
+        ops of the first cubin, and each op gives the same bits. `ptxas` gives it 221 registers with no spill.
+      - An engine loads it beside the cubin of its cache format (`CudaDevice::load_block_cubin`). The pass launches
+        a call of more than 16 rows in it (`BLOCK_KERNEL_ROWS_ABOVE`, `pass/run.rs`), and each other call in the
+        first cubin. The rule reads the count of rows only. Reason: with no producer warp a decode step of 1 row
+        takes 30.8 ms against 27.6 ms, and on PG-19 text the block cubin is faster at each count from 17 rows.
+      - In the block cubin the expert ops differ in how they load, and in no value:
+        - A pass takes two n8 tiles, so the 16 rows of a pair are one pass.
+        - An item copies the codes and the scales of the rows of its pair to shared memory once, and it writes the
+          facts of the pair there (the expert, the count, the amax of the weights, and the slot, the route weight
+          and the amax of each column). A pass loads nothing of the pair from L2.
+        - The two halves of the warps share the epilogue: each finishes one n8 tile.
+      - The expert ops of the block cubin need `EXPERT_BLOCK_SMEM_BYTES` (59,552) of dynamic shared memory.
+        `Ring::run_block_grid` refuses a launch with less, because the kernel would trap.
+      - A change that needs registers goes into the block cubin, behind `MK_BLOCK`. The text of the first cubin
+        stays as it is: a change of its text has spilled its probe and profile builds, at 168 registers, more than
+        once. The build of the lane compared the bytes of the first cubin before and after each such change.
     - **The note on `__fdividef`.** The sigmoids of `experts.cuh` and `ops_moe.cuh` and the route weight use
       `__fdividef`. A plain `/` also gives 0 spill now, so the spill is not the reason. They keep it
       to keep the bits that the pinned hashes of the gates use.
@@ -3440,7 +3468,8 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
 - **Identity and oracle.** Because expert activations are quantized to NVFP4 and MXFP8, this engine has its own
   quantized host oracle and engine identity. Its `numbers` hold `quant` (`nvfp4_fouroversix_mae+mxfp8_ue8m0`),
   `max_block`, `extra_runs`, `cache`, and `state` (`3`, `STATE_LAYOUT` in `spec.rs:28`). They also hold the `nvcc`
-  version and the BLAKE3 of the `.cubin` of the cache format.
+  version, the BLAKE3 of the `.cubin` of the cache format, and `block_cubin_blake3`, the BLAKE3 of the block cubin
+  of that format (2026-11-29): the block cubin runs the blocks of a prefill.
 - **Long-context sizing.** The weights take about 19.5 GB of the 121 GB of unified memory. Here 400K means 409,600
   positions. A slot at 3 cycles has 48 runs of state: 8 full runs and 40 sliding runs. `slot_bytes` in `spec.rs`
   gives the bytes, in `f32`:
