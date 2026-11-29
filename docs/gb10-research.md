@@ -170,6 +170,12 @@ What the lane measured about a block of many rows:
   at 16,384 positions took 520 ms with `e4m3` and 552 ms with `f32`, against 506 and 544. The rule of the `f32`
   trunk gives 3 MMAs for each product tile with an `e4m3` or a `bf16` cache and 6 with an `f32` cache. So the cost
   of P7 is the count of the MMAs, and fewer barriers or more loads in flight do not cut it.
+- **Each part of a full run at depth is arithmetic.** Clocks in the block of 512 rows at 16,384 positions gave,
+  for the 8 full runs of the block with the `f32` cache: the scores 37 ms, the softmax 42 ms, the output 41 ms and
+  the two barriers 15 ms. With `e4m3`: 23, 43, 29 and 15 ms. The softmax does not read the cache: each of its 256
+  threads takes one row and one key, with two exponentials and eight shuffles for each tile of 16 keys. So no wait
+  is left to take out of a full run, and a faster one needs less work for each key: several row tiles for one read
+  and one split of the keys (P7), or fewer keys (L2).
 - **A run of pairs reads the weights of a tile once.** The pairs of an expert are next to each other in the list.
   An item of the first pair of each 3 pairs of an expert (2 for MXFP8) runs the tiles of all of them, up to 48
   columns in a pass. `UP` of NVFP4 takes 2.09 ms a run (was 2.48). The same for `DOWN` was slower: its weights are
