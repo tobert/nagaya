@@ -661,6 +661,25 @@ from explicit relations in synthetic source. To test repository discovery,
 build the index from actual Rust source and use questions whose answers
 require following references across files.
 
+**64K real-source replay.** Place four unchanged function excerpts from
+three Nagaya Rust files at distant offsets in a mixed source prefix. A
+lexical index selects a named caller and its unique cross-file callee
+among those excerpts. With the same two-window budget, the index found
+all four evidence windows. Dense, pinned, and indexed replay all gave
+the exact answers.
+
+| Question | Indexed pages | Dense | Pinned | Indexed |
+| --- | --- | ---: | ---: | ---: |
+| Budget tiers inserted by the store constructor called by `open_store` | 1, 512 | 740 ms | 638 ms | 637 ms |
+| Method used to publish the row count by the snapshot writer called by `rewind` | 128, 896 | 634 ms | 564 ms | 564 ms |
+
+Times include restore and answer generation. Indexed times also include
+lookup, which took 3.1–3.9 µs. The corpus uses curated excerpts in repeated
+source filler. The index only resolves exact names and unique cross-file
+calls among indexed excerpts. A repository-scale test should index whole
+files and measure resolution with duplicate names, aliases, and missing
+or ambiguous references.
+
 ## Memory
 
 ### M1. Slots that grow
