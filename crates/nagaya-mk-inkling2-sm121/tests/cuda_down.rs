@@ -24,20 +24,24 @@
 mod common;
 mod moe_support;
 
-use common::gpu::{GRIDS, download, open, run_with_watchdog, upload};
+use common::gpu::{
+    CONV_BYTES, GRIDS, RowSlot, download, open, open_cache, run_with_watchdog, upload, upload_row_table,
+};
 use moe_support::expert::{
     Bank, Matrix, N, QuantRow, bank_pairs, bits, host_dot, quant_rows_bytes, quantize_row, upload_bank,
 };
 use moe_support::{Checkpoint, Rng, activation_row, model_dir};
+use nagaya_mk_cuda::attn::CacheFormat;
 use nagaya_mk_cuda::driver::{CUdeviceptr, CudaDevice};
 use nagaya_mk_cuda::experts::{
     EXPERT_TABLE_CONV_STATE, EXPERT_TABLE_CONV_WEIGHT, EXPERT_TABLE_OUT, EXPERT_TABLE_OUT_RF, EXPERT_TABLE_RESIDUAL,
     ExpertFormat, QuantRowsLayout, down_scratch_words, pair_list_bytes,
 };
 use nagaya_mk_cuda::protocol::{
-    EXPERT_TABLE_AMAX, ExpertPair, FLAG_DOWN, FLAG_PAIRS, MkTaskDescriptor, MkTaskTable, OP_EXPERT_MXFP8,
-    OP_EXPERT_NVFP4, OP_PROBE_READ, PROBE_ITEM_BYTES, PROBE_READ_NC, PROFILE_WORDS,
+    EXPERT_TABLE_AMAX, ExpertPair, FLAG_DOWN, FLAG_PAIRS, FLAG_ROWS, MkTaskDescriptor, MkTaskTable, OP_EXPERT_MXFP8,
+    OP_EXPERT_NVFP4, OP_PROBE_READ, PROBE_ITEM_BYTES, PROBE_READ_NC, PROFILE_WORDS, ROW_CONV_OFFSET_MLP,
 };
+use nagaya_mk_cuda::repack::DenseFormat;
 use nagaya_mk_cuda::ring::{DEFAULT_BLOCK_THREADS, Ring, Task};
 use nagaya_mk_inkling2_bmg::host::ops;
 
@@ -829,5 +833,162 @@ fn the_block_form_and_its_finisher_items_give_the_bits_of_the_first_form() {
                 }
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The rows form (`FLAG_ROWS`): 1 to 8 tokens, each one token of its own context, with its own conv state 3. Each token must
+// have the bits of the same token as a call of one token alone on its own slot.
+
+struct RowsRun {
+    out: Vec<f32>,
+    rf: Vec<f32>,
+    /// The conv buffer of each slot after the call.
+    conv: Vec<Vec<f32>>,
+}
+
+/// One launch of the down op in the rows form on the first kernel: token `t` has the conv buffer `conv[t]`.
+#[allow(clippy::too_many_arguments)]
+fn run_down_rows(
+    dev: &CudaDevice,
+    m: &Matrix,
+    bank: &Bank,
+    inp: &Inputs,
+    tokens: usize,
+    grid: u32,
+    conv: &[Vec<f32>],
+) -> RowsRun {
+    let pairs = pairs_of(tokens);
+    let bound = pairs.len();
+    let layout = QuantRowsLayout::new(m.format, 8 * tokens, K).unwrap();
+    let x_bytes = quant_rows_bytes(&layout, &inp.act);
+    let x = upload(dev, &x_bytes);
+    let pair_ptr = upload(dev, &pair_list_bytes(&pairs, bound).unwrap());
+    let slots = upload(dev, &vec![0xFFu8; 8 * tokens * N * 4]);
+    let residual = upload(dev, &inp.residual);
+    let out = upload(dev, &vec![0xFFu8; tokens * N * 4]);
+    let weight = upload(dev, &inp.conv_weight);
+    let counters = upload(dev, &vec![0u32; down_scratch_words(N, tokens)]);
+    let rf = upload(dev, &vec![0xFFu8; tokens * 4]);
+    let row_slots: Vec<RowSlot> = conv
+        .iter()
+        .map(|c| RowSlot {
+            conv: upload(dev, c),
+            k_plane: 0,
+            v_plane: 0,
+            plane_rows: 0,
+        })
+        .collect();
+    let (row_table, positions) = upload_row_table(dev, &vec![0; tokens], &row_slots);
+    let mut table = MkTaskTable::default();
+    table.ptr[EXPERT_TABLE_AMAX] = bank.amax;
+    table.ptr[EXPERT_TABLE_RESIDUAL] = residual;
+    table.ptr[EXPERT_TABLE_CONV_WEIGHT] = weight;
+    table.ptr[EXPERT_TABLE_CONV_STATE] = row_table;
+    table.ptr[EXPERT_TABLE_OUT] = out;
+    table.ptr[EXPERT_TABLE_OUT_RF] = rf;
+    let table_ptr = upload(dev, &[table]);
+    let mut desc = down_task(m, bank, x, tokens, slots, table_ptr, pair_ptr, counters, bound, TPI);
+    desc.flags |= FLAG_ROWS;
+    let mut ring = Ring::new(dev, 1, false).unwrap();
+    ring.set(&[Task::with_items(desc)
+        .reads(x, x_bytes.len())
+        .reads(bank.ptr, bank.bytes)
+        .writes(slots, 8 * tokens * N * 4)
+        .writes(out, tokens * N * 4)
+        .writes(rf, tokens * 4)
+        .writes(counters, down_scratch_words(N, tokens) * 4)]);
+    ring.zero_device().unwrap();
+    run_with_watchdog(
+        &ring,
+        grid,
+        DEFAULT_BLOCK_THREADS,
+        dev.max_dynamic_shared_bytes().unwrap(),
+    );
+    assert!(ring.read_scoreboard().is_ok());
+    let result = RowsRun {
+        out: download(dev, out, tokens * N),
+        rf: download(dev, rf, tokens),
+        conv: row_slots
+            .iter()
+            .map(|s| download(dev, s.conv, CONV_BYTES / 4))
+            .collect(),
+    };
+    ring.free().unwrap();
+    let mut frees = vec![
+        x, pair_ptr, slots, residual, out, weight, counters, rf, row_table, positions, table_ptr,
+    ];
+    frees.extend(row_slots.iter().map(|s| s.conv));
+    for ptr in frees {
+        dev.free_device(ptr).unwrap();
+    }
+    result
+}
+
+/// The gate: each token of the rows form has the bits of the call of one token on its own slot (the output, its row factor
+/// and its conv state 3), and the other streams of the conv buffer are untouched.
+fn rows_gate(dev: &CudaDevice, matrices: &[Matrix], counts: &[usize], grids: &[u32]) {
+    let at = ROW_CONV_OFFSET_MLP / 4;
+    for m in matrices {
+        let bank = upload_bank(dev, m, false);
+        for &tokens in counts {
+            let inp = inputs(m, tokens);
+            // The conv buffer of each slot has random values in all 4 streams, so that a token that reads the wrong stream or
+            // the wrong slot shows.
+            let conv_of = |t: usize| -> Vec<f32> {
+                let mut rng = Rng(0xC0DE_0000 + 97 * t as u64 + m.k as u64);
+                (0..CONV_BYTES / 4).map(|_| rng.unit() * 2.0).collect()
+            };
+            let conv: Vec<Vec<f32>> = (0..tokens).map(conv_of).collect();
+            let lone: Vec<DownRun> = (0..tokens)
+                .map(|t| {
+                    let one = inputs_slice(m, t, t + 1, conv[t][at..at + 3 * N].to_vec());
+                    let p = pairs_of(1);
+                    run_down(dev, m, &bank, &one, 1, &p, p.len(), 48, 1, false, TPI)
+                })
+                .collect();
+            for &grid in grids {
+                let got = run_down_rows(dev, m, &bank, &inp, tokens, grid, &conv);
+                for t in 0..tokens {
+                    let label = format!("{}: {tokens} tokens, token {t}, grid {grid}", m.name);
+                    assert_eq!(
+                        bits(&got.out[t * N..(t + 1) * N]),
+                        bits(&lone[t].out),
+                        "{label}: the output"
+                    );
+                    assert_eq!(bits(&got.rf[t..t + 1]), bits(&lone[t].rf), "{label}: the row factor");
+                    assert_eq!(
+                        bits(&got.conv[t][at..at + 3 * N]),
+                        bits(&lone[t].state),
+                        "{label}: the conv state 3"
+                    );
+                    assert_eq!(
+                        bits(&got.conv[t][..at]),
+                        bits(&conv[t][..at]),
+                        "{label}: a stream before the state 3"
+                    );
+                }
+            }
+            eprintln!(
+                "cuda_down rows: {}: {tokens} tokens equal {tokens} calls of one token at grids {grids:?}",
+                m.name
+            );
+        }
+        dev.free_device(bank.ptr).unwrap();
+    }
+}
+
+#[test]
+fn the_rows_form_equals_calls_of_one_token() {
+    let Some(matrices) = matrices() else { return };
+    rows_gate(&open(), &matrices, &[1, 2, 3, 8], &GRIDS);
+    for format in [CacheFormat::F32, CacheFormat::Bf16, CacheFormat::E4m3] {
+        rows_gate(&open_cache(format), &matrices, &[3, 8], &GRIDS[..2]);
+        let dev = CudaDevice::open_by_pci(
+            &nagaya_mk_cuda::test_cards::card(),
+            format.cubin_for(DenseFormat::Mxfp8),
+        )
+        .expect("open the GPU with the MXFP8 dense cubin");
+        rows_gate(&dev, &matrices, &[3, 8], &GRIDS[..2]);
     }
 }
