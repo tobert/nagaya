@@ -65,8 +65,8 @@ class JourneyStage(r.Stage):
         d.rectangle((126, H - 86, W - 90, H - 56), fill=(*INK, 255))
         names = " ".join("▣ " + {"memory": "Quill's memory"}.get(c["kind"], c["name"].replace("The ", ""))
                          for c in self.carts)
-        d.text((130, H - 82), f"written line by line by Inkling 2 Mini on nagaya, from: {names}", font=self.f["tag"],
-               fill=GOLD)
+        how = "written line by line" if self.r["script"].get("mode") != "whole" else "written"
+        d.text((130, H - 82), f"{how} by Inkling 2 Mini on nagaya, from: {names}", font=self.f["tag"], fill=GOLD)
 
     def card(self, title: str, sub: str, seconds: float = 2.6):
         for i in range(int(seconds * FPS)):
@@ -124,7 +124,12 @@ class Diagrams:
             parts.append((name, c["export"]["tokens"], color))
         parts.append(("live text", live - live // 2, GREY))
         turns = scene["script"]["turns"]
-        script_tokens = turns[len(scene["script"]["lines"]) - 1]["usage"]["fed"] if turns else 0
+        whole = scene["script"].get("mode") == "whole"
+        if whole:
+            usage_w = scene["script"]["usage"]
+            script_tokens = usage_w["completion"] - usage_w.get("reasoning", 0)
+        else:
+            script_tokens = turns[len(scene["script"]["lines"]) - 1]["usage"]["fed"] if turns else 0
         x0, x1, y = 120, W - 120, 420
         scale = (x1 - x0) / (total + script_tokens)
         for i in range(int(seconds * FPS)):
@@ -143,7 +148,8 @@ class Diagrams:
             grow = ease((t - 0.3 * len(parts) - 0.3) / 2.5)
             if grow > 0:
                 d.rectangle((x, y, x + script_tokens * scale * grow, y + 90), fill=(*PAPER, 230))
-                d.text((x + 8, y - 30), "the script, one line at a time", font=self.f["tag"], fill=PAPER)
+                d.text((x + 8, y - 30), "the scene" if whole else "the script, one line at a time", font=self.f["tag"],
+                       fill=PAPER)
             if t > 2.0:
                 done = scene["build"].get("cartridge") or {}
                 how = (f"{done['mounted']:,} positions mounted from cartridges in {scene['build']['seconds']:.2f} s"
@@ -151,7 +157,12 @@ class Diagrams:
                        f"restored from a held context in {scene['build']['seconds']:.2f} s: no mount needed")
                 d.text((W // 2, 640), f"{how} · {live:,} positions of live text", font=self.f["small"], fill=GOLD,
                        anchor="mm")
-            if t > 4.0:
+            if t > 4.0 and whole:
+                d.text((W // 2, 700), f"one call writes the scene: {scene['script']['usage'].get('reasoning', 0):,} "
+                                      f"reasoning tokens, then {script_tokens:,} tokens of script, "
+                                      f"{scene['script']['seconds']:.0f} s", font=self.f["small"], fill=PAPER,
+                       anchor="mm")
+            elif t > 4.0:
                 secs = [x["seconds"] for x in turns[: len(scene["script"]["lines"])]]
                 reasoning = sum(x["usage"].get("reasoning", 0) for x in turns)
                 d.text((W // 2, 700), f"each line continues the script: {len(secs)} lines, {reasoning} reasoning tokens, "

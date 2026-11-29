@@ -25,11 +25,79 @@ sys.path.insert(0, str(HERE.parent / "demos"))
 sys.path.insert(0, str(HERE))
 
 from nagaya_client import Client, Refused, assistant, cartridge, context, text, user  # noqa: E402
-from run_story import MOODS, facts  # noqa: E402
-from run_turns import FORMAT, INTRO, PREAMBLE, Cast, run_script  # noqa: E402
+from run_story import MOODS, ScriptError, facts  # noqa: E402
+from run_turns import INTRO, PREAMBLE, Cast  # noqa: E402
 
+STYLE = (
+    "Write like a good visual novel: natural speech, each line answering or pushing against the one before, concrete "
+    "details from the sheets above, subtext instead of announcements, varied sentence lengths. Narration only for an "
+    "action or a sight that matters, at most every third line. No line repeats the shape of the one before. A character "
+    "hints at a secret but never states it."
+)
+SCRIPT = (
+    "Write the whole scene, about {lines} lines, as a script: '{names}: ...' for a line of dialogue, optionally with a "
+    "one-word mood in parentheses after the name ('Quill (dry): ...'), or '(...)' for a short action or sight. End on a "
+    "beat that leaves the reader wanting the next scene."
+)
 SPEAKER = {"odile": "ODILE", "bix": "BIX", "mireille": "MIREILLE", "tobiah": "TOBIAH", "quill": "QUILL",
            "haruto": "HARUTO", "gritt": "GRITT", "absalom": "ABSALOM"}
+
+
+def parse_script_text(reply: str, cast_ids: list[str], names: dict[str, str]) -> list[dict]:
+    """The lines of a scene written as a script: 'Name: text', 'Name (mood): text', or '(text)' for narration. A line
+    names a speaker by the first word of the character's name. A line in another form, or a speaker not in the scene,
+    is refused: the renderer shows only what the model wrote."""
+    titles = {"lord", "dr.", "sister", "of", "the"}
+    first = {w: c for c in cast_ids for w in names[c].replace('"', "").lower().split() if w not in titles}
+    lines = []
+    for raw in reply.strip().splitlines():
+        row = raw.strip().strip("*").strip()
+        if not row or row.startswith("#"):
+            continue
+        if row.startswith("("):
+            body = row[1:].lstrip("…. ")
+            body = body[:-1] if body.endswith(")") else body.replace(")", "", 1)
+            body = body.strip().lstrip("…").strip()
+            if body:
+                lines.append({"speaker": "NARRATOR", "mood": "neutral", "mood_written": "", "text": body})
+            continue
+        head, sep, body = row.partition(":")
+        if not sep or not body.strip():
+            raise ScriptError(f"not a script line: {raw!r}")
+        mood = ""
+        if "(" in head:
+            head, _, mood = head.partition("(")
+            mood = mood.rstrip(") ").lower()
+        who = [w for w in head.replace('"', "").lower().split() if w not in ("lord", "dr.", "sister")]
+        cid = next((first[w] for w in who if w in first), None)
+        if cid is None:
+            raise ScriptError(f"unknown speaker {head.strip()!r} in {raw!r}")
+        text_ = body.strip().lstrip("*").strip().strip('"').strip("“”").strip()
+        # A mood written inside the line ("Gritt: (dry) Everybody's ...") moves to the mood.
+        if text_.startswith("(") and ")" in text_[:24] and not mood:
+            mood, _, text_ = text_[1:].partition(")")
+            mood, text_ = mood.strip().lower(), text_.strip().strip('"').strip("“”").strip()
+        shown = mood if mood in MOODS else next((m for m in MOODS if m in mood), "neutral")
+        lines.append({"speaker": SPEAKER[cid], "mood": shown, "mood_written": mood, "text": text_})
+    if not lines:
+        raise ScriptError("no script lines")
+    return lines
+
+
+def write_scene(j: Cast, messages: list[dict], cast_ids: list[str], seed: int, tries: int = 2) -> dict:
+    """One call writes the whole scene, with the model's reasoning. A reply that is not a script is retried once."""
+    names = {c: j.items[c]["name"] for c in cast_ids}
+    for attempt in range(tries):
+        t0 = time.monotonic()
+        g = j.c.generate(j.model, {"thinking": False, "messages": messages}, 6000, temperature=0.7, seed=seed + attempt)
+        seconds = time.monotonic() - t0
+        try:
+            lines = parse_script_text(g.get("content", ""), cast_ids, names)
+            return {"mode": "whole", "lines": lines, "choices": [], "content": g["content"].strip(),
+                    "seconds": round(seconds, 2), "usage": g["usage"], "seed": seed + attempt, "turns": []}
+        except ScriptError as error:
+            print(f"  try {attempt + 1}: {error} (finish {g.get('finish')})", file=sys.stderr)
+    raise ScriptError("no scene in script form")
 
 
 class Journey(Cast):
@@ -90,15 +158,20 @@ def main() -> None:
                   text("\n\nThe setting:\n"), cartridge(by_id[scene["setting"]]["export"])]
         for c in scene["cast"]:
             parts += [text(f"\n\n{by_id[c]['name']}:\n"), cartridge(by_id[c]["export"])]
-        rules = FORMAT.format(speakers=", ".join(speakers), moods=", ".join(MOODS))
-        parts += [text(f"\n\n{rules}\n\nThe scene: {scene['direction']}")]
+        first_names = ", ".join(j.items[c]["name"].replace('"', "").split()[0] if c != "absalom" else "Absalom"
+                                for c in cast_ids)
+        rules = STYLE + "\n\n" + SCRIPT.format(lines=plan.get("lines", 8), names=first_names.split(", ")[0])
+        parts += [text(f"\n\nThe characters in this scene: {first_names}.\n\nThe scene: {scene['direction']}\n\n{rules}")]
         messages = [user(parts)]
         t0 = time.monotonic()
         built = j.c.build(args.model, context(messages))
         build_s = time.monotonic() - t0
         print(f"  chain {chain_s:.1f} s; build {build_s:.2f} s, {built['usage']['prompt']} positions, "
               f"mounted {built.get('cartridge')}; {hero} cartridge {by_id[hero]['export']['id'][:19]}", flush=True)
-        script = run_script(j, messages, speakers, plan.get("lines", 6), scene.get("seed", 1), "NARRATOR|")
+        script = write_scene(j, messages, cast_ids, scene.get("seed", 1))
+        print(f"  scene: {script['seconds']} s, {script['usage'].get('reasoning', 0)} reasoning tokens", flush=True)
+        for line in script["lines"]:
+            print(f"    {line['speaker']}: {line['text']}", flush=True)
         # The memory of the next scene: the protagonist recalls this one in first person, and that recollection alone is
         # exported. Measured 2026-11-29: the raw script as memory put one character's line verbatim into another's mouth
         # in the next scene.
@@ -133,10 +206,10 @@ def main() -> None:
     cast_ids = [hero, *first["cast"]]
     speakers = [SPEAKER[c] for c in cast_ids]
     names = ", ".join(j.items[c]["name"] for c in cast_ids)
-    rules = FORMAT.format(speakers=", ".join(speakers), moods=", ".join(MOODS))
+    rules = STYLE + "\n\n" + SCRIPT.format(lines=plan.get("lines", 8), names="Quill")
     bare = [user(f"{PREAMBLE}\n\nThe characters: {names}. The setting: {j.items[first['setting']]['name']}.\n\n{rules}"
                  f"\n\nThe scene: {first['direction']}")]
-    control = run_script(j, bare, speakers, 4, first.get("seed", 1), "NARRATOR|")
+    control = write_scene(j, bare, cast_ids, first.get("seed", 1))
     record["control"] = {"scene": first["id"], "prompt": bare[0]["content"], "script": control}
     path = out / "journey.json"
     path.write_text(json.dumps(record, indent=1, ensure_ascii=False))

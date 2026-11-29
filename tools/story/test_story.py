@@ -55,3 +55,18 @@ class TurnLines(unittest.TestCase):
             run_turns.parse_line("ABSALOM|amused|Not in this scene.", SPEAKERS)
         with self.assertRaises(run_story.ScriptError):
             run_turns.parse_line("ODILE|worried", SPEAKERS)
+
+
+class SceneScripts(unittest.TestCase):
+    def test_a_script_scene_names_speakers_by_any_word_of_their_name_and_keeps_moods(self):
+        import run_journey
+
+        names = {"quill": "Quill", "absalom": "Lord Absalom Thrane"}
+        lines = run_journey.parse_script_text(
+            '(…) The lamp gutters.\nQuill: "Sit."\n**Absalom (dry):** I am eating.\nThrane: (tired) No.',
+            ["quill", "absalom"], names)
+        self.assertEqual([(l["speaker"], l["mood_written"], l["text"]) for l in lines], [
+            ("NARRATOR", "", "The lamp gutters."), ("QUILL", "", "Sit."), ("ABSALOM", "dry", "I am eating."),
+            ("ABSALOM", "tired", "No.")])
+        with self.assertRaises(run_story.ScriptError):
+            run_journey.parse_script_text("Odile: Not here.", ["quill", "absalom"], names)
