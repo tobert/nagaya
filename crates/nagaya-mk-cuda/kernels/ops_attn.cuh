@@ -663,6 +663,292 @@ __device__ __forceinline__ void op_attn_item(const MkTaskDescriptor& task, const
     }
 }
 
+// Coalesced 4-channel cache load for warp-per-key decode (lane 0..31 -> channels 4*lane .. 4*lane+3).
+template <uint32_t FMT>
+__device__ __forceinline__ uint4 at_dec_load4(const uint8_t* plane, uint64_t row, uint32_t lane) {
+    constexpr uint32_t ROW = 128 * cache_value_bytes(FMT);
+    const uint8_t* p = plane + row * ROW + 4 * lane * cache_value_bytes(FMT);
+    uint4 raw = make_uint4(0, 0, 0, 0);
+    if constexpr (FMT == CF_F32) {
+        const float4 x = __ldcg(reinterpret_cast<const float4*>(p));
+        raw = make_uint4(__float_as_uint(x.x), __float_as_uint(x.y), __float_as_uint(x.z), __float_as_uint(x.w));
+    } else if constexpr (FMT == CF_BF16) {
+        const uint2 x = __ldcg(reinterpret_cast<const uint2*>(p));
+        raw.x = x.x;
+        raw.y = x.y;
+    } else {
+        raw.x = __ldcg(reinterpret_cast<const unsigned int*>(p));
+    }
+    return raw;
+}
+
+template <uint32_t FMT>
+__device__ __forceinline__ float4 at_dec_unpack4(uint4 raw) {
+    if constexpr (FMT == CF_F32) {
+        return make_float4(__uint_as_float(raw.x), __uint_as_float(raw.y), __uint_as_float(raw.z), __uint_as_float(raw.w));
+    } else if constexpr (FMT == CF_BF16) {
+        return make_float4(__uint_as_float(raw.x << 16), __uint_as_float(raw.x & 0xFFFF0000u),
+                           __uint_as_float(raw.y << 16), __uint_as_float(raw.y & 0xFFFF0000u));
+    } else {
+        const float2 lo2 = at_e4m3x2(raw.x);
+        const float2 hi2 = at_e4m3x2(raw.x >> 16);
+        return make_float4(lo2.x, lo2.y, hi2.x, hi2.y);
+    }
+}
+
+// Warp-per-key SIMT decode attention for rows == 1 (3 query heads per KV head).
+// Each of the 8 consumer warps owns 32 contiguous keys of the 256-key chunk, with zero block barriers inside the loop.
+// Warps merge their 8 sub-chunks in ascending order at chunk end, then reuse the standard chunk-partial merge.
+template <uint32_t FMT>
+__device__ __forceinline__ void op_attn_decode_row(const MkTaskDescriptor& task, const MkTaskTable* table, uint32_t item) {
+    constexpr uint32_t ROW = 128 * cache_value_bytes(FMT);
+    const uint32_t pos0 = task.pos0;
+    const uint32_t window = task.n;
+    const uint32_t plane_rows = task.k;
+    const uint32_t chunk_keys = task.kt;
+    const uint32_t per_warp = chunk_keys >> 3;
+    const uint32_t item_lo = window != 0 && pos0 + 1 > window ? pos0 + 1 - window : 0;
+    const uint32_t c_first = item_lo / chunk_keys;
+    const uint32_t chunks = pos0 / chunk_keys - c_first + 1;
+
+    const uint32_t wid = worker_id();
+    const uint32_t warp = wid >> 5;
+    const uint32_t lane = wid & 31;
+
+    const uint32_t kvh = item % AT_KV_HEADS;
+    const uint32_t cc = item / AT_KV_HEADS;
+    const uint32_t cs = (c_first + cc) * chunk_keys;
+    const uint32_t lo = max(cs, item_lo);
+    const uint32_t hi = min(cs + chunk_keys - 1, pos0);
+
+    float* sm = reinterpret_cast<float*>(mk_smem);
+    float* sm_rel = sm;              // [3][16] = 48 floats
+    float* sm_m = sm + 48;           // [8][3]  = 24 floats
+    float* sm_l = sm + 72;           // [8][3]  = 24 floats
+    uint32_t* sm_flag = reinterpret_cast<uint32_t*>(sm + 96);
+    float* sm_o = sm + 128;          // [8][3][128] = 3072 floats (16-byte aligned)
+
+    const uint8_t* kp = reinterpret_cast<const uint8_t*>(task.b) + static_cast<uint64_t>(kvh) * plane_rows * ROW;
+    const uint8_t* vp = reinterpret_cast<const uint8_t*>(task.e) + static_cast<uint64_t>(kvh) * plane_rows * ROW;
+    const float* q_base = reinterpret_cast<const float*>(task.a) + static_cast<uint64_t>(AT_GROUP * kvh) * AT_DIM;
+    const float* rel_base = reinterpret_cast<const float*>(table->ptr[MK_ATTN_TABLE_REL]) + static_cast<uint64_t>(AT_GROUP * kvh) * AT_REL_STATES;
+    const unsigned short* proj_base = reinterpret_cast<const unsigned short*>(table->ptr[MK_ATTN_TABLE_PROJ]);
+
+    if (wid == 0 && lo <= hi) {
+        const uint32_t row_lo = window != 0 ? lo % plane_rows : lo;
+        const uint32_t pf_keys = min(hi - lo + 1, 256u);
+        at_prefetch(kp + static_cast<uint64_t>(row_lo) * ROW, pf_keys * ROW);
+        at_prefetch(vp + static_cast<uint64_t>(row_lo) * ROW, pf_keys * ROW);
+    }
+    if (wid < AT_GROUP * AT_REL_STATES) {
+        sm_rel[wid] = __ldcg(rel_base + wid);
+    }
+
+    const float4 q0 = __ldcg(reinterpret_cast<const float4*>(q_base + 0 * AT_DIM + 4 * lane));
+    const float4 q1 = __ldcg(reinterpret_cast<const float4*>(q_base + 1 * AT_DIM + 4 * lane));
+    const float4 q2 = __ldcg(reinterpret_cast<const float4*>(q_base + 2 * AT_DIM + 4 * lane));
+    worker_sync();
+
+    float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY;
+    float l0 = 0.0f, l1 = 0.0f, l2 = 0.0f;
+    float4 o0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 o1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 o2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    const uint32_t j_lo = max(cs + per_warp * warp, lo);
+    const uint32_t j_hi = min(cs + per_warp * warp + per_warp - 1, hi);
+    if (j_lo <= j_hi) {
+        const auto apply_key = [&](uint32_t j, uint4 k_raw, uint4 v_raw) {
+            const float4 kf = at_dec_unpack4<FMT>(k_raw);
+            float s0 = q0.x * kf.x + q0.y * kf.y + q0.z * kf.z + q0.w * kf.w;
+            float s1 = q1.x * kf.x + q1.y * kf.y + q1.z * kf.z + q1.w * kf.w;
+            float s2 = q2.x * kf.x + q2.y * kf.y + q2.z * kf.z + q2.w * kf.w;
+#pragma unroll
+            for (uint32_t off = 16; off > 0; off >>= 1) {
+                s0 += __shfl_xor_sync(0xffffffffu, s0, off);
+                s1 += __shfl_xor_sync(0xffffffffu, s1, off);
+                s2 += __shfl_xor_sync(0xffffffffu, s2, off);
+            }
+            s0 *= task.p0;
+            s1 *= task.p0;
+            s2 *= task.p0;
+            const uint32_t dist = pos0 - j;
+            if (dist < AT_EXTENT) {
+                const float pw = lane < AT_REL_STATES
+                                     ? __uint_as_float(static_cast<uint32_t>(__ldg(proj_base + lane * AT_EXTENT + dist)) << 16)
+                                     : 0.0f;
+                float b0 = lane < AT_REL_STATES ? sm_rel[0 * AT_REL_STATES + lane] * pw : 0.0f;
+                float b1 = lane < AT_REL_STATES ? sm_rel[1 * AT_REL_STATES + lane] * pw : 0.0f;
+                float b2 = lane < AT_REL_STATES ? sm_rel[2 * AT_REL_STATES + lane] * pw : 0.0f;
+#pragma unroll
+                for (uint32_t off = 8; off > 0; off >>= 1) {
+                    b0 += __shfl_xor_sync(0xffffffffu, b0, off);
+                    b1 += __shfl_xor_sync(0xffffffffu, b1, off);
+                    b2 += __shfl_xor_sync(0xffffffffu, b2, off);
+                }
+                s0 += __shfl_sync(0xffffffffu, b0, 0);
+                s1 += __shfl_sync(0xffffffffu, b1, 0);
+                s2 += __shfl_sync(0xffffffffu, b2, 0);
+            }
+            const float4 vf = at_dec_unpack4<FMT>(v_raw);
+            if (s0 > m0) {
+                const float a = m0 == -INFINITY ? 0.0f : __expf(m0 - s0);
+                l0 = l0 * a + 1.0f;
+                o0.x = o0.x * a + vf.x;
+                o0.y = o0.y * a + vf.y;
+                o0.z = o0.z * a + vf.z;
+                o0.w = o0.w * a + vf.w;
+                m0 = s0;
+            } else {
+                const float p = __expf(s0 - m0);
+                l0 += p;
+                o0.x += p * vf.x;
+                o0.y += p * vf.y;
+                o0.z += p * vf.z;
+                o0.w += p * vf.w;
+            }
+            if (s1 > m1) {
+                const float a = m1 == -INFINITY ? 0.0f : __expf(m1 - s1);
+                l1 = l1 * a + 1.0f;
+                o1.x = o1.x * a + vf.x;
+                o1.y = o1.y * a + vf.y;
+                o1.z = o1.z * a + vf.z;
+                o1.w = o1.w * a + vf.w;
+                m1 = s1;
+            } else {
+                const float p = __expf(s1 - m1);
+                l1 += p;
+                o1.x += p * vf.x;
+                o1.y += p * vf.y;
+                o1.z += p * vf.z;
+                o1.w += p * vf.w;
+            }
+            if (s2 > m2) {
+                const float a = m2 == -INFINITY ? 0.0f : __expf(m2 - s2);
+                l2 = l2 * a + 1.0f;
+                o2.x = o2.x * a + vf.x;
+                o2.y = o2.y * a + vf.y;
+                o2.z = o2.z * a + vf.z;
+                o2.w = o2.w * a + vf.w;
+                m2 = s2;
+            } else {
+                const float p = __expf(s2 - m2);
+                l2 += p;
+                o2.x += p * vf.x;
+                o2.y += p * vf.y;
+                o2.z += p * vf.z;
+                o2.w += p * vf.w;
+            }
+        };
+        uint32_t row_cur = window != 0 ? j_lo % plane_rows : j_lo;
+        uint32_t j = j_lo;
+        if constexpr (FMT == CF_E4M3) {
+            for (; j + 3 <= j_hi; j += 4, row_cur += 4) {
+                const uint4 k0 = at_dec_load4<FMT>(kp, row_cur + 0, lane);
+                const uint4 k1 = at_dec_load4<FMT>(kp, row_cur + 1, lane);
+                const uint4 k2 = at_dec_load4<FMT>(kp, row_cur + 2, lane);
+                const uint4 k3 = at_dec_load4<FMT>(kp, row_cur + 3, lane);
+                const uint4 v0 = at_dec_load4<FMT>(vp, row_cur + 0, lane);
+                const uint4 v1 = at_dec_load4<FMT>(vp, row_cur + 1, lane);
+                const uint4 v2 = at_dec_load4<FMT>(vp, row_cur + 2, lane);
+                const uint4 v3 = at_dec_load4<FMT>(vp, row_cur + 3, lane);
+                apply_key(j + 0, k0, v0);
+                apply_key(j + 1, k1, v1);
+                apply_key(j + 2, k2, v2);
+                apply_key(j + 3, k3, v3);
+            }
+        }
+        for (; j <= j_hi; ++j, ++row_cur) {
+            const uint4 k0 = at_dec_load4<FMT>(kp, row_cur, lane);
+            const uint4 v0 = at_dec_load4<FMT>(vp, row_cur, lane);
+            apply_key(j, k0, v0);
+        }
+    }
+
+    if (lane == 0) {
+        sm_m[warp * 3 + 0] = m0;
+        sm_m[warp * 3 + 1] = m1;
+        sm_m[warp * 3 + 2] = m2;
+        sm_l[warp * 3 + 0] = l0;
+        sm_l[warp * 3 + 1] = l1;
+        sm_l[warp * 3 + 2] = l2;
+    }
+    *reinterpret_cast<float4*>(sm_o + (warp * 3 + 0) * AT_DIM + 4 * lane) = o0;
+    *reinterpret_cast<float4*>(sm_o + (warp * 3 + 1) * AT_DIM + 4 * lane) = o1;
+    *reinterpret_cast<float4*>(sm_o + (warp * 3 + 2) * AT_DIM + 4 * lane) = o2;
+    worker_sync();
+
+    // Merge the 8 warp sub-chunks in ascending order and write this chunk's partial to scratch.
+    float* partials = reinterpret_cast<float*>(task.f) + AT_COUNTER_WORDS;
+    if (wid < AT_DIM) {
+        float* pr = partials + (static_cast<uint64_t>(kvh) * chunks + cc) * 16 * AT_PARTIAL_ROW;
+#pragma unroll
+        for (uint32_t h = 0; h < AT_GROUP; ++h) {
+            float m = -INFINITY;
+            float l = 0.0f;
+            float ov = 0.0f;
+#pragma unroll
+            for (uint32_t w = 0; w < 8; ++w) {
+                const float lc = sm_l[w * 3 + h];
+                if (lc > 0.0f) {
+                    const float mc = sm_m[w * 3 + h];
+                    const float nm = fmaxf(m, mc);
+                    const float a = m == -INFINITY ? 0.0f : expf(m - nm);
+                    const float b = expf(mc - nm);
+                    l = l * a + lc * b;
+                    ov = ov * a + sm_o[(w * 3 + h) * AT_DIM + wid] * b;
+                    m = nm;
+                }
+            }
+            if (wid == 0) {
+                __stcg(pr + h * AT_PARTIAL_ROW, m);
+                __stcg(pr + h * AT_PARTIAL_ROW + 1, l);
+            }
+            __stcg(pr + h * AT_PARTIAL_ROW + 4 + wid, ov);
+        }
+    }
+    worker_sync();
+
+    if (wid == 0) {
+        uint32_t* counter = reinterpret_cast<uint32_t*>(task.f) + kvh;
+        *sm_flag = merge_arrive(counter, chunks) ? 1u : 0u;
+    }
+    worker_sync();
+
+    if (*sm_flag != 0 && wid < AT_DIM) {
+        const float* sinks = reinterpret_cast<const float*>(table->ptr[MK_ATTN_TABLE_SINKS]);
+        const float* gate_ptr = reinterpret_cast<const float*>(table->ptr[MK_ATTN_TABLE_GATE]);
+        float* out_ptr = reinterpret_cast<float*>(task.c);
+        float m[3], lh[3], ll[3], oh[3], ol[3];
+#pragma unroll
+        for (uint32_t h = 0; h < AT_GROUP; ++h) {
+            m[h] = __ldcg(sinks + AT_GROUP * kvh + h);
+            lh[h] = 1.0f;
+            ll[h] = 0.0f;
+            oh[h] = 0.0f;
+            ol[h] = 0.0f;
+        }
+        for (uint32_t c = 0; c < chunks; ++c) {
+            const float* pr = partials + (static_cast<uint64_t>(kvh) * chunks + c) * 16 * AT_PARTIAL_ROW;
+#pragma unroll
+            for (uint32_t h = 0; h < AT_GROUP; ++h) {
+                const float mc = __ldcg(pr + h * AT_PARTIAL_ROW);
+                const float lc = __ldcg(pr + h * AT_PARTIAL_ROW + 1);
+                if (lc > 0.0f) {
+                    at_merge(m[h], lh[h], ll[h], oh[h], ol[h], mc, lc, __ldcg(pr + h * AT_PARTIAL_ROW + 4 + wid));
+                }
+            }
+        }
+#pragma unroll
+        for (uint32_t h = 0; h < AT_GROUP; ++h) {
+            const uint64_t at = static_cast<uint64_t>(AT_GROUP * kvh + h) * AT_DIM + wid;
+            const float gate = __ldcg(gate_ptr + at);
+            const float sig = 1.0f / (1.0f + expf(-gate));
+            out_ptr[at] = ((oh[h] + ol[h]) / (lh[h] + ll[h])) * sig;
+        }
+    }
+}
+
 // Run work item `item` of OP_ATTN. Every field is checked: a shape that the op does not cover traps.
 __device__ __forceinline__ void op_attn(const MkTaskDescriptor& task, const MkTaskTable* table, uint32_t item) {
 #ifdef MK_CACHE_BF16
@@ -671,14 +957,15 @@ __device__ __forceinline__ void op_attn(const MkTaskDescriptor& task, const MkTa
     const uint32_t fmt = (task.flags & FLAG_F32) != 0 ? CF_F32 : CF_E4M3;
 #endif
     const uint32_t rows = task.rows;
-    if (worker_count() != MK_WORKERS || table == nullptr || rows == 0 || rows > AT_MAX_ROWS || task.kt != AT_CHUNK ||
+    const uint32_t window = task.n;
+    const bool kt_ok = (rows == 1 && window == 0) ? (task.kt >= AT_CHUNK && (task.kt % AT_CHUNK) == 0) : (task.kt == AT_CHUNK);
+    if (worker_count() != MK_WORKERS || table == nullptr || rows == 0 || rows > AT_MAX_ROWS || !kt_ok ||
         !cache_flags_ok(task.flags) || (task.flags & ~static_cast<uint32_t>(FLAG_F32 | FLAG_BF16)) != 0 ||
         task.scale_bytes != 128 * cache_value_bytes(fmt) || task.k == 0 ||
         task.k % 64 != 0 || dynamic_smem_bytes() < MK_ATTN_SMEM_BYTES || (task.a & 15) != 0 || (task.b & 15) != 0 ||
         (task.e & 15) != 0 || (task.c & 3) != 0 || (task.f & 15) != 0) {
         __trap();
     }
-    const uint32_t window = task.n;
     // A full run keeps every position in its own row. A sliding run keeps a position in the row j % k, and the window
     // and the rows of the task must not share a row.
     if ((window == 0 && task.pos0 + rows > task.k) || (window != 0 && task.k < window + rows - 1 && task.pos0 + rows > task.k)) {
@@ -686,7 +973,7 @@ __device__ __forceinline__ void op_attn(const MkTaskDescriptor& task, const MkTa
     }
     const uint32_t mtiles = (AT_GROUP * rows + 15) / 16;
     const uint32_t lowest_block = window != 0 && task.pos0 + 1 > window ? task.pos0 + 1 - window : 0;
-    const uint32_t chunks = (task.pos0 + rows - 1) / AT_CHUNK - lowest_block / AT_CHUNK + 1;
+    const uint32_t chunks = (task.pos0 + rows - 1) / task.kt - lowest_block / task.kt + 1;
     const uint32_t items = (rows <= MK_ATTN_SPLIT_ROWS ? chunks : 1) * AT_KV_HEADS * mtiles;
     if (task.items != items || task.group_items != chunks) {
         __trap();
@@ -694,6 +981,24 @@ __device__ __forceinline__ void op_attn(const MkTaskDescriptor& task, const MkTa
     // The shape of the dispatch is a tuned fact. ptxas spills a value of the interpreter when a cubin has one instance of
     // the op (or three), and it does not spill with this pair of instances (milestone 37 step 11). The check above traps
     // on the flags that the cubin does not hold, so the second instance of a fixed cubin never runs.
+#ifndef MK_PROBES
+    if (rows == 1) {
+#ifdef MK_CACHE_BF16
+        if ((task.flags & FLAG_BF16) != 0) {
+            op_attn_decode_row<CF_BF16>(task, table, item);
+        } else {
+            op_attn_decode_row<CF_E4M3>(task, table, item);
+        }
+#else
+        if (fmt == CF_F32) {
+            op_attn_decode_row<CF_F32>(task, table, item);
+        } else {
+            op_attn_decode_row<CF_E4M3>(task, table, item);
+        }
+#endif
+        return;
+    }
+#endif
 #ifdef MK_CACHE_BF16
     if ((task.flags & FLAG_BF16) != 0) {
         op_attn_item<CF_BF16>(task, table, item);

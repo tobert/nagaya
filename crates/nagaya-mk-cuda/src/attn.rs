@@ -221,14 +221,27 @@ impl AttnShape {
         (GROUP * self.rows - 16 * tile).min(16)
     }
 
+    /// The keys of one chunk for this shape: a multiple of `ATTN_CHUNK_KEYS` (256).
+    /// For 1-row full-attention decode, widen the chunk so each KV head has at most 12 chunks (96 items = 2 waves of
+    /// 48 SMs), avoiding hundreds of serial partial-merge steps at 32K–512K context.
+    pub fn chunk_keys(&self) -> usize {
+        if self.rows == 1 && self.window == 0 {
+            let raw_chunks = (self.pos0 + 1).div_ceil(ATTN_CHUNK_KEYS);
+            let mult = raw_chunks.div_ceil(12).max(1);
+            mult * ATTN_CHUNK_KEYS
+        } else {
+            ATTN_CHUNK_KEYS
+        }
+    }
+
     /// The index of the first chunk that a row of the task reads.
     pub fn first_chunk(&self) -> usize {
-        lowest_key(self.pos0, self.window) / ATTN_CHUNK_KEYS
+        lowest_key(self.pos0, self.window) / self.chunk_keys()
     }
 
     /// The count of chunks that the task visits.
     pub fn chunks(&self) -> usize {
-        (self.pos0 + self.rows - 1) / ATTN_CHUNK_KEYS - self.first_chunk() + 1
+        (self.pos0 + self.rows - 1) / self.chunk_keys() - self.first_chunk() + 1
     }
 
     /// The count of work items: a chunk, a KV head and a tile in the split mode, and a KV head and a tile otherwise.
@@ -274,7 +287,7 @@ impl AttnShape {
             f: buffers.scratch,
             n: self.window as u32,
             k: self.plane_rows as u32,
-            kt: ATTN_CHUNK_KEYS as u32,
+            kt: self.chunk_keys() as u32,
             group_items: self.chunks() as u32,
             scale_bytes: self.format.row_bytes() as u32,
             pos0: self.pos0 as u32,
@@ -333,10 +346,20 @@ mod tests {
     #[test]
     fn the_chunks_of_a_decode_step_sit_on_absolute_positions() {
         let full = AttnShape::new(1, 65_535, 0, 65_536, CacheFormat::F32).unwrap();
-        assert_eq!((full.chunks(), full.first_chunk(), full.items()), (256, 0, 256 * 8));
+        assert_eq!(full.chunk_keys(), 22 * ATTN_CHUNK_KEYS);
+        assert_eq!((full.chunks(), full.first_chunk(), full.items()), (12, 0, 12 * 8));
+        // Short full runs stay at 256-key chunks.
+        let short = AttnShape::new(1, 1023, 0, 1024, CacheFormat::F32).unwrap();
+        assert_eq!(
+            (short.chunk_keys(), short.chunks(), short.items()),
+            (ATTN_CHUNK_KEYS, 4, 32)
+        );
         // A sliding run at position 5,000 reads positions 3,977 to 5,000: chunks 15 to 19.
         let slide = AttnShape::new(1, 5000, 1024, 1536, CacheFormat::F32).unwrap();
-        assert_eq!((slide.first_chunk(), slide.chunks()), (15, 5));
+        assert_eq!(
+            (slide.chunk_keys(), slide.first_chunk(), slide.chunks()),
+            (ATTN_CHUNK_KEYS, 15, 5)
+        );
         // The rows of the first position of the block decide the first chunk, so a block reads one more chunk.
         let block = AttnShape::new(512, 8192, 1024, 1536, CacheFormat::F32).unwrap();
         assert!(!block.split());

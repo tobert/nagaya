@@ -575,6 +575,7 @@ impl<'d> Pass<'d> {
                         ));
                     }
                     task.desc.items = shape.items() as u32;
+                    task.desc.kt = shape.chunk_keys() as u32;
                     task.desc.group_items = shape.chunks() as u32;
                     task.desc.pos0 = pos0 as u32;
                 }

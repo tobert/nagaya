@@ -646,10 +646,23 @@ fn check_rows_and_grids(
             gate: input.gate[t * width..(t + 1) * width].to_vec(),
         };
         let alone = run_attn(dev, &planes, &one, 1, pos0 + t, 48, 0, false).out;
-        assert_eq!(
-            bits(&alone),
-            bits(&reference[t * width..(t + 1) * width]),
-            "row {t} of {rows} rows from {pos0} differs from the same position as a decode step"
+        // 1-row decode uses the SIMT warp-per-key path, which must be bit-exact across grids and within
+        // `ACCURACY_BOUND` of the MMA block path.
+        if t == sample[0] {
+            for grid in GRIDS {
+                let again = run_attn(dev, &planes, &one, 1, pos0 + t, grid, 0, false).out;
+                assert_eq!(
+                    bits(&again),
+                    bits(&alone),
+                    "1 row at {}: grid {grid} changes the bits",
+                    pos0 + t
+                );
+            }
+        }
+        let (rel, _) = worst_error(&alone, &reference[t * width..(t + 1) * width]);
+        assert!(
+            rel <= ACCURACY_BOUND,
+            "row {t} of {rows} rows from {pos0} differs from the same position as a decode step by {rel:e} (bound {ACCURACY_BOUND:e})"
         );
     }
     planes.free(dev);
