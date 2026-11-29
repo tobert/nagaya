@@ -199,6 +199,26 @@ fn council_build_mounts_a_cartridge_and_generation_restores_the_head() {
         second["cartridge"]["mounted"].as_u64().unwrap(),
         first["cartridge"]["mounted"].as_u64().unwrap() * 2
     );
+    // A continuation of an open assistant message after a cartridge: the context before the open message renders with
+    // the same cartridge, and the reply continues the prefilled words.
+    let mut open = question.clone();
+    open["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"assistant","content":"The evidence is about","continue":true}));
+    let (status, continued) = call(
+        "/council/v2/generations",
+        json!({"model":"inkling2-mini","context":open,"max_tokens":8,"sample":{"temperature":0}}),
+    );
+    assert_eq!(status, StatusCode::OK, "{continued}");
+    assert!(
+        continued["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("The evidence is about"),
+        "{continued}"
+    );
+    assert_eq!(continued["usage"]["reasoning"], json!(0), "{continued}");
     eprintln!(
         "cartridge build: {first}; warm generation usage: {}",
         generated["usage"]

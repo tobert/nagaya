@@ -1221,7 +1221,11 @@ impl Service {
         // The build makes the context and the generation feeds the generation prompt. A continuation builds the
         // context before its open message and feeds the open message (spec 11.3c).
         let built = match context.open() {
-            Some(_) => self.open_plan(context, &rendering)?,
+            Some(_) => self.open_plan(
+                context,
+                &rendering,
+                &mounts.iter().map(|mount| mount.count).collect::<Vec<_>>(),
+            )?,
             None => Rendering {
                 tokens: rendering.tokens[..rendering.end].to_vec(),
                 end: rendering.end,

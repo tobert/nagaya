@@ -5389,7 +5389,9 @@ and on the DGX Spark machine.
 two slots advertises `application/vnd.nagaya.cartridge` in its model inputs. A user or tool message may name a
 whole artifact with `{"type":"cartridge","id":"blake3:…","source_digest":"blake3:…"}`. The object was put
 with the cartridge MIME. The source digest is of the rendered excerpt passed to the compiler. The context
-uses three cycles and closed messages, with no control vectors or layer loop.
+uses three cycles, with no control vectors or layer loop. A generation may continue an open assistant message
+after the cartridges: the context before it renders with the same cartridges (decided 2026-11-29, because a
+continuation of Inkling 2 replies with no reasoning).
 
 Before a job feeds tokens, the service verifies each object and its source digest, producer identity, native
 layout, length and position count. The rendered span carries the artifact id in the Recipe. A copy Quantum

@@ -805,7 +805,11 @@ impl Service {
         let open = context.open().is_some();
         let open_rendering = rendering.clone();
         let rendering = match open {
-            true => self.open_plan(context, &rendering)?,
+            true => self.open_plan(
+                context,
+                &rendering,
+                &mounts.iter().map(|mount| mount.count).collect::<Vec<_>>(),
+            )?,
             false => rendering,
         };
         let recipes = plan_recipes(root, &rendering)?;
@@ -898,7 +902,15 @@ impl Service {
 
     /// The build plan of an open context (gogi "Continuations", spec 11.3c): the rendering of the context before its
     /// open message. `rendering` is the rendering of the open context.
-    pub(crate) fn open_plan(&self, context: &Context, rendering: &Rendering) -> Result<Rendering, ServiceError> {
+    /// `lengths` are the positions of the context's cartridges, in order. The open message is an assistant message, so
+    /// each cartridge sits before it, and the context before the open message renders them the same way: the plain
+    /// render of a cartridge part has no artifact to size it, and refuses.
+    pub(crate) fn open_plan(
+        &self,
+        context: &Context,
+        rendering: &Rendering,
+        lengths: &[usize],
+    ) -> Result<Rendering, ServiceError> {
         let mut before = context.clone();
         before.messages.pop();
         let before = match before.messages.is_empty() {
@@ -909,7 +921,8 @@ impl Service {
                 control_text: Vec::new(),
                 media: Vec::new(),
             },
-            false => self.family.render(&before, false)?,
+            false if lengths.is_empty() => self.family.render(&before, false)?,
+            false => self.family.render_cartridges(&before, false, lengths)?,
         };
         Ok(nagaya_council::continuation::open_plan(rendering, &before)?)
     }

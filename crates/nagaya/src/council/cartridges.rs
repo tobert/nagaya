@@ -61,16 +61,14 @@ impl Service {
         if !self.supports_cartridges() {
             return Err(Invalid::param("messages", "this model does not advertise cartridge input").into());
         }
-        if context.open().is_some()
-            || !context.control.is_empty()
+        // An open message is an assistant message, which holds no cartridge (gogi), so it continues after the mounts.
+        // Service::open_plan renders the context before it with the same cartridges. Measured 2026-11-29: a continuation of Inkling 2 replies with no reasoning, about
+        // 2 s for a line against 17 s or more.
+        if !context.control.is_empty()
             || context.layer_loop.is_some()
             || context.cycles.is_some_and(|cycles| cycles != 3)
         {
-            return Err(Invalid::param(
-                "messages",
-                "cartridge contexts need three cycles, no controls, and closed messages",
-            )
-            .into());
+            return Err(Invalid::param("messages", "cartridge contexts need three cycles and no controls").into());
         }
         #[cfg(not(feature = "xe"))]
         return Err(Invalid::param("messages", "this server has no native cartridge engine").into());
