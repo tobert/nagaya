@@ -115,7 +115,7 @@ fn a_span_mounted_behind_its_own_prefix_gives_the_bits_of_its_context() {
         for slot in 0..3 {
             assert_eq!(engine.slot_clear(slot), nagaya_abi::WriteResult::Ok);
         }
-        let from = feed(&mut engine, 0, 0, &prefix);
+        let from = feed(&mut engine, 0, 0, prefix);
         let parent = whole(&mut engine, 0, from);
         let end = feed(&mut engine, 0, from, &span);
         let child = whole(&mut engine, 0, end);
@@ -131,7 +131,7 @@ fn a_span_mounted_behind_its_own_prefix_gives_the_bits_of_its_context() {
         let mut artifact = Artifact::open(lib.path(), exported).unwrap();
         let digest = Manifest::span_digest(id(1).as_bytes(), from, end);
 
-        assert_eq!(feed(&mut engine, 1, 0, &prefix), from);
+        assert_eq!(feed(&mut engine, 1, 0, prefix), from);
         let mounted = cartridge::mount(&mut engine, 1, 2, &digest, &mut artifact).unwrap();
         assert_eq!(mounted.positions, end);
         let row = end + suffix.len() as u64 - 1;
