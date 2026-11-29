@@ -1,6 +1,5 @@
 {
   "source": "gemini-pro-latest via kaibo (cast gemini), from the twelve sheets, 2026-11-29",
-  "style": "The visual style is a painterly digital illustration resembling traditional gouache and ink. Line quality is delicate but textured, grounding the subjects with subtle crosshatching. The color palette is muted and atmospheric, dominated by verdigris, slate grey, brine white, and sepia, punctuated by small, deliberate accents of warm brass or deep crimson. Lighting is soft, diffused, and slightly melancholic, evoking a world perpetually veiled in thick, pearlescent fog and lit by flickering gas lamps.",
   "characters": {
     "odile": "Bust, 3/4 view against a plain softly lit backdrop. A 71-year-old woman with a small, straight-backed build, pale weathered skin, and a dry, exact expression. Her iron-grey hair is pinned flat under a slightly oversized dark green railway cap. She wears a crisp, dark conductor's uniform. Her hands, showing faintly blue-stained nail beds, hold a brass ticket punch on a cord.",
     "bix": "Bix is a 19-year-old young man shown in bust, 3/4 view against a plain softly lit backdrop. He has a slight, wiry build, light olive skin, and an eager, breathless expression. He has messy brown hair and grey-stained teeth. He wears a rumpled, ink-stained apprentice cartographer's smock over a collared shirt. He holds a brass drafting compass, and tiny glass ink vials clink in his breast pocket.",
@@ -18,9 +17,48 @@
     "frostfair": "A wide establishing view of the Frost Fair at Kessel Ford at dusk. A broad avenue of swept river ice is flanked by empty booths made of tarred timber and striped canvas. Strings of blue-burning lamps hang from tall wooden poles, and small red flags mark the boundaries of the thickest ice. A single iron rail bridge crosses the frozen river in the background. No people are visible."
   },
   "expressions": {
-    "odile": ["exacting", "dry", "pedantic"], "bix": ["eager", "anxious", "breathless"],
-    "mireille": ["brisk", "warm", "commanding"], "tobiah": ["flamboyant", "theatrical", "desperate"],
-    "quill": ["deadpan", "blunt", "guarded"], "haruto": ["gentle", "melancholic", "questioning"],
-    "gritt": ["laconic", "fierce", "pragmatic"], "absalom": ["lavish", "polite", "tired"]
-  }
+    "odile": [
+      "exacting",
+      "dry",
+      "pedantic"
+    ],
+    "bix": [
+      "eager",
+      "anxious",
+      "breathless"
+    ],
+    "mireille": [
+      "brisk",
+      "warm",
+      "commanding"
+    ],
+    "tobiah": [
+      "flamboyant",
+      "theatrical",
+      "desperate"
+    ],
+    "quill": [
+      "deadpan",
+      "blunt",
+      "guarded"
+    ],
+    "haruto": [
+      "gentle",
+      "melancholic",
+      "questioning"
+    ],
+    "gritt": [
+      "laconic",
+      "fierce",
+      "pragmatic"
+    ],
+    "absalom": [
+      "lavish",
+      "polite",
+      "tired"
+    ]
+  },
+  "style_v1": "The visual style is a painterly digital illustration resembling traditional gouache and ink. Line quality is delicate but textured, grounding the subjects with subtle crosshatching. The color palette is muted and atmospheric, dominated by verdigris, slate grey, brine white, and sepia, punctuated by small, deliberate accents of warm brass or deep crimson. Lighting is soft, diffused, and slightly melancholic, evoking a world perpetually veiled in thick, pearlescent fog and lit by flickering gas lamps.",
+  "style_v2": "Anime visual novel character sprite, clean cel-shaded illustration, crisp confident line art, flat colors with two-tone cel shading and soft highlights, expressive eyes, waist-up, slight three-quarter view, plain light grey background, no text. Backgrounds: anime visual novel background art, painted, clean cel-shaded style with soft gradient sky, no characters, no text or signs.",
+  "note_v2": "The v2 prompts are style_v2 plus a shortened form of each character line; the exact prompt of each image is recorded by kaibo beside the image (art-manifest.json digests)."
 }
