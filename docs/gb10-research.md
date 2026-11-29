@@ -67,35 +67,39 @@ these times, with the profile cubins, an `f32` cache, 3 cycles and at most 1,024
 | call | 2026-11-27, `b657db49` | 2026-11-29 | tokens each second |
 |---|---:|---:|---:|
 | a decode step of 1 row | 27.6 ms | 27.3 ms | 36.6 |
-| a block of 16 rows | 65.9 ms | 66.1 ms | 242 |
-| a block of 512 rows, at position 512 | 620.8 ms | 441.0 ms | 1,161 |
+| a block of 16 rows | 65.9 ms | 66.0 ms | 243 |
+| a block of 512 rows, at position 512 | 620.8 ms | 420.1 ms | 1,219 |
 
 The times of each op of the block of 512 rows, in ms for the whole call:
 
 | op | `b657db49` | 2026-11-29 | what changed |
 |---|---:|---:|---|
-| `UP`, NVFP4 (44 runs) | 157.9 | 109.3 | the block cubin: 16 rows in a pass, the rows and the facts of a pair staged |
-| `DOWN`, NVFP4 (44 runs) | 131.4 | 76.5 | the same |
+| `UP`, NVFP4 (44 runs) | 157.9 | 95.8 | the block form: the rows and the facts of a pair staged, runs of 3 pairs |
+| `DOWN`, NVFP4 (44 runs) | 131.4 | 76.2 | the block form: 16 rows in a pass, the rows and the facts staged |
 | `UP` and `DOWN`, MXFP8 (4 runs each) | 43.1 | 25.3 | the same |
-| `OUT_MIX` | 74.0 | 30.7 | the split form: a block-form matmul task (21.7), then the rest (9.0) |
-| `PROJ` | 82.9 | 83.0 | nothing |
-| `ATTN` | 59.6 | 57.5 | nothing |
-| the four gate ops | 43.4 | 28.4 | the norm items of `GATE_UP_e` (20.9 to 5.1) |
-| `ROUTE`, `MIX`, `QUANT`, `HEAD` | 28.7 | 30.3 | nothing |
-| sum | 620.9 | 441.0 | |
+| `OUT_MIX` | 74.0 | 30.7 | the split form: a block-form matmul task (21.6), then the rest (9.1) |
+| `PROJ` | 82.9 | 77.2 | nothing (the two measures differ by the noise of a run) |
+| `ATTN` | 59.6 | 57.1 | nothing |
+| the four gate ops | 43.4 | 27.7 | the norm items of `GATE_UP_e` (20.9 to 4.9) |
+| `ROUTE`, `MIX`, `QUANT`, `HEAD` | 28.7 | 30.1 | nothing |
+| sum | 620.9 | 420.1 | |
 
 The same block on PG-19 text, with the cubins that an engine loads (no profile), after 1,024 positions, as the
 median of 5 calls (`the_time_of_a_block_of_many_rows` of `cuda_block_cost`):
 
 | rows | `f32` cache | tokens each second | `e4m3` cache | tokens each second |
 |---:|---:|---:|---:|---:|
-| 17 | 76.8 ms | 221 | 76.0 ms | 224 |
-| 64 | 121.4 ms | 527 | 120.1 ms | 533 |
-| 128 | 172.0 ms | 744 | 170.6 ms | 750 |
-| 256 | 271.7 ms | 942 | 264.6 ms | 968 |
-| 512 | 459.2 ms | 1,115 | 448.8 ms | 1,141 |
+| 17 | 76.8 ms | 221 | 77.3 ms | 220 |
+| 64 | 121.8 ms | 526 | 121.5 ms | 527 |
+| 128 | 172.9 ms | 740 | 171.1 ms | 748 |
+| 256 | 267.5 ms | 957 | 258.6 ms | 990 |
+| 512 | 448.0 ms | 1,143 | 453.5 ms | 1,129 |
 
-A decode step of 1 row takes 26.0 to 26.4 ms with those cubins (37.9 to 38.4 tokens each second, 3 runs of
+Two runs of the report differ by up to 4% in a cell: the block of 512 rows with `e4m3` took 437.1 ms in the run
+before (1,171 tokens each second), and with `f32` 447.8 ms. The same blocks in the first cubin take 587 ms and
+578 ms.
+
+A decode step of 1 row takes 25.9 to 26.5 ms with those cubins (37.7 to 38.6 tokens each second, 3 runs of
 `cuda_pass_cache`), and 16 rows give 225 to 227 tokens each second.
 
 What the lane measured about a block of many rows:
@@ -116,9 +120,14 @@ What the lane measured about a block of many rows:
   x, read by each of the 4 warps of a half for each of the 36 tiles. The expert, the count and the row numbers of
   the pair, before the first weight. The slot, the route weight and the amax of each token, in the epilogue. The
   pair of the next item, in the lead lane of each warp, for the prefetch. An item now loads each of these once.
-- **What is left in `UP` is the weights.** Worker 0 still waits 0.6 ms of a run at the join for the slowest warp.
-  A pass reads 83 KB of weights for 16 rows, and a pair of the same expert reads them again. At 512 rows on a text
-  that repeats, about 305 pairs read the weights of about 90 experts.
+- **What was left in `UP` was the weights.** Worker 0 still waited 0.6 ms of a run at the join for the slowest
+  warp. A pass read 83 KB of weights for 16 rows, and a pair of the same expert read them again. At 512 rows on a
+  text that repeats, about 305 pairs read the weights of about 90 experts.
+- **A run of pairs reads the weights of a tile once.** The pairs of an expert are next to each other in the list.
+  An item of the first pair of each 3 pairs of an expert (2 for MXFP8) runs the tiles of all of them, up to 48
+  columns in a pass. `UP` of NVFP4 takes 2.18 ms a run (was 2.48). The same for `DOWN` was slower: its weights are
+  half of those of `UP`, and the other costs of a pass grow with the columns (79, 81 and 84 ms of a block for runs
+  of 1, 2 and 4 pairs).
 
 ## The prefill
 
@@ -198,16 +207,16 @@ These floors are estimates from counts, with no attention and no epilogue. A fai
   `gb10-expblock`, not merged). The ring code spills 4 to 12 bytes at the bound of 168 registers when it shares a
   cubin with the decode paths; each form alone fits.
 - P2b: the finisher of `DOWN` runs as a tail of about 0.43 ms a run (about 19 ms of a block).
-- Done (2026-11-29), in another way than the ring: the block cubin ("The measure of 2026-11-29"). `UP` and `DOWN`
-  take 211 ms of a block of 512 rows (were 332). The ring of `gb10-expblock` is not needed for this: it staged
-  the weights with `cp.async`, which the measures above rule out, and the registers that it lacked are in the
-  block cubin.
-- Next: read the weights of an expert once for its pairs. A half tile of NVFP4 (18 vectors for each lane) fits in
-  the registers of the block cubin with no spill (`ptxas`: 254). An item can then hold the weights of a tile in
-  registers and run 2 to 4 pairs of the same expert against them, with the rows of those pairs in the stage. The
-  pairs of an expert are next to each other in the list. The gain is the weight reads of the later pairs: at most
-  about 60 ms of a block on a text that repeats, and less on a text with a flat route. Measure the pairs of each
-  expert on PG-19 first.
+- Done (2026-11-29), in another way than the ring: the block form of the block cubin ("The measure of
+  2026-11-29"). `UP` and `DOWN` take 197 ms of a block of 512 rows (were 332). The ring of `gb10-expblock` is not
+  needed for this: it staged the weights with `cp.async`, which the measures above rule out, and the registers
+  that it lacked are in the block cubin.
+- Next: `UP` is at 2.18 ms a run, and the weights of the live experts take about 1.1 ms at the peak rate. The
+  shared memory of a block bounds a run at 3 pairs of NVFP4, because the stage holds the rows of each pair. Ideas,
+  none measured: a run of 4 pairs with the sums of the halves in the bytes of the first form (they are free in
+  the block form); the weights of a half tile in registers (18 vectors for each lane compile with no spill, at 254
+  registers) with the rows of one pair after the other from L2; items in the order of the experts with the most
+  rows first, so that the long items do not end a task.
 
 ### P3. `PROJ` in the block form
 
@@ -840,8 +849,8 @@ cycle dial on Inkling separately. A future engine with trained cross-loop memory
 ## The order
 
 1. P1, then P2: the two largest parts of a block. They move no bits, and the profile test shows each gain. Done
-   (2026-11-29) to 1,115 tokens each second on PG-19. What is left of a block of 512 rows: the experts 211 ms,
-   `PROJ` 83 ms, `ATTN` 58 ms, the gates and `ROUTE` and `MIX` 51 ms, `OUT_MIX` 31 ms.
+   (2026-11-29) to 1,143 tokens each second on PG-19. What is left of a block of 512 rows: the experts 197 ms,
+   `PROJ` 77 ms, `ATTN` 57 ms, the gates and `ROUTE` and `MIX` 50 ms, `OUT_MIX` 31 ms.
 2. D1: steps 1 and 2 of "The draft head", then the go or stop of step 3. They need no kernel work, so they run
    beside item 1.
 3. P7 and L1 together: one staged step serves the prefill and the decode at depth.

@@ -1046,12 +1046,18 @@ __device__ __forceinline__ void op_expert_block(const MkTaskDescriptor& task, co
     }
     const uint32_t before_mask = __ballot_sync(0xFFFFFFFFu, before);
     const uint32_t after_mask = __ballot_sync(0xFFFFFFFFu, after);
-    // The count of the low bits that are 1 with no 0 between them.
-    const uint32_t place = ~before_mask == 0 ? 32u : static_cast<uint32_t>(__ffs(~before_mask)) - 1;
-    const uint32_t run = static_cast<uint32_t>(__ffs(~after_mask)) - 1;
     if (pair_index >= live) {
         return;
     }
+    if (~before_mask == 0) {
+        // 32 pairs before this one have its expert, so the expert has more than 32 pairs: more than 512 rows. The host
+        // gives an expert op at most 512 rows. With more, a warp cannot see the place of a pair, and a pair would run
+        // twice or not at all.
+        __trap();
+    }
+    // The count of the low bits that are 1 with no 0 between them.
+    const uint32_t place = static_cast<uint32_t>(__ffs(~before_mask)) - 1;
+    const uint32_t run = static_cast<uint32_t>(__ffs(~after_mask)) - 1;
     if (count > MK_EXPERT_MAX_ROWS) {
         __trap();
     }
@@ -1059,6 +1065,7 @@ __device__ __forceinline__ void op_expert_block(const MkTaskDescriptor& task, co
         // An empty pair does nothing, and it is in no run. In the down op it still counts at each of its tiles.
         if constexpr (MODE == EX_DOWN) {
             for (uint32_t j = 0; j < tpi; ++j) {
+                worker_sync();  // Every consumer has read the flag of the arrival before: the next one writes it.
                 if (expert_arrive(reinterpret_cast<uint32_t*>(task.f) + first_tile + j, live)) {
                     down_finish_tile(task, table, first_tile + j);
                 }

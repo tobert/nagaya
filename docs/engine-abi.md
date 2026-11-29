@@ -3049,18 +3049,26 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
       block of 288 threads put 3 in one of the 4 partitions of a multiprocessor. A block of 256 threads puts 2 in
       each, and its kernel can have 255 registers.
       - The block cubin (`MK_BLOCK`) is the same source in blocks of 256 threads, in the flat shape only. It has the
-        ops of the first cubin, and each op gives the same bits. `ptxas` gives it 221 registers with no spill.
+        ops of the first cubin, and each op gives the same bits. `ptxas` gives it 207 registers with no spill.
       - An engine loads it beside the cubin of its cache format (`CudaDevice::load_block_cubin`). The pass launches
         a call of more than 16 rows in it (`BLOCK_KERNEL_ROWS_ABOVE`, `pass/run.rs`), and each other call in the
         first cubin. The rule reads the count of rows only. Reason: with no producer warp a decode step of 1 row
         takes 30.8 ms against 27.6 ms, and on PG-19 text the block cubin is faster at each count from 17 rows.
-      - In the block cubin the expert ops differ in how they load, and in no value:
-        - A pass takes two n8 tiles, so the 16 rows of a pair are one pass.
-        - An item copies the codes and the scales of the rows of its pair to shared memory once, and it writes the
-          facts of the pair there (the expert, the count, the amax of the weights, and the slot, the route weight
-          and the amax of each column). A pass loads nothing of the pair from L2.
-        - The two halves of the warps share the epilogue: each finishes one n8 tile.
-      - The expert ops of the block cubin need `EXPERT_BLOCK_SMEM_BYTES` (59,552) of dynamic shared memory.
+      - In the block cubin the expert ops have a form of their own ("The block form" of `experts.cuh`). It
+        differs in how a block loads, and in no value: a column has the MMAs, their order and the epilogue of the
+        first form.
+        - A pass takes the 16 columns of a pair, not 8.
+        - An item copies the codes and the scales of the rows of its pairs to shared memory once, and it writes
+          their facts there (the expert, the amax of the weights, and the row, the slot, the route weight and the
+          amax of each column). A pass loads only weights from L2.
+        - A run. The router writes the pairs by expert. In the up op, the pairs of an expert at the places 0, 1 and
+          2 among its pairs are a run, then 3, 4 and 5, and so on: 3 pairs of NVFP4, 2 of MXFP8. The item of the
+          first pair of a run runs the tiles of each pair of it, up to 48 columns against one read of the weights
+          of a tile, and it arrives once for each pair at the counter of that pair. The items of the other pairs
+          do nothing. Each warp finds its place and its run from the 32 pairs before it and the pairs after it.
+          The down op has runs of one pair.
+        - The two halves of the warps share the epilogue: each finishes the n8 tiles of one parity.
+      - The expert ops of the block cubin need `EXPERT_BLOCK_SMEM_BYTES` (88,864) of dynamic shared memory.
         `Ring::run_block_grid` refuses a launch with less, because the kernel would trap.
       - A change that needs registers goes into the block cubin, behind `MK_BLOCK`. The text of the first cubin
         stays as it is: a change of its text has spilled its probe and profile builds, at 168 registers, more than

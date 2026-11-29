@@ -1151,8 +1151,9 @@ tuning pass takes it.
   at 512 rows (was 4.0); about 1.4 ms of it is the matmul, the merge of the 4 slices and the convolution. Since the
   split form (2026-11-29) the matmul task takes 0.45 ms and the rest 0.19 ms.
 - **The expert ops at many rows** (2026-11-29, `docs/gb10-research.md`, "The measure of 2026-11-29"). In the block
-  cubin `UP` of NVFP4 takes 2.48 ms a run at 512 rows (was 3.59) and `DOWN` 1.74 ms (was 2.99). The weights bound
-  them now: a pair of the same expert reads its tiles again. The next step reads a tile once for 2 to 4 pairs.
+  cubin `UP` of NVFP4 takes 2.18 ms a run at 512 rows (was 3.59) and `DOWN` 1.73 ms (was 2.99). The weights bound
+  `UP`: it reads a tile once for a run of 3 pairs of an expert, and the shared memory of a block bounds the run.
+  Item P2 of the research doc has the ideas for the next step.
 - **The loads of a pair in a decode step.** An expert pass of the first cubin loads the expert, the count and the
   row of its pair before its first weight, and the slot, the route weight and the amax in its epilogue, for each
   tile. Each is a load from L2 of about a microsecond. The block cubin loads them once for an item.
@@ -1172,6 +1173,10 @@ tuning pass takes it.
   1 row (a sweep of each cut that divides 36).
 - **The host time of a call.** 0.5 ms in a release build, mostly the read of the logits. The descriptors take
   0.09 ms.
+- **A barrier in the arrivals of an empty pair** (a review of 2026-11-29). In the down op of the first form, an
+  empty pair arrives at each of its tiles in a loop with no barrier between two arrivals (`op_expert_mode`,
+  `experts.cuh`), so a slow thread could read the flag of the next arrival. The router writes no empty pair, so no
+  pass runs this path. The block form has the barrier. The first form needs it too, with a check of its registers.
 - **Fixture gaps.** No row decides the order `(v * s) * outer`. No MXFP8 raw scale lies just above a power of two.
 - **Mutants that survived.**
   - The order of the lag 1 and lag 2 terms in the dynamic convolution of `PROJ`.
