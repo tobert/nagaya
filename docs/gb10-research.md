@@ -103,21 +103,26 @@ A decode step of 1 row takes 25.7 to 26.2 ms with those cubins (38.2 to 38.9 tok
 lane, `b657db49`, measured the same night in the same way: 25.8 to 26.5 ms, and 225 to 229 tokens each second at
 16 rows. So the lane did not move a decode step.
 
-Through the service (2026-11-29, the build of `cb5129ca`, the profile of the DGX Spark, one request at a time):
-a generation with a PG-19 text as its prompt and 4 tokens of reply, as the wall time of the whole request. It
-holds the tokenizer, the HTTP call and the 4 decode steps.
+Through the service (2026-11-29, the build of `e4b8f71a`, the profile of the DGX Spark with its `f32` cache, one
+request at a time): a generation with a PG-19 text as its prompt and 1 token of reply, as the wall time of the
+whole request. It holds the tokenizer, the HTTP call and the decode step.
 
 | prompt tokens | wall | tokens each second |
 |---:|---:|---:|
-| 4,059 | 4.00 s | 1,015 |
-| 4,424 | 4.43 s | 999 |
-| 15,705 | 15.73 s | 998 |
-| 16,383 | 16.16 s | 1,014 |
-| 33,275 | 36.79 s | 904 |
+| 1,968 | 1.97 s | 999 |
+| 4,268 | 4.00 s | 1,068 |
+| 4,346 | 3.99 s | 1,091 |
+| 8,440 | 7.71 s | 1,094 |
+| 17,064 | 16.49 s | 1,035 |
+| 17,143 | 16.41 s | 1,045 |
+| 27,167 | 27.79 s | 977 |
+| 35,291 | 38.08 s | 927 |
 
-The rate falls with the length of the prompt because the 8 full runs of a block read each position before it:
-a block takes about 486 ms in the prompt of 4,059 tokens and about 564 ms in the prompt of 33,275. P7 is the item
-for that cost.
+The rate falls with the length of the prompt because the 8 full runs of a block read each position before it,
+and their MMAs bound that work (below). So a prompt of 4,000 to 17,000 tokens runs above 1,000 tokens each second,
+and a prompt of 27,000 tokens or more runs below it. P7 is the item for that cost. An `e4m3` or a `bf16` cache
+halves the MMAs of a full run (3 for each product tile against 6): a block of 512 rows at 16,384 positions took
+506 ms with `e4m3` and 544 ms with `f32`. The cache format is a choice of the profile, and it moves bits.
 
 What the lane measured about a block of many rows:
 
