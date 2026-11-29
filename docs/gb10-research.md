@@ -102,6 +102,22 @@ before (1,171 tokens each second), and with `f32` 447.8 ms. The same blocks in t
 A decode step of 1 row takes 25.9 to 26.5 ms with those cubins (37.7 to 38.6 tokens each second, 3 runs of
 `cuda_pass_cache`), and 16 rows give 225 to 227 tokens each second.
 
+Through the service (2026-11-29, the build of `cb5129ca`, the profile of the DGX Spark, one request at a time):
+a generation with a PG-19 text as its prompt and 4 tokens of reply, as the wall time of the whole request. It
+holds the tokenizer, the HTTP call and the 4 decode steps.
+
+| prompt tokens | wall | tokens each second |
+|---:|---:|---:|
+| 4,059 | 4.00 s | 1,015 |
+| 4,424 | 4.43 s | 999 |
+| 15,705 | 15.73 s | 998 |
+| 16,383 | 16.16 s | 1,014 |
+| 33,275 | 36.79 s | 904 |
+
+The rate falls with the length of the prompt because the 8 full runs of a block read each position before it:
+a block takes about 486 ms in the prompt of 4,059 tokens and about 566 ms in the prompt of 33,275. P7 is the item
+for that cost.
+
 What the lane measured about a block of many rows:
 
 - **The kernel of 288 threads has 168 registers because of one partition.** Its 9 warps put 3 in one of the 4
