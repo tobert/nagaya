@@ -729,6 +729,23 @@ impl Service {
         Ok(Some((found.mime, bytes)))
     }
 
+    /// The media types that the service reads: those of the family when the engine takes tokens and rows, and a
+    /// cartridge where the service mounts one (`supports_cartridges`). An engine of tokens only has no tower: the family would prepare rows that the engine
+    /// refuses, and a refused pass stops the process (spec 8.5). So that service reads text only, its identity lists
+    /// no media type, and a media part is a 400 before any pass (the GB10 Inkling 2 engine until its tower).
+    pub fn media_inputs(&self) -> Vec<String> {
+        // `rows` is rows with no tokens (audio rows, latents): a media span needs its placeholder tokens, so the
+        // council gives media only to an engine of `tokens+rows` (engine-abi D2).
+        let mut inputs = match self.shared.limits.inputs {
+            nagaya_abi::Inputs::Tokens | nagaya_abi::Inputs::Rows => Vec::new(),
+            nagaya_abi::Inputs::TokensAndRows => self.family.media_inputs(),
+        };
+        if self.supports_cartridges() {
+            inputs.push(gogi_proto::objects::CARTRIDGE_MIME.to_owned());
+        }
+        inputs
+    }
+
     /// The family library of the served model. The text routes under `/nagaya/v1` use it (spec 11.4b).
     pub fn family(&self) -> &dyn Family {
         &*self.family
@@ -1321,10 +1338,7 @@ impl Service {
     /// refuses each object part with a `400`. Rule 4 is a `404`. The result counts each distinct object once, for
     /// `usage.media.read`, and it is `None` when the request names no object.
     pub(crate) fn check_objects(&self, objects: &[gogi_proto::objects::Named]) -> Result<MediaRead, ServiceError> {
-        let mut inputs = self.family.media_inputs();
-        if self.supports_cartridges() {
-            inputs.push(gogi_proto::objects::CARTRIDGE_MIME.to_owned());
-        }
+        let inputs = self.media_inputs();
         let mut read: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
         for named in objects {
             let (at, object) = (&named.at, &named.object);

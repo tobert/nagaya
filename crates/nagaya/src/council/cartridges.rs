@@ -24,6 +24,8 @@ pub(super) struct Mount {
 }
 
 impl Service {
+    /// It reads the family's types, not `media_inputs`, which calls it. A cartridge mounts through the state of the
+    /// engine, never as the rows of a segment, so the declared inputs of the engine do not apply.
     pub(crate) fn supports_cartridges(&self) -> bool {
         #[cfg(feature = "xe")]
         {

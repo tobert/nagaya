@@ -485,6 +485,11 @@ Do the steps in this order. Each step ends with the checks green.
     - Not changed in round 2: the memory check reads the whole process on the card. The ABI states its limits
      . A refused open in a swap still stops the process. An `open_problem` of the factory of
       Inkling 2 waits, on the route of milestone 34 step 1.
+    - Open (found 2026-11-29, review of `gb10-media-gate`): a cartridge part of a read, a decision or a speech output
+      passes the checks of objects, but only a build and a generation mount a cartridge (`render_cartridges`). The
+      family renders the part as an image placeholder with no record, the engine refuses the pass, and the refused
+      pass stops the process (spec 8.5). Fix: refuse a cartridge part outside a build and a generation with a 400, or
+      mount it on those routes too.
 
 **Speed.** Each finding about the speed of the engine goes into milestone 36, not into this milestone.
 

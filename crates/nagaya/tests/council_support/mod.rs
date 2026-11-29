@@ -104,6 +104,7 @@ pub struct WithContextTerm {
     seen: Option<Seen>,
     segments: u32,
     starts: Arc<AtomicU64>,
+    inputs: nagaya_abi::Inputs,
 }
 
 impl Control for WithContextTerm {
@@ -126,6 +127,7 @@ impl Engine for WithContextTerm {
         let mut limits = self.inner.limits();
         limits.checkpoint_grain = self.grain;
         limits.max_segments = self.segments;
+        limits.inputs = self.inputs;
         if self.close {
             limits.capabilities.push(Capability::Close);
         }
@@ -271,6 +273,9 @@ pub struct TermFactory {
     /// The count of passes that began, before their delay. A test waits for the first one to know that a job holds
     /// its slot and its claims.
     pub starts: Arc<AtomicU64>,
+    /// The inputs that the engine declares. The wrapper takes rows (it folds them into the tokens), so the default is
+    /// tokens and rows; a test of an engine with no tower declares tokens.
+    pub inputs: nagaya_abi::Inputs,
 }
 
 impl TermFactory {
@@ -295,6 +300,7 @@ impl TermFactory {
             seen: None,
             segments: 1,
             starts: Arc::default(),
+            inputs: nagaya_abi::Inputs::TokensAndRows,
         }
     }
 
@@ -331,6 +337,7 @@ impl TermFactory {
             seen: self.seen.clone(),
             segments: self.segments,
             starts: Arc::clone(&self.starts),
+            inputs: self.inputs,
         }
     }
 }

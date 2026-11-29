@@ -4683,7 +4683,10 @@ of the engine identity and the bytes of the object. The object's content id name
 above leave these choices open, and each one is the simplest choice that a fake engine can check.
 
 - **The checks.** A text service checks each object part by the rules 1 to 4 of gogi "Contexts", in that order. Rule
-  2 reads the media types of the family. Rules 3 and 4 read the object store of the process.
+  2 reads the media types of the service: those of the family when the engine declares `tokens+rows`, and none when
+  it declares `tokens` only. Rules 3 and 4 read the object store of the process. Decided 2026-11-29. Reason: an
+  engine of tokens has no tower, so it refuses the rows of a media span, and a refused pass stops the process (8.5).
+  The identity lists the same types.
 - **The rendering.** A rendering lists its media spans. A span has its first position, its count of positions, and
   the media type and the content id of its part. The rendering of a text family lists none.
 - **The rows.** The family gives the rows and the `meta` record of each span. The service gets them before the job
@@ -5130,9 +5133,11 @@ model (milestone 35, engine-abi "Inkling 2"). Each rule below is **Proposed**. R
 - **On demand.** The factory describes an engine with no load (11.1): the identity and the limits come from the
   folder, sysfs and the Level Zero driver. The checkpoint digest reads every tensor, so the description of each start
   reads about 20 GB. An open that reports another identity than its description is an error.
-- **Images.** The served model lists `media.inputs` of `image/png` and `image/jpeg`. The process gives the family its
-  reader of objects, as for LFM3 (11.11, "Objects"). The engine runs the tower inside the pass (engine-abi "The images
-  of Inkling 2").
+- **Images.** The served model lists `media.inputs` of `image/png` and `image/jpeg` when its engine runs the tower,
+  as the B70 engine does. The GB10 engine declares `tokens` until it runs the tower (milestone 37 step 13), so that
+  model reads text only and an image part is a 400 ("Media through the council", "The checks"). The process gives the
+  family its reader of objects, as for LFM3 (11.11, "Objects"). The engine runs the tower inside the pass (engine-abi
+  "The images of Inkling 2").
 - **Reads.** A plain read follows "The plain read of the LFM3 family" (11.11). Reason: gogi puts the case in a user
   message of its own, and the template refuses an image in a message of the model. These rules fill the choices of
   the template:
