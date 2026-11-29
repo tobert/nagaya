@@ -176,6 +176,9 @@ What the lane measured about a block of many rows:
   threads takes one row and one key, with two exponentials and eight shuffles for each tile of 16 keys. So no wait
   is left to take out of a full run, and a faster one needs less work for each key: several row tiles for one read
   and one split of the keys (P7), or fewer keys (L2).
+  Two smaller changes with the same bits were measured on a prompt of 35,328 tokens and not taken: no exponential
+  for the factor of a tile that does not raise the maximum of its row (879 tokens each second against 889), and
+  that with 2 tiles for each pair of barriers (862).
 - **A run of pairs reads the weights of a tile once.** The pairs of an expert are next to each other in the list.
   An item of the first pair of each 3 pairs of an expert (2 for MXFP8) runs the tiles of all of them, up to 48
   columns in a pass. `UP` of NVFP4 takes 2.09 ms a run (was 2.48). The same for `DOWN` was slower: its weights are
