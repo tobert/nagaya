@@ -24,7 +24,7 @@ const VARIABLE: &str = "NAGAYA_OUT_MIX_VARIANT";
 const TEST: &str = "a_task_that_the_op_cannot_run_traps_and_a_good_task_runs";
 
 /// The variants: a name, and what it is expected to do.
-const VARIANTS: [(&str, bool); 29] = [
+const VARIANTS: [(&str, bool); 33] = [
     ("none", true),
     ("scratch", false),
     ("rows", false),
@@ -56,6 +56,11 @@ const VARIANTS: [(&str, bool); 29] = [
     ("rows_conv_align", false),
     ("rows_block", false),
     ("block_plain", true),
+    // Two rows on one conv buffer race; a conv buffer of 0; more than 8 rows in the task; the split form with the flag.
+    ("rows_shared_conv", false),
+    ("rows_conv_zero", false),
+    ("rows_over", false),
+    ("rows_split", false),
 ];
 
 /// The child: launch one task, and exit with 0 when the launch did what the variant expects.
@@ -89,7 +94,7 @@ fn child(variant: &str) {
         query: zeros(2304 * 4),
     };
     let mut shape = OutMixShape::new(rows, 2, false, true).unwrap();
-    if variant.starts_with("split") {
+    if variant.starts_with("split") || variant == "rows_split" {
         shape = shape.with_split(true);
     }
     let mut x_ptr = 0;
@@ -107,18 +112,24 @@ fn child(variant: &str) {
     }
     // The rows form: the slot of the state holds a table of 2 rows (a bad variant breaks it), and the live count may be changed.
     if rows_variant && variant != "rows_none" {
-        let conv = zeros(CONV_BYTES);
-        let slot = RowSlot {
-            conv: if variant == "rows_conv_align" { conv + 4 } else { conv },
+        let slot = |conv: u64| RowSlot {
+            conv,
             k_plane: 0,
             v_plane: 0,
             plane_rows: 0,
         };
-        let (row_table, _) = upload_row_table(&dev, &[0, 0], &[slot, slot]);
+        let conv = zeros(CONV_BYTES);
+        let (first, second) = match variant {
+            "rows_conv_align" => (conv + 4, zeros(CONV_BYTES)),
+            "rows_shared_conv" => (conv, conv),
+            "rows_conv_zero" => (conv, 0),
+            _ => (conv, zeros(CONV_BYTES)),
+        };
+        let (row_table, _) = upload_row_table(&dev, &[0, 0], &[slot(first), slot(second)]);
         let count = match variant {
             "rows_count_zero" => Some(0u32),
             "rows_count_other" => Some(1),
-            "rows_count_nine" => Some(9),
+            "rows_count_nine" | "rows_over" => Some(9),
             _ => None,
         };
         if let Some(count) = count {
@@ -175,6 +186,9 @@ fn child(variant: &str) {
         // `descriptor` has no check of the address, so the kernel check is the one that the variant tests.
         "align" => desc.a += 4,
         _ => {}
+    }
+    if variant == "rows_over" {
+        desc.rows = 9;
     }
     if rows_variant {
         desc.flags |= FLAG_ROWS;

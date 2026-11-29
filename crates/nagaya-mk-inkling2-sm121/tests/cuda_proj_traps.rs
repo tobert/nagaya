@@ -30,7 +30,7 @@ const VARIABLE: &str = "NAGAYA_PROJ_VARIANT";
 const TEST: &str = "a_task_that_the_op_cannot_run_traps_and_a_good_task_runs";
 
 /// The variants: a name, and what it is expected to do.
-const VARIANTS: [(&str, bool); 23] = [
+const VARIANTS: [(&str, bool); 35] = [
     ("none", true),
     ("scratch", false),
     ("rows", false),
@@ -56,6 +56,20 @@ const VARIANTS: [(&str, bool); 23] = [
     ("rows_plane_odd", false),
     ("rows_block", false),
     ("block_plain", true),
+    // Two rows on one conv buffer or one plane race. A pointer of an entry is 0 or off 16 bytes. The positions are 0 or off 4.
+    ("rows_shared_conv", false),
+    ("rows_shared_plane", false),
+    ("rows_k_zero", false),
+    ("rows_k_align", false),
+    ("rows_v_zero", false),
+    ("rows_v_align", false),
+    ("rows_conv_zero", false),
+    ("rows_positions_zero", false),
+    ("rows_positions_align", false),
+    // A full layer runs a position inside its plane and traps on a position at or past the end of it. A sliding layer is a ring.
+    ("rows_full_ok", true),
+    ("rows_full_position", false),
+    ("rows_sliding_far_ok", true),
 ];
 
 /// Write `count` as the live count of rows in the table of rows that `table` points to.
@@ -68,7 +82,9 @@ fn rows_table_count(dev: &nagaya_mk_cuda::driver::CudaDevice, table: &MkTaskTabl
 fn child(variant: &str) {
     let expect_ok = VARIANTS.iter().find(|(n, _)| *n == variant).expect("a known variant").1;
     let dev = open();
-    let layout = ProjLayout { full: false };
+    let layout = ProjLayout {
+        full: variant.starts_with("rows_full"),
+    };
     let rows = 16;
     let zeros = |bytes: usize| {
         let p = dev.alloc_device(bytes).unwrap();
@@ -117,17 +133,49 @@ fn child(variant: &str) {
     // The rows form: 2 rows on slots of 64 rows (the last variant has 9 rows), in a table of rows.
     let row_count = if variant == "rows_count_nine" { 9 } else { 2 };
     if rows_variant && variant != "rows_none" {
-        let conv = zeros(CONV_BYTES);
-        let slots = vec![
+        let plane = || zeros(8 * 64 * 512);
+        let mut slots = [
             RowSlot {
-                conv: if variant == "rows_conv_align" { conv + 4 } else { conv },
-                k_plane: slot,
-                v_plane: slot,
+                conv: zeros(CONV_BYTES),
+                k_plane: plane(),
+                v_plane: plane(),
                 plane_rows: if variant == "rows_plane_odd" { 96 } else { 64 },
-            };
-            2
+            },
+            RowSlot {
+                conv: zeros(CONV_BYTES),
+                k_plane: plane(),
+                v_plane: plane(),
+                plane_rows: 64,
+            },
         ];
-        let (row_table, _) = upload_row_table(&dev, &[0, 1], &slots);
+        match variant {
+            "rows_conv_align" => slots[0].conv += 4,
+            "rows_shared_conv" => slots[1].conv = slots[0].conv,
+            "rows_shared_plane" => slots[1].k_plane = slots[0].k_plane,
+            "rows_k_zero" => slots[1].k_plane = 0,
+            "rows_k_align" => slots[1].k_plane += 8,
+            "rows_v_zero" => slots[1].v_plane = 0,
+            "rows_v_align" => slots[1].v_plane += 8,
+            "rows_conv_zero" => slots[1].conv = 0,
+            _ => {}
+        }
+        let positions: [u32; 2] = match variant {
+            "rows_full_position" => [64, 1],
+            "rows_sliding_far_ok" => [1000, 1],
+            _ => [0, 1],
+        };
+        let (row_table, positions_ptr) = upload_row_table(&dev, &positions, &slots);
+        match variant {
+            "rows_positions_zero" => {
+                let none = 0u64;
+                unsafe { dev.copy_htod(row_table, (&raw const none).cast(), 8) }.unwrap();
+            }
+            "rows_positions_align" => {
+                let bad = positions_ptr + 2;
+                unsafe { dev.copy_htod(row_table, (&raw const bad).cast(), 8) }.unwrap();
+            }
+            _ => {}
+        }
         let row_table = if variant == "rows_table_align" {
             row_table + 8
         } else {

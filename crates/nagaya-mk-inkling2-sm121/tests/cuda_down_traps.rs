@@ -29,7 +29,7 @@ const VARIABLE: &str = "NAGAYA_DOWN_VARIANT";
 const TEST: &str = "a_task_that_the_rows_form_cannot_run_traps_and_a_good_task_runs";
 
 /// The variants: a name, and whether the launch must run.
-const VARIANTS: [(&str, bool); 11] = [
+const VARIANTS: [(&str, bool); 14] = [
     // The plain form runs in the first kernel and in the block kernel.
     ("plain", true),
     ("block_plain", true),
@@ -43,6 +43,10 @@ const VARIANTS: [(&str, bool); 11] = [
     ("rows_conv_align", false),
     ("rows_up", false),
     ("rows_block", false),
+    // Two tokens on one conv buffer race; a conv buffer of 0; more than 8 tokens.
+    ("rows_shared_conv", false),
+    ("rows_conv_zero", false),
+    ("rows_over", false),
 ];
 
 /// The child: launch one task, and exit with 0 when the launch did what the variant expects.
@@ -55,7 +59,11 @@ fn child(variant: &str) {
         p
     };
     let rows_variant = variant.starts_with("rows_");
-    let tokens: u32 = if rows_variant { 2 } else { 1 };
+    let tokens: u32 = match variant {
+        "rows_over" => 9,
+        _ if rows_variant => 2,
+        _ => 1,
+    };
     let tiles = 36u32;
     let tpi = 6u32;
     let bound = 8usize;
@@ -74,18 +82,24 @@ fn child(variant: &str) {
     }
     if rows_variant {
         // The slot of the state holds a table of 2 rows. A bad variant breaks it.
-        let conv = zeros(CONV_BYTES);
-        let slot = RowSlot {
-            conv: if variant == "rows_conv_align" { conv + 4 } else { conv },
+        let slot = |conv: u64| RowSlot {
+            conv,
             k_plane: 0,
             v_plane: 0,
             plane_rows: 0,
         };
-        let (row_table, _) = upload_row_table(&dev, &[0, 0], &[slot, slot]);
+        let conv = zeros(CONV_BYTES);
+        let (first, second) = match variant {
+            "rows_conv_align" => (conv + 4, zeros(CONV_BYTES)),
+            "rows_shared_conv" => (conv, conv),
+            "rows_conv_zero" => (conv, 0),
+            _ => (conv, zeros(CONV_BYTES)),
+        };
+        let (row_table, _) = upload_row_table(&dev, &[0, 0], &[slot(first), slot(second)]);
         let count = match variant {
             "rows_count_zero" => Some(0u32),
             "rows_count_other" => Some(1),
-            "rows_count_nine" => Some(9),
+            "rows_count_nine" | "rows_over" => Some(9),
             _ => None,
         };
         if let Some(count) = count {

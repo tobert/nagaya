@@ -249,6 +249,7 @@ mod tests {
         assert_eq!(offset_of!(RowEntry, plane_rows), 24);
         assert_eq!(offset_of!(RowEntry, window), 28);
         assert_eq!(size_of::<RowTable>(), 16 + 8 * 32);
+        assert_eq!(align_of::<RowTable>(), 16);
         assert_eq!(offset_of!(RowTable, header), 0);
         assert_eq!(offset_of!(RowTable, entries), 16);
         assert_eq!(protocol::ROW_TABLE_MAX_ROWS, 8);
@@ -266,6 +267,7 @@ mod tests {
         let header = include_str!(concat!(env!("OUT_DIR"), "/mk_protocol.h"));
         for line in [
             "#define MK_ROW_TABLE_BYTES 272\n",
+            "#define MK_ROW_TABLE_ALIGN 16\n",
             "#define MK_ROW_TABLE_HEADER_BYTES 16\n",
             "#define MK_ROW_TABLE_MAX_ROWS 8\n",
             "#define MK_ROW_ENTRY_BYTES 32\n",

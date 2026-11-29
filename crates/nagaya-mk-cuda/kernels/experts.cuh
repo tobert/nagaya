@@ -421,16 +421,24 @@ __device__ __forceinline__ float* ex_row_state(const MkTaskTable* table, uint32_
     return reinterpret_cast<float*>(rt->entries[t].conv + MK_ROW_CONV_OFFSET_MLP);
 }
 
+// The rows form has at most 8 tokens, below EX_DOWN_CHUNK, so it takes the single-chunk path of `down_finish_tile` only.
 // The checks of the table of rows: the live count equals the tokens of the task, and each token has a conv buffer.
 __device__ __forceinline__ void ex_check_rows(const MkTaskDescriptor& task, const MkTaskTable* table) {
     const MkRowTable* rt = reinterpret_cast<const MkRowTable*>(table->ptr[EXPERT_TABLE_CONV_STATE]);
-    if ((table->ptr[EXPERT_TABLE_CONV_STATE] & 15) != 0 || task.kt > MK_ROW_TABLE_MAX_ROWS || rt->rows != task.kt) {
+    if (table->ptr[EXPERT_TABLE_CONV_STATE] == 0 || (table->ptr[EXPERT_TABLE_CONV_STATE] & 15) != 0 || task.kt > MK_ROW_TABLE_MAX_ROWS || rt->rows != task.kt) {
         __trap();
     }
 #pragma unroll 1
     for (uint32_t r = 0; r < task.kt; ++r) {
         if (rt->entries[r].conv == 0 || (rt->entries[r].conv & 15) != 0) {
             __trap();
+        }
+        // Two tokens on one conv buffer would race on its state.
+#pragma unroll 1
+        for (uint32_t q = 0; q < r; ++q) {
+            if (rt->entries[q].conv == rt->entries[r].conv) {
+                __trap();
+            }
         }
     }
 }

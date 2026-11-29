@@ -339,6 +339,14 @@ __device__ __forceinline__ void pr_check_rows(const MkTaskDescriptor& task, cons
             (full && position >= entry.plane_rows)) {
             __trap();
         }
+        // Two rows on one slot would race on its state and its planes.
+#pragma unroll 1
+        for (uint32_t q = 0; q < r; ++q) {
+            if (rt->entries[q].conv == entry.conv || rt->entries[q].k_plane == entry.k_plane ||
+                rt->entries[q].v_plane == entry.v_plane) {
+                __trap();
+            }
+        }
     }
 }
 
@@ -430,7 +438,7 @@ __device__ __forceinline__ void pr_merge(const MkTaskDescriptor& task, const MkT
             const float f = fminf(PR_REL_CLIP / (sqrtf(total) + 1e-6f), 1.0f);
             v = v * f;
             if (full) {
-                v = v * pr_log_scale(pr_position(task, table, static_cast<uint32_t>(row)));
+                v = v * pr_log_scale(pr_position(task, table, valid ? static_cast<uint32_t>(row) : 0u));
             }
             if (valid) {
                 rel_out[row * PR_REL_WIDTH + head * 16 + col] = v;

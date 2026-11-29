@@ -107,13 +107,14 @@ struct MkRowEntry {
     uint32_t window;
 };
 
-struct MkRowTable {
+struct alignas(16) MkRowTable {
     uint64_t positions;
     uint32_t rows;
     uint32_t reserved;
     MkRowEntry entries[MK_ROW_TABLE_MAX_ROWS];
 };
 
+static_assert(alignof(MkRowTable) == MK_ROW_TABLE_ALIGN, "MkRowTable differs in alignment from src/protocol.rs");
 static_assert(sizeof(MkRowTable) == MK_ROW_TABLE_BYTES, "MkRowTable differs in size from src/protocol.rs");
 static_assert(sizeof(MkRowEntry) == MK_ROW_ENTRY_BYTES, "MkRowEntry differs in size from src/protocol.rs");
 MK_CHECK_OFFSET(MkRowTable, positions, MK_ROW_TABLE_OFF_header + MK_ROW_HEADER_OFF_positions);

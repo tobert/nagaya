@@ -156,6 +156,7 @@ fn protocol_header() -> String {
     )
     .unwrap();
     writeln!(h, "#define MK_ROW_TABLE_MAX_ROWS {}", protocol::ROW_TABLE_MAX_ROWS).unwrap();
+    writeln!(h, "#define MK_ROW_TABLE_ALIGN {}", align_of::<protocol::RowTable>()).unwrap();
     writeln!(h, "#define MK_ROW_ENTRY_BYTES {}", size_of::<protocol::RowEntry>()).unwrap();
     writeln!(h, "#define MK_PROJ_TABLE_ROWS {}", protocol::PROJ_TABLE_ROWS).unwrap();
     writeln!(h, "#define MK_ROW_CONV_OFFSET_K {}", protocol::ROW_CONV_OFFSET_K).unwrap();

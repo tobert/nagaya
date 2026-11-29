@@ -138,7 +138,8 @@ __device__ __forceinline__ bool om_rows_form(const MkTaskDescriptor& task) { ret
 __device__ __forceinline__ uint32_t om_rows_flag() { return FLAG_ROWS; }
 #endif
 
-// The conv state 2 of row `t` in the rows form.
+// The conv state 2 of row `t` in the rows form. A rows-form task has at most 8 rows, so a worker runs the conv loop once and
+// reads the entry once: there is no per-element re-read to hoist.
 __device__ __forceinline__ float* om_row_state(const MkTaskTable* table, uint32_t t) {
     const MkRowTable* rt = reinterpret_cast<const MkRowTable*>(table->ptr[MK_OUT_MIX_TABLE_STATE]);
     return reinterpret_cast<float*>(rt->entries[t].conv + MK_ROW_CONV_OFFSET_ATTN);
@@ -154,6 +155,13 @@ __device__ __forceinline__ void om_check_rows(const MkTaskDescriptor& task, cons
     for (uint32_t r = 0; r < task.rows; ++r) {
         if (rt->entries[r].conv == 0 || (rt->entries[r].conv & 15) != 0) {
             __trap();
+        }
+        // Two rows on one conv buffer would race on its state.
+#pragma unroll 1
+        for (uint32_t q = 0; q < r; ++q) {
+            if (rt->entries[q].conv == rt->entries[r].conv) {
+                __trap();
+            }
         }
     }
 }

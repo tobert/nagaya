@@ -349,7 +349,7 @@ pub struct RowEntry {
 /// The table of rows of an op with [`FLAG_ROWS`]. It is 272 bytes at a 16-byte aligned address. The address is in a slot
 /// of the task table of the op (`OP_PROJ` slot 15, `OP_OUT_MIX` slot 11, the down mode of the expert op slot 4).
 /// Row `r` of the task is the entry `r`.
-#[repr(C)]
+#[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RowTable {
     pub header: RowTableHeader,
