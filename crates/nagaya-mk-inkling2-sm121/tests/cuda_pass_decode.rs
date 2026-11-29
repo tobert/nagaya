@@ -1,8 +1,11 @@
-//! GPU gate: a decode step equals the same row in a block. The prompt of the chat
-//! (17 ids) runs as one block, as 16 rows then 1 row (a decode step), as 9 rows then 8 rows, and row by row. The logits
-//! of the last row, every plane of the cache and every conv state must have the same bits in each run, and at each
-//! width of the grid (48, 24, 7 and 1). The comparison is of the whole slot, so it covers the plane rows of position 16
-//! and the 3 conv rows of each of the 4 streams of each of the 48 states.
+//! GPU gate: a split of a prompt into calls. The prompt of the chat (17 ids) runs as one block, as 16 rows then 1 row
+//! (a decode step), as 9 rows then 8 rows, and row by row, at each width of the grid (48, 24, 7 and 1).
+//! - A split with no call of 1 row: the logits of the last row, every plane of the cache and every conv state have the
+//!   bits of the block of 17 rows. The comparison is of the whole slot, so it covers the plane rows of position 16 and
+//!   the 3 conv rows of each of the 4 streams of each of the 48 states.
+//! - A split with a call of 1 row: a decode step runs the 1-row path of `OP_ATTN` (a warp per key), whose sums differ
+//!   from the block's (Decided 2026-11-29, spec 6.14 "Decode"). Its logits and slot have the same bits at each grid,
+//!   its top token is the block's, and its logits are within `LOGIT_GAP` of the block's (a bound of a broken pass).
 //!
 //! `INKLING2_MODEL_DIR=<folder> INKLING2_GOLDEN_DIR=<folder> NAGAYA_TEST_CARDS=<pci address> cargo test -p
 //!  nagaya-mk-inkling2-sm121 --features cuda --test cuda_pass_decode -- --test-threads=1 --nocapture`
@@ -19,8 +22,18 @@ use nagaya_mk_inkling2_sm121::spec;
 
 const SEQ: usize = 1024;
 
+/// The largest gap of a logit of a split with a decode step to the block of 17 rows. The pass is not continuous in its
+/// inputs: a gap of 1e-7 in the attention of a decode row can flip a code of a quantizer or a route of the experts in a
+/// later row. Measured 2026-11-29: 7.6e-6 with the decode step last ([16, 1]), 2.7 to 5.0 with rows after it. The gap of
+/// main's own decode steps to the CPU golden is 1.9 to 8.0 (`cuda_pass_coherence`), so this bound catches only a broken
+/// pass; the coherence gate measures quality.
+const LOGIT_GAP: f32 = 10.0;
+
+/// One hash for each buffer of the slot, with its name.
+type Snapshot = Vec<(String, [u8; 32])>;
+
 /// One hash for each buffer of the slot: the planes and the conv state of each run.
-fn snapshot(pass: &Pass<'_>) -> Vec<(String, [u8; 32])> {
+fn snapshot(pass: &Pass<'_>) -> Snapshot {
     let mut out = Vec::new();
     for run in &pass.slots[0].runs {
         for (name, buf) in [("k", &run.k_plane), ("v", &run.v_plane), ("conv", &run.conv)] {
@@ -102,7 +115,7 @@ fn run_split(pass: &mut Pass<'_>, ids: &[u32], split: &[usize], grid: u32) -> Ve
 }
 
 #[test]
-fn a_decode_step_and_a_block_give_the_same_bits_at_each_grid() {
+fn the_splits_of_a_prompt_keep_the_bits_of_the_block_and_a_decode_step_keeps_its_bits_at_each_grid() {
     let require = std::env::var_os("NAGAYA_REQUIRE_MODELS").is_some();
     let dir = match std::env::var_os("INKLING2_MODEL_DIR") {
         Some(d) if PathBuf::from(&d).join(spec::WEIGHTS_FILE).exists() => PathBuf::from(d),
@@ -138,10 +151,47 @@ fn a_decode_step_and_a_block_give_the_same_bits_at_each_grid() {
         cases.push((vec![1; 17], width));
         cases.push((vec![17], 7));
     }
+    // The first run of each split with a decode step: the other grids of that split must give its bits.
+    let mut decode_refs: Vec<(Vec<usize>, Vec<f32>, Snapshot)> = Vec::new();
     for (split, grid) in cases {
         let started = std::time::Instant::now();
         let logits = run_split(&mut pass, &ids, &split, grid);
         let snap = snapshot(&pass);
+        if split.contains(&1) {
+            let gap = logits
+                .iter()
+                .zip(&reference)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            let top = |v: &[f32]| (0..v.len()).max_by(|&a, &b| v[a].total_cmp(&v[b])).unwrap();
+            eprintln!(
+                "split {split:?} at grid {grid}: a decode step; the largest logit gap to the block is {gap:e} | {:.1} s",
+                started.elapsed().as_secs_f64()
+            );
+            assert!(
+                logits.iter().all(|v| v.is_finite()),
+                "split {split:?} at grid {grid}: a logit is not finite"
+            );
+            assert_eq!(
+                top(&logits),
+                top(&reference),
+                "split {split:?} at grid {grid}: the top token differs from the block of 17 rows"
+            );
+            assert!(
+                gap <= LOGIT_GAP,
+                "split {split:?} at grid {grid}: a logit is {gap:e} from the block of 17 rows, bound {LOGIT_GAP:e}"
+            );
+            match decode_refs.iter().find(|r| r.0 == split) {
+                None => decode_refs.push((split.clone(), logits, snap)),
+                Some((_, first_logits, first_snap)) => {
+                    assert!(
+                        bits(&logits) == bits(first_logits) && snap == *first_snap,
+                        "split {split:?}: grid {grid} changes the bits of the logits or of the slot"
+                    );
+                }
+            }
+            continue;
+        }
         let same_logits = bits(&logits) == bits(&reference);
         let differing: Vec<&str> = snap
             .iter()

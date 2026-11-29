@@ -2885,6 +2885,17 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
       - The chunk is 256 keys on absolute positions (`ATTN_CHUNK_KEYS`). A chunk starts a new softmax state and
         gives a partial. The partials of a (KV head, tile) merge in chunk order, from the state (sink, 1, 0).
         A chunk with no key of a row is skipped. The chunk size is a member of the engine identity.
+      - The decode step of a full run (1 row, `op_attn_decode_row`) widens the chunk: it takes the least multiple of
+        256 keys that gives each KV head at most 48 chunks (`DECODE_MAX_CHUNKS`, the identity number
+        `attn_decode_chunks`). A warp adds its keys of a chunk in series in `f32`, so the count bounds the error: 12
+        chunks gave 4.1e-6 at 524,288 positions, over the bound, and 48 give 6.2e-7. Each of the 8 consumer warps streams a slice of the keys of a chunk with the query in
+        registers, in `f32` with `__expf`, and the 8 warp states merge in `f32` before the partial. Decided
+        2026-11-29: these sums differ from the MMA path, so a decode row does not have the bits of the same row in
+        a block (spec 6.14 "Decode"). Both are within the bound of the oracle, and they can be up to twice the bound
+        apart (5.2e-6 at 524,288 positions). The pass amplifies the gap: a later row can flip a code of a quantizer or
+        a route, so a prompt fed row by row ends 2.7 to 5.0 logits from the same prompt in one block, with the same
+        top token (`cuda_pass_decode`). Reason: the `e4m3` step at 409,600 positions fell from 88 to 63.0 ms. The bits of
+        the 1-row path do not depend on the grid.
       - The sum `l` and the output `o` of the merge are double-float values (two `f32` words). Both modes use the
         same order and the same explicit intrinsics. The serial `f32` merge
         drifted to 2.1e-5 of the row maximum at 524,288 positions. The double-float merge keeps the error of a full
@@ -2892,7 +2903,8 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
         a new engine identity. `tests/long_support/merge_model.rs` is the host model of the merge order.
       - Split mode (up to 16 rows): one item for each chunk, KV head and tile. The merge group is a KV head and a
         tile, and the item that arrives last merges the partials. Whole mode (more rows): one item for each (KV
-        head, tile), which merges its chunks in shared memory. Both modes give the same bits.
+        head, tile), which merges its chunks in shared memory. Both modes give the same bits for a block of 2 rows or
+        more.
       - Fields: `a` is the queries (`f32`, `[rows][24][128]`). `b` and `e` are the key plane and the value plane.
         `c` is the output: the attention times the sigmoid of the gate. `f` is the scratch.
       - `n` is the window (1,024) or 0 for a full run. `k` is the rows of a plane for each head, and `kt` the keys
@@ -2904,7 +2916,9 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
         `window + max_block - 1`.
       - Oracle: `ops::{attend, relative_logits, relative_bias}`. Bound 4e-6 of the row maximum. Worst: 1.8e-6, at 1
         to 70,000 positions, on full and sliding layers, for a decode and for blocks of 512 rows.
-      - The bits of a row equal its decode step for 7, 16, 17 and 512 rows and at the four grids. The `e4m3` form
+      - A row of a block of 7, 16, 17 or 512 rows is within the bound of its decode step, and the bits of each
+        do not depend on the grid (four grids). At 409,600 and 524,288 positions each is within the bound of the
+        oracle (`cuda_long_attn`). The `e4m3` form
         equals the `f32` form of the same packed values bit for bit, and so does the `bf16` form. Worst error of the
         `bf16` form: 1.8e-6. Its gap to the unrounded `f32` cache is at most 7.2e-3 of the row maximum, and that of
         `e4m3` is 1.2e-1.

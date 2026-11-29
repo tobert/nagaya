@@ -529,6 +529,10 @@ pub fn identity_numbers(config: &Config) -> BTreeMap<String, String> {
     map.insert("quant".to_owned(), QUANT_MODE.to_owned());
     map.insert("max_block".to_owned(), config.max_block.to_string());
     map.insert("ring_rows".to_owned(), RING_ROWS.to_string());
+    map.insert(
+        "attn_decode_chunks".to_owned(),
+        nagaya_mk_cuda::attn::DECODE_MAX_CHUNKS.to_string(),
+    );
     map.insert("cache".to_owned(), cache_name(config.cache).to_owned());
     map.insert("cycles".to_owned(), DEFAULT_CYCLES.to_string());
     map.insert("extra_runs".to_owned(), config.extra_runs.to_string());
@@ -701,8 +705,9 @@ mod tests {
         assert_eq!(attn_scratch_bytes(409_600, 512), (24 + 24 * 1_600 * 16 * 132) * 4);
         assert_eq!(attn_scratch_bytes(524_288, 512), 415_236_192);
         assert_eq!(attn_scratch_bytes(524_288, 512), (24 + 24 * 2_048 * 16 * 132) * 4);
-        // A decode row is 3 rows of the MMA: 1 tile, 8 groups. The 24 counters are the same for every row count.
-        assert_eq!(attn_scratch_bytes(524_288, 1), (24 + 8 * 2_048 * 16 * 132) * 4);
+        // A decode row is 3 rows of the MMA: 1 tile, 8 groups, at most `DECODE_MAX_CHUNKS` (48) chunks for each KV
+        // head. The 24 counters are the same for every row count.
+        assert_eq!(attn_scratch_bytes(524_288, 1), (24 + 8 * 48 * 16 * 132) * 4);
         // A block of 1 row in a slot of 1 position: one chunk.
         assert_eq!(attn_scratch_bytes(1, 512), (24 + 8 * 16 * 132) * 4);
     }
@@ -816,10 +821,11 @@ mod tests {
             .filter(|(key, _)| !matches!(key.as_str(), "nvcc" | "cubin_blake3" | "block_cubin_blake3"))
             .map(|(key, value)| (key.as_str(), value.as_str()))
             .collect();
-        // The B70 identity holds the same keys, except `quant`, which only this engine has.
+        // The B70 identity holds the same keys, except `quant` and `attn_decode_chunks`, which only this engine has.
         assert_eq!(
             host,
             vec![
+                ("attn_decode_chunks", "48"),
                 ("cache", "f32"),
                 ("cycles", "3"),
                 ("extra_runs", "36"),

@@ -106,6 +106,14 @@ impl CacheFormat {
     }
 }
 
+/// The most chunks of a KV head in a decode step of a full run (1 row): 48 chunks of the 8 KV heads are 384 items, 8
+/// waves of the 48 SMs of a GB10. The chunk of such a step is the least multiple of `ATTN_CHUNK_KEYS` that keeps this
+/// count. A warp adds the keys of its slice of a chunk in series in `f32`, so the count bounds the error: at 524,288
+/// positions 12 chunks gave 4.1e-6 of the row maximum (over the bound of 4e-6), 48 give 6.2e-7, and the step at
+/// 409,600 positions takes 63.0 ms against 60.6 (2026-11-29). The chunk orders the sums, so the count is a number of
+/// the engine identity.
+pub const DECODE_MAX_CHUNKS: usize = 48;
+
 /// The rows of the ring of a sliding run: the least multiple of `ATTN_CHUNK_KEYS` that is at least
 /// `window + max_block - 1`. A chunk never crosses the end of the ring, and a block of `max_block` rows never writes a
 /// row that the window of its first row still reads.
@@ -222,12 +230,12 @@ impl AttnShape {
     }
 
     /// The keys of one chunk for this shape: a multiple of `ATTN_CHUNK_KEYS` (256).
-    /// For 1-row full-attention decode, widen the chunk so each KV head has at most 12 chunks (96 items = 2 waves of
-    /// 48 SMs), avoiding hundreds of serial partial-merge steps at 32K–512K context.
+    /// For 1-row full-attention decode, widen the chunk so each KV head has at most `DECODE_MAX_CHUNKS` chunks,
+    /// avoiding hundreds of serial partial-merge steps at 32K–512K context.
     pub fn chunk_keys(&self) -> usize {
         if self.rows == 1 && self.window == 0 {
             let raw_chunks = (self.pos0 + 1).div_ceil(ATTN_CHUNK_KEYS);
-            let mult = raw_chunks.div_ceil(12).max(1);
+            let mult = raw_chunks.div_ceil(DECODE_MAX_CHUNKS).max(1);
             mult * ATTN_CHUNK_KEYS
         } else {
             ATTN_CHUNK_KEYS
@@ -346,8 +354,9 @@ mod tests {
     #[test]
     fn the_chunks_of_a_decode_step_sit_on_absolute_positions() {
         let full = AttnShape::new(1, 65_535, 0, 65_536, CacheFormat::F32).unwrap();
-        assert_eq!(full.chunk_keys(), 22 * ATTN_CHUNK_KEYS);
-        assert_eq!((full.chunks(), full.first_chunk(), full.items()), (12, 0, 12 * 8));
+        // 256 chunks of 256 keys at most 48 chunks: 6 chunks of 256 keys in one, thus 43 chunks.
+        assert_eq!(full.chunk_keys(), 6 * ATTN_CHUNK_KEYS);
+        assert_eq!((full.chunks(), full.first_chunk(), full.items()), (43, 0, 43 * 8));
         // Short full runs stay at 256-key chunks.
         let short = AttnShape::new(1, 1023, 0, 1024, CacheFormat::F32).unwrap();
         assert_eq!(
