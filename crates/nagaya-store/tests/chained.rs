@@ -136,3 +136,32 @@ fn a_put_that_fails_leaves_the_index_by_chains_from_as_it_was() {
     store.check_chained().unwrap();
     assert_eq!(store.chained_from(&from).count(), 1);
 }
+
+#[test]
+fn a_held_snapshot_reads_back_by_content_id_on_either_tier_and_refuses_changed_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open_with_limits(dir.path(), 1 << 20, 1 << 20, u64::MAX, 0).unwrap();
+    let on_host = put(&mut store, 3, None, Tier::Host, 10);
+    let on_disk = put(&mut store, 4, None, Tier::Nvme, 11);
+    // The canonical bytes order the tensors by name, so a reader finds a part by its name.
+    let by_name = |mut snapshot: Snapshot| {
+        snapshot.tensors.sort_by(|a, b| a.name.cmp(&b.name));
+        snapshot
+    };
+    assert_eq!(store.snapshot(&on_host).unwrap(), by_name(snapshot(3)));
+    assert_eq!(store.snapshot(&on_disk).unwrap(), by_name(snapshot(4)));
+    let unknown = ContentId::from_hex(&"0".repeat(64)).unwrap();
+    assert!(store.snapshot(&unknown).is_err());
+
+    let path = std::fs::read_dir(dir.path().join("blobs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.to_string_lossy().contains(&on_disk.hex()))
+        .expect("the blob of the disk entry");
+    let mut bytes = std::fs::read(&path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    let error = store.snapshot(&on_disk).unwrap_err().to_string();
+    assert!(error.contains(&on_disk.hex()), "{error}");
+}
