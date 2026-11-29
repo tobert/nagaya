@@ -185,7 +185,9 @@ What the lane measured about a block of many rows:
   Together about 30 ms of a block. In `UP` the last item of a pair quantizes its rows one after the other, with
   the barriers of a block for each row. In `ROUTE` one block builds the list of pairs, and the thread of an expert
   walks its rows alone. With all of these gone, a prompt of 27,136 tokens would run at about 995 tokens each second
-  with the `f32` cache.
+  with the `f32` cache. Measured and not taken: a quantizer of the finisher of `UP` where each warp takes a row by
+  itself, with the same bits, gave 91.6 ms for the 44 runs of `UP` against 92.2. So the rows of the quantizer are
+  not the tail of `UP`, and its cause is not known.
 - **A run of pairs reads the weights of a tile once.** The pairs of an expert are next to each other in the list.
   An item of the first pair of each 3 pairs of an expert (2 for MXFP8) runs the tiles of all of them, up to 48
   columns in a pass. `UP` of NVFP4 takes 2.09 ms a run (was 2.48). The same for `DOWN` was slower: its weights are
