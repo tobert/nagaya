@@ -1155,9 +1155,12 @@ tuning pass takes it.
   them now: a pair of the same expert reads its tiles again. The next step reads a tile once for 2 to 4 pairs.
 - **The loads of a pair in a decode step.** An expert pass of the first cubin loads the expert, the count and the
   row of its pair before its first weight, and the slot, the route weight and the amax in its epilogue, for each
-  tile. Each is a load from L2 of about a microsecond. The block cubin loads them once for an item. In the first
-  cubin the same change needs shared memory and no register. A pass of a tile takes about 20 us at 1 row, so the
-  gain is not known before a measure.
+  tile. Each is a load from L2 of about a microsecond. The block cubin loads them once for an item.
+  - Measured (2026-11-29), and not taken: the same stage of the facts in the first cubin. A decode step of 1 row
+    took 27.0 ms with the profile cubins (was 27.3): `UP` of NVFP4 112 us a run (was 118) and `DOWN` 68 us (was
+    71). At 1 row a pass waits for DRAM, so its loads of the pair overlap that wait. The engine cubins kept 167
+    registers, and the two probe cubins spilled 4 bytes, so the change needs a third form of the expert pass for
+    1% of a step.
 - **The block form of the matmul.** `OP_PROJ` takes 3.03 ms at 512 rows, against the design's 0.7 ms.
   - The copies and the MMAs do not overlap well. The causes: one sync for each stage, and the split and the A loads
     in the chain of each warp.
