@@ -2887,15 +2887,15 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
         A chunk with no key of a row is skipped. The chunk size is a member of the engine identity.
       - The decode step of a full run (1 row, `op_attn_decode_row`) widens the chunk: it takes the least multiple of
         256 keys that gives each KV head at most 48 chunks (`DECODE_MAX_CHUNKS`, the identity number
-        `attn_decode_chunks`). A warp adds its keys of a chunk in series in `f32`, so the count bounds the error: 12
-        chunks gave 4.1e-6 at 524,288 positions, over the bound, and 48 give 6.2e-7. Each of the 8 consumer warps streams a slice of the keys of a chunk with the query in
-        registers, in `f32` with `__expf`, and the 8 warp states merge in `f32` before the partial. Decided
-        2026-11-29: these sums differ from the MMA path, so a decode row does not have the bits of the same row in
-        a block (spec 6.14 "Decode"). Both are within the bound of the oracle, and they can be up to twice the bound
-        apart (5.2e-6 at 524,288 positions). The pass amplifies the gap: a later row can flip a code of a quantizer or
-        a route, so a prompt fed row by row ends 2.7 to 5.0 logits from the same prompt in one block, with the same
-        top token (`cuda_pass_decode`). Reason: the `e4m3` step at 409,600 positions fell from 88 to 63.0 ms. The bits of
-        the 1-row path do not depend on the grid.
+        `attn_decode_chunks`). Each of the 8 consumer warps streams a slice of the keys of a chunk with the query in
+        registers, in `f32` with `__expf`, and the 8 warp states merge in `f32` before the partial. A warp adds its
+        keys in series, so the count bounds the error: 12 chunks gave 4.1e-6 of the row maximum at 524,288
+        positions, over the bound, and 48 give 6.2e-7.
+      - Decided 2026-11-29: these sums differ from the MMA path, so a decode row does not have the bits of the same
+        row in a block (spec 6.14 "Decode"). Both are within the bound of the oracle. The pass amplifies the gap: a
+        later row can flip a code of a quantizer or a route, so a prompt fed row by row ends 2.7 to 5.0 logits from
+        the same prompt in one block, with the same top token (`cuda_pass_decode`). Reason: the `e4m3` step at
+        409,600 positions fell from 88 to 63.0 ms. The bits of the 1-row path do not depend on the grid.
       - The sum `l` and the output `o` of the merge are double-float values (two `f32` words). Both modes use the
         same order and the same explicit intrinsics. The serial `f32` merge
         drifted to 2.1e-5 of the row maximum at 524,288 positions. The double-float merge keeps the error of a full
