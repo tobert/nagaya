@@ -13,7 +13,7 @@ use nagaya_mk_cuda::protocol::{
     MkTaskDescriptor, OP_COPY, OP_NOP, OP_SELFTEST_CHECK, OP_SELFTEST_FILL, PROFILE_WORDS, selftest_value,
 };
 use nagaya_mk_cuda::ring::{Ring, Task, chained};
-use nagaya_mk_cuda::{INKLING2_CUBIN, INKLING2_PROFILE_CUBIN, test_cards};
+use nagaya_mk_cuda::{INKLING2_BLOCK_CUBIN, INKLING2_CUBIN, INKLING2_PROFILE_CUBIN, test_cards};
 
 #[test]
 fn persistent_interpreter_runs_copy_and_profile_on_gb10() {
@@ -310,4 +310,75 @@ fn the_scoreboard_orders_the_tasks_of_all_blocks() {
     dev.free_device(data).unwrap();
     dev.free_device(out1).unwrap();
     dev.free_device(out2).unwrap();
+}
+
+/// The block cubin loads beside the first cubin, and its kernel runs a ring in blocks of 256 threads at each grid. A
+/// launch with too little dynamic shared memory for its expert ops is refused on the host, before the kernel can trap,
+/// and the device runs again after the refusal. A device with no block cubin refuses a block launch.
+#[test]
+fn the_block_cubin_copies_the_same_bits_and_refuses_a_launch_that_would_trap() {
+    let pci = test_cards::card();
+    let mut dev = CudaDevice::open_by_pci(&pci, INKLING2_CUBIN).expect("open GB10 with INKLING2_CUBIN");
+    let n: usize = 16_384;
+    let bytes = n * 4;
+    let host_src: Vec<f32> = (0..n).map(|i| (i as f32) * 0.5 - 77.25).collect();
+    let dev_src = dev.alloc_device(bytes).unwrap();
+    let dev_dst = dev.alloc_device(bytes).unwrap();
+    unsafe {
+        dev.copy_htod(dev_src, host_src.as_ptr().cast::<c_void>(), bytes)
+            .unwrap()
+    };
+    let tasks = [
+        Task::per_block(MkTaskDescriptor::default()),
+        Task::with_items(MkTaskDescriptor {
+            opcode: OP_COPY,
+            items: 16,
+            a: dev_dst,
+            b: dev_src,
+            n: 1024,
+            ..Default::default()
+        })
+        .after(0),
+    ];
+    {
+        let mut ring = Ring::new(&dev, 1024, false).unwrap();
+        ring.set(&tasks);
+        ring.zero_device().unwrap();
+        let none = unsafe { ring.run_block_grid(1, 0) }.unwrap_err();
+        assert!(none.contains("too small") || none.contains("no block cubin"), "{none}");
+        ring.free().unwrap();
+    }
+    assert!(!dev.has_block_kernel());
+    dev.load_block_cubin(INKLING2_BLOCK_CUBIN)
+        .expect("load the block cubin");
+    assert!(dev.has_block_kernel());
+    let again = dev.load_block_cubin(INKLING2_BLOCK_CUBIN).unwrap_err();
+    assert!(again.contains("already"), "{again}");
+
+    let shared = dev.max_block_dynamic_shared_bytes().unwrap();
+    assert!(shared as usize >= nagaya_mk_cuda::protocol::EXPERT_BLOCK_SMEM_BYTES);
+    let mut ring = Ring::new(&dev, 1024, false).unwrap();
+    ring.set(&tasks);
+    ring.zero_device().unwrap();
+    let small = unsafe { ring.run_block_grid(dev.sm_count(), 4112) }.unwrap_err();
+    assert!(small.contains("too small") && small.contains("59552"), "{small}");
+    for grid in [dev.sm_count(), 24, 7, 1] {
+        dev.memset_zero(dev_dst, bytes).unwrap();
+        unsafe { ring.run_block_grid(grid, shared).unwrap() };
+        let mut host_dst = vec![0.0f32; n];
+        unsafe {
+            dev.copy_dtoh(host_dst.as_mut_ptr().cast::<c_void>(), dev_dst, bytes)
+                .unwrap()
+        };
+        assert!(
+            host_dst.iter().zip(&host_src).all(|(a, b)| a.to_bits() == b.to_bits()),
+            "the copy of the block kernel differs at grid {grid}"
+        );
+    }
+    // The first kernel still runs on the same device.
+    dev.memset_zero(dev_dst, bytes).unwrap();
+    unsafe { ring.run().unwrap() };
+    ring.free().unwrap();
+    dev.free_device(dev_src).unwrap();
+    dev.free_device(dev_dst).unwrap();
 }

@@ -227,6 +227,13 @@ pub const EXPERT_MXFP8_RECORD_BYTES: usize = 4 * 512 + 64;
 /// The dynamic shared bytes that an expert op needs, at offset 0: the partial sums of the second half of K.
 pub const EXPERT_SMEM_BYTES: usize = 4 * 2 * 32 * 4 * 4;
 
+/// The dynamic shared memory that the expert ops need in the block cubin, for each format and mode: the partial sums,
+/// the flag, the sums of the down finisher, the facts of a pair, and the stage of the rows of a pair at its largest
+/// (16 rows of MXFP8 for the up op: 2,304 bytes of codes and 72 of scales each). `kernels/experts.cuh` has the layout,
+/// and a `static_assert` there holds this number to it. A launch of the block kernel with less traps in the kernel, so
+/// the host checks the size first ([`crate::ring::Ring::run_block_grid`]).
+pub const EXPERT_BLOCK_SMEM_BYTES: usize = EXPERT_SMEM_BYTES + 16 + 67 * 64 * 4 + (16 + 16 * 16) + 16 * (2304 + 72);
+
 /// One pair of an expert op: an expert and the rows that it takes. `x_row[i]` is the row of the quantized rows that
 /// the row `i` of the expert reads, `y_row[i]` is the row of the output that it writes, and `weight[i]` is the route
 /// weight of the row. Only the first `count` entries count. A pair with `count` 0 is empty, and the op does nothing

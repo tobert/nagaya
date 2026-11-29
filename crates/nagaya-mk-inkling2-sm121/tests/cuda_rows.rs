@@ -1017,6 +1017,7 @@ fn the_mlp_gate_writes_h_e_as_the_host_form_does() {
         assert_eq!(norm_items != 0, rows > 16, "{rows} rows");
         let mut spread = descs;
         spread[1].items += norm_items as u32;
+        spread[1].item_bytes = 0;
         for (form, grid) in [false, true]
             .into_iter()
             .flat_map(|form| GRIDS.map(|grid| (form, grid)))

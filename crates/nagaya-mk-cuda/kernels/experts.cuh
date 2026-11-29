@@ -77,7 +77,9 @@
 // to EXPERT_TABLE_OUT_RF. The sum order is fixed, and no float is added with an atomic. The merger resets the counter.
 //
 // The up mode needs a dynamic shared memory of MK_EXPERT_SMEM_BYTES + 16 bytes (4,112), and the down mode needs
-// MK_EXPERT_SMEM_BYTES + 16 + EX_DOWN_SMEM_BYTES bytes (21,264).
+// MK_EXPERT_SMEM_BYTES + 16 + EX_DOWN_SMEM_BYTES bytes (21,264). In the block cubin each mode also needs the facts and
+// the stage of the rows of a pair, after the sums of the down finisher (`expert_stage_rows`): up to
+// MK_EXPERT_BLOCK_SMEM_BYTES (59,552), which the host checks before a launch of the block kernel.
 //
 // This header needs `mk_protocol.h`, `MkTaskDescriptor`, quant.cuh and the worker functions of megakernel.cu.
 
@@ -552,6 +554,10 @@ constexpr uint32_t EX_ROWS_OFFSET = EX_FACTS_OFFSET + EX_FACTS_BYTES;
 __device__ __forceinline__ uint32_t ex_rows_smem_bytes(uint64_t code_bytes, uint64_t scale_bytes) {
     return EX_ROWS_OFFSET + static_cast<uint32_t>(MK_EXPERT_MAX_ROWS * (code_bytes + scale_bytes));
 }
+// The largest stage: the up op of MXFP8, with 2,304 bytes of codes and 72 of scales for a row. The host checks this
+// size before a launch (`EXPERT_BLOCK_SMEM_BYTES` of src/protocol.rs).
+static_assert(MK_EXPERT_BLOCK_SMEM_BYTES == EX_ROWS_OFFSET + MK_EXPERT_MAX_ROWS * (2304 + 72),
+              "EXPERT_BLOCK_SMEM_BYTES of src/protocol.rs differs from the layout of the block cubin");
 
 // Copy the rows of x of the pair to the stage, and write the facts of the pair. Every consumer calls this function before
 // the first pass of an item, and it ends with a barrier of the consumers. A column that the pair does not have is not

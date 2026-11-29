@@ -511,7 +511,8 @@ __device__ __forceinline__ float rw_tree8(const float* s) {
 // order, so a block holds each of the 36 items of the gate, which never wait, before any block holds a norm item. The
 // norm items count themselves in the word 2, and the one that arrives last sets the word 1 back to 0: every other norm
 // item has read it by then. A task with FLAG_NORM has one gate, so the words 1 and 2 are free. Each value of `h_e`
-// has the operations of the one-block form, so the bits are the same.
+// has the operations of the one-block form, so the bits are the same. Such a task has `item_bytes` 0: the interpreter
+// would prefetch the first item of each block from it, and a block whose first item is a norm item has no weights.
 __device__ __forceinline__ void gu_norm_item(const MkTaskDescriptor& task, const MkTaskTable* table, uint32_t j, uint32_t norm_items) {
     uint32_t* counters = reinterpret_cast<uint32_t*>(task.f);
     if (worker_id() == 0) {
@@ -547,7 +548,8 @@ __device__ __forceinline__ void op_gate_up(const MkTaskDescriptor& task, const M
     const uint32_t norm_items = (rows + MK_GATE_UP_NORM_ROWS - 1) / MK_GATE_UP_NORM_ROWS;
     const bool spread = norm && task.items == RW_GU_TILES + norm_items;
     if (worker_count() != MK_WORKERS || table == nullptr || rows == 0 || rows > RW_GATE_MAX_ROWS || gates == 0 || gates > 3 ||
-        (task.items != gates * RW_GU_TILES && !spread) || task.k != RW_GD_RANK || task.item_bytes != RW_GU_ITEM_BYTES ||
+        (task.items != gates * RW_GU_TILES && !spread) || task.k != RW_GD_RANK ||
+        task.item_bytes != (spread ? 0u : RW_GU_ITEM_BYTES) ||
         (task.flags & ~FLAG_NORM) != 0 || (norm && (gates != 1 || table->ptr[RW_GU_NORM] == 0 || (task.c & 3) != 0)) ||
         dynamic_smem_bytes() < RW_SMEM_BYTES || (task.a & 7) != 0 || (task.b & 15) != 0 || (task.f & 3) != 0) {
         __trap();

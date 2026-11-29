@@ -133,6 +133,12 @@ fn protocol_header() -> String {
     )
     .unwrap();
     writeln!(h, "#define MK_EXPERT_SMEM_BYTES {}", protocol::EXPERT_SMEM_BYTES).unwrap();
+    writeln!(
+        h,
+        "#define MK_EXPERT_BLOCK_SMEM_BYTES {}",
+        protocol::EXPERT_BLOCK_SMEM_BYTES
+    )
+    .unwrap();
     writeln!(h, "#define MK_EXPERT_PAIR_BYTES {}", size_of::<protocol::ExpertPair>()).unwrap();
     writeln!(
         h,

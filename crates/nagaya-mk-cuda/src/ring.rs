@@ -344,6 +344,15 @@ impl<'d> Ring<'d> {
     /// # Safety
     /// The same rules as [`Ring::run`].
     pub unsafe fn run_block_grid(&self, grid: u32, shared_bytes: u32) -> Result<(), String> {
+        // The expert ops of the block cubin stage the rows of a pair in shared memory, and they trap with less. A trap
+        // breaks the context, so the size is refused here.
+        if (shared_bytes as usize) < crate::protocol::EXPERT_BLOCK_SMEM_BYTES {
+            return Err(format!(
+                "a launch of the block kernel with {shared_bytes} bytes of dynamic shared memory is too small: its \
+                 expert ops need {} bytes. Give the most that a block can have (`max_block_dynamic_shared_bytes`)",
+                crate::protocol::EXPERT_BLOCK_SMEM_BYTES
+            ));
+        }
         unsafe { self.run_kernel(grid, None, shared_bytes) }
     }
 
