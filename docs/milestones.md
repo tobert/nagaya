@@ -1157,6 +1157,8 @@ tuning pass takes it.
 - **The tail of the finisher of `DOWN`.** Done for a block (2026-11-29): finisher items in the block form. At
   1 row the finisher of a tile is still in the block that arrives last.
 - **The `e4m3` attention at 49% of the peak, and `bf16` at 68%.** One step of 16 keys for each sync limits them.
+  Done for a decode step (2026-11-29): the 1-row path (`op_attn_decode_row`) reads `e4m3` at 185 GB/s at 65,536
+  positions. A block still reads at the old rate.
 - **The register knife edge.** Each cache cubin keeps a pair of attention instances, because one instance spills
  . The peak sits in `quant.cuh` and `ops_moe.cuh`.
   - Since 2026-11-29 a call of more than 16 rows runs in the block cubin, which has up to 255 registers ("The
@@ -1174,8 +1176,8 @@ tuning pass takes it.
   - At depth, 60 to 70% of a step is the latency of one step of 16 keys. The two syncs take 14%, the score MMA 15
     to 18%, and `expf` 5 to 8%.
   - A step of 32 keys spills. The next idea is a pipelined step with one sync, which saves 14% at most.
-- **The merge of the partials.** It takes 3.6 to 4.3 ms of a decode step at 524,288 positions. A tree across the
-  items of the split mode can cut it.
+- **The merge of the partials.** It took 3.6 to 4.3 ms of a decode step at 524,288 positions. Done for a decode
+  step (2026-11-29): at most 48 chunks. The split mode of 2 to 16 rows still merges up to 2,048 chunks in series.
 - **The digest at each open.** The digest of the checkpoint takes 15.9 s.
 - **The tail of 8% in the head.**
 - **The floor of 80% for the NVFP4 `UP` op.** The op runs at 82 to 88%, so the gate can flake.
@@ -1203,6 +1205,14 @@ tuning pass takes it.
   201.6 GB/s, on `main` too. The gate can flake.
 - **The tails of UP and DOWN.** About 3 ms of a decode step at 1 row. A finer cut of their items moved nothing at
   1 row (a sweep of each cut that divides 36).
+- **The MXFP8 dense weights (`dense = "mxfp8"`, 2026-11-29).**
+  - The plan counts the bytes of the `bf16` checkpoint for the weights (`spec::plan`), 1.06 GB over the 17.83 GB that
+    the engine takes. A refusal at open can thus refuse a config that fits. The plan can count the packed bytes from
+    the shapes of the header.
+  - No gate of the default list runs `PROJ` or `OUT_MIX` in an MXFP8 cubin, or proves that `mm_dense_shape_ok` traps
+    (a slice of 1,152, an `x` off 16 bytes). `cuda_kv_quality` and `cuda_dense_mxfp8` run them, with `--ignored`.
+  - The MXFP8 cubins have no block form, so a prefill runs `PROJ` and the matmul of `OUT_MIX` in the decode form.
+    The speed of a prefill is not measured.
 - **The host time of a call.** 0.5 ms in a release build, mostly the read of the logits. The descriptors take
   0.09 ms.
 - **A barrier in the arrivals of an empty pair** (a review of 2026-11-29). In the down op of the first form, an

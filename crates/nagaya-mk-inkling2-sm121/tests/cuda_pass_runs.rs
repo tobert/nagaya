@@ -10,7 +10,8 @@
 //! C. DOWN, with `r` of the tape. The gate compares the sum of the slots with `moe`, and the row after the run with `out`.
 //!
 //! The bits of every stage must not depend on the grid (48, 24, 7, 1). A run of 1 row (the 1-row path of OP_ATTN, whose
-//! sums differ from a block's) holds the same bounds of the tape, and its bits do not depend on the grid. The rows of the stack and of `Xw` that the run reads come from the tape, with their row
+//! sums differ from a block's; one chunk at position 0) holds the bounds of the tape on attn, r, h_e, the picks, moe
+//! and out, and its bits are equal at grids 48 and 7. The rows of the stack and of `Xw` that the run reads come from the tape, with their row
 //! factors computed on the host. A run with messages reads `P` and `y` from the tape too. The tape holds no rows of the messages or of the gates, so the gates
 //! of such a run are gated through the outputs of the run: `attn`, `r`, the picks and `out`.
 //!

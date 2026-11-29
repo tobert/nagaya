@@ -2884,7 +2884,8 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
           `ops_moe.cuh`. A change to OP_ATTN can need this tuning again.
       - The chunk is 256 keys on absolute positions (`ATTN_CHUNK_KEYS`). A chunk starts a new softmax state and
         gives a partial. The partials of a (KV head, tile) merge in chunk order, from the state (sink, 1, 0).
-        A chunk with no key of a row is skipped. The chunk size is a member of the engine identity.
+        A chunk with no key of a row is skipped. The chunk size is fixed in the cubin, so the identity holds it
+        through `cubin_blake3`.
       - The decode step of a full run (1 row, `op_attn_decode_row`) widens the chunk: it takes the least multiple of
         256 keys that gives each KV head at most 48 chunks (`DECODE_MAX_CHUNKS`, the identity number
         `attn_decode_chunks`). Each of the 8 consumer warps streams a slice of the keys of a chunk with the query in
@@ -2895,7 +2896,8 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
         row in a block (spec 6.14 "Decode"). Both are within the bound of the oracle. The pass amplifies the gap: a
         later row can flip a code of a quantizer or a route, so a prompt fed row by row ends 2.7 to 5.0 logits from
         the same prompt in one block, with the same top token (`cuda_pass_decode`). Reason: the `e4m3` step at
-        409,600 positions fell from 88 to 63.0 ms. The bits of the 1-row path do not depend on the grid.
+        409,600 positions (3 cycles) fell from 88 ms on the MMA path to 63.0 ms on the 1-row path with 48 chunks
+        (60.6 ms with 12, which broke the bound). The bits of the 1-row path do not depend on the grid.
       - The sum `l` and the output `o` of the merge are double-float values (two `f32` words). Both modes use the
         same order and the same explicit intrinsics. The serial `f32` merge
         drifted to 2.1e-5 of the row maximum at 524,288 positions. The double-float merge keeps the error of a full
@@ -2929,12 +2931,14 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
       - At depth the op runs to 524,288 positions in each format with no fault. That includes 2,048 chunks in the
         split mode. The test `cuda_long_attn` asserts 4e-6 of the row maximum at 409,600 and at 524,288
         positions. Kernel times of one full run, on the profile cubin:
-        - A decode step at 1 row takes the times below, in ms, for `f32`, `bf16` and `e4m3`.
+        - A decode step at 1 row took the times below before the 1-row path (39159e51), in ms, for `f32`, `bf16` and
+          `e4m3`. The 1-row path reads the cache at 209 GB/s in `f32` at 524,288 positions (20.5 ms for 4.3 GB,
+          `cuda_long_attn`).
           - At 8,192 positions: 0.34, 0.19 and 0.12.
           - At 409,600 positions: 16.9, 10.7 and 7.1.
           - At 524,288 positions: 21.5, 13.4 and 9.0.
-        - The merge takes 3.6 to 4.3 ms of the decode step at 524,288 positions: about 2 us for each chunk, in
-          series.
+        - With 2,048 chunks of 256 keys, the merge took 3.6 to 4.3 ms of the decode step at 524,288 positions:
+          about 2 us for each chunk, in series. The 1-row path has at most 48 chunks.
         - A block of 512 rows takes the times below, in ms, in the same order.
           - At 131,072 positions: 151.5, 126.1 and 123.9.
           - At 409,600 positions: 471, 393 and 387.

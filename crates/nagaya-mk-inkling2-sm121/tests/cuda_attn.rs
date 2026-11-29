@@ -7,9 +7,11 @@
 //! of the B70 crate.
 //!
 //! The gates:
-//! - the accuracy of a decode row against the host form, at 1, 1,024, 4,096 and 65,536 positions;
-//! - the bits of a row do not depend on the count of rows, on its place in the block, or on the grid (design rules 4
-//!   and 5), in both modes of the op;
+//! - the accuracy of a decode row against the host form, at 1 to 257 positions and at 1,024, 4,096 and 65,536 (the
+//!   cap of 48 chunks of a decode step starts past 12,288 positions; `cuda_long_attn` gates it at depth);
+//! - the bits of a row of a block of 2 rows or more do not depend on the count of rows, on its place in the block, or
+//!   on the grid (design rules 4 and 5), in both modes of the op. A row run alone as a decode step (the 1-row path,
+//!   Decided 2026-11-29) is within the bound of the block's row, and its bits do not depend on the grid;
 //! - the e4m3 cache: the f32 form of the op on the same packed cache gives the same bits (the expansion is exact), and
 //!   the gap to the f32 cache is reported;
 //! - the speed: the cache read of a decode step against the measured peak, and the time of a block of 512 rows.
@@ -697,7 +699,7 @@ fn bits_do_not_depend_on_rows_or_grid(cubin: Option<CacheFormat>, format: CacheF
     let dev = &cubin.map_or_else(open, open_cache);
     let full_pool = make_pool(full, format);
     let slide_pool = make_pool(slide, format);
-    // The split mode: 1, 7 and 16 rows. A block of 7 rows is 21 rows of the MMA, and 16 rows are 3 tiles.
+    // The split mode: 7 and 16 rows (the rows alone are decode steps of 1 row). A block of 7 rows is 21 rows of the MMA, and 16 rows are 3 tiles.
     for rows in [7usize, 16] {
         let sample: Vec<usize> = (0..rows).collect();
         check_rows_and_grids(dev, full, &full_pool, 0, 4000, rows, &sample);
