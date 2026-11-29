@@ -180,6 +180,63 @@ pub fn routes() -> Router<Arc<Council>> {
         .route("/nagaya/v1/lab/trace", post(trace))
         .route("/nagaya/v1/lab/ensemble", post(ensemble))
         .route("/nagaya/v1/lab/compose", post(super::compose::compose))
+        .route("/nagaya/v1/lab/cartridges", post(cartridges))
+}
+
+/// A request of the route `cartridges`: export the positions of the held snapshot `snapshot` after the held snapshot
+/// `after` as a cartridge object (docs/lab.md, "Cartridges of a span"; **Proposed**).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(not(feature = "xe"), allow(dead_code))]
+struct ExportRequest {
+    model: String,
+    snapshot: String,
+    after: String,
+    #[serde(default)]
+    drop_start: u64,
+    #[serde(default)]
+    drop_end: u64,
+}
+
+async fn cartridges(State(council): Shared, Extension(id): Id, body: Body) -> Response {
+    let result = async {
+        let request: ExportRequest = parse(&bytes(body).await?, "cartridges")?;
+        let served = council
+            .models
+            .iter()
+            .find(|served| served.service.model() == request.model || served.aliases.contains(&request.model))
+            .cloned()
+            .ok_or_else(|| {
+                Failure::from(invalid(
+                    "model",
+                    format!(
+                        "nothing ran: model {} is not served here; identity lists the served models",
+                        request.model
+                    ),
+                ))
+            })?;
+        council
+            .call(move || {
+                #[cfg(feature = "xe")]
+                return served.service.export_cartridge(
+                    &request.snapshot,
+                    &request.after,
+                    request.drop_start,
+                    request.drop_end,
+                );
+                #[cfg(not(feature = "xe"))]
+                {
+                    let _ = (served, request);
+                    Err::<crate::council::Exported, _>(invalid(
+                        "model",
+                        "nothing ran: this build has no cartridge engine".to_owned(),
+                    ))
+                }
+            })
+            .await
+    }
+    .await;
+    answer(&id, result)
 }
 
 #[derive(Deserialize)]

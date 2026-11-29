@@ -25,6 +25,23 @@ impl GlobalFormat {
     }
 }
 
+/// What a cartridge holds the rows of.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    /// A source text that the compiler fed after its fixed prefix.
+    #[default]
+    Excerpt,
+    /// The positions of a held snapshot after a parent snapshot (an export, `Manifest::span`).
+    Span,
+}
+
+impl Origin {
+    fn is_excerpt(&self) -> bool {
+        *self == Self::Excerpt
+    }
+}
+
 /// Identity and compilation inputs for a native cartridge.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -39,6 +56,9 @@ pub struct Manifest {
     pub block: u32,
     #[serde(default, skip_serializing_if = "GlobalFormat::is_f32")]
     pub global_format: GlobalFormat,
+    /// An excerpt leaves the field out, so the manifests and the content ids of excerpts do not change.
+    #[serde(default, skip_serializing_if = "Origin::is_excerpt")]
+    pub origin: Origin,
 }
 
 impl Manifest {
@@ -60,7 +80,45 @@ impl Manifest {
             prefix_tokens: prefix.len() as u64,
             block,
             global_format: GlobalFormat::default(),
+            origin: Origin::Excerpt,
         }
+    }
+
+    /// The manifest of the positions `from..to` of the snapshot `snapshot`, after its prefix, the snapshot `parent`.
+    /// A span has no source text: its source digest is [`Manifest::span_digest`], and its token digest is the same.
+    /// The prefix digest is the content id of the parent, and the count of prefix tokens is `from`.
+    pub fn span(
+        producer: [u8; 32],
+        cycles: u8,
+        snapshot: &[u8; 32],
+        parent: &[u8; 32],
+        from: u64,
+        to: u64,
+        block: u32,
+    ) -> Self {
+        let digest = Self::span_digest(snapshot, from, to);
+        Self {
+            producer,
+            cycles,
+            source_digest: digest,
+            token_digest: digest,
+            prefix_digest: *parent,
+            tokens: to - from,
+            prefix_tokens: from,
+            block,
+            global_format: GlobalFormat::default(),
+            origin: Origin::Span,
+        }
+    }
+
+    /// The source digest of a span: BLAKE3 with the key `nagaya cartridge span v1` over the content id of the
+    /// snapshot, then `from` and `to` as `u64` little-endian.
+    pub fn span_digest(snapshot: &[u8; 32], from: u64, to: u64) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new_derive_key("nagaya cartridge span v1");
+        hasher.update(snapshot);
+        hasher.update(&from.to_le_bytes());
+        hasher.update(&to.to_le_bytes());
+        *hasher.finalize().as_bytes()
     }
 }
 

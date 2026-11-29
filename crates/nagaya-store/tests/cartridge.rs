@@ -62,3 +62,31 @@ fn global_storage_format_defaults_to_f32_and_changes_the_artifact_id() {
         GlobalFormat::Bf16
     );
 }
+
+#[test]
+fn an_excerpt_names_no_origin_and_a_span_names_its_snapshots_and_bounds() {
+    use nagaya_store::cartridge::Origin;
+
+    let excerpt = Manifest::new([1; 32], 3, b"source", &[11, 12], &[2], 512);
+    let value = serde_json::to_value(&excerpt).unwrap();
+    assert!(
+        value.get("origin").is_none(),
+        "an excerpt keeps the bytes of the manifests before the field"
+    );
+    assert_eq!(
+        serde_json::from_value::<Manifest>(value).unwrap().origin,
+        Origin::Excerpt
+    );
+
+    let span = Manifest::span([1; 32], 3, &[7; 32], &[8; 32], 100, 140, 512);
+    assert_eq!(span.origin, Origin::Span);
+    assert_eq!(serde_json::to_value(&span).unwrap()["origin"], "span");
+    assert_eq!((span.prefix_tokens, span.tokens), (100, 40));
+    assert_eq!(span.prefix_digest, [8; 32]);
+    assert_eq!(span.source_digest, Manifest::span_digest(&[7; 32], 100, 140));
+    // The source digest names the child snapshot and both bounds, so another span of it is another source.
+    assert_ne!(span.source_digest, Manifest::span_digest(&[7; 32], 101, 140));
+    assert_ne!(span.source_digest, Manifest::span_digest(&[7; 32], 100, 139));
+    assert_ne!(span.source_digest, Manifest::span_digest(&[9; 32], 100, 140));
+    assert_ne!(span, Manifest::span([1; 32], 3, &[7; 32], &[9; 32], 100, 140, 512));
+}

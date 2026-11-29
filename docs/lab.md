@@ -422,6 +422,44 @@ POST /nagaya/v1/lab/merge
 - **Errors.** A snapshot of another model or other weights is a 400 that names `from` or `parts[i].from`. A range
   outside its snapshot is a 400 that names `parts[i]`.
 
+## `cartridges`: a span of a held context, for a merge on Inkling 2
+
+**Proposed** (2026-11-29, milestone 29 step 5). On the B70 Inkling 2 engine, a merge is a context with cartridge parts
+(spec "Ordered cartridge inputs"). This route makes the cartridge of a span of a held context. Thus a merge needs no
+route of its own, and the store, the mount and the refusals are those of a cartridge.
+
+```json
+POST /nagaya/v1/lab/cartridges
+{"model": "inkling2-mini", "snapshot": "blake3:…", "after": "blake3:…", "drop_start": 2, "drop_end": 1}
+-> {"id": "blake3:…", "source_digest": "blake3:…", "from": 412, "to": 655, "tokens": 243,
+    "bytes": 98765432, "created": true}
+```
+
+- **`snapshot`** and **`after`** are held snapshots of the model, such as the `head` of two builds. `after` must be a
+  prefix of `snapshot`: each cells part holds the same bytes for its positions. The cartridge holds the positions
+  `from..to` between them, and the state of the sliding runs and the convolutions at `to`.
+- **The object** is held in the object store with the media type `application/vnd.nagaya.cartridge`. A context names
+  it with `{"type": "cartridge", "id": …, "source_digest": …}`. A keep (`PUT /council/v2/keeps/{owner}`) holds it
+  past eviction. The source digest names the snapshot and the two bounds, not a text.
+- **No rotation.** The keys of Inkling 2 carry no absolute position, so a row mounts at its new position as it is. A
+  mount behind the same prefix at the same position gives the bits of the context (`xe_span`). Behind another prefix
+  it is a merge: the rows of the span saw their own prefix, not the new one.
+- **`drop_start` and `drop_end`** (default 0) drop positions at the edges of the span. A chat template writes a
+  header before the content of a message (`<|message_model|><|content_text|>`, 2 positions) and an end marker after it
+  (`<|end_message|>`, 1). A cartridge part renders after `<|content_text|>` inside a message, so mount the content
+  alone: `drop_start: 2, drop_end: 1` for a message of one text part. Measured 2026-11-29: with the header and the end
+  marker in the span, the summarizer read the mounted note as empty ("[image?]") at each of 3 trims that kept the end
+  marker. With both dropped it read the code word of the note. A drop at the start is exact. A drop at the end is
+  not: the convolutions keep the state at the end of the child, so the first 3 positions after a mount read the inputs
+  of the dropped positions.
+- **Short spans.** A span holds at least 3 positions. A span shorter than one sliding window (1,024 positions) takes
+  the ring rows before it from the context that it mounts in.
+- **A compile.** A cartridge of a text is a span too: build a context with a short header and `snap`, then the same
+  context with the text after it, and export the second after the first.
+- **Errors.** A snapshot that the store does not hold, or one of another engine or identity, is a 404 that names
+  `snapshot` or `after`. A parent that is not a prefix, a span of fewer than 3 positions, and a model that does not
+  read cartridges are 400s. The export reads the store and no card.
+
 ## `ensemble`: joined forks
 
 Joined forks are one way to code a plan, or to distill ideas into one plan. Reason for a lab route: the rules of

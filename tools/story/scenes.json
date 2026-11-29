@@ -1,0 +1,15 @@
+{
+  "scenes": [
+    {
+      "id": "dining-car",
+      "setting": "saltline",
+      "background": "saltline-diningcar",
+      "cast": ["odile", "absalom", "quill"],
+      "speakers": {"odile": "ODILE", "absalom": "ABSALOM", "quill": "QUILL"},
+      "direction": "Past midnight on the second night, the card game in the dining car stops for the first time since 1871, and every player turns to look at the conductor.",
+      "lines": 10,
+      "seed": 7,
+      "branches": 2
+    }
+  ]
+}

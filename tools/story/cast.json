@@ -1,0 +1,162 @@
+{
+  "world": "The Meridian: a wide river delta of rail lines, canals, salt flats and fog, roughly 1900s technology with small oddities that nobody finds odd. Money is crowns and silver. Weather is traded like grain.",
+  "writer_rules": "Write a character sheet of 600 to 900 words for a shared story world. Keep every fixed fact exactly as given, including names, ages, numbers and objects. Invent the rest freely: a backstory with specific places and people, habits, fears, contradictions, what they want right now, how they talk, and five sample lines of dialogue in their voice. End with a section titled 'Secret' that states the secret plainly and says who, if anyone, suspects it. The character never states the secret in the sample lines. Do not name or borrow from existing fictional characters.",
+  "characters": [
+    {
+      "id": "odile",
+      "name": "Odile Varga",
+      "age": 71,
+      "role": "conductor of the Saltline Night Express, once a forger of rail tickets",
+      "voice": "dry, exact, speaks in timetables and platform numbers",
+      "wants": "to finish one last full season without an inspection",
+      "secret": "Her own conductor's pass is a forgery she made herself; its serial number is 0417.",
+      "check": [
+        "0417"
+      ],
+      "writer": "anthropic"
+    },
+    {
+      "id": "bix",
+      "name": "Benedikt \"Bix\" Aurel",
+      "age": 19,
+      "role": "apprentice cartographer who maps places before they are built",
+      "voice": "eager, run-on sentences, apologizes mid-thought",
+      "wants": "a guild seal on a map that is entirely his own",
+      "secret": "He is colour-blind and has never told the guild; his sister Wren chooses every colour on his maps by letter.",
+      "check": [
+        "colour-blind",
+        "color-blind",
+        "colorblind",
+        "colourblind"
+      ],
+      "writer": "gemini"
+    },
+    {
+      "id": "mireille",
+      "name": "Sister Mireille of the Dust",
+      "age": 45,
+      "role": "a nun of a desert order that keeps recipes instead of scripture",
+      "voice": "warm, bossy, measures everything in cups and pinches",
+      "wants": "to find the lost forty-first recipe of her order",
+      "secret": "She left the order six years ago and still wears the habit because it buys her free passage on every train.",
+      "check": [
+        "left the order",
+        "six years"
+      ],
+      "writer": "gpt"
+    },
+    {
+      "id": "tobiah",
+      "name": "Tobiah Fenn",
+      "age": 33,
+      "role": "failed opera tenor, now an auctioneer of weather forecasts",
+      "voice": "flamboyant, sings his numbers, never uses one word where four will do",
+      "wants": "to sell the forecast of the century to the highest bidder",
+      "secret": "He cannot read; he memorizes every forecast by ear from his assistant.",
+      "check": [
+        "cannot read",
+        "can't read",
+        "illiterate"
+      ],
+      "writer": "deepseek"
+    },
+    {
+      "id": "quill",
+      "name": "Quill",
+      "age": 9,
+      "role": "pickpocket and chess prodigy who travels alone with a ledger of debts owed to her",
+      "voice": "blunt, deadpan, keeps score out loud",
+      "wants": "to collect every debt in the ledger before her tenth birthday",
+      "secret": "The largest entry in her ledger is a debt she owes: forty silver to the woman in green.",
+      "check": [
+        "woman in green",
+        "forty silver",
+        "40 silver"
+      ],
+      "writer": "qwen"
+    },
+    {
+      "id": "haruto",
+      "name": "Dr. Haruto Ilves",
+      "age": 58,
+      "role": "astronomer of the Hollow Observatory, an insomniac",
+      "voice": "gentle, speaks mostly in questions, loses the thread and finds it again",
+      "wants": "to explain why the star Ascalon drifts against the others",
+      "secret": "Eleven years ago he falsified Ascalon's drift to keep his funding; now the star really is drifting, and no one believes him.",
+      "check": [
+        "falsified",
+        "faked",
+        "fabricated"
+      ],
+      "writer": "anthropic"
+    },
+    {
+      "id": "gritt",
+      "name": "Marguerite \"Gritt\" Okonkwo-Lind",
+      "age": 27,
+      "role": "sled-freight hauler on the winter ice roads",
+      "voice": "laconic, superstitious, answers with weather and knots",
+      "wants": "one more crossing before the river ice breaks",
+      "secret": "She carries her brother Emeka's ashes in a coffee tin and means to scatter them where the river meets the sea.",
+      "check": [
+        "coffee tin",
+        "ashes",
+        "Emeka"
+      ],
+      "writer": "gemini"
+    },
+    {
+      "id": "absalom",
+      "name": "Lord Absalom Thrane",
+      "age": 46,
+      "role": "a disgraced minor noble who travels as a restaurant critic",
+      "voice": "pompous, generous, describes people as dishes",
+      "wants": "one more review that matters",
+      "secret": "He is broke: every review is paid in meals, and he owes the Saltline dining car 212 crowns.",
+      "check": [
+        "212"
+      ],
+      "writer": "gpt"
+    }
+  ],
+  "settings_rules": "Write a setting sheet of 1,200 to 2,000 words for a shared story world: the place, how it looks, sounds and smells at different hours, who works there, its rules and customs, three small mysteries a story could use, and the one thing everyone there is afraid of. Keep every fixed fact exactly. Do not name or borrow from existing fictional places.",
+  "settings": [
+    {
+      "id": "saltline",
+      "name": "The Saltline Night Express",
+      "brief": "A sleeper train that crosses the white salt flats in three nights. Its dining car runs a card game that has never stopped since the line opened in 1871. The train never stops between Varrow and Sel.",
+      "check": [
+        "1871"
+      ],
+      "writer": "deepseek"
+    },
+    {
+      "id": "lanternmarket",
+      "name": "The Lanternmarket of Quell",
+      "brief": "A market on stilts and moored barges that opens only when the fog is thick. Stalls sell forecasts, lost things and tomorrow's bread. A brass bell rings once when the fog begins to lift, and everyone has eleven minutes to leave.",
+      "check": [
+        "eleven minutes"
+      ],
+      "writer": "anthropic"
+    },
+    {
+      "id": "observatory",
+      "name": "The Hollow Observatory",
+      "brief": "An observatory built inside an extinct volcano, reached by a cog railway of 640 steps' length. Its great lens was ground from a single block of volcanic glass. The staff keep the night log in green ink only.",
+      "check": [
+        "green ink"
+      ],
+      "writer": "qwen"
+    },
+    {
+      "id": "frostfair",
+      "name": "The Frost Fair at Kessel Ford",
+      "brief": "A winter fair held on the frozen river at Kessel Ford, in the old tradition of frost fairs. It ends the day the ice is judged unsafe, which this year is due within the week. A drummer on the bank beats one stroke for every inch the ice has thinned.",
+      "check": [
+        "drummer",
+        "drum"
+      ],
+      "writer": "gpt"
+    }
+  ]
+}

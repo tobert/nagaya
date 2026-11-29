@@ -2029,6 +2029,20 @@ impl Store {
         Ok(Restored::Done)
     }
 
+    /// The tensors of the held entry `id`, from either tier. The bytes must hash to `id`: a changed blob is refused
+    /// and quarantined, as a restore does (6.8). The read leaves the entry's use time as it is.
+    pub fn snapshot(&mut self, id: &ContentId) -> Result<Snapshot, StoreError> {
+        let bytes = self.read_bytes(id)?;
+        if content_id(&bytes) != *id {
+            self.quarantine(id, Quarantine::ContentId)?;
+            return Err(StoreError::Invalid(format!(
+                "the bytes of the entry {} do not hash to its content id; the entry is quarantined",
+                id.hex()
+            )));
+        }
+        self.read_snapshot(id)
+    }
+
     fn read_snapshot(&mut self, id: &ContentId) -> Result<Snapshot, StoreError> {
         let bytes = self.read_bytes(id)?;
         match Snapshot::decode(&bytes) {
