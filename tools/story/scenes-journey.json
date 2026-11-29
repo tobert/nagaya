@@ -1,0 +1,38 @@
+{
+  "protagonist": "quill",
+  "lines": 6,
+  "scenes": [
+    {
+      "id": "j1-dining-car",
+      "setting": "saltline",
+      "background": "saltline-diningcar",
+      "cast": ["absalom"],
+      "direction": "Second night on the Saltline. Quill slides into the empty seat across from Lord Absalom Thrane in the dining car and opens her ledger.",
+      "seed": 11
+    },
+    {
+      "id": "j2-lanternmarket",
+      "setting": "lanternmarket",
+      "background": "lanternmarket-deck",
+      "cast": ["tobiah"],
+      "direction": "The fog is thick in Quell. Quill finds Tobiah Fenn at his stall, auctioning tomorrow's weather to an empty deck.",
+      "seed": 12
+    },
+    {
+      "id": "j3-observatory",
+      "setting": "observatory",
+      "background": "observatory",
+      "cast": ["haruto"],
+      "direction": "After midnight Quill rides the cog railway up to the Hollow Observatory, where Dr. Haruto Ilves is awake at the great lens.",
+      "seed": 13
+    },
+    {
+      "id": "j4-frostfair",
+      "setting": "frostfair",
+      "background": "frostfair",
+      "cast": ["gritt"],
+      "direction": "At the Frost Fair the drummer has started counting. Quill finds Gritt loading her sled at the edge of the ice.",
+      "seed": 14
+    }
+  ]
+}

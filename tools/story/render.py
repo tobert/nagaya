@@ -242,10 +242,13 @@ class Stage:
             self.rack(d, frame, len(self.carts))
             yield frame
 
-    def credits(self, seconds: float = 7.0):
+    def credits(self, seconds: float = 7.0, journey: bool = False):
+        inputs = ("cartridges of each character's own introduction, each setting's sheet, and Quill's recollection of "
+                  "the scene before" if journey else "four cartridges compiled from the sheets, and a one-line direction")
         lines = [
-            ("Dialogue, narration and choices", "Inkling 2 Mini on nagaya (engine mk-inkling2-bmg, Intel Arc Pro B70)"),
-            ("Its inputs", "four cartridges compiled from the sheets, and a one-line direction"),
+            ("Dialogue, narration, introductions and memories" if journey else "Dialogue, narration and choices",
+             "Inkling 2 Mini on nagaya (engine mk-inkling2-bmg, Intel Arc Pro B70)"),
+            ("Its inputs", inputs),
             ("Character and setting sheets", "Claude, Gemini, GPT, DeepSeek and Qwen, through kaibo"),
             ("Pictures", "Wan 2.7 (portraits and backgrounds), cut-outs by Stability"),
             ("Frames", "drawn in Python from the run's record; code in tools/story"),
