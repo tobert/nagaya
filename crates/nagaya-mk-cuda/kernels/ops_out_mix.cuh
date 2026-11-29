@@ -126,6 +126,46 @@ __device__ __forceinline__ uint64_t om_raw_address(const MkTaskDescriptor& task)
     return task.f + (OM_COUNTERS + static_cast<uint64_t>(OM_TILE_ITEMS) * task.rows * MM_TILE) * 4;
 }
 
+// The rows form (FLAG_ROWS, the first cubins only): each of the 1 to 8 rows is one token of its own context. The slot
+// MK_OUT_MIX_TABLE_STATE holds the address of a table of rows (`RowTable`) instead of the conv state, and row t reads and
+// pushes the conv state 2 of its own entry, as a block of one token does. The block cubins trap on the flag, so there the
+// form is a constant false and its code is gone. The form is for the fused task: the split form has no rows form.
+#ifdef MK_BLOCK
+__device__ __forceinline__ bool om_rows_form(const MkTaskDescriptor&) { return false; }
+__device__ __forceinline__ uint32_t om_rows_flag() { return 0u; }
+#else
+__device__ __forceinline__ bool om_rows_form(const MkTaskDescriptor& task) { return (task.flags & FLAG_ROWS) != 0; }
+__device__ __forceinline__ uint32_t om_rows_flag() { return FLAG_ROWS; }
+#endif
+
+// The conv state 2 of row `t` in the rows form. A rows-form task has at most 8 rows, so a worker runs the conv loop once and
+// reads the entry once: there is no per-element re-read to hoist.
+__device__ __forceinline__ float* om_row_state(const MkTaskTable* table, uint32_t t) {
+    const MkRowTable* rt = reinterpret_cast<const MkRowTable*>(table->ptr[MK_OUT_MIX_TABLE_STATE]);
+    return reinterpret_cast<float*>(rt->entries[t].conv + MK_ROW_CONV_OFFSET_ATTN);
+}
+
+// The checks of the table of rows: the live count equals the rows of the task, and each row has a conv buffer.
+__device__ __forceinline__ void om_check_rows(const MkTaskDescriptor& task, const MkTaskTable* table) {
+    const MkRowTable* rt = reinterpret_cast<const MkRowTable*>(table->ptr[MK_OUT_MIX_TABLE_STATE]);
+    if ((task.flags & FLAG_BLOCK_FORM) != 0 || task.rows > MK_ROW_TABLE_MAX_ROWS || rt->rows != task.rows) {
+        __trap();
+    }
+#pragma unroll 1
+    for (uint32_t r = 0; r < task.rows; ++r) {
+        if (rt->entries[r].conv == 0 || (rt->entries[r].conv & 15) != 0) {
+            __trap();
+        }
+        // Two rows on one conv buffer would race on its state.
+#pragma unroll 1
+        for (uint32_t q = 0; q < r; ++q) {
+            if (rt->entries[q].conv == rt->entries[r].conv) {
+                __trap();
+            }
+        }
+    }
+}
+
 __device__ __forceinline__ void om_check(const MkTaskDescriptor& task, const MkTaskTable* table) {
     const bool accumulate = (task.flags & FLAG_ACCUMULATE) != 0;
     const bool norm = (task.flags & FLAG_NORM) != 0;
@@ -137,7 +177,7 @@ __device__ __forceinline__ void om_check(const MkTaskDescriptor& task, const MkT
         !(split ? task.items == OM_TILES + finisher_items && finisher_items != 0
                 : (task.items == OM_TILE_ITEMS || task.items == OM_TILE_ITEMS + finisher_items)) ||
         task.item_bytes != (split ? 0 : mm_item_bytes(768)) || (!split && !mm_dense_shape_ok(768, task.a)) || dynamic_smem_bytes() < MM_SMEM_BYTES || task.layer < 2 ||
-        task.layer > RW_MAX_STACK || (task.flags & ~(FLAG_ACCUMULATE | FLAG_NORM | FLAG_BLOCK_FORM)) != 0 ||
+        task.layer > RW_MAX_STACK || (task.flags & ~(FLAG_ACCUMULATE | FLAG_NORM | FLAG_BLOCK_FORM | om_rows_flag())) != 0 ||
         (task.a & 7) != 0 || (split ? task.b != 0 || task.a != om_raw_address(task) : (task.b & 15) != 0) || (task.c & 15) != 0 || (task.f & 15) != 0 || task.a == 0 || task.c == 0 || task.f == 0 ||
         accumulate != (task.e != 0) || (task.e & 15) != 0 || !(task.p0 > 0.0f) ||
         om_scratch_floats(rows) > task.scale_bytes) {
@@ -162,6 +202,9 @@ __device__ __forceinline__ void om_check(const MkTaskDescriptor& task, const MkT
     if (conv_w == 0 || (conv_w & 1) != 0 || state == 0 || (state & 15) != 0 || out == 0 || (out & 15) != 0 ||
         query == 0 || (query & 15) != 0 || norm != (weight != 0) || (weight & 15) != 0) {
         __trap();
+    }
+    if (om_rows_form(task)) {
+        om_check_rows(task, table);
     }
 }
 
@@ -258,17 +301,22 @@ __device__ __forceinline__ bool om_tile_item(const MkTaskDescriptor& task, const
     const float* x_in = reinterpret_cast<const float*>(task.e);
     float* r_out = reinterpret_cast<float*>(task.c);
     const bool accumulate = (task.flags & FLAG_ACCUMULATE) != 0;
+    const bool rows_form = om_rows_form(task);
     for (uint64_t i = worker_id(); i < partial_floats; i += MK_WORKERS) {
         const uint32_t t = static_cast<uint32_t>(i / MM_TILE);
         const uint32_t c = static_cast<uint32_t>(i % MM_TILE);
         const uint32_t channel = tile * MM_TILE + c;
         const float x = __ldcg(rb + t * stride + c);
+        // The row of the block that the lags count from: a row of the rows form is the first row of its own block, and its
+        // state is its own.
+        const uint32_t lt = rows_form ? 0 : t;
+        float* lag_state = rows_form ? om_row_state(table, t) : state;
         // The rows at the lags 1, 2 and 3: a row of the block, or a row of the state.
         float p[3];
 #pragma unroll
         for (uint32_t lag = 1; lag <= 3; ++lag) {
-            p[lag - 1] = t >= lag ? __ldcg(rb + (t - lag) * stride + c)
-                                  : __ldcg(state + static_cast<uint64_t>(3 + t - lag) * OM_WIDTH + channel);
+            p[lag - 1] = lt >= lag ? __ldcg(rb + (t - lag) * stride + c)
+                                   : __ldcg(lag_state + static_cast<uint64_t>(3 + lt - lag) * OM_WIDTH + channel);
         }
         float w[4];
 #pragma unroll
@@ -281,12 +329,20 @@ __device__ __forceinline__ bool om_tile_item(const MkTaskDescriptor& task, const
             value = value + __ldcg(x_in + static_cast<uint64_t>(t) * OM_WIDTH + channel);
         }
         __stcg(r_out + static_cast<uint64_t>(t) * OM_WIDTH + channel, value);
+        if (rows_form) {
+            // The state of this row after a block of one row: `s1`, `s2` and the raw row. The iteration of (row, channel) is the
+            // only reader and writer of these values, and it has read them above.
+            __stcg(lag_state + channel, p[1]);
+            __stcg(lag_state + OM_WIDTH + channel, p[0]);
+            __stcg(lag_state + 2 * OM_WIDTH + channel, x);
+        }
     }
     worker_sync();
     OM_STAMP(3);
     // The state after the block: the last 3 of the three old rows and the raw rows. Only this item reads these channels.
-    // A worker holds its new value in a register until every worker has read, because the new rows replace the old rows.
-    {
+    // A worker holds its new value in a register until every worker has read, because the new rows replace the old rows. The rows
+    // form has pushed the state of each row in the loop above.
+    if (!rows_form) {
         const uint32_t i = worker_id();
         const bool mine = i < 3 * MM_TILE;
         const uint32_t j = i / MM_TILE;

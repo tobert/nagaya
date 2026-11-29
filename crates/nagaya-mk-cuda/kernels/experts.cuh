@@ -403,6 +403,46 @@ __device__ __forceinline__ float down_slot_sum(const float* slots, uint32_t toke
     return sum;
 }
 
+// The rows form of the down mode (FLAG_ROWS, the first cubins only): each of the 1 to 8 tokens of the task is one token of
+// its own context. The slot EXPERT_TABLE_CONV_STATE holds the address of a table of rows (`RowTable`) instead of the conv
+// state, and token t reads and pushes the conv state 3 of its own entry, as a block of one token does. The block cubins trap
+// on the flag, so there the form is a constant false and its code is gone.
+#ifdef MK_BLOCK
+__device__ __forceinline__ bool ex_rows_form(const MkTaskDescriptor&) { return false; }
+__device__ __forceinline__ uint32_t ex_rows_flag() { return 0u; }
+#else
+__device__ __forceinline__ bool ex_rows_form(const MkTaskDescriptor& task) { return (task.flags & FLAG_ROWS) != 0; }
+__device__ __forceinline__ uint32_t ex_rows_flag() { return FLAG_ROWS; }
+#endif
+
+// The conv state 3 of token `t` in the rows form.
+__device__ __forceinline__ float* ex_row_state(const MkTaskTable* table, uint32_t t) {
+    const MkRowTable* rt = reinterpret_cast<const MkRowTable*>(table->ptr[EXPERT_TABLE_CONV_STATE]);
+    return reinterpret_cast<float*>(rt->entries[t].conv + MK_ROW_CONV_OFFSET_MLP);
+}
+
+// The rows form has at most 8 tokens, below EX_DOWN_CHUNK, so it takes the single-chunk path of `down_finish_tile` only.
+// The checks of the table of rows: the live count equals the tokens of the task, and each token has a conv buffer.
+__device__ __forceinline__ void ex_check_rows(const MkTaskDescriptor& task, const MkTaskTable* table) {
+    const MkRowTable* rt = reinterpret_cast<const MkRowTable*>(table->ptr[EXPERT_TABLE_CONV_STATE]);
+    if (table->ptr[EXPERT_TABLE_CONV_STATE] == 0 || (table->ptr[EXPERT_TABLE_CONV_STATE] & 15) != 0 || task.kt > MK_ROW_TABLE_MAX_ROWS || rt->rows != task.kt) {
+        __trap();
+    }
+#pragma unroll 1
+    for (uint32_t r = 0; r < task.kt; ++r) {
+        if (rt->entries[r].conv == 0 || (rt->entries[r].conv & 15) != 0) {
+            __trap();
+        }
+        // Two tokens on one conv buffer would race on its state.
+#pragma unroll 1
+        for (uint32_t q = 0; q < r; ++q) {
+            if (rt->entries[q].conv == rt->entries[r].conv) {
+                __trap();
+            }
+        }
+    }
+}
+
 // The finisher of the column tile `tile` of the down op, in the last of the live pairs that arrive at the tile. For the
 // tokens of the task in order it sums the slots, runs the short convolution `(w0 f[t-3] + w1 f[t-2] + w2 f[t-1] +
 // w3 f[t] + f[t]) / sqrt(5)` (`ops::short_conv`), and writes `x = r + conv`. Then it pushes the last 3 sums into the
@@ -420,6 +460,7 @@ __device__ __forceinline__ void down_finish_tile(const MkTaskDescriptor& task, c
     const float* conv_weight = reinterpret_cast<const float*>(table->ptr[EXPERT_TABLE_CONV_WEIGHT]);
     float* state = reinterpret_cast<float*>(table->ptr[EXPERT_TABLE_CONV_STATE]);
     float* out = reinterpret_cast<float*>(table->ptr[EXPERT_TABLE_OUT]);
+    const bool rows_form = ex_rows_form(task);
     float* sums = reinterpret_cast<float*>(mk_smem + EX_FINISH_OFFSET);  // (3 + chunk) rows of 64 columns
     const float w0 = conv_weight[static_cast<uint64_t>(col) * 4 + 0];
     const float w1 = conv_weight[static_cast<uint64_t>(col) * 4 + 1];
@@ -430,17 +471,26 @@ __device__ __forceinline__ void down_finish_tile(const MkTaskDescriptor& task, c
     for (uint32_t first = 0; first < tokens; first += EX_DOWN_CHUNK) {
         const uint32_t count = tokens - first < EX_DOWN_CHUNK ? tokens - first : EX_DOWN_CHUNK;
         // The row `j` of the buffer holds the token `first + j - 3`: a token before the first one is in the state.
-        for (uint32_t j = lane_row; j < count + 3; j += MK_CONSUMER_THREADS / MK_EXPERT_TILE_ROWS) {
+        // The rows form has no buffer: each token takes the 3 sums before it from its own state, and its own sum from the slots.
+        for (uint32_t j = lane_row; !rows_form && j < count + 3; j += MK_CONSUMER_THREADS / MK_EXPERT_TILE_ROWS) {
             const int64_t token = static_cast<int64_t>(first) + j - 3;
             sums[j * MK_EXPERT_TILE_ROWS + column] =
                 token < 0 ? __ldcg(state + (3 + token) * n + col) : down_slot_sum(slots, static_cast<uint32_t>(token), n, col);
         }
         worker_sync();
         for (uint32_t j = lane_row; j < count; j += MK_CONSUMER_THREADS / MK_EXPERT_TILE_ROWS) {
-            const float* f = sums + j * MK_EXPERT_TILE_ROWS + column;  // f[t-3] is f[0], and f[t] is f[3]
-            const float sum = w0 * f[0] + w1 * f[MK_EXPERT_TILE_ROWS] + w2 * f[2 * MK_EXPERT_TILE_ROWS] +
-                              w3 * f[3 * MK_EXPERT_TILE_ROWS];
-            const float conv = ex_div_const(sum + f[3 * MK_EXPERT_TILE_ROWS], divisor, inverse);
+            float sum;
+            float last;  // f[t], the sum of the token
+            if (rows_form) {
+                const float* own = ex_row_state(table, first + j);
+                last = down_slot_sum(slots, first + j, n, col);
+                sum = w0 * __ldcg(own + col) + w1 * __ldcg(own + n + col) + w2 * __ldcg(own + 2 * n + col) + w3 * last;
+            } else {
+                const float* f = sums + j * MK_EXPERT_TILE_ROWS + column;  // f[t-3] is f[0], and f[t] is f[3]
+                last = f[3 * MK_EXPERT_TILE_ROWS];
+                sum = w0 * f[0] + w1 * f[MK_EXPERT_TILE_ROWS] + w2 * f[2 * MK_EXPERT_TILE_ROWS] + w3 * last;
+            }
+            const float conv = ex_div_const(sum + last, divisor, inverse);
             const uint64_t at = static_cast<uint64_t>(first + j) * n + col;
             const float x = __ldcg(residual + at) + conv;
             out[at] = x;
@@ -460,8 +510,21 @@ __device__ __forceinline__ void down_finish_tile(const MkTaskDescriptor& task, c
     }
     // The new state: the last 3 of the sums `state[0..3]`, `f[0..tokens]`. The values go to registers first, because
     // the new rows overlap the old ones.
+    // The rows form pushes the state after a block of one token for each token: its `f1`, `f2` and its sum. Only this thread
+    // reads and writes these values of the state.
+    if (rows_form && tid < MK_EXPERT_TILE_ROWS) {
+        for (uint32_t t = 0; t < tokens; ++t) {
+            float* own = ex_row_state(table, t);
+            const float f1 = __ldcg(own + n + col);
+            const float f2 = __ldcg(own + 2 * n + col);
+            const float f3 = down_slot_sum(slots, t, n, col);
+            __stcg(own + col, f1);
+            __stcg(own + n + col, f2);
+            __stcg(own + 2 * n + col, f3);
+        }
+    }
     float next[3] = {0.0f, 0.0f, 0.0f};
-    if (tid < MK_EXPERT_TILE_ROWS) {
+    if (!rows_form && tid < MK_EXPERT_TILE_ROWS) {
 #pragma unroll
         for (uint32_t j = 0; j < 3; ++j) {
             const int64_t token = static_cast<int64_t>(tokens) - 3 + j;
@@ -469,7 +532,7 @@ __device__ __forceinline__ void down_finish_tile(const MkTaskDescriptor& task, c
         }
     }
     worker_sync();
-    if (tid < MK_EXPERT_TILE_ROWS) {
+    if (!rows_form && tid < MK_EXPERT_TILE_ROWS) {
 #pragma unroll
         for (uint32_t j = 0; j < 3; ++j) {
             __stcg(state + static_cast<uint64_t>(j) * n + col, next[j]);
@@ -1242,7 +1305,8 @@ __device__ __forceinline__ void op_expert(const MkTaskDescriptor& task, const Mk
     const uint32_t mode_flags = task.flags & (FLAG_UP | FLAG_DOWN);
     if (worker_count() != MK_CONSUMER_THREADS || (task.n % MK_EXPERT_TILE_ROWS) != 0 || (task.k % MK_EXPERT_K_GROUP) != 0 ||
         dynamic_smem_bytes() < MK_EXPERT_SMEM_BYTES || task.item_bytes != 0 || (F::STEPS == 2 && table == nullptr) ||
-        (task.flags & ~(FLAG_PAIRS | FLAG_UP | FLAG_DOWN)) != 0 || mode_flags == (FLAG_UP | FLAG_DOWN)) {
+        (task.flags & ~(FLAG_PAIRS | FLAG_UP | FLAG_DOWN | ex_rows_flag())) != 0 || mode_flags == (FLAG_UP | FLAG_DOWN) ||
+        (ex_rows_form(task) && mode_flags != FLAG_DOWN)) {
         __trap();  // The cut needs 8 warps, whole tiles and groups, and the shared memory of the partial sums.
     }
     if (mode_flags == FLAG_UP) {
@@ -1260,6 +1324,9 @@ __device__ __forceinline__ void op_expert(const MkTaskDescriptor& task, const Mk
             task.rows != 8 * task.kt || (task.f & 7) != 0 ||
             dynamic_smem_bytes() < EX_FINISH_OFFSET + EX_DOWN_SMEM_BYTES) {
             __trap();
+        }
+        if (ex_rows_form(task)) {
+            ex_check_rows(task, table);
         }
         op_expert_mode<F, EX_DOWN>(task, table, item);
     } else {

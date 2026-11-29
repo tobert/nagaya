@@ -148,6 +148,24 @@ fn protocol_header() -> String {
     .unwrap();
     offsets!(h, "MK_EXPERT_PAIR_HEADER_OFF_", protocol::ExpertPairHeader: pairs);
     offsets!(h, "MK_EXPERT_PAIR_OFF_", protocol::ExpertPair: expert, count, x_row, y_row, weight);
+    writeln!(h, "#define MK_ROW_TABLE_BYTES {}", size_of::<protocol::RowTable>()).unwrap();
+    writeln!(
+        h,
+        "#define MK_ROW_TABLE_HEADER_BYTES {}",
+        protocol::ROW_TABLE_HEADER_BYTES
+    )
+    .unwrap();
+    writeln!(h, "#define MK_ROW_TABLE_MAX_ROWS {}", protocol::ROW_TABLE_MAX_ROWS).unwrap();
+    writeln!(h, "#define MK_ROW_TABLE_ALIGN {}", align_of::<protocol::RowTable>()).unwrap();
+    writeln!(h, "#define MK_ROW_ENTRY_BYTES {}", size_of::<protocol::RowEntry>()).unwrap();
+    writeln!(h, "#define MK_PROJ_TABLE_ROWS {}", protocol::PROJ_TABLE_ROWS).unwrap();
+    writeln!(h, "#define MK_ROW_CONV_OFFSET_K {}", protocol::ROW_CONV_OFFSET_K).unwrap();
+    writeln!(h, "#define MK_ROW_CONV_OFFSET_V {}", protocol::ROW_CONV_OFFSET_V).unwrap();
+    writeln!(h, "#define MK_ROW_CONV_OFFSET_ATTN {}", protocol::ROW_CONV_OFFSET_ATTN).unwrap();
+    writeln!(h, "#define MK_ROW_CONV_OFFSET_MLP {}", protocol::ROW_CONV_OFFSET_MLP).unwrap();
+    offsets!(h, "MK_ROW_TABLE_OFF_", protocol::RowTable: header, entries);
+    offsets!(h, "MK_ROW_HEADER_OFF_", protocol::RowTableHeader: positions, rows);
+    offsets!(h, "MK_ROW_ENTRY_OFF_", protocol::RowEntry: k_plane, v_plane, conv, plane_rows, window);
     writeln!(h, "#define NO_EVENT {}u", protocol::NO_EVENT).unwrap();
     writeln!(h, "#define MK_CLAIM_BASE {}u", protocol::CLAIM_BASE).unwrap();
     writeln!(h, "#define MK_PROFILE_WORDS {}u", protocol::PROFILE_WORDS).unwrap();

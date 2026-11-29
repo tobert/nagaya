@@ -15,16 +15,16 @@ mod common;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use common::gpu::open;
+use common::gpu::{CONV_BYTES, RowSlot, open, upload_row_table};
 use nagaya_mk_cuda::outmix::{self, OutMixBuffers, OutMixShape, OutMixTable, out_floats, scratch_floats};
-use nagaya_mk_cuda::protocol::{FLAG_ACCUMULATE, FLAG_SOFTCAP_30, MkTaskTable};
+use nagaya_mk_cuda::protocol::{FLAG_ACCUMULATE, FLAG_ROWS, FLAG_SOFTCAP_30, MkTaskTable, OUT_MIX_TABLE_STATE};
 use nagaya_mk_cuda::ring::{Ring, Task};
 
 const VARIABLE: &str = "NAGAYA_OUT_MIX_VARIANT";
 const TEST: &str = "a_task_that_the_op_cannot_run_traps_and_a_good_task_runs";
 
 /// The variants: a name, and what it is expected to do.
-const VARIANTS: [(&str, bool); 20] = [
+const VARIANTS: [(&str, bool); 33] = [
     ("none", true),
     ("scratch", false),
     ("rows", false),
@@ -45,13 +45,30 @@ const VARIANTS: [(&str, bool); 20] = [
     ("split_b", false),
     ("split_a", false),
     ("split_item_bytes", false),
+    // The rows form (`FLAG_ROWS`): a good table runs, and each bad table traps. `rows_block` runs the good task in the block
+    // cubin, which must trap on the flag, and `block_plain` runs the task with no flag there, which must run.
+    ("rows_ok", true),
+    ("rows_none", false),
+    ("rows_count_zero", false),
+    ("rows_count_other", false),
+    ("rows_count_nine", false),
+    ("rows_table_align", false),
+    ("rows_conv_align", false),
+    ("rows_block", false),
+    ("block_plain", true),
+    // Two rows on one conv buffer race; a conv buffer of 0; more than 8 rows in the task; the split form with the flag.
+    ("rows_shared_conv", false),
+    ("rows_conv_zero", false),
+    ("rows_over", false),
+    ("rows_split", false),
 ];
 
 /// The child: launch one task, and exit with 0 when the launch did what the variant expects.
 fn child(variant: &str) {
     let expect_ok = VARIANTS.iter().find(|(n, _)| *n == variant).expect("a known variant").1;
     let dev = open();
-    let rows = 16;
+    let rows_variant = variant.starts_with("rows_");
+    let rows = if rows_variant { 2 } else { 16 };
     let zeros = |bytes: usize| {
         let p = dev.alloc_device(bytes).unwrap();
         dev.memset_zero(p, bytes).unwrap();
@@ -77,7 +94,7 @@ fn child(variant: &str) {
         query: zeros(2304 * 4),
     };
     let mut shape = OutMixShape::new(rows, 2, false, true).unwrap();
-    if variant.starts_with("split") {
+    if variant.starts_with("split") || variant == "rows_split" {
         shape = shape.with_split(true);
     }
     let mut x_ptr = 0;
@@ -92,6 +109,39 @@ fn child(variant: &str) {
     let mut built: MkTaskTable = table.table().unwrap();
     if variant == "r_slot" {
         built.ptr[1] = plane;
+    }
+    // The rows form: the slot of the state holds a table of 2 rows (a bad variant breaks it), and the live count may be changed.
+    if rows_variant && variant != "rows_none" {
+        let slot = |conv: u64| RowSlot {
+            conv,
+            k_plane: 0,
+            v_plane: 0,
+            plane_rows: 0,
+        };
+        let conv = zeros(CONV_BYTES);
+        let (first, second) = match variant {
+            "rows_conv_align" => (conv + 4, zeros(CONV_BYTES)),
+            "rows_shared_conv" => (conv, conv),
+            "rows_conv_zero" => (conv, 0),
+            _ => (conv, zeros(CONV_BYTES)),
+        };
+        let (row_table, _) = upload_row_table(&dev, &[0, 0], &[slot(first), slot(second)]);
+        let count = match variant {
+            "rows_count_zero" => Some(0u32),
+            "rows_count_other" => Some(1),
+            "rows_count_nine" | "rows_over" => Some(9),
+            _ => None,
+        };
+        if let Some(count) = count {
+            unsafe { dev.copy_htod(row_table + 8, (&raw const count).cast(), 4) }.unwrap();
+        }
+        built.ptr[OUT_MIX_TABLE_STATE] = if variant == "rows_table_align" {
+            row_table + 8
+        } else {
+            row_table
+        };
+    } else if variant == "rows_none" {
+        built.ptr[OUT_MIX_TABLE_STATE] = 0;
     }
     let table_ptr = dev.alloc_device(std::mem::size_of::<MkTaskTable>()).unwrap();
     unsafe { dev.copy_htod(table_ptr, (&raw const built).cast(), std::mem::size_of::<MkTaskTable>()) }.unwrap();
@@ -137,9 +187,19 @@ fn child(variant: &str) {
         "align" => desc.a += 4,
         _ => {}
     }
+    if variant == "rows_over" {
+        desc.rows = 9;
+    }
+    if rows_variant {
+        desc.flags |= FLAG_ROWS;
+    }
     let mut ring = ring;
     ring.set(&[Task::with_items(desc)]);
-    let result = unsafe { ring.run() };
+    let result = if variant == "rows_block" || variant == "block_plain" {
+        unsafe { ring.run_block_grid(dev.sm_count(), dev.max_block_dynamic_shared_bytes().unwrap()) }
+    } else {
+        unsafe { ring.run() }
+    };
     match (result, expect_ok) {
         (Ok(()), true) => eprintln!("cuda_out_mix_traps: variant {variant} ran with no error"),
         (Err(error), false) => eprintln!("cuda_out_mix_traps: variant {variant} trapped: {error}"),
