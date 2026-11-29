@@ -171,6 +171,17 @@ __device__ __forceinline__ void mma_mxfp8(float (&d)[4], const uint4& a, uint32_
         : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1), "r"(scale_a), "r"(scale_b), "n"(0));
 }
 
+// A word of shared memory, at an address of the shared window.
+__device__ __forceinline__ uint32_t ex_ld_shared_u32(uint32_t addr) {
+    uint32_t v;
+    asm volatile("ld.shared.u32 %0, [%1];" : "=r"(v) : "r"(addr) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ void ex_st_shared_u32(uint32_t addr, uint32_t v) {
+    asm volatile("st.shared.u32 [%0], %1;" ::"r"(addr), "r"(v) : "memory");
+}
+
 // Everything that differs between the formats.
 struct ExpertNvfp4 {
     static constexpr uint32_t STEPS = 2;                         // MMAs in a group
@@ -201,6 +212,12 @@ struct ExpertLane {
     const uint8_t* x_scales[NB];
     bool valid[NB];
     uint32_t lane;
+#ifdef MK_BLOCK
+    // The block cubin reads the rows of x from their stage in shared memory (`expert_stage_rows`): the addresses of the
+    // codes and of the scales of the row of this lane's column.
+    uint32_t staged_codes[NB];
+    uint32_t staged_scales[NB];
+#endif
 };
 
 // Load the fragments of A of one group. `rec` is the record of the group.
@@ -238,6 +255,14 @@ __device__ __forceinline__ void mma_group(float (&acc)[NB][4], const WeightRegs<
 #pragma unroll
     for (uint32_t nb = 0; nb < NB; ++nb) {
         if (t == 0 && l.valid[nb]) {
+#ifdef MK_BLOCK
+            if constexpr (F::STEPS == 2) {
+                scale_b[nb][0] = ex_ld_shared_u32(l.staged_scales[nb] + g * 8);
+                scale_b[nb][1] = ex_ld_shared_u32(l.staged_scales[nb] + g * 8 + 4);
+            } else {
+                scale_b[nb][0] = ex_ld_shared_u32(l.staged_scales[nb] + g * 4);
+            }
+#else
             if constexpr (F::STEPS == 2) {
                 // 2 steps of 4 scale bytes each.
                 const uint2 s = ld_cg_v2(l.x_scales[nb] + static_cast<uint64_t>(g) * 8);
@@ -246,6 +271,7 @@ __device__ __forceinline__ void mma_group(float (&acc)[NB][4], const WeightRegs<
             } else {
                 scale_b[nb][0] = ld_cg_u32(l.x_scales[nb] + static_cast<uint64_t>(g) * 4);
             }
+#endif
         }
     }
 #pragma unroll
@@ -255,9 +281,15 @@ __device__ __forceinline__ void mma_group(float (&acc)[NB][4], const WeightRegs<
             uint32_t b0 = 0, b1 = 0;
             if (l.valid[nb]) {
                 // The step of K of this MMA. A step has 32 bytes of codes for each row of x, in both formats.
+#ifdef MK_BLOCK
+                const uint32_t p = l.staged_codes[nb] + (g * F::STEPS + j) * 32 + 4 * t;
+                b0 = ex_ld_shared_u32(p);
+                b1 = ex_ld_shared_u32(p + 16);
+#else
                 const uint8_t* p = l.x_codes[nb] + (static_cast<uint64_t>(g) * F::STEPS + j) * 32 + 4 * t;
                 b0 = ld_cg_u32(p);
                 b1 = ld_cg_u32(p + 16);
+#endif
             }
             if constexpr (F::STEPS == 2) {
                 mma_nvfp4(acc[nb], w.a[j], b0, b1, w.scale_a[j], scale_b[nb][j]);
@@ -508,15 +540,62 @@ __device__ __forceinline__ void down_finish_tile(const MkTaskDescriptor& task, c
 // bytes for each of the 4 tokens of a consumer.
 constexpr uint32_t EX_FACTS_OFFSET = EX_FINISH_OFFSET + EX_DOWN_SMEM_BYTES;
 
-__device__ __forceinline__ uint32_t exs_ld_u32(uint32_t addr) {
-    uint32_t v;
-    asm volatile("ld.shared.u32 %0, [%1];" : "=r"(v) : "r"(addr) : "memory");
-    return v;
+#ifdef MK_BLOCK
+// The stage of the rows of x of a pair, in the block cubin, after the facts of the tokens: the codes of the 16 columns
+// of the pair, `code_bytes(k)` each, and then their scales. The rows of a pair are the same for each tile of an item
+// and for the 4 warps of a half, so the item copies them from L2 once, and each pass reads them here.
+constexpr uint32_t EX_ROWS_OFFSET = EX_FACTS_OFFSET + MK_CONSUMER_THREADS * (MK_EXPERT_NB * 2 * 16);
+
+__device__ __forceinline__ uint32_t ex_rows_smem_bytes(uint64_t code_bytes, uint64_t scale_bytes) {
+    return EX_ROWS_OFFSET + static_cast<uint32_t>(MK_EXPERT_MAX_ROWS * (code_bytes + scale_bytes));
 }
 
-__device__ __forceinline__ void exs_st_u32(uint32_t addr, uint32_t v) {
-    asm volatile("st.shared.u32 [%0], %1;" ::"r"(addr), "r"(v) : "memory");
+// Copy the rows of x of the pair to the stage. Every consumer calls this function before the first pass of an item, and it
+// ends with a barrier of the consumers. A column that the pair does not have is not copied, and no pass reads it.
+template <typename F, uint32_t MODE>
+__device__ __forceinline__ void expert_stage_rows(const MkTaskDescriptor& task, const PairRef pair) {
+    const uint32_t k = task.k;
+    const uint32_t code_bytes = static_cast<uint32_t>(F::code_bytes(k));
+    const uint32_t scale_bytes = static_cast<uint32_t>(F::scale_bytes(k));
+    if (dynamic_smem_bytes() < ex_rows_smem_bytes(code_bytes, scale_bytes) || (task.a & 15) != 0 || (code_bytes & 15) != 0 ||
+        (scale_bytes & 3) != 0) {
+        __trap();  // The stage needs its shared memory, and rows of x of whole 16-byte pieces at 16-byte addresses.
+    }
+    const uint32_t stage = static_cast<uint32_t>(__cvta_generic_to_shared(mk_smem)) + EX_ROWS_OFFSET;
+    const uint8_t* x_base = reinterpret_cast<const uint8_t*>(task.a);
+    const uint8_t* x_scale_base = x_base + static_cast<uint64_t>(task.rows) * code_bytes;
+    const uint32_t count = pair.count();
+    const uint32_t pieces = code_bytes / 16;
+#pragma unroll 1
+    for (uint32_t p = worker_id(); p < MK_EXPERT_MAX_ROWS * pieces; p += MK_CONSUMER_THREADS) {
+        const uint32_t token = p / pieces;
+        if (token < count) {
+            const uint32_t x_row = pair_x_row<MODE>(pair, token);
+            if (x_row >= task.rows) {
+                __trap();  // The pair names a row that the buffer of quantized rows does not hold.
+            }
+            mb_copy16(stage + p * 16, x_base + static_cast<uint64_t>(x_row) * code_bytes + (p % pieces) * 16);
+        }
+    }
+    // The scales of a row are not whole 16-byte pieces at 16-byte addresses, so they go word by word.
+    const uint32_t words = scale_bytes / 4;
+    const uint32_t scales = stage + MK_EXPERT_MAX_ROWS * code_bytes;
+#pragma unroll 1
+    for (uint32_t w = worker_id(); w < MK_EXPERT_MAX_ROWS * words; w += MK_CONSUMER_THREADS) {
+        const uint32_t token = w / words;
+        if (token < count) {
+            const uint32_t x_row = pair_x_row<MODE>(pair, token);
+            if (x_row >= task.rows) {
+                __trap();
+            }
+            ex_st_shared_u32(scales + w * 4, ld_cg_u32(x_scale_base + static_cast<uint64_t>(x_row) * scale_bytes + (w % words) * 4));
+        }
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    worker_sync();
 }
+#endif
 
 template <typename F, uint32_t MODE>
 __device__ __forceinline__ void expert_pass(
@@ -551,6 +630,11 @@ __device__ __forceinline__ void expert_pass(
         }
         l.x_codes[nb] = x_base + static_cast<uint64_t>(x_row) * F::code_bytes(k);
         l.x_scales[nb] = x_scale_base + static_cast<uint64_t>(x_row) * F::scale_bytes(k);
+#ifdef MK_BLOCK
+        const uint32_t stage = static_cast<uint32_t>(__cvta_generic_to_shared(mk_smem)) + EX_ROWS_OFFSET;
+        l.staged_codes[nb] = stage + token * static_cast<uint32_t>(F::code_bytes(k));
+        l.staged_scales[nb] = stage + static_cast<uint32_t>(MK_EXPERT_MAX_ROWS * F::code_bytes(k) + token * F::scale_bytes(k));
+#endif
     }
 
     float acc[NB][4];
@@ -593,17 +677,17 @@ __device__ __forceinline__ void expert_pass(
                 // A token that the pair does not have names no row: its place in the pair holds what an earlier layer
                 // left, and the epilogue does not read its facts.
                 const bool has = token < live;
-                exs_st_u32(at, has ? 1u : 0u);
-                exs_st_u32(at + 4, pair.y_row(token));
-                exs_st_u32(at + 8, MODE == EX_UP ? __float_as_uint(pair.weight(token)) : 0u);
-                exs_st_u32(at + 12, F::STEPS == 2 && has ? __float_as_uint(x_amax_of(token)) : 0u);
+                ex_st_shared_u32(at, has ? 1u : 0u);
+                ex_st_shared_u32(at + 4, pair.y_row(token));
+                ex_st_shared_u32(at + 8, MODE == EX_UP ? __float_as_uint(pair.weight(token)) : 0u);
+                ex_st_shared_u32(at + 12, F::STEPS == 2 && has ? __float_as_uint(x_amax_of(token)) : 0u);
             }
         }
     }
-    const auto tok_live = [&](uint32_t nb, uint32_t e) { return exs_ld_u32(facts + (nb * 2 + e) * 16) != 0; };
-    const auto tok_slot = [&](uint32_t nb, uint32_t e) { return exs_ld_u32(facts + (nb * 2 + e) * 16 + 4); };
-    const auto tok_weight = [&](uint32_t nb, uint32_t e) { return __uint_as_float(exs_ld_u32(facts + (nb * 2 + e) * 16 + 8)); };
-    const auto tok_amax = [&](uint32_t nb, uint32_t e) { return __uint_as_float(exs_ld_u32(facts + (nb * 2 + e) * 16 + 12)); };
+    const auto tok_live = [&](uint32_t nb, uint32_t e) { return ex_ld_shared_u32(facts + (nb * 2 + e) * 16) != 0; };
+    const auto tok_slot = [&](uint32_t nb, uint32_t e) { return ex_ld_shared_u32(facts + (nb * 2 + e) * 16 + 4); };
+    const auto tok_weight = [&](uint32_t nb, uint32_t e) { return __uint_as_float(ex_ld_shared_u32(facts + (nb * 2 + e) * 16 + 8)); };
+    const auto tok_amax = [&](uint32_t nb, uint32_t e) { return __uint_as_float(ex_ld_shared_u32(facts + (nb * 2 + e) * 16 + 12)); };
 
     // The second half goes to shared memory. The first half adds it to its own sum, and it writes the result.
     float* part = reinterpret_cast<float*>(mk_smem);
@@ -820,6 +904,9 @@ __device__ __forceinline__ void op_expert_mode(const MkTaskDescriptor& task, con
         }
         return;
     }
+#ifdef MK_BLOCK
+    expert_stage_rows<F, MODE>(task, pair);
+#endif
 #pragma unroll 1
     for (uint32_t j = 0; j < tpi; ++j) {
         if (j > 0) {
