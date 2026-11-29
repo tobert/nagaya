@@ -42,3 +42,16 @@ class Facts(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TurnLines(unittest.TestCase):
+    def test_a_turn_line_keeps_the_written_mood_and_draws_the_nearest_listed_one(self):
+        import run_turns
+
+        row = run_turns.parse_line("ODILE|dry, worried|The count is wrong.", SPEAKERS)
+        self.assertEqual((row["speaker"], row["mood"], row["mood_written"]), ("ODILE", "worried", "dry, worried"))
+        self.assertEqual(run_turns.parse_line("QUILL|deadpan|I count.", SPEAKERS)["mood"], "neutral")
+        with self.assertRaises(run_story.ScriptError):
+            run_turns.parse_line("ABSALOM|amused|Not in this scene.", SPEAKERS)
+        with self.assertRaises(run_story.ScriptError):
+            run_turns.parse_line("ODILE|worried", SPEAKERS)

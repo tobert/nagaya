@@ -26,7 +26,13 @@ FONT_I = "/usr/share/fonts/TTF/DejaVuSerif-Italic.ttf"
 SANS = "/usr/share/fonts/TTF/DejaVuSans.ttf"
 GOLD, INK, PAPER, TEAL = (214, 178, 96), (24, 28, 36), (240, 236, 224), (110, 170, 160)
 WRITERS = {"anthropic": "Claude", "gemini": "Gemini", "gpt": "GPT", "deepseek": "DeepSeek", "qwen": "Qwen"}
-TYPE_CPS, HOLD = 48, 1.4
+# Pacing: dialogue types at 55 characters a second and narration at 75; a line holds for 0.9 s plus 0.25 s for each
+# 10 words, so a long line can be read and a short one does not linger.
+TYPE_CPS, NARRATION_CPS = 55, 75
+
+
+def hold(words: str) -> float:
+    return 0.9 + 0.25 * len(words.split()) / 10
 
 
 def font(path: str, size: int) -> ImageFont.FreeTypeFont:
@@ -183,9 +189,14 @@ class Stage:
                 d.text((W // 2, 180 + 70 + 58 * len(self.carts) + 50),
                        f"{len(self.carts)} cartridges · {mounted:,} positions mounted in {build['seconds']:.2f} s",
                        font=self.f["small"], fill=GOLD, anchor="mm")
-                d.text((W // 2, 180 + 70 + 58 * len(self.carts) + 95),
-                       "compiled once, as one chain, from sheets written by four model families",
-                       font=self.f["tag"], fill=PAPER, anchor="mm")
+                how = ("each character's cartridge is its own introduction, written by Inkling 2 after reading its sheet"
+                       if self.r.get("method") == "turns" else
+                       "compiled once, as one chain, from sheets written by four model families")
+                d.text((W // 2, 180 + 70 + 58 * len(self.carts) + 95), how, font=self.f["tag"], fill=PAPER,
+                       anchor="mm")
+                if self.r.get("method") == "turns":
+                    d.text((W // 2, 180 + 70 + 58 * len(self.carts) + 135),
+                           "then the scene is written one line at a time", font=self.f["tag"], fill=PAPER, anchor="mm")
             yield frame
 
     def scene(self, lines: list[dict], facts: list[dict]):
@@ -193,15 +204,16 @@ class Stage:
         fact_cart = {f["line"]: f["cartridge"] for f in facts}
         for li, line in enumerate(lines):
             words = line["text"]
-            type_s = len(words) / TYPE_CPS
-            n = int((type_s + HOLD) * FPS)
+            cps = NARRATION_CPS if line["speaker"] == "NARRATOR" else TYPE_CPS
+            type_s = len(words) / cps
+            n = int((type_s + hold(words)) * FPS)
             cid = self.speaker_of.get(line["speaker"])
             for i in range(n):
                 t = i / FPS
                 frame = self.bg.copy()
                 self.actors(frame, cid, line["mood"], t)
                 d = ImageDraw.Draw(frame, "RGBA")
-                shown = int(t * TYPE_CPS)
+                shown = int(t * cps)
                 glow = fact_cart.get(li) if shown >= len(words) else None
                 self.rack(d, frame, len(self.carts), glow=glow)
                 self.textbox(d, line["speaker"], words, shown, fact_words.get(li, []))
