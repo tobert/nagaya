@@ -12,6 +12,12 @@
 #   cache and half of the `bf16` cache. The binding ("The GB10 Inkling 2 binding", `OP_ATTN`) gives the bytes of a
 #   slot and the gap of each format to the `f32` cache. The test `cuda_kv_quality` of the engine crate measures that
 #   gap up to 128K positions. The smaller cache also cuts the bytes that a decode step reads.
+# - The dense weights are `mxfp8` (`J`, `wo` and the head: `e4m3` with a `ue8m0` scale for each 32 values; item D2
+#   of `docs/gb10-research.md`). Decided 2026-11-29: a decode step reads 1.06 GB less, and it takes 22.75 ms at short
+#   context against about 26. Against the `f32` cache and `bf16` weights (`cuda_kv_quality`, 4K/32K/128K) the KL mean
+#   is 5.0e-2, 2.6e-2 and 9.8e-3 (`e4m3` alone: 1.6e-2, 1.9e-2, 6.9e-3), and the accuracy against the text of the
+#   books is the same as `e4m3` alone. Delete the key for the `bf16` weights. The plan still counts the bytes of
+#   the `bf16` checkpoint for the weights, so it holds about 1 GB more than the engine takes.
 # - One family table names the model folder, because a resident engine has no other source for it. The same folder
 #   goes in `model_dir` of the engine.
 # - The plan is 28,303,621,732 bytes: 18,889,360,896 for the weights, 9,108,586,496 for the four slots, 238,297,188
@@ -28,6 +34,7 @@ share = 1
 model_dir = "/srv/models/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots/ed40e7da625f594fc9c4990f5f66be24873c22d7"
 slots = [131072, 131072, 131072, 131072]
 cache = "e4m3"
+dense = "mxfp8"
 
 [engines.family]
 model_dir = "/srv/models/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots/ed40e7da625f594fc9c4990f5f66be24873c22d7"

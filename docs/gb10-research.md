@@ -547,6 +547,13 @@ the GPU report `cuda_block_cost` of the engine crate.
 - Bits: they move. This is the "custom quant" that the plan of milestone 37 puts last. It needs the gate of
   coherence, and a measure of quality that is wider than 15 prompts.
 - First measure: on the host, the gap of the logits with the dense weights in 8 bits, by the reference.
+- Done (2026-11-29): the engine key `dense = "mxfp8"` (engine-abi "The host spec"). The activations of `J`, `wo` and
+  the head are MXFP8 too, so the MMA is the block-scaled `m16n8k32`. Weights 18.89 -> 17.83 GB. A decode step of 1
+  row (`e4m3` cache, 3 cycles): 26 -> 22.75 ms at short context, 35 -> 28.7 ms at 32K, 48 -> 36.6 ms at 131K (with
+  L1). Gate of coherence (`cuda_kv_quality`, against the `f32` cache): KL mean 5.0e-2 / 2.6e-2 / 9.8e-3 at 4K / 32K
+  / 128K, against 1.6e-2 / 1.9e-2 / 6.9e-3 for `e4m3` alone; the same accuracy against the text. The GB10 profile
+  takes it. Not done: the block form for the MXFP8 cubins (a prefill runs PROJ and the matmul of OUT_MIX in the
+  decode form), and a measure of the prefill.
 
 ### D3. The tails of `UP` and `DOWN`, and the small ops
 
@@ -584,6 +591,10 @@ At depth the cache sets the speed. A step at 409,600 positions takes 88 ms with 
   must run as a stream, as the weight reads do.
 - Gain: at 90% of the peak rate, the step takes about 60 ms: 16.7 tokens each second, from 11.4.
 - Bits: no change.
+- Done (2026-11-29), with bits that move: a decode step of a full run takes `op_attn_decode_row`, a warp per key with
+  chunks widened to at most 48 for each KV head (engine-abi "OP_ATTN"). The `e4m3` cache read at 65,536 positions is
+  185 GB/s, from 120. A step at 409,600 positions takes 63.0 ms, from 88. A decode row no longer has the bits of
+  the same row in a block (Decided 2026-11-29; spec 6.14 allows it).
 
 ### L2. Fewer keys for each step
 
