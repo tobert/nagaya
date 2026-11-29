@@ -342,6 +342,7 @@ pub const DENSE_CONSTANTS: &[(&str, usize)] = &[
     ("OUT_MIX_TABLE_OUT", OUT_MIX_TABLE_OUT),
     ("OUT_MIX_TABLE_QUERY", OUT_MIX_TABLE_QUERY),
     ("OUT_MIX_FINISH_ROWS", OUT_MIX_FINISH_ROWS),
+    ("GATE_UP_NORM_ROWS", GATE_UP_NORM_ROWS),
 ];
 
 /// The most rows of one `OP_MATMUL_BF16` task. The op loops over tiles of 16 rows.
@@ -390,6 +391,8 @@ pub const OUT_MIX_TABLE_OUT: usize = 13;
 pub const OUT_MIX_TABLE_QUERY: usize = 14;
 /// The rows that one finisher item of `OP_OUT_MIX` runs (the items after the 576 of the matmul).
 pub const OUT_MIX_FINISH_ROWS: usize = 2;
+/// The rows that one norm item of `OP_GATE_UP` runs (the items after the 36 of the gate, with `FLAG_NORM`).
+pub const GATE_UP_NORM_ROWS: usize = 8;
 
 define_u16_table! {
     FLAGS;

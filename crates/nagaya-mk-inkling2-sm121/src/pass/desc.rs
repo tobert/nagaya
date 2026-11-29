@@ -15,7 +15,7 @@ use nagaya_mk_cuda::protocol::{
     expert_pair_bound,
 };
 use nagaya_mk_cuda::repack::MatmulShape;
-use nagaya_mk_cuda::rows::{GATE_DOWN_ITEMS, GATE_UP_ITEM_BYTES, GATE_UP_TILES, gate_down_shape};
+use nagaya_mk_cuda::rows::{GATE_DOWN_ITEMS, GATE_UP_ITEM_BYTES, GATE_UP_TILES, gate_down_shape, gate_up_norm_items};
 
 use crate::spec::{HIDDEN, INTERMEDIATE, VOCAB};
 
@@ -337,7 +337,16 @@ pub fn gate_up(
     Ok(MkTaskDescriptor {
         opcode: OP_GATE_UP,
         flags: if norm_out.is_some() { FLAG_NORM } else { 0 },
-        items: count("count of items", gates * GATE_UP_TILES)?,
+        // A task that writes `h_e` for many rows has norm items after the items of its gate.
+        items: count(
+            "count of items",
+            gates * GATE_UP_TILES
+                + if norm_out.is_some() {
+                    gate_up_norm_items(rows as usize)
+                } else {
+                    0
+                },
+        )?,
         rows,
         a: g,
         b: weights,

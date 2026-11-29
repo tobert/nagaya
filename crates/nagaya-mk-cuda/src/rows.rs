@@ -24,6 +24,19 @@ pub const GATE_UP_CHANNELS: usize = 64;
 /// The items of one gate in `OP_GATE_UP`.
 pub const GATE_UP_TILES: usize = HIDDEN / GATE_UP_CHANNELS;
 
+/// A task of `OP_GATE_UP` that writes `h_e` for more rows than this has norm items: all the blocks share the rows of
+/// `h_e`. With fewer rows, the last item of the gate writes `h_e` alone. The rule is of the count of rows only.
+pub const GATE_UP_NORM_ITEMS_ABOVE: usize = 16;
+
+/// The norm items of a task of `OP_GATE_UP` that writes `h_e` for `rows` rows: the items after the 36 of the gate.
+pub fn gate_up_norm_items(rows: usize) -> usize {
+    if rows > GATE_UP_NORM_ITEMS_ABOVE {
+        rows.div_ceil(crate::protocol::GATE_UP_NORM_ROWS)
+    } else {
+        0
+    }
+}
+
 /// The bytes of one item of `OP_GATE_UP`: 8 warps, 4 steps, 32 lanes of 16 bytes.
 pub const GATE_UP_ITEM_BYTES: usize = 8 * 4 * 512;
 
@@ -86,6 +99,21 @@ pub fn repack_gate_up(forget: &[u8], gain: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_task_of_many_rows_has_one_norm_item_for_each_8_rows() {
+        for rows in [1, 7, 16] {
+            assert_eq!(
+                gate_up_norm_items(rows),
+                0,
+                "{rows} rows: the last item of the gate writes h_e"
+            );
+        }
+        assert_eq!(gate_up_norm_items(17), 3);
+        assert_eq!(gate_up_norm_items(24), 3);
+        assert_eq!(gate_up_norm_items(25), 4);
+        assert_eq!(gate_up_norm_items(512), 64);
+    }
 
     fn matrix(seed: u32) -> Vec<u8> {
         (0..HIDDEN * GATE_RANK)
