@@ -680,6 +680,26 @@ calls among indexed excerpts. A repository-scale test should index whole
 files and measure resolution with duplicate names, aliases, and missing
 or ambiguous references.
 
+**Whole-file replay.** Index complete `park.rs`, `council/build.rs`, and
+`nagaya-store/src/lib.rs` source files and map definition lines to BF16
+cache pages. The three files filled 72,687 tokens. Resolve the named caller,
+follow explicit imports and qualified calls, and select one window per
+definition. The probe rejects multiple candidate callers or callees.
+Host tests cover an import alias, same-name exports in two namespaces,
+an ambiguous caller, an ambiguous callee, and missing symbols.
+
+| Question | Indexed pages | Dense | Pinned | Indexed |
+| --- | --- | ---: | ---: | ---: |
+| Budget tiers inserted by the constructor called by `open_store` | 14, 732 | 769 ms | 660 ms | 660 ms |
+| Row-count method used by the snapshot writer called by `rewind` | 446, 569 | 664 ms | 582 ms | 582 ms |
+
+All modes answered both questions exactly. The index selected the same
+four evidence windows as the pinned control. Index construction took
+0.52 ms offline. Indexed times include lookup (10–15 µs), restore, and
+generation. This lexical probe covers three files and two named callers.
+It does not perform Rust name resolution for arbitrary modules, macros,
+traits, or re-exports.
+
 ## Memory
 
 ### M1. Slots that grow

@@ -125,33 +125,99 @@ impl<'a> SourceIndex<'a> {
 #[test]
 #[ignore = "exclusive B70 and Inkling 2 Mini weights"]
 fn repo_source_index_answers_at_64k() {
+    repo_replay(false);
+}
+
+#[test]
+#[ignore = "exclusive B70 and Inkling 2 Mini weights"]
+fn whole_file_source_index_answers() {
+    repo_replay(true);
+}
+
+fn repo_replay(whole: bool) {
     assert!(!common::model_absent(Which::Mini));
     let model_dir = card::model_dir(Which::Mini);
     let tokenizer = Tokenizer::from_file(&model_dir.join("tokenizer.json")).unwrap();
     let fragments = source_fragments();
+    let sources = [
+        ("nagaya", include_str!("../../nagaya/src/park.rs")),
+        ("nagaya", include_str!("../../nagaya/src/council/build.rs")),
+        ("nagaya_store", include_str!("../../nagaya-store/src/lib.rs")),
+    ];
     let start = Instant::now();
-    let index = SourceIndex::new(&fragments);
+    let index = (!whole).then(|| SourceIndex::new(&fragments));
+    let whole_index = whole.then(|| WholeIndex::new(&sources));
     eprintln!("source index build {:?}", start.elapsed());
     let mut corpus = tokenizer.encode("<|message_system|><|content_text|>Thinking effort level: none<|end_message|><|message_user|><|content_text|>").unwrap();
     let filler = tokenizer.encode_content(include_str!("xe_bits.rs")).unwrap();
-    for fragment in &fragments {
-        let at = usize::from(fragment.page) * PAGE;
-        corpus.extend(filler.iter().copied().cycle().take(at - corpus.len()));
-        let text = format!("\n// File: {}\n{}\n", fragment.path, fragment.definition);
-        let tokens = tokenizer.encode_content(&text).unwrap();
-        assert!(
-            tokens.len() <= WINDOW,
-            "{} needs {} tokens",
-            fragment.path,
-            tokens.len()
-        );
-        corpus.extend(tokens);
+    let mut offsets = Vec::new();
+    if whole {
+        let paths = [
+            "crates/nagaya/src/park.rs",
+            "crates/nagaya/src/council/build.rs",
+            "crates/nagaya-store/src/lib.rs",
+        ];
+        for (path, (_, source)) in paths.into_iter().zip(sources) {
+            corpus.extend(tokenizer.encode_content(&format!("\n// File: {path}\n")).unwrap());
+            offsets.push(
+                source
+                    .split_inclusive('\n')
+                    .map(|line| {
+                        let page = u16::try_from(corpus.len() / PAGE).unwrap();
+                        corpus.extend(tokenizer.encode_content(line).unwrap());
+                        page
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+        eprintln!("whole source corpus before padding: {} tokens", corpus.len());
+    } else {
+        for fragment in &fragments {
+            let at = usize::from(fragment.page) * PAGE;
+            corpus.extend(filler.iter().copied().cycle().take(at - corpus.len()));
+            let text = format!("\n// File: {}\n{}\n", fragment.path, fragment.definition);
+            let tokens = tokenizer.encode_content(&text).unwrap();
+            assert!(
+                tokens.len() <= WINDOW,
+                "{} needs {} tokens",
+                fragment.path,
+                tokens.len()
+            );
+            corpus.extend(tokens);
+        }
     }
-    corpus.extend(filler.iter().copied().cycle().take(DEPTH - corpus.len()));
+    let pinned = if whole {
+        let page = |file: usize, definition: &str| {
+            let line = sources[file]
+                .1
+                .lines()
+                .position(|line| line.trim_start().starts_with(definition))
+                .unwrap();
+            offsets[file][line]
+        };
+        [
+            [page(0, "pub fn open_store("), page(2, "pub fn open_with_limits(")],
+            [page(1, "fn rewind("), page(2, "pub fn write_snapshots(")],
+        ]
+    } else {
+        [[1, 512], [128, 896]]
+    };
+    let resolve = |question| {
+        if let Some(index) = &whole_index {
+            index
+                .resolve(question)
+                .map(|locations| locations.map(|(file, line)| offsets[file][line]))
+        } else {
+            index.as_ref().unwrap().windows(question)
+        }
+    };
+    if !whole {
+        corpus.extend(filler.iter().copied().cycle().take(DEPTH - corpus.len()));
+    }
     let mut engine = Inkling2Engine::open(
         Config {
             model_dir,
-            slots: vec![DEPTH + 512],
+            slots: vec![corpus.len() + 512],
             max_block: DEFAULT_MAX_BLOCK,
             extra_runs: DEFAULT_EXTRA_RUNS,
             cache: KvFormat::Bf16,
@@ -179,20 +245,21 @@ fn repo_source_index_answers_at_64k() {
     let snapshot = snapshot_from_engine(&mut engine, State::Slot(0), &rows).unwrap();
     let questions = [
         (
-            "Which two Tier variants does the constructor called by open_store insert into the store budget map? Reply with only the two unqualified variant names.",
+            "Which two Tier variants does the constructor called by `open_store` insert into the store budget map? Reply with only the two unqualified variant names.",
             ["Host", "Nvme"],
-            [1, 512],
+            pinned[0],
         ),
         (
-            "Which exact method does the snapshot writer called by rewind use to publish the final row count after all part writes? Reply with only the unqualified method name.",
+            "Which exact method does the snapshot writer called by `rewind` use to publish the final row count after all part writes? Reply with only the unqualified method name.",
             ["set_n", ""],
-            [128, 896],
+            pinned[1],
         ),
     ];
     let mut scores = [0; 3];
     for (question, expected, pinned) in questions {
         let lookup_start = Instant::now();
-        let indexed = index.windows(question).unwrap();
+        let indexed = resolve(question).expect("the whole-file index must resolve one cross-file call");
+        assert_eq!(indexed, pinned);
         let lookup = lookup_start.elapsed();
         eprintln!("indexed {indexed:?}, evidence {pinned:?}, source lookup {lookup:?}");
         for (mode, (label, windows)) in [
@@ -256,4 +323,170 @@ fn generate(engine: &mut Inkling2Engine, tokenizer: &Tokenizer, at: u64, questio
         logits = card::pass(engine, 0, pos, &[token], &[pos]).remove(0);
     }
     tokenizer.decode_whole(&tokens).unwrap()
+}
+
+#[test]
+fn whole_file_index_resolves_alias_and_rejects_ambiguity() {
+    let files = [
+        (
+            "client",
+            "use store::{write as restore};\nfn rewind() { restore(); }\nfn ambiguous() { restore(); other::write(); }",
+        ),
+        ("store", "pub fn write() {}"),
+        ("other", "pub fn write() {}"),
+    ];
+    let index = WholeIndex::new(&files);
+    assert_eq!(index.resolve("How does rewind work?"), Some([(0, 1), (1, 0)]));
+    assert_eq!(index.resolve("How does ambiguous work?"), None);
+    assert_eq!(index.resolve("How does write work?"), None);
+    assert_eq!(index.resolve("How does missing work?"), None);
+}
+
+/// A lexical probe for explicit imports and two-segment call paths in sampled files.
+struct WholeIndex<'a> {
+    files: &'a [(&'a str, &'a str)],
+    definitions: Vec<(&'a str, usize, usize, &'a str)>,
+    imports: Vec<Vec<(&'a str, &'a str, &'a str)>>,
+}
+
+impl<'a> WholeIndex<'a> {
+    fn new(files: &'a [(&'a str, &'a str)]) -> Self {
+        let mut definitions = Vec::new();
+        let mut imports = Vec::new();
+        for (file, &(_, source)) in files.iter().enumerate() {
+            let lines: Vec<_> = source.lines().collect();
+            for (line, raw) in lines.iter().enumerate() {
+                let trimmed = raw.trim_start();
+                let mut words = identifiers(trimmed);
+                let first = words.next();
+                let keyword = if first == Some("pub") { words.next() } else { first };
+                if keyword != Some("fn") {
+                    continue;
+                }
+                let name = words.next().unwrap();
+                let indent = raw.len() - trimmed.len();
+                let body_start = raw.as_ptr().addr() - source.as_ptr().addr();
+                let body_end = if raw.trim_end().ends_with('}') {
+                    body_start + raw.len()
+                } else {
+                    let closing = lines[line + 1..]
+                        .iter()
+                        .find(|next| next.trim() == "}" && next.len() - next.trim_start().len() == indent);
+                    closing.map_or(body_start + raw.len(), |last| {
+                        last.as_ptr().addr() - source.as_ptr().addr() + last.len()
+                    })
+                };
+                definitions.push((name, file, line, &source[body_start..body_end]));
+            }
+            let mut bindings = Vec::new();
+            for item in source.split(';').filter_map(|chunk| {
+                let stmt = chunk
+                    .rsplit_once("\nuse ")
+                    .map(|(_, stmt)| stmt)
+                    .or_else(|| chunk.trim_start().strip_prefix("use "))?;
+                Some(stmt)
+            }) {
+                let Some((module, names)) = item.split_once("::") else {
+                    continue;
+                };
+                let names = names.trim().trim_start_matches('{').trim_end_matches('}');
+                for name in names.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let (name, alias) = name
+                        .split_once(" as ")
+                        .map_or((name, name), |(name, alias)| (name.trim(), alias.trim()));
+                    if identifiers(name).next() == Some(name) && identifiers(alias).next() == Some(alias) {
+                        bindings.push((alias, module, name));
+                    }
+                }
+            }
+            imports.push(bindings);
+        }
+        Self {
+            files,
+            definitions,
+            imports,
+        }
+    }
+
+    fn resolve(&self, query: &str) -> Option<[(usize, usize); 2]> {
+        let query = query
+            .split_once('`')
+            .and_then(|(_, rest)| rest.split_once('`'))
+            .map_or(query, |(name, _)| name);
+        let mut callers = self
+            .definitions
+            .iter()
+            .filter(|(name, ..)| identifiers(query).any(|word| word == *name));
+        let &(_, caller, start, body) = callers.next()?;
+        if callers.next().is_some() {
+            return None;
+        }
+        let mut edges = std::collections::BTreeSet::new();
+        for before in body.split('(').rev().skip(1) {
+            let path = before
+                .trim_end()
+                .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
+                .next()?;
+            let mut names = path.rsplit("::");
+            let Some(name) = names.next() else { continue };
+            let qualifier = names.next();
+            if names.next().is_some() {
+                continue;
+            }
+            let bindings = &self.imports[caller];
+            let target = match qualifier {
+                Some(qualifier) => {
+                    let module = bindings
+                        .iter()
+                        .find(|&&(alias, _, _)| alias == qualifier)
+                        .map_or(qualifier, |&(_, module, _)| module);
+                    Some((module, name))
+                }
+                None => bindings
+                    .iter()
+                    .find(|&&(alias, _, _)| alias == name)
+                    .map(|&(_, module, name)| (module, name)),
+            };
+            if let Some((module, name)) = target {
+                edges.extend(self.definitions.iter().filter_map(|&(symbol, file, line, _)| {
+                    (file != caller && self.files[file].0 == module && symbol == name).then_some((file, line))
+                }));
+            }
+        }
+        (edges.len() == 1).then(|| [(caller, start), *edges.first().unwrap()])
+    }
+}
+
+#[test]
+fn whole_file_index_resolves_nagaya_calls() {
+    let files = [
+        ("nagaya", include_str!("../../nagaya/src/park.rs")),
+        ("nagaya", include_str!("../../nagaya/src/council/build.rs")),
+        ("nagaya_store", include_str!("../../nagaya-store/src/lib.rs")),
+    ];
+    let index = WholeIndex::new(&files);
+    for (query, caller, target) in [
+        (
+            "Which two Tier variants does the constructor called by `open_store` insert into the store budget map?",
+            0,
+            "pub fn open_with_limits(",
+        ),
+        (
+            "Which exact method does the snapshot writer called by `rewind` use to publish the final row count after all part writes?",
+            1,
+            "pub fn write_snapshots(",
+        ),
+    ] {
+        let [(file, _), (callee, line)] = index.resolve(query).unwrap_or_else(|| panic!("unresolved: {query}"));
+        assert_eq!((file, callee), (caller, 2));
+        assert!(
+            files[callee]
+                .1
+                .lines()
+                .nth(line)
+                .unwrap()
+                .trim_start()
+                .starts_with(target)
+        );
+    }
 }
