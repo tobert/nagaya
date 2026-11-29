@@ -16,6 +16,8 @@ This is the order:
 5. Milestone 35, Inkling 2, on the B70 machine: planned on 2026-11-21. @tobert decides how much of it to do.
 6. Milestone 36, the speed of Inkling 2: a list of findings, not started. An agent of kaijutsu may take an item.
 7. Milestone 37, Inkling 2 on GB10 (`sm_121`): started on 2026-11-22 on a DGX Spark.
+8. Milestone 29 steps 5 and 6, the merge and the latent swarm, on Inkling 2 (B70): started on 2026-11-29. The plan is
+   in "Milestone 29 steps 5 and 6" below.
 
 Milestone 32, context records, starts in gogi and runs beside these. It changes the contract, so it must be done
 before the publication.
@@ -26,7 +28,47 @@ These steps of the older milestones are open. Do not start one of them unless @t
 - Milestone 24 step 3, the refusal probe: it waits for @tobert's photos.
 - Milestone 25 step 8 and milestone 26 step 4: trials with @tobert.
 - Milestone 28 step 5: its first trial ran. More trials are @tobert's choice.
-- Milestone 29 step 5, the merge, and step 6, the latent swarm: they wait.
+- Milestone 29 steps 5 and 6 on LFM3: they wait. Inkling 2 goes first (item 8 of the order).
+
+## Milestone 29 steps 5 and 6: the merge on Inkling 2
+
+Decided 2026-11-29: the merge of milestone 29 step 5 starts on the B70 Inkling 2 engine, not on LFM3. Reasons:
+
+- The swarm trials of milestone 29 were text swarms. Their agents passed text, and `ensemble` and the decisions merged
+  output distributions. No context has yet attended to the K and V rows of another agent, so the core of
+  SwarmEvolve (`docs/swarm-ideas.md`, "The paper") is untried.
+- The cartridge mount of Inkling 2 (`crates/nagaya-mk-inkling2-bmg/src/cartridge.rs`, spec "Ordered cartridge
+  inputs") already copies rows of K and V from a source into a fresh slot after a live prefix, and takes the state of
+  the sliding runs and the convolutions from the end of the source.
+- The keys of Inkling 2 carry no absolute position. Position enters only on the side of the query: the log scale of
+  a full layer and the relative logits (`host/forward.rs`, the attention of a run). Thus a merge copies the rows of a
+  block as they are. The merge of LFM3 must rotate each key to its new offset, and two rotations round differently
+  from one.
+- A snapshot of Inkling 2 is whole (`ChainLimits::max_depth` 0): it holds the rows from position 0 to its boundary.
+  A span of a held snapshot holds what the payload of a cartridge holds.
+
+The steps (**Proposed**):
+
+1. **The export of a span.** A lab route reads a held snapshot from the store and seals the rows after a parent
+   snapshot as a cartridge object. It runs on the host only. It checks that the parent is a prefix of the child, by
+   the bytes of their rows. The manifest names its origin, so a span is not taken for an excerpt of the compile
+   policy. The mount, the checks and the council input stay those of a cartridge. A compile of a text is then a build
+   of a short header and the text, and one export.
+2. **Short spans.** The reply of an agent is often shorter than one sliding window (1,024 positions). A span keeps
+   the ring rows of its own positions. At a mount, the destination gives the ring rows before the span, so each
+   sliding run reads the rows that the merged context holds.
+3. **Demos through the HTTP routes,** under `tools/demos/`: the life of a cartridge (compile, mount, reuse, the
+   refusals, the keeps), a swarm of two members merged into a summarizer, and a swarm whose members each read other
+   cartridges before the merge.
+4. **Measures.** For each merged context: the KL and the top-token agreement against a contiguous prefill of the
+   same text, the mount time against the prefill time, and the answers of the summarizer against the text baseline
+   (`combine` of `tools/swarm`). A merge of blocks with the same prefix and position must give the bits of the
+   contiguous context.
+5. **The latent swarm** (step 6): agents that take latent steps, exported and merged the same way. Inkling 2 has no
+   latent steps yet, so this step needs them first, or it runs on LFM3 with the rotation of step 5.
+
+A merged context is not the bits of a contiguous prefill. It is a context of its own, named by the content ids of its
+cartridges and their order, as a context with cartridges is today.
 
 ## Milestone 30: Qwen3.8 batches and latent steps
 
