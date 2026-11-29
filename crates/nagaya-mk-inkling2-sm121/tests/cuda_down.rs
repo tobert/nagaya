@@ -841,6 +841,9 @@ fn the_block_form_and_its_finisher_items_give_the_bits_of_the_first_form() {
 // have the bits of the same token as a call of one token alone on its own slot.
 
 struct RowsRun {
+    /// The slot rows (`8 * tokens` rows) and the counters of the scratch after the call.
+    slots: Vec<f32>,
+    counters: Vec<u32>,
     out: Vec<f32>,
     rf: Vec<f32>,
     /// The conv buffer of each slot after the call.
@@ -907,6 +910,8 @@ fn run_down_rows(
     );
     assert!(ring.read_scoreboard().is_ok());
     let result = RowsRun {
+        slots: download(dev, slots, 8 * tokens * N),
+        counters: download(dev, counters, N / 64 + 1),
         out: download(dev, out, tokens * N),
         rf: download(dev, rf, tokens),
         conv: row_slots
@@ -957,6 +962,15 @@ fn rows_gate(dev: &CudaDevice, matrices: &[Matrix], counts: &[usize], grids: &[u
                         "{label}: the output"
                     );
                     assert_eq!(bits(&got.rf[t..t + 1]), bits(&lone[t].rf), "{label}: the row factor");
+                    assert_eq!(
+                        bits(&got.slots[t * 8 * N..(t + 1) * 8 * N]),
+                        bits(&lone[t].slots),
+                        "{label}: the slot rows of the experts"
+                    );
+                    assert!(
+                        got.counters.iter().all(|c| *c == 0),
+                        "{label}: a counter is not back at 0"
+                    );
                     assert_eq!(
                         bits(&got.conv[t][at..at + 3 * N]),
                         bits(&lone[t].state),

@@ -121,6 +121,9 @@ struct Out {
     h: Vec<f32>,
     rf: Vec<f32>,
     state: Vec<f32>,
+    /// The row factor of `r` for each row, and the counters of the scratch after the task (all 0).
+    r_rf: Vec<f32>,
+    counters: Vec<u32>,
 }
 
 /// The device side of one case.
@@ -134,6 +137,7 @@ struct Rig<'d> {
     r: CUdeviceptr,
     state: CUdeviceptr,
     out: CUdeviceptr,
+    r_rf: CUdeviceptr,
     table: CUdeviceptr,
     ring: Ring<'d>,
     shared: u32,
@@ -210,6 +214,7 @@ impl<'d> Rig<'d> {
             r,
             state,
             out,
+            r_rf,
             table,
             ring,
             shared: dev.max_dynamic_shared_bytes().unwrap(),
@@ -346,6 +351,8 @@ impl<'d> Rig<'d> {
             h: all[h_at..rf_at].to_vec(),
             rf: all[rf_at..].to_vec(),
             state: download(dev, self.state, 3 * WIDTH),
+            r_rf: download(dev, self.r_rf, rows),
+            counters: download(dev, self.ring.scratch(), 160),
         }
     }
 
@@ -1132,6 +1139,19 @@ fn rows_gate(dev: &CudaDevice, ck: &Checkpoint, dense: DenseFormat, cases: &[Cas
                     assert_eq!(bits(row(&got.e, r)), bits(&lone[r].e), "{label}: e");
                     assert_eq!(bits(row(&got.h, r)), bits(&lone[r].h), "{label}: h_e");
                     assert_eq!(bits(&got.rf[r..r + 1]), bits(&lone[r].rf), "{label}: rf");
+                    assert_eq!(
+                        bits(&got.r_rf[r..r + 1]),
+                        bits(&lone[r].r_rf),
+                        "{label}: the row factor of r"
+                    );
+                    assert!(
+                        got.counters.iter().all(|c| *c == 0),
+                        "{label}: a counter is not back at 0"
+                    );
+                    assert!(
+                        lone[r].counters.iter().all(|c| *c == 0),
+                        "{label}: a counter of the lone run is not back at 0"
+                    );
                     let conv: Vec<f32> = download(dev, slots[r].conv, CONV_BYTES / 4);
                     assert_eq!(
                         bits(&conv[at..at + 3 * WIDTH]),
