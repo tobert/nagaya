@@ -223,6 +223,17 @@ impl RunPlan {
         kinds
     }
 
+    /// The tasks of the run for a batch of `n` decode rows: `task_kinds` with one `Attn` task for each row, in the order
+    /// of the rows. A batch has at most 8 rows, so `OP_OUT_MIX` never splits.
+    pub fn task_kinds_for_batch(&self, n: usize) -> Vec<TaskKind> {
+        let mut kinds = Vec::new();
+        for kind in self.task_kinds() {
+            let copies = if kind == TaskKind::Attn { n } else { 1 };
+            kinds.extend(std::iter::repeat_n(kind, copies));
+        }
+        kinds
+    }
+
     /// The buffers that the run reads, apart from the scratch of its ops.
     pub fn reads(&self) -> Vec<Buf> {
         // The stack of the attention mix ends with the input row. Layer 0 has no mix, and it reads the row alone.
@@ -330,6 +341,15 @@ pub fn runs(cycles: usize) -> Vec<RunPlan> {
 /// The count of tasks of a pass: the embedding, the runs, the output residual and the head.
 pub fn task_count(cycles: usize) -> usize {
     2 + 1 + runs(cycles).iter().map(|r| r.task_kinds().len()).sum::<usize>()
+}
+
+/// The count of tasks in the ring of a batch of `n` rows: the tasks of `task_kinds_for_batch`, the embedding, the output
+/// residual and the head, and the JOINs. `OP_OUT_MIX` reads the output of the `n` attention tasks of its run, and a task
+/// has room for two waits, so the graph puts `n - 2` JOINs before it (`nagaya_mk_cuda::graph`).
+pub fn batch_task_count(cycles: usize, n: usize) -> usize {
+    let plans = runs(cycles);
+    let tasks: usize = plans.iter().map(|r| r.task_kinds_for_batch(n).len()).sum();
+    3 + tasks + plans.len() * n.saturating_sub(2)
 }
 
 fn align(bytes: usize) -> usize {
@@ -496,6 +516,9 @@ pub enum ScratchKind {
 pub struct ScratchLayout {
     regions: Vec<(ScratchKind, usize, usize)>,
     total: usize,
+    /// The rows of a batch that the region of the attention holds, and the bytes of the region of one row.
+    attn_rows: usize,
+    attn_row_bytes: usize,
 }
 
 impl ScratchLayout {
@@ -509,12 +532,16 @@ impl ScratchLayout {
         let head = MatmulShape::new(LOGIT_COLUMNS, HIDDEN)
             .expect("the shape of the head")
             .scratch_floats(max_rows.min(crate::spec::MAX_LOGIT_ROWS));
+        // The attention of a block, or of a batch: one task of 1 row for each row, each with its own region
+        // (review 1 of step 12: the larger of the two).
+        let attn_rows = max_rows.min(crate::pass::batch::MAX_BATCH_ROWS);
+        let attn_row_bytes = align(usize::try_from(attn_scratch_bytes(max_seq, 1)).expect("fits"));
+        let attn = usize::try_from(attn_scratch_bytes(max_seq, max_rows))
+            .expect("fits")
+            .max(attn_rows * attn_row_bytes);
         let sizes = [
             (ScratchKind::Proj, proj),
-            (
-                ScratchKind::Attn,
-                usize::try_from(attn_scratch_bytes(max_seq, max_rows) / 4).expect("fits"),
-            ),
+            (ScratchKind::Attn, attn / 4),
             (ScratchKind::OutMix, nagaya_mk_cuda::outmix::scratch_floats(max_rows)),
             (ScratchKind::GateDown3, 16 + 3 * 24 * max_rows * 16),
             (ScratchKind::GateUp3, 4 + 3 * 36 * max_rows),
@@ -535,7 +562,12 @@ impl ScratchLayout {
             regions.push((kind, at, floats * 4));
             at = align(at + floats * 4);
         }
-        Self { regions, total: at }
+        Self {
+            regions,
+            total: at,
+            attn_rows,
+            attn_row_bytes,
+        }
     }
 
     /// The byte offset of the region of `kind` in the scratch.
@@ -555,6 +587,20 @@ impl ScratchLayout {
             .find(|(k, _, _)| *k == kind)
             .unwrap_or_else(|| panic!("the layout has no region {kind:?}"));
         (offset, bytes)
+    }
+
+    /// The offset and the bytes of the attention scratch of row `r` of a batch: the region of `ScratchKind::Attn` holds
+    /// one region of a row for each row, one after the other, each `ALIGN`-aligned.
+    pub fn attn_row(&self, r: usize) -> (usize, usize) {
+        assert!(
+            r < self.attn_rows,
+            "the layout has {} rows of attention, not row {r}",
+            self.attn_rows
+        );
+        (
+            self.offset(ScratchKind::Attn) + r * self.attn_row_bytes,
+            self.attn_row_bytes,
+        )
     }
 
     /// The floats of the whole scratch.
@@ -815,6 +861,59 @@ mod tests {
         assert_eq!(big.eout_parts(), (0, 512 * 2304 * 4, 2 * 512 * 2304 * 4));
         // The gates 0 to 2 and the gate of the mlp mix: 4 gates of 64 values for each row.
         assert_eq!(big.place(Buf::G).bytes, 4 * 512 * 256);
+    }
+
+    #[test]
+    fn a_batch_has_one_attention_task_for_each_row() {
+        use TaskKind::*;
+        for plan in runs(2) {
+            for n in 1..=8 {
+                let kinds = plan.task_kinds_for_batch(n);
+                let plain = plan.task_kinds();
+                assert_eq!(kinds.len(), plain.len() + n - 1, "run {}", plan.run);
+                let at = plain.iter().position(|k| *k == Attn).unwrap();
+                assert_eq!(&kinds[..at], &plain[..at]);
+                assert!(kinds[at..at + n].iter().all(|k| *k == Attn));
+                assert_eq!(&kinds[at + n..], &plain[at + 1..]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_task_counts_of_a_batch_are_those_of_the_design() {
+        // Review 1 of the design (P4): 1,106 tasks at 8 rows and 3 cycles, 1,706 at 5, both under the ring of 2,048.
+        assert_eq!(batch_task_count(3, 8), 1_106);
+        assert_eq!(batch_task_count(5, 8), 1_706);
+        assert_eq!(batch_task_count(3, 1), task_count(3));
+        assert_eq!(batch_task_count(3, 2), task_count(3) + 48);
+        assert!(batch_task_count(MAX_CYCLES, 8) < nagaya_mk_cuda::protocol::MAX_TASKS_PER_CARD);
+    }
+
+    #[test]
+    fn the_attention_rows_of_a_batch_are_disjoint_aligned_and_inside_the_attention_region() {
+        for (max_rows, seq) in [(1, 4096), (2, 4096), (8, 131_072), (16, 4096), (512, 4096), (8, 1)] {
+            let s = ScratchLayout::new(max_rows, seq);
+            let row = usize::try_from(attn_scratch_bytes(seq, 1)).unwrap();
+            let rows = max_rows.min(crate::pass::batch::MAX_BATCH_ROWS);
+            let (base, region) = (s.offset(ScratchKind::Attn), s.bytes(ScratchKind::Attn));
+            assert!(region >= usize::try_from(attn_scratch_bytes(seq, max_rows)).unwrap());
+            for r in 0..rows {
+                let (at, bytes) = s.attn_row(r);
+                assert!(bytes >= row, "{max_rows} rows, row {r}");
+                assert_eq!(at % 16, 0);
+                assert!(at >= base && at + bytes <= base + region, "{max_rows} rows, row {r}");
+                if r > 0 {
+                    let (prev, prev_bytes) = s.attn_row(r - 1);
+                    assert!(prev + prev_bytes <= at);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "has 2 rows of attention, not row 2")]
+    fn a_row_past_the_rows_of_the_layout_is_a_panic() {
+        ScratchLayout::new(2, 4096).attn_row(2);
     }
 
     #[test]

@@ -5,8 +5,9 @@
 //! declares (`nagaya_mk_cuda::graph`).
 //!
 //! One thread owns a pass. A pass holds several slots. A call names its slot, its count of cycles and the rows that give
-//! logits. A launch that fails poisons the slot of the call, and the pass refuses the next call on that slot until the
-//! slot is cleared. The pass allocates nothing in a call: the arena, the scratch and the slots exist from the open.
+//! logits, or it is a batch of decode rows (`Pass::run_batch`): one token on each of several slots. A launch that fails
+//! poisons the slots of the call, and the pass refuses the next call on such a slot until the slot is cleared. The pass
+//! allocates nothing in a call: the arena, the scratch and the slots exist from the open.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -15,17 +16,29 @@ use nagaya_mk_cuda::attn::{AttnShape, CacheFormat};
 use nagaya_mk_cuda::driver::CudaDevice;
 use nagaya_mk_cuda::ring::{Ring, RingList, Task};
 
+use nagaya_mk_cuda::protocol::RowEntry;
+
 use super::arena::Arena;
+use super::batch::{MAX_BATCH_ROWS, row_attn_shape, row_table, slot_order};
 use super::desc::{self, MixTable};
 use super::dev::Dev;
 use super::layout::{Buf, LOGIT_COLUMNS, MAX_CYCLES, RunPlan, ScratchKind, ScratchLayout, TaskKind, runs};
-use super::run::{BLOCK_FORM_ROWS_ABOVE, BLOCK_KERNEL_ROWS_ABOVE, RunEnv, StepShape, TableSet, run_tasks};
+use super::run::{BLOCK_FORM_ROWS_ABOVE, BLOCK_KERNEL_ROWS_ABOVE, BatchRun, RunEnv, StepShape, TableSet, run_tasks};
 use super::slot::Slot;
 use super::weights::DeviceWeights;
 use crate::spec::{CYCLE_LAYERS, CYCLE_START, HIDDEN, LOGITS, MAX_LOGIT_ROWS};
 
 /// The tables that a pass can hold: the embedding, 12 for each run of 5 cycles at most, and the output residual and head.
-const TABLES: usize = 1024;
+/// A batch of 8 rows at 5 cycles holds 1,418: one more ATTN table for each row after the first, and a table of rows of
+/// 3 tables in each run.
+const TABLES: usize = 2048;
+
+// A batch never reaches a block form: each op of a batch runs in the form that a row of a pass alone runs in.
+const _: () = assert!(
+    MAX_BATCH_ROWS <= BLOCK_FORM_ROWS_ABOVE
+        && MAX_BATCH_ROWS <= BLOCK_KERNEL_ROWS_ABOVE
+        && MAX_BATCH_ROWS < nagaya_mk_cuda::outmix::SPLIT_MIN_ROWS
+);
 
 /// The time of a launch.
 #[derive(Clone, Debug)]
@@ -108,10 +121,13 @@ fn weight_bytes(kind: TaskKind, plan: &RunPlan, rows: usize) -> usize {
 pub const MAX_BUILT: usize = 64;
 
 /// What makes two calls share a ring: the arena and the tasks differ only in the fields that [`Pass::patch`] sets.
-/// The tasks hold the addresses of the planes of their slot, so the slot is part of the key.
+/// The tasks hold the addresses of the planes of their slots, so the slots are part of the key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct ShapeKey {
-    slot: usize,
+    /// The slot of a block, or the slots of the rows of a batch in the order of the rows. The other entries are 0.
+    slots: [usize; MAX_BATCH_ROWS],
+    /// A batch of decode rows: the rows form of the ops that hold the state of a slot, and one ATTN task for each row.
+    batch: bool,
     rows: usize,
     cycles: usize,
     /// The first row that gives logits, and the count of rows from there (0 for no logits).
@@ -157,6 +173,8 @@ struct Patch {
     kind: TaskKind,
     /// The index of the run in `plans`.
     plan: usize,
+    /// The row of a batch that an ATTN task serves, or `None` for a block.
+    row: Option<usize>,
 }
 
 /// A ring list of one shape, with what the pass needs to launch it again.
@@ -355,7 +373,7 @@ impl<'d> Pass<'d> {
 
     /// Launch the loaded ring. A call of more than `BLOCK_KERNEL_ROWS_ABOVE` rows runs in the kernel of the block
     /// cubin, when the device holds one.
-    fn launch(&mut self, what: &str, slot: usize, rows: usize) -> Result<(), String> {
+    fn launch(&mut self, what: &str, slots: &[usize], rows: usize) -> Result<(), String> {
         let started = Instant::now();
         self.block_kernel = rows > BLOCK_KERNEL_ROWS_ABOVE && self.dev.has_block_kernel();
         let result = if self.block_kernel {
@@ -369,9 +387,11 @@ impl<'d> Pass<'d> {
             }
         };
         if let Err(e) = result {
-            self.slots[slot].poisoned = true;
+            for slot in slots {
+                self.slots[*slot].poisoned = true;
+            }
             return Err(format!(
-                "the launch of {what} failed: {e}. The slot state may be wrong; zero the slot before the next call"
+                "the launch of {what} failed: {e}. The state of slots {slots:?} may be wrong; zero each one before the next call"
             ));
         }
         self.launches.push(Launch {
@@ -379,6 +399,11 @@ impl<'d> Pass<'d> {
             wall: started.elapsed(),
         });
         Ok(())
+    }
+
+    /// The count of tasks of the loaded ring at the width of the pass, with the JOINs that the graph put in.
+    pub fn planned_tasks(&self) -> usize {
+        self.ring.planned(self.grid).len()
     }
 
     /// Drop the rings of all shapes. The next call builds its ring again.
@@ -475,6 +500,100 @@ impl<'d> Pass<'d> {
         Ok(out)
     }
 
+    /// Run a batch of decode rows: `rows` holds a slot and an id for each row, one token at the next position of its slot,
+    /// with `cycles` cycles. Each row gives the bits of the same step on its slot in a pass alone. The result holds
+    /// `LOGITS` values for each row, in the order of `rows`. The position of each slot moves by 1. A refused call changes
+    /// nothing; a failed launch poisons every slot of the batch.
+    ///
+    /// The pass runs the rows in the order of their slots (`batch::slot_order`), so the calls on one set of slots share a
+    /// ring whatever the order of their rows.
+    pub fn run_batch(&mut self, cycles: usize, rows: &[(usize, u32)]) -> Result<Vec<f32>, String> {
+        let call = Instant::now();
+        let n = rows.len();
+        let most = MAX_BATCH_ROWS.min(self.max_rows);
+        if !(1..=most).contains(&n) {
+            return Err(format!("a batch takes from 1 to {most} rows, and this one has {n}"));
+        }
+        if !(1..=self.max_cycles).contains(&cycles) {
+            return Err(format!(
+                "a call runs from 1 to {} cycles, and this one names {cycles}",
+                self.max_cycles
+            ));
+        }
+        let order = slot_order(&rows.iter().map(|(s, _)| *s).collect::<Vec<usize>>())?;
+        for (slot, id) in rows {
+            let Some(state) = self.slots.get(*slot) else {
+                return Err(format!(
+                    "the pass has {} slots, and the batch names slot {slot}. Name a slot below {}",
+                    self.slots.len(),
+                    self.slots.len()
+                ));
+            };
+            if state.poisoned {
+                return Err(format!(
+                    "slot {slot} is poisoned by a failed launch. Clear the slot before the next call"
+                ));
+            }
+            if state.position + 1 > state.seq {
+                return Err(format!(
+                    "slot {slot} holds {} positions, and its row of the batch is at position {}. Use a slot of more positions",
+                    state.seq, state.position
+                ));
+            }
+            if *id as usize >= crate::spec::VOCAB {
+                return Err(format!(
+                    "the id {id} is not in the vocabulary of {} entries",
+                    crate::spec::VOCAB
+                ));
+            }
+        }
+        let mut slots = [0; MAX_BATCH_ROWS];
+        for (j, i) in order.iter().enumerate() {
+            slots[j] = rows[*i].0;
+        }
+        let positions: Vec<usize> = slots[..n].iter().map(|s| self.slots[*s].position).collect();
+        self.launches.clear();
+        self.host = HostTime::default();
+        // The ids, then the positions right after them (`Arena::positions`), in one write.
+        let words: Vec<u8> = order
+            .iter()
+            .map(|i| rows[*i].1)
+            .chain(positions.iter().map(|p| *p as u32))
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let key = ShapeKey {
+            slots,
+            batch: true,
+            rows: n,
+            cycles,
+            logit_first: 0,
+            logit_span: n,
+            block: false,
+        };
+        let result = self
+            .arena
+            .ids
+            .write(0, &words)
+            .and_then(|()| self.launch_key(key, &positions, &slots[..n]));
+        if result.is_ok() {
+            for s in &slots[..n] {
+                self.slots[*s].position += 1;
+            }
+        }
+        if let Some(launch) = self.launches.last() {
+            self.host.prep = self.ring.last_prep();
+            self.host.call = call.elapsed().saturating_sub(launch.wall) + self.host.prep;
+        }
+        let all = result?;
+        // Row `order[j]` of the call ran as row `j`.
+        let mut out = vec![0f32; n * LOGITS];
+        for (j, i) in order.iter().enumerate() {
+            let at = j * LOGIT_COLUMNS;
+            out[i * LOGITS..(i + 1) * LOGITS].copy_from_slice(&all[at..at + LOGITS]);
+        }
+        Ok(out)
+    }
+
     /// Run one call, and return the logits of the span, `LOGIT_COLUMNS` values for each row of it.
     fn run_with(
         &mut self,
@@ -489,25 +608,36 @@ impl<'d> Pass<'d> {
         self.arena
             .ids
             .write(0, &ids.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>())?;
+        let mut slots = [0; MAX_BATCH_ROWS];
+        slots[0] = slot;
         let key = ShapeKey {
-            slot,
+            slots,
+            batch: false,
             rows,
             cycles,
             logit_first,
             logit_span,
             block: rows > BLOCK_FORM_ROWS_ABOVE,
         };
+        self.launch_key(key, &[pos0], &[slot])
+    }
+
+    /// Put the ring of `key` in place for the rows at `positions` (the first row of a block, or each row of a batch),
+    /// launch it, and return the logits of the span, `LOGIT_COLUMNS` values for each row of it. A failed launch poisons
+    /// `slots`.
+    fn launch_key(&mut self, key: ShapeKey, positions: &[usize], slots: &[usize]) -> Result<Vec<f32>, String> {
         let started = Instant::now();
         if self.loaded == Some(key) {
-            self.patch(key, rows, pos0)?;
+            self.patch(key, positions)?;
             self.host.patch = started.elapsed();
         } else {
-            self.activate(key, pos0)?;
+            self.activate(key, positions)?;
             self.host.build = started.elapsed();
         }
         self.clock += 1;
         self.built.get_mut(&key).expect("the shape is loaded").used = self.clock;
-        self.launch("the pass", slot, rows)?;
+        self.launch(if key.batch { "the batch" } else { "the pass" }, slots, key.rows)?;
+        let logit_span = key.logit_span;
         if logit_span == 0 {
             return Ok(Vec::new());
         }
@@ -518,7 +648,7 @@ impl<'d> Pass<'d> {
 
     /// Put the list of the shape `key` in the ring: the list that an earlier call built, or a new one. The ring then
     /// holds this shape, and the device holds its task tables. The pass keeps at most [`MAX_BUILT`] lists.
-    fn activate(&mut self, key: ShapeKey, pos0: usize) -> Result<(), String> {
+    fn activate(&mut self, key: ShapeKey, positions: &[usize]) -> Result<(), String> {
         if let Some(old) = self.loaded.take() {
             let list = self.ring.take_list();
             self.built.get_mut(&old).expect("the loaded shape is in the map").list = list;
@@ -529,7 +659,7 @@ impl<'d> Pass<'d> {
             self.ring.put_list(std::mem::take(&mut built.list));
         } else {
             let arena = self.arena.view(key.rows, key.logit_span)?;
-            let (built, tasks) = self.build(&arena, &key, pos0)?;
+            let (built, tasks) = self.build(&arena, &key, positions)?;
             if self.built.len() >= MAX_BUILT {
                 let oldest = self
                     .built
@@ -548,23 +678,38 @@ impl<'d> Pass<'d> {
         self.proj_block_form = built.proj_block_form;
         self.loaded = Some(key);
         if parked {
-            self.patch(key, key.rows, pos0)?;
+            self.patch(key, positions)?;
         }
         Ok(())
     }
 
     /// Set the fields of the loaded shape that move between calls: the position of the first row in PROJ and ATTN, and
-    /// the chunks of ATTN with the count of its items. The ranges of each task stay as they were, so the ring plans
-    /// nothing (`Ring::patch`). A task that writes the cache or the scratch declares the whole plane or region.
-    fn patch(&mut self, key: ShapeKey, rows: usize, pos0: usize) -> Result<(), String> {
+    /// the chunks of ATTN with the count of its items. `positions` holds the position of the first row of a block, or of
+    /// each row of a batch; PROJ of a batch reads the positions from the device and has no patch. The ranges of each
+    /// task stay as they were, so the ring plans nothing (`Ring::patch`). A task that writes the cache or the scratch
+    /// declares the whole plane or region.
+    fn patch(&mut self, key: ShapeKey, positions: &[usize]) -> Result<(), String> {
         let built = &self.built[&key];
-        let slot = &self.slots[key.slot];
+        let rows = key.rows;
+        let pos0 = positions[0];
         for p in &built.patches {
             let mut task = self.ring.task(p.input).clone();
-            match p.kind {
-                TaskKind::Proj => task.desc.pos0 = pos0 as u32,
-                TaskKind::Attn => {
-                    let run = &slot.runs[self.plans[key.cycles - 1][p.plan].state];
+            let state = self.plans[key.cycles - 1][p.plan].state;
+            match (p.kind, p.row) {
+                (TaskKind::Proj, None) => task.desc.pos0 = pos0 as u32,
+                (TaskKind::Attn, Some(r)) => {
+                    let slot = &self.slots[key.slots[r]];
+                    let run = &slot.runs[state];
+                    let region = self.scratch_layout.attn_row(r).1;
+                    let shape = row_attn_shape(positions[r], run.window, run.plane_rows, slot.format, region)?;
+                    task.desc.items = shape.items() as u32;
+                    task.desc.kt = shape.chunk_keys() as u32;
+                    task.desc.group_items = shape.chunks() as u32;
+                    task.desc.pos0 = shape.pos0 as u32;
+                }
+                (TaskKind::Attn, None) => {
+                    let slot = &self.slots[key.slots[0]];
+                    let run = &slot.runs[state];
                     let shape = AttnShape::new(rows, pos0, run.window, run.plane_rows, slot.format)?;
                     let region = self.scratch_layout.bytes(ScratchKind::Attn);
                     if shape.scratch_floats() * 4 > region {
@@ -579,18 +724,20 @@ impl<'d> Pass<'d> {
                     task.desc.group_items = shape.chunks() as u32;
                     task.desc.pos0 = pos0 as u32;
                 }
-                other => unreachable!("the task kind {other:?} has no field that moves"),
+                other => unreachable!("the task {other:?} has no field that moves"),
             }
             self.ring.patch(p.input, task);
         }
         Ok(())
     }
 
-    /// Build the tasks of a pass for `rows` rows at `pos0`, with their task tables.
-    fn build(&self, arena: &Arena<'d>, key: &ShapeKey, pos0: usize) -> Result<(Built, Vec<Task>), String> {
+    /// Build the tasks of a pass for `rows` rows at `positions` (the first row of a block, or each row of a batch), with
+    /// their task tables.
+    fn build(&self, arena: &Arena<'d>, key: &ShapeKey, positions: &[usize]) -> Result<(Built, Vec<Task>), String> {
         let rows = key.rows;
+        let pos0 = if key.batch { 0 } else { positions[0] };
         let plans = &self.plans[key.cycles - 1];
-        let slot = &self.slots[key.slot];
+        let slot = &self.slots[key.slots[0]];
         let w = self.weights;
         let mut tables = TableSet::new(self.tables.ptr(), TABLES);
         let mut list: Vec<Task> = Vec::new();
@@ -625,9 +772,35 @@ impl<'d> Pass<'d> {
         }
         let shape = StepShape { rows, pos0 };
         for (plan_index, plan) in plans.iter().enumerate() {
+            // A batch: the state of the run on the slot of each row, in a table of rows that PROJ, OUT_MIX and DOWN read.
+            let batch = if key.batch {
+                let states: Vec<_> = key.slots[..rows]
+                    .iter()
+                    .map(|s| &self.slots[*s].runs[plan.state])
+                    .collect();
+                let entries: Vec<RowEntry> = states
+                    .iter()
+                    .map(|s| RowEntry {
+                        k_plane: s.k_plane.ptr(),
+                        v_plane: s.v_plane.ptr(),
+                        conv: s.conv.ptr(),
+                        plane_rows: s.plane_rows as u32,
+                        window: s.window as u32,
+                    })
+                    .collect();
+                let row_table = tables.add_row_table(&row_table(arena.positions(rows), &entries)?)?;
+                Some(BatchRun {
+                    slots: states,
+                    positions: positions.to_vec(),
+                    row_table,
+                })
+            } else {
+                None
+            };
             let env = RunEnv {
                 weights: &w.layers[plan.layer],
                 slot: &slot.runs[plan.state],
+                batch,
                 arena,
                 scratch: self.ring.scratch(),
                 scratch_layout: &self.scratch_layout,
@@ -644,7 +817,9 @@ impl<'d> Pass<'d> {
             // The order of the list orders the tasks (a task waits on the tasks before it), so a list that differs from the
             // plan's, in the place of the matmul task of OUT_MIX too, is an error and not a wrong result.
             let kinds = tasks.iter().map(|(k, _)| *k).collect::<Vec<TaskKind>>();
-            let expected_kinds = if w.dense == nagaya_mk_cuda::repack::DenseFormat::Mxfp8 {
+            let expected_kinds = if key.batch {
+                plan.task_kinds_for_batch(rows)
+            } else if w.dense == nagaya_mk_cuda::repack::DenseFormat::Mxfp8 {
                 plan.task_kinds()
             } else {
                 plan.task_kinds_for(rows)
@@ -655,12 +830,22 @@ impl<'d> Pass<'d> {
                     plan.run,
                 ));
             }
+            let mut attn_row = 0;
             for (kind, task) in tasks {
-                if matches!(kind, TaskKind::Proj | TaskKind::Attn) {
+                // PROJ of a batch reads the positions from the device; each ATTN task of a batch serves one row.
+                let row = match kind {
+                    TaskKind::Attn if key.batch => {
+                        attn_row += 1;
+                        Some(attn_row - 1)
+                    }
+                    _ => None,
+                };
+                if kind == TaskKind::Attn || (kind == TaskKind::Proj && !key.batch) {
                     patches.push(Patch {
                         input: list.len(),
                         kind,
                         plan: plan_index,
+                        row,
                     });
                 }
                 tags.push(OpTag {

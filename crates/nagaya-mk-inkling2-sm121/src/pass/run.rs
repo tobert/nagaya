@@ -7,7 +7,7 @@ use nagaya_mk_cuda::attn::{AttnBuffers, AttnShape, CacheFormat, table as attn_ta
 use nagaya_mk_cuda::experts::{QuantRowsLayout, route_pair_list_bytes, route_picks_bytes};
 use nagaya_mk_cuda::outmix::{self, OutMixBuffers, OutMixShape, OutMixTable};
 use nagaya_mk_cuda::proj::ProjLayout;
-use nagaya_mk_cuda::protocol::{MkTaskTable, expert_pair_bound};
+use nagaya_mk_cuda::protocol::{FLAG_ROWS, MkTaskTable, PROJ_TABLE_ROWS, RowTable, expert_pair_bound};
 use nagaya_mk_cuda::repack::{DenseFormat, MatmulShape};
 use nagaya_mk_cuda::ring::Task;
 
@@ -47,6 +47,20 @@ impl TableSet {
         Ok(self.base + 128 * (self.tables.len() as u64 - 1))
     }
 
+    /// Add a table of rows. It takes `batch::ROW_TABLE_TABLES` tables in a row, and the result is its device address.
+    pub fn add_row_table(&mut self, table: &RowTable) -> Result<u64, String> {
+        let parts = super::batch::row_table_tables(table);
+        if self.tables.len() + parts.len() > self.capacity {
+            return Err(format!(
+                "the ring has room for {} task tables. Make the array of tables larger",
+                self.capacity
+            ));
+        }
+        let at = self.base + 128 * self.tables.len() as u64;
+        self.tables.extend(parts);
+        Ok(at)
+    }
+
     /// The tables, in the order of their addresses.
     pub fn host(&self) -> &[MkTaskTable] {
         &self.tables
@@ -68,10 +82,22 @@ pub struct StepShape {
     pub pos0: usize,
 }
 
+/// The rows of a batch in one run: the state of the run on the slot of each row, the position of each row, and the
+/// device address of the table of rows (`RowTable`) of the run.
+pub struct BatchRun<'a, 'd> {
+    pub slots: Vec<&'a RunSlot<'d>>,
+    pub positions: Vec<usize>,
+    pub row_table: u64,
+}
+
 /// What a run reads and writes outside its own tables.
 pub struct RunEnv<'a, 'd> {
     pub weights: &'a LayerWeights<'d>,
+    /// The state of the run on the slot of the step, or of the first row of a batch.
     pub slot: &'a RunSlot<'d>,
+    /// A batch of decode rows, one token on each slot: the ops that hold the state of a slot take the rows form
+    /// (`FLAG_ROWS`), and the attention is one task of 1 row for each row. `None` for a block on one slot.
+    pub batch: Option<BatchRun<'a, 'd>>,
     pub arena: &'a Arena<'d>,
     /// The device address of the scratch of the ring, and the offsets of its regions.
     pub scratch: u64,
@@ -151,6 +177,24 @@ pub fn run_tasks(
         ));
     }
     let rows = shape.rows;
+    if let Some(b) = &env.batch
+        && (b.slots.len() != rows || b.positions.len() != rows || shape.pos0 != 0 || b.row_table == 0)
+    {
+        return Err(format!(
+            "a batch of {rows} rows names {} slots and {} positions, at pos0 {} and a table of rows at {:#x}. \
+             Name one slot and one position for each row, pos0 0 and a table",
+            b.slots.len(),
+            b.positions.len(),
+            shape.pos0,
+            b.row_table
+        ));
+    }
+    // The states of the step: the slot of the step, or the slot of each row of a batch.
+    let states: Vec<&RunSlot<'_>> = match &env.batch {
+        Some(b) => b.slots.clone(),
+        None => vec![env.slot],
+    };
+    let rows_flag = if env.batch.is_some() { FLAG_ROWS } else { 0 };
     let w = env.weights;
     let a = env.arena;
     let mut out: Vec<(TaskKind, Task)> = Vec::new();
@@ -290,19 +334,23 @@ pub fn run_tasks(
         let layout = desc::proj_layout(plan.full);
         fits(ScratchKind::Proj, layout.scratch_floats(rows), region)?;
         let norm = |i: usize| w.input_norms[i.min(w.input_norms.len() - 1)].ptr();
-        let table = tables.add(
-            ProjTable {
-                norms: [norm(0), norm(1), norm(2)],
-                x: [proj_x[1], proj_x[2]],
-                rf: [proj_rf[1], proj_rf[2]],
-                q_scale: w.q_scale.ptr(),
-                rel_scale: w.rel_scale.ptr(),
-                conv: [w.k_conv.ptr(), w.v_conv.ptr()],
-                state: [env.slot.conv_ptr(0), env.slot.conv_ptr(1)],
-                planes: [env.slot.k_plane.ptr(), env.slot.v_plane.ptr()],
-            }
-            .build()?,
-        )?;
+        // The rows form keeps the pointers of the first row in the slots of the state and the planes, and the table of
+        // rows in `PROJ_TABLE_ROWS`.
+        let mut proj_table = ProjTable {
+            norms: [norm(0), norm(1), norm(2)],
+            x: [proj_x[1], proj_x[2]],
+            rf: [proj_rf[1], proj_rf[2]],
+            q_scale: w.q_scale.ptr(),
+            rel_scale: w.rel_scale.ptr(),
+            conv: [w.k_conv.ptr(), w.v_conv.ptr()],
+            state: [env.slot.conv_ptr(0), env.slot.conv_ptr(1)],
+            planes: [env.slot.k_plane.ptr(), env.slot.v_plane.ptr()],
+        }
+        .build()?;
+        if let Some(b) = &env.batch {
+            proj_table.ptr[PROJ_TABLE_ROWS] = b.row_table;
+        }
+        let table = tables.add(proj_table)?;
         // A prefill block of 17 to 512 rows runs in the block form in bf16; MXFP8 uses the unified mm_item_partials.
         let build = if env.dense == DenseFormat::Bf16 && rows > BLOCK_FORM_ROWS_ABOVE {
             fits(ScratchKind::Proj, layout.block_scratch_floats(rows), region)?;
@@ -324,20 +372,58 @@ pub fn run_tasks(
             scratch,
         )?;
         d.item_bytes = layout.shape().item_bytes_for(env.dense) as u32;
+        d.flags |= rows_flag;
         let task = add_reads(Task::with_items(d), &proj_inputs);
-        let writes = [
-            env.buf(Buf::ProjOut),
-            (env.slot.k_plane.ptr(), env.slot.k_plane.bytes()),
-            (env.slot.v_plane.ptr(), env.slot.v_plane.bytes()),
-            (env.slot.conv_ptr(0), 3 * 1024 * 4),
-            (env.slot.conv_ptr(1), 3 * 1024 * 4),
-            (scratch, region),
-        ];
+        let mut writes = vec![env.buf(Buf::ProjOut)];
+        for s in &states {
+            writes.extend([
+                (s.k_plane.ptr(), s.k_plane.bytes()),
+                (s.v_plane.ptr(), s.v_plane.bytes()),
+                (s.conv_ptr(0), 3 * 1024 * 4),
+                (s.conv_ptr(1), 3 * 1024 * 4),
+            ]);
+        }
+        writes.push((scratch, region));
         out.push((TaskKind::Proj, add_writes(task, &writes)));
     }
 
+    // ATTN of a batch: one task of 1 row for each row, the task of the same row in a pass alone. Task `r` reads the
+    // outputs of PROJ and the planes of its slot, and writes its row of `AttnOut` and its own region of the scratch, so the
+    // tasks run side by side.
+    if let Some(b) = &env.batch {
+        let q_all = a.addr(Buf::ProjOut);
+        for (r, (s, pos)) in b.slots.iter().zip(&b.positions).enumerate() {
+            let (offset, region) = env.scratch_layout.attn_row(r);
+            let scratch = env.scratch + offset as u64;
+            let attn_shape = super::batch::row_attn_shape(*pos, s.window, s.plane_rows, env.format, region)?;
+            let q = q_all + (r * 3072 * 4) as u64;
+            let rel = q_all + ((rows * 3072 + r * 384) * 4) as u64;
+            let sinks = q_all + ((rows * 3456 + r * 24) * 4) as u64;
+            let gate = q_all + ((rows * 3480 + r * 3072) * 4) as u64;
+            let table = tables.add(attn_table(rel, sinks, gate, w.rel_proj.ptr()))?;
+            let out_row = (a.addr(Buf::AttnOut) + (r * 3072 * 4) as u64, 3072 * 4);
+            let d = attn_shape.descriptor(&AttnBuffers {
+                q,
+                k: s.k_plane.ptr(),
+                v: s.v_plane.ptr(),
+                out: out_row.0,
+                scratch,
+                table,
+            });
+            let task = add_reads(
+                Task::with_items(d),
+                &[
+                    env.buf(Buf::ProjOut),
+                    (s.k_plane.ptr(), s.k_plane.bytes()),
+                    (s.v_plane.ptr(), s.v_plane.bytes()),
+                ],
+            );
+            out.push((TaskKind::Attn, add_writes(task, &[out_row, (scratch, region)])));
+        }
+    }
+
     // ATTN.
-    {
+    if env.batch.is_none() {
         let (scratch, region) = env.region(ScratchKind::Attn);
         let attn_shape = AttnShape::new(rows, shape.pos0, env.slot.window, env.slot.plane_rows, env.format)?;
         fits(
@@ -397,7 +483,7 @@ pub fn run_tasks(
                 r_rf: a.rf(Buf::R),
                 r: a.addr(Buf::R),
                 conv_weight: w.attn_conv.ptr(),
-                conv_state: env.slot.conv_ptr(2),
+                conv_state: env.batch.as_ref().map_or(env.slot.conv_ptr(2), |b| b.row_table),
                 norm_weight: if plan.messages { 0 } else { w.mlp_norm.ptr() },
                 out: a.addr(Buf::EOut),
                 query: w.mlp_query.ptr(),
@@ -414,6 +500,7 @@ pub fn run_tasks(
             table,
         };
         let mut d = om.descriptor(&buffers)?;
+        d.flags |= rows_flag;
         if !om.split {
             d.item_bytes = MatmulShape::new(HIDDEN, 3072)?.item_bytes_for(env.dense) as u32;
         }
@@ -437,13 +524,9 @@ pub fn run_tasks(
             reads.push(env.buf(plan.x_in));
         }
         let task = add_reads(Task::with_items(d), &reads);
-        let writes = [
-            env.buf(Buf::R),
-            env.rf(Buf::R, rows),
-            env.buf(Buf::EOut),
-            (env.slot.conv_ptr(2), 3 * HIDDEN * 4),
-            (scratch, region),
-        ];
+        let mut writes = vec![env.buf(Buf::R), env.rf(Buf::R, rows), env.buf(Buf::EOut)];
+        writes.extend(states.iter().map(|s| (s.conv_ptr(2), 3 * HIDDEN * 4)));
+        writes.push((scratch, region));
         out.push((TaskKind::OutMix, add_writes(task, &writes)));
     }
 
@@ -606,7 +689,7 @@ pub fn run_tasks(
             bank.down_amax.as_ref().map(|d| d.ptr()),
             a.addr(Buf::R),
             w.mlp_conv.ptr(),
-            env.slot.conv_ptr(3),
+            env.batch.as_ref().map_or(env.slot.conv_ptr(3), |b| b.row_table),
             a.addr(plan.x_out),
             a.rf(plan.x_out),
         )?)?;
@@ -615,7 +698,7 @@ pub fn run_tasks(
             nagaya_mk_cuda::experts::down_scratch_words(HIDDEN, rows),
             region,
         )?;
-        let d = desc::down(
+        let mut d = desc::down(
             format,
             rows,
             desc::down_tiles_per_item(rows),
@@ -630,26 +713,20 @@ pub fn run_tasks(
             },
             bank.down_denominator,
         )?;
+        d.flags |= rows_flag;
+        let states_3: Vec<(u64, usize)> = states.iter().map(|s| (s.conv_ptr(3), 3 * HIDDEN * 4)).collect();
+        let mut reads = vec![
+            (a.addr(Buf::Actq), actq_layout.bytes()),
+            (a.addr(Buf::Pairs), route_pair_list_bytes(rows)),
+            env.buf(Buf::R),
+        ];
+        reads.extend(&states_3);
+        let mut writes = vec![env.buf(Buf::Slots), env.buf(plan.x_out), env.rf(plan.x_out, rows)];
+        writes.extend(&states_3);
+        writes.push((counters, region));
         out.push((
             TaskKind::Down,
-            add_writes(
-                add_reads(
-                    Task::with_items(d),
-                    &[
-                        (a.addr(Buf::Actq), actq_layout.bytes()),
-                        (a.addr(Buf::Pairs), route_pair_list_bytes(rows)),
-                        env.buf(Buf::R),
-                        (env.slot.conv_ptr(3), 3 * HIDDEN * 4),
-                    ],
-                ),
-                &[
-                    env.buf(Buf::Slots),
-                    env.buf(plan.x_out),
-                    env.rf(plan.x_out, rows),
-                    (env.slot.conv_ptr(3), 3 * HIDDEN * 4),
-                    (counters, region),
-                ],
-            ),
+            add_writes(add_reads(Task::with_items(d), &reads), &writes),
         ));
     }
     Ok(out)
