@@ -45,9 +45,10 @@ FILES = [
         "path": "crates/nagaya-store/src/cartridge.rs",
         "body": lambda: (ROOT / "crates/nagaya-store/src/cartridge.rs").read_text(),
         # Facts of the store's file: the magic, the hash of the whole file, the manifest bound.
-        "facts": {"magic NAGACAR1": ["nagacar1"], "BLAKE3 content id": ["blake3", "content id", "content-id"],
-                  "digest mismatch on open": ["digest mismatch", "re-hash", "rehash", "hashes the"],
-                  "manifest size limit": ["4096", "4 kib", "manifest length", "manifest size"]},
+        "facts": {"the magic bytes": ["nagacar1", "magic"], "BLAKE3 content id": ["blake3", "content id", "content-id"],
+                  "a digest of the whole file on open": ["digest mismatch", "digest the whole file", "digest file",
+                                                         "full-byte digest", "re-hash", "rehash"],
+                  "manifest size limit": ["4096", "4 kib", "manifest length", "manifest-length", "manifest size"]},
     },
     {
         "name": "B",
@@ -55,7 +56,7 @@ FILES = [
         "body": lambda: excerpt("crates/nagaya-mk-inkling2-bmg/src/cartridge.rs",
                                 "/// Validate an artifact", "#[cfg(test)]"),
         # Facts of the engine's checks: the source digest, the producer and policy, the payload length, finite values.
-        "facts": {"source digest": ["source digest"], "producer identity": ["producer", "identity"],
+        "facts": {"source digest": ["source digest", "source_digest", "digest matches revision"], "producer identity": ["producer", "identity"],
                   "payload length": ["payload length", "length"], "finite values": ["finite", "nan"],
                   "empty destination slot": ["empty", "destination"]},
     },
