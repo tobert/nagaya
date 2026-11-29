@@ -115,7 +115,7 @@ holds the tokenizer, the HTTP call and the 4 decode steps.
 | 33,275 | 36.79 s | 904 |
 
 The rate falls with the length of the prompt because the 8 full runs of a block read each position before it:
-a block takes about 486 ms in the prompt of 4,059 tokens and about 566 ms in the prompt of 33,275. P7 is the item
+a block takes about 486 ms in the prompt of 4,059 tokens and about 564 ms in the prompt of 33,275. P7 is the item
 for that cost.
 
 What the lane measured about a block of many rows:
