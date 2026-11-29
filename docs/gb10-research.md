@@ -179,6 +179,13 @@ What the lane measured about a block of many rows:
   Two smaller changes with the same bits were measured on a prompt of 35,328 tokens and not taken: no exponential
   for the factor of a tile that does not raise the maximum of its row (879 tokens each second against 889), and
   that with 2 tiles for each pair of barriers (862).
+- **The tails that are left in a block of 512 rows.** For each task, the time from the end of the median block to
+  the end of the last block (the profile times of each block, 2026-11-29): `UP` 343 us of a span of 2,251,
+  `ROUTE` 187 us of 274, `GATE_UP` 137 us of 454, `GATE_DOWN` 99 us of 349, and 60 us or less for each other op.
+  Together about 30 ms of a block. In `UP` the last item of a pair quantizes its rows one after the other, with
+  the barriers of a block for each row. In `ROUTE` one block builds the list of pairs, and the thread of an expert
+  walks its rows alone. With all of these gone, a prompt of 27,136 tokens would run at about 995 tokens each second
+  with the `f32` cache.
 - **A run of pairs reads the weights of a tile once.** The pairs of an expert are next to each other in the list.
   An item of the first pair of each 3 pairs of an expert (2 for MXFP8) runs the tiles of all of them, up to 48
   columns in a pass. `UP` of NVFP4 takes 2.09 ms a run (was 2.48). The same for `DOWN` was slower: its weights are
