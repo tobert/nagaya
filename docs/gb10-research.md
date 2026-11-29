@@ -124,6 +124,22 @@ and a prompt of 27,000 tokens or more runs below it. P7 is the item for that cos
 halves the MMAs of a full run (3 for each product tile against 6): a block of 512 rows at 16,384 positions took
 506 ms with `e4m3` and 544 ms with `f32`. The cache format is a choice of the profile, and it moves bits.
 
+The engine alone, with no service (`the_time_of_a_prefill_of_a_whole_prompt` of `cuda_block_cost`, the same
+build): a whole prompt of PG-19 text in blocks of 512 rows from position 0, in tokens each second, and the time
+of its last block with the `f32` cache.
+
+| prompt tokens | `f32` | `bf16` | `e4m3` | the last block, `f32` |
+|---:|---:|---:|---:|---:|
+| 2,048 | 1,236 | 1,252 | 1,265 | 432 ms |
+| 4,096 | 1,192 | 1,217 | 1,224 | 452 ms |
+| 16,384 | 1,050 | 1,095 | 1,099 | 558 ms |
+| 27,136 | 954 | 1,009 | 1,014 | 659 ms |
+| 35,328 | 889 | 953 | 959 | 732 ms |
+
+A block costs about 8.6 ms more for each 1,000 positions before it, in each format. So no change of the other ops
+holds a rate at every length: the rate of a prompt of 131,072 tokens is set by the full runs alone. The service
+adds about 0.2 s to a request (999 tokens each second at 1,968 tokens against 1,236 here).
+
 What the lane measured about a block of many rows:
 
 - **The kernel of 288 threads has 168 registers because of one partition.** Its 9 warps put 3 in one of the 4
