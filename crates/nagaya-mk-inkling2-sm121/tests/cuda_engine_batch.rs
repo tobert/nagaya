@@ -18,7 +18,7 @@ mod engine_support;
 
 use std::time::Duration;
 
-use nagaya_abi::{Engine, PassErrorKind, Segment, Slots, Tap};
+use nagaya_abi::{Engine, PassErrorKind, PassStatus, Segment, Slots, State, Tap, WriteResult};
 use nagaya_mk_cuda::attn::CacheFormat;
 use nagaya_mk_inkling2_sm121::engine::Inkling2Sm121Engine;
 
@@ -58,8 +58,24 @@ fn a_batch_through_the_engine_gives_the_bits_of_each_row_alone_and_a_refusal_cha
         }
         at[s as usize] = n as u64;
     }
+    // Slot 0 is empty: a conv state that a restore wrote with no count must not reach its row at position 0. The batch
+    // zeroes it, so the row gives the bits of its twin, a fresh slot (as `cuda_engine_state` checks for a block).
+    let junk: Vec<u8> = (0..3 * 6656)
+        .flat_map(|i| (((i % 13) as f32) * 0.5 - 3.0).to_le_bytes())
+        .collect();
+    let conv = 2; // The part `conv.00`.
+    assert_eq!(
+        engine.parts().unwrap().part_write(State::Slot(0), conv, &junk),
+        WriteResult::Ok
+    );
 
-    step(&mut engine, &chat, &mut at, &[2, 0, 3], "3 rows, one at position 0");
+    step(
+        &mut engine,
+        &chat,
+        &mut at,
+        &[2, 0, 3],
+        "3 rows, one at position 0 over a written conv state",
+    );
     step(&mut engine, &chat, &mut at, &[3, 2, 1, 0], "4 rows");
 
     // The refusals.
@@ -100,6 +116,18 @@ fn a_batch_through_the_engine_gives_the_bits_of_each_row_alone_and_a_refusal_cha
     step(&mut engine, &chat, &mut at, &[1, 0], "2 rows beside a poisoned slot");
     let error = engine.pass(&[decode(&chat, 2, at[2])], &[]).unwrap_err();
     assert!(error.message.contains("slot 2 is poisoned"), "{}", error.message);
+
+    // A failure after the zero of the conv states and before the launch poisons every slot of the batch, and no other.
+    engine.fail_next_batch_for_test();
+    let error = engine
+        .pass(&[decode(&chat, 3, at[3]), decode(&chat, 1, at[1])], &[])
+        .unwrap_err();
+    assert_eq!(error.kind, PassErrorKind::Ran(PassStatus::Poison), "{}", error.message);
+    for s in 0..2 * TWINS {
+        let result = engine.pass(&[decode(&chat, s, at[s as usize])], &[]);
+        let poisoned = matches!(&result, Err(e) if e.message.contains("is poisoned"));
+        assert_eq!(poisoned, [1, 2, 3].contains(&s), "slot {s}: {result:?}");
+    }
     eprintln!("a batch of 2, 3 and 4 rows through the engine gives the bits of each row alone");
 }
 
@@ -222,5 +250,58 @@ fn slots_that_decode_at_once_give_the_tokens_of_each_request_alone() {
             "{n} slots that decode at once give the tokens of each request alone: {:?}",
             tokens
         );
+    }
+}
+
+/// 8 rows, the most that `max_segments` declares, at each count of cycles: each segment gives the bits of its twin. The
+/// reduced form runs 3 cycles; `NAGAYA_FULL_MATRIX=1` runs 1, 3 and 5.
+#[test]
+fn eight_rows_through_the_engine_give_the_bits_of_each_row_alone_at_each_count_of_cycles() {
+    let Some(dir) = model_dir("cuda_engine_batch") else {
+        return;
+    };
+    let _guard = watchdog(Duration::from_secs(1800), "the 8-row gate of the engine");
+    let chat = chat_ids();
+    let full = std::env::var("NAGAYA_FULL_MATRIX").is_ok_and(|v| v == "1");
+    let counts: &[u8] = if full { &[1, 3, 5] } else { &[3] };
+    for &cycles in counts {
+        let mut cfg = config(&dir, &[SEQ; 16], CacheFormat::E4m3);
+        cfg.extra_runs = nagaya_mk_inkling2_sm121::spec::MAX_EXTRA_RUNS;
+        let mut engine = open(cfg);
+        assert_eq!(engine.limits().max_segments, 8);
+        // Slots 0 to 7 take the batch, and slot s + 8 is the twin of slot s. The prefixes differ, and slot 0 is empty.
+        let mut at = [0u64; 16];
+        for s in 0..16u32 {
+            let n = [0usize, 1, 2, 3, 5, 17, 40, 100][(s % 8) as usize];
+            if n > 0 {
+                let ids = ids_of(&chat, (s % 8) as usize, 0, n);
+                engine.pass(&[segment(s, 0, &ids, vec![], Some(cycles))], &[]).unwrap();
+            }
+            at[s as usize] = n as u64;
+        }
+        let row = |s: u32, at: u64| {
+            let id = ids_of(&chat, (s % 8) as usize, at as usize, 1);
+            segment(s, at, &id, vec![at], Some(cycles))
+        };
+        for step in 0..2 {
+            let order = [7u32, 2, 4, 0, 6, 1, 5, 3];
+            let segments: Vec<Segment> = order.iter().map(|s| row(*s, at[*s as usize])).collect();
+            let got = engine
+                .pass(&segments, &[])
+                .unwrap_or_else(|e| panic!("{cycles} cycles, step {step}: {}", e.message));
+            let got = logit_bits(&got);
+            for (i, s) in order.iter().enumerate() {
+                let twin = s + 8;
+                let want = engine.pass(&[row(twin, at[twin as usize])], &[]).unwrap();
+                assert_eq!(
+                    got[i],
+                    logit_bits(&want)[0],
+                    "{cycles} cycles, step {step}: segment {i} (slot {s}) differs from its step alone"
+                );
+                at[*s as usize] += 1;
+                at[twin as usize] += 1;
+            }
+        }
+        eprintln!("8 rows through the engine at {cycles} cycles give the bits of each row alone");
     }
 }

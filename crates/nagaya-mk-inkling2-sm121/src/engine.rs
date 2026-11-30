@@ -132,6 +132,8 @@ pub struct Inkling2Sm121Engine {
     /// The time of the digest of the checkpoint at the open, in milliseconds.
     digest_ms: u64,
     owner: Owner,
+    /// A test asked for a failure of the next batch after the zero of its conv states (`fail_next_batch_for_test`).
+    fault_next_batch: bool,
 }
 
 impl Drop for Inkling2Sm121Engine {
@@ -266,6 +268,7 @@ impl Inkling2Sm121Engine {
             dead: None,
             digest_ms,
             owner,
+            fault_next_batch: false,
         })
     }
 
@@ -302,6 +305,14 @@ impl Inkling2Sm121Engine {
     #[doc(hidden)]
     pub fn poison_for_test(&mut self, slot: usize) {
         self.owner.pass_mut().slots[slot].poisoned = true;
+    }
+
+    /// Make the next batch fail after the zero of the conv states of its slots and before its launch, as a failure of
+    /// the device at that point would. A test uses it to reach `fail_batch`: a real failure there needs a fault of the
+    /// GPU. The batch then poisons every slot of the batch.
+    #[doc(hidden)]
+    pub fn fail_next_batch_for_test(&mut self) {
+        self.fault_next_batch = true;
     }
 
     /// Panic when the context of the GPU is dead.
@@ -442,6 +453,12 @@ impl Inkling2Sm121Engine {
                 return Err(self.fail_batch(&blocks, message));
             }
         }
+        if std::mem::take(&mut self.fault_next_batch) {
+            return Err(self.fail_batch(
+                &blocks,
+                "a fault that a test asked for, after the zero of the conv states and before the launch".to_owned(),
+            ));
+        }
         self.owner.pass_mut().launches.clear();
         let cycles = blocks[0].cycles;
         let result = self.owner.pass_mut().run_batch(cycles, &batch_rows(&blocks));
@@ -505,22 +522,7 @@ impl Engine for Inkling2Sm121Engine {
         if !taps.is_empty() {
             return Ok(None);
         }
-        if segments.len() > 1 {
-            // A batch of decode rows: each row reads its own cache, so the depth of the rows adds up.
-            let Ok(blocks) = self.held.check_batch(segments, self.config.max_block) else {
-                return Ok(None);
-            };
-            let positions: Vec<usize> = blocks.iter().map(|b| b.pos0).collect();
-            return Ok(crate::bound::batch_bound_ms(&positions, blocks[0].cycles));
-        }
-        let Ok(block) = self.held.check_pass(segments, self.config.max_block) else {
-            return Ok(None);
-        };
-        Ok(crate::bound::pass_bound_ms(
-            block.pos0,
-            block.tokens.len(),
-            block.cycles,
-        ))
+        Ok(crate::bound::pass_bound_of(&self.held, segments, self.config.max_block))
     }
 
     fn pass(&mut self, segments: &[Segment], taps: &[Tap]) -> Result<PassOut, PassError> {
