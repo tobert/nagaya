@@ -531,6 +531,7 @@ pub fn limits(config: &Config, llm_weights: u64) -> Limits {
         }),
         layer_loops: None,
         cycles: Some(cycles_limit(config.extra_runs)),
+        drafts: None,
     }
 }
 

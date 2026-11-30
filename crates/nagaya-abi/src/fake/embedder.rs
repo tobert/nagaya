@@ -62,6 +62,7 @@ impl FakeEmbedder {
             feed: None,
             layer_loops: None,
             cycles: None,
+            drafts: None,
         };
         Self {
             limits,

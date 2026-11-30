@@ -494,6 +494,7 @@ pub fn limits(arena_bytes: u64) -> Limits {
         control: Some(crate::control::LIMIT),
         layer_loops: None,
         cycles: None,
+        drafts: None,
     }
 }
 

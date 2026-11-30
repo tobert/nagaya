@@ -197,6 +197,7 @@ train        train_pass(segments) -> status, ms, loss     a forward, a backward 
 close        close()                     frees the engine in the process
 control      control_write(index, bytes) / segment.control   control vectors in a table on the device (below)
 layer_loops  segment.layer_loop                a span of layers that runs more than once (below)
+drafts       draft(state, anchor) / rewind(state, n)   the engine's own drafter (below)
 ```
 
 An engine without `close` stays open until the process exits. The nagaya changes such an engine only through a
@@ -1529,6 +1530,35 @@ taps: lens                                   the final norm and the head of each
 
 Reason: a table that `open` sizes keeps the rule that `pass` never allocates. A vector of 24 layers at 2,048 values
 is 196,608 bytes. Thus a table of 8 entries is 1.5 MiB on a card of 32 GiB.
+
+## Drafts
+
+This section holds the engine's part of the drafts of an engine's own drafter (`docs/milestones.md` milestone 37,
+stage d). **Proposed** 2026-11-30, with the ABI of stage (d1); stage (e) adds the GB10 binding.
+
+```
+limits().drafts: {max_k, cycles, block_cost, draft_cost, rows_exact}?   with the capability `drafts`
+draft(state, anchor) -> {tokens, confidence} | refused | failed         max_k drafts after the anchor
+rewind(state, n) -> ok | refused | failed                               lower the count past refused drafts
+```
+
+- **A block.** The job feeds the last sampled token (the anchor, at the slot's count `n`) and `K` drafts, `K` from 0
+  to `max_k`, in one pass with a logit row for each of the `K + 1` rows. It draws each row with the plain draw (spec
+  11.2, purpose 0) and keeps a draft only when it equals the token drawn before it. Then it rewinds the slot to
+  `n + a + 1`, past the rows of the refused drafts, `a` the count of kept drafts.
+- **`draft`.** It gives `max_k` drafts and a confidence in [0, 1] for each, and changes no byte of the slot's state.
+  A refusal names why (a bad anchor or slot, a count of cycles that the drafter does not read). A failure resets the
+  drafter's context of the slot; the job runs the block with `K` 0. The drafts change no token: they only choose what
+  the pass checks.
+- **`rewind`.** `n` is at least the count before the last pass of the slot and at most the count after it, and the
+  slot had no write, clear or restore since that pass. After it, every part read gives what a plain feed of the
+  kept tokens gives. A refused call changes nothing; a failed one poisons the state (D6).
+- **The limits.** `max_k + 1` rows fit `max_logit_rows` and `max_pass_inputs`. `block_cost[rows - 1]` is the cost of
+  a verify pass of `rows` rows in decode steps, every logit row read; `draft_cost` is the cost of a `draft` call.
+  `cycles` lists the counts of cycles whose passes the drafter reads (empty for an engine with no cycles). An engine
+  with stages declares no drafts in v0, because a verify pass runs whole.
+- **`rows_exact`.** True when each row of a verify pass has the bits of the decode step at its position (design rule 4
+  of milestone 37). Spec 6.14 names what it changes for a decoded head (stage d2).
 
 ## Layer loops
 

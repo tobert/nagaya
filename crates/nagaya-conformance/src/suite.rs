@@ -159,6 +159,7 @@ fn gate_limits(mandatory_bytes: u64) -> Limits {
         control: None,
         layer_loops: None,
         cycles: None,
+        drafts: None,
     }
 }
 

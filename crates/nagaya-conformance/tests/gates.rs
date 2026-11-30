@@ -703,6 +703,7 @@ impl Engine for CellsOnlyConstantRead {
             control: None,
             layer_loops: None,
             cycles: None,
+            drafts: None,
         }
     }
 
@@ -1365,6 +1366,7 @@ impl NanAfterAPass {
             control: None,
             layer_loops: None,
             cycles: None,
+            drafts: None,
         };
         Self {
             limits,
@@ -1530,6 +1532,7 @@ fn limits_with(mandatory_bytes: u64) -> Limits {
         control: None,
         layer_loops: None,
         cycles: None,
+        drafts: None,
     }
 }
 
