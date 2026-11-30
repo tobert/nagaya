@@ -1,7 +1,10 @@
 //! The measure of a batch of decode rows (milestone 37 step 12): tokens each second at 1, 2, 4 and 8 rows.
 //!
 //! The pass has 8 slots of the deploy formats (`e4m3` cache, MXFP8 dense cubins) at 3 cycles. Each slot holds a prefix
-//! of `p` positions, for each `p` of `BATCH_RATE_POSITIONS` (default `4096,131072`). For each count of rows N the gate
+//! of `p` positions, for each `p` of `BATCH_RATE_POSITIONS` (default `4096,131072`), written as seeded finite rows with
+//! no prefill, as the latency gate does (`latency_support`): a step reads only the rows below the position, and its
+//! time does not depend on their values. A prefill of 8 slots of 131,072 positions takes over 30 minutes. For each
+//! count of rows N the gate
 //! runs 2 warm steps, then `STEPS` timed steps: 1 row as a plain pass (`Pass::run_slot`), N rows as a batch
 //! (`Pass::run_batch`). It prints one `TABLE` line for each N: the wall time of a step, the tokens each second of the
 //! batch (N / wall), the time of a step for each row, and the speedup over 1 row. It asserts no speed floor: the brief
@@ -14,6 +17,8 @@
 #![cfg(feature = "cuda")]
 
 mod common;
+#[path = "latency_support/mod.rs"]
+mod latency_support;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -88,14 +93,26 @@ fn tokens_each_second_of_a_batch_at_1_2_4_and_8_rows() {
         )
         .unwrap_or_else(|e| panic!("{e}"));
         let fill = Instant::now();
-        for s in 0..SLOTS {
-            let mut at = 0;
-            while at < p {
-                let rows = (p - at).min(512);
-                let ids: Vec<u32> = (at..at + rows).map(|q| token(s, q)).collect();
-                pass.run_slot(s, 3, &ids, &[]).unwrap_or_else(|e| panic!("{e}"));
-                at += rows;
+        let keys = latency_support::seeded_rows(format, p, 11);
+        let values = latency_support::seeded_rows(format, p, 23);
+        let conv = latency_support::seeded_conv(31);
+        let row = format.row_bytes() * nagaya_mk_inkling2_sm121::spec::KV_HEADS;
+        for slot in pass.slots.iter_mut() {
+            for run in &slot.runs {
+                // A sliding run keeps the last rows of its ring; a full run keeps every row from 0.
+                let from = if run.window != 0 {
+                    p.saturating_sub(run.plane_rows)
+                } else {
+                    0
+                };
+                let n = p - from;
+                slot.write_cells(run.state, false, from, n, &keys[from * row..p * row])
+                    .unwrap_or_else(|e| panic!("{e}"));
+                slot.write_cells(run.state, true, from, n, &values[from * row..p * row])
+                    .unwrap_or_else(|e| panic!("{e}"));
+                slot.write_conv(run.state, &conv).unwrap_or_else(|e| panic!("{e}"));
             }
+            slot.set_position(p).unwrap_or_else(|e| panic!("{e}"));
         }
         eprintln!(
             "cuda_batch_rate: {SLOTS} slots at {p} positions (fill {:?})",
