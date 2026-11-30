@@ -14,10 +14,11 @@ use nagaya::admission::{Factory, GroupDevice, OpenError, PlanError, Registry};
 use nagaya::inventory::{Device, Inventory};
 use nagaya::process::{OpenedEngine, Process, Start};
 use nagaya::profile::{BudgetSpec, EnginePlacement, PlacementProfile, StoreSpec, TierSpec};
-use nagaya_abi::fake::FakeAlways;
+use nagaya_abi::fake::{FakeAlways, FakeDrafter};
 use nagaya_abi::{
-    Capability, Control, ControlItem, Coverage, Engine, Identity, Kind, Lifetime, Limits, MandatoryTerm, Parts,
-    PassError, PassOut, Seal, Segment, SlotLimit, Slots, Tap, Tier,
+    Capability, Control, ControlItem, Coverage, DraftError, DraftOut, Drafts, Engine, FeedRule, Identity, Kind,
+    Lifetime, Limits, MandatoryTerm, Parts, PassError, PassOut, Seal, Segment, SlotLimit, Slots, State, Tap, Tier,
+    WriteResult,
 };
 
 /// What the engines of a factory saw of control vectors: the items of each pass, and each write into the table.
@@ -105,6 +106,47 @@ pub struct WithContextTerm {
     segments: u32,
     starts: Arc<AtomicU64>,
     inputs: nagaya_abi::Inputs,
+    feed: Option<FeedRule>,
+    drafts: DraftLog,
+}
+
+/// What the engines of a factory saw of drafts: each call of `draft` (slot, count of the slot, anchor) and each
+/// `rewind` (slot, count before, count after).
+#[derive(Clone, Debug, Default)]
+pub struct DraftLog(Arc<Mutex<DraftCalls>>);
+
+#[derive(Clone, Debug, Default)]
+pub struct DraftCalls {
+    pub drafts: Vec<(u32, u64, u32)>,
+    pub rewinds: Vec<(u32, u64, u64)>,
+}
+
+impl DraftLog {
+    /// The calls so far. The log is empty after the call.
+    pub fn take(&self) -> DraftCalls {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+impl Drafts for WithContextTerm {
+    fn rewind(&mut self, state: State, n: u64) -> WriteResult {
+        let State::Slot(slot) = state;
+        let before = self.inner.slots().unwrap().slot_high(slot);
+        let result = self.inner.drafts().expect("the fake has a drafter").rewind(state, n);
+        let after = self.inner.slots().unwrap().slot_high(slot);
+        self.drafts.0.lock().unwrap().rewinds.push((slot, before, after));
+        result
+    }
+
+    fn draft(&mut self, state: State, anchor: u32) -> Result<DraftOut, DraftError> {
+        let State::Slot(slot) = state;
+        let count = self.inner.slots().unwrap().slot_high(slot);
+        self.drafts.0.lock().unwrap().drafts.push((slot, count, anchor));
+        self.inner
+            .drafts()
+            .expect("the fake has a drafter")
+            .draft(state, anchor)
+    }
 }
 
 impl Control for WithContextTerm {
@@ -128,6 +170,12 @@ impl Engine for WithContextTerm {
         limits.checkpoint_grain = self.grain;
         limits.max_segments = self.segments;
         limits.inputs = self.inputs;
+        // A feed rule declares that the bits can depend on the count of a pass. The fake's do not, so the claim is
+        // weaker than the truth, and the council treats the engine as one with a feed rule (spec 6.14).
+        if let Some(feed) = self.feed {
+            limits.feed = Some(feed);
+            limits.segments_exact = false;
+        }
         if self.close {
             limits.capabilities.push(Capability::Close);
         }
@@ -232,6 +280,14 @@ impl Engine for WithContextTerm {
             None
         }
     }
+
+    fn drafts(&mut self) -> Option<&mut dyn Drafts> {
+        if self.inner.drafts().is_some() {
+            Some(self)
+        } else {
+            None
+        }
+    }
 }
 
 /// The factory of [`WithContextTerm`] engines.
@@ -276,6 +332,12 @@ pub struct TermFactory {
     /// The inputs that the engine declares. The wrapper takes rows (it folds them into the tokens), so the default is
     /// tokens and rows; a test of an engine with no tower declares tokens.
     pub inputs: nagaya_abi::Inputs,
+    /// The drafter of the engine, or `None` for an engine with no drafts (engine-abi "Drafts").
+    pub drafter: Option<FakeDrafter>,
+    /// The feed rule that the engine declares, or `None` (spec 6.14). The fake's bits do not depend on it.
+    pub feed: Option<FeedRule>,
+    /// What the engines saw of drafts.
+    pub drafts: DraftLog,
 }
 
 impl TermFactory {
@@ -301,6 +363,9 @@ impl TermFactory {
             segments: 1,
             starts: Arc::default(),
             inputs: nagaya_abi::Inputs::TokensAndRows,
+            drafter: None,
+            feed: None,
+            drafts: DraftLog::default(),
         }
     }
 
@@ -324,6 +389,9 @@ impl TermFactory {
         if let Some(limit) = self.cycles {
             inner = inner.with_cycles(limit);
         }
+        if let Some(drafter) = &self.drafter {
+            inner = inner.with_drafts(drafter.clone());
+        }
         WithContextTerm {
             inner,
             bytes: self.bytes,
@@ -338,6 +406,8 @@ impl TermFactory {
             segments: self.segments,
             starts: Arc::clone(&self.starts),
             inputs: self.inputs,
+            feed: self.feed,
+            drafts: self.drafts.clone(),
         }
     }
 }

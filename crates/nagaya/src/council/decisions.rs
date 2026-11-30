@@ -273,6 +273,7 @@ impl Then for DecisionThen {
             Got::Tapped { .. } => Err(ServiceError::internal("a decision read names no tap")),
             Got::Woken => Err(ServiceError::internal("a decision read never waits")),
             Got::Frame(_) | Got::Samples(_) => Err(ServiceError::internal("a decision read makes no audio")),
+            Got::Drafted(_) | Got::Rows(_) => Err(ServiceError::internal("a decision read makes no drafts")),
         }
     }
 }
