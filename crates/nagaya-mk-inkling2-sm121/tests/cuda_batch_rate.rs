@@ -2,13 +2,14 @@
 //!
 //! The pass has 8 slots of the deploy formats (`e4m3` cache, MXFP8 dense cubins) at 3 cycles. Each slot holds a prefix
 //! of `p` positions, for each `p` of `BATCH_RATE_POSITIONS` (default `4096,131072`), written as seeded finite rows with
-//! no prefill, as the latency gate does (`latency_support`): a step reads only the rows below the position, and its
-//! time does not depend on their values. A prefill of 8 slots of 131,072 positions takes over 30 minutes. For each
-//! count of rows N the gate
-//! runs 2 warm steps, then `STEPS` timed steps: 1 row as a plain pass (`Pass::run_slot`), N rows as a batch
-//! (`Pass::run_batch`). It prints one `TABLE` line for each N: the wall time of a step, the tokens each second of the
-//! batch (N / wall), the time of a step for each row, and the speedup over 1 row. It asserts no speed floor: the brief
-//! of the measure gives none.
+//! no prefill, as the latency gate does (`latency_support`): a step reads only the rows below the position. The time
+//! of the attention does not depend on the values, but the routing of the experts does, so a batch can pick more or
+//! fewer distinct experts than after a prefill. A prefill of 8 slots of 131,072 positions takes over 30 minutes.
+//!
+//! For each count of rows N the gate runs 2 warm steps, then `STEPS` timed steps: 1 row as a plain pass
+//! (`Pass::run_slot`), N rows as a batch (`Pass::run_batch`). It prints one `TABLE` line for each N: the wall time of
+//! a step, the tokens each second of the batch (N / wall), the time of a step for each row, and the speedup over 1
+//! row. It asserts no speed floor: the brief of the measure gives none.
 //!
 //! Release, with the CPU lock of a timing ticket:
 //! `INKLING2_MODEL_DIR=<folder> INKLING2_GOLDEN_DIR=<folder> NAGAYA_TEST_CARDS=<pci address> cargo test --release -p
