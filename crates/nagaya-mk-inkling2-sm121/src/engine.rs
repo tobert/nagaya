@@ -6,7 +6,8 @@
 //!
 //! Errors:
 //! - A refused check changes nothing, and the call says `Refused`.
-//! - A failed launch poisons its slot. The slot refuses each call that changes it until a clear.
+//! - A failed launch poisons its slot. The slot refuses each call that changes it until a clear. A batch of decode rows
+//!   (more than one segment) poisons every slot of the batch on a failure after it changed a slot.
 //! - A sticky CUDA error (the 700 class) leaves the context of the GPU unusable. The call that met it gives the
 //!   poison, and each later call of the engine panics, so that the process restarts (spec 8.5).
 
@@ -24,7 +25,7 @@ use nagaya_mk_cuda::driver::CudaDevice;
 use nagaya_mk_cuda::memory::Available;
 
 use crate::health::{after_open_problem, check_logit_rows, is_sticky, weights_problem};
-use crate::held::{Block, CONV_BYTES, Held, Part, Source, check_values};
+use crate::held::{Block, CONV_BYTES, Held, Part, Source, batch_rows, check_values, failure_poisons, zero_conv_slots};
 use crate::identity::{self, TextFacts};
 use crate::pass::step::{Pass, PassConfig};
 use crate::pass::weights::DeviceWeights;
@@ -408,6 +409,87 @@ impl Inkling2Sm121Engine {
     }
 }
 
+impl Inkling2Sm121Engine {
+    /// The pass of a batch of decode rows (milestone 37 step 12): 2 to 8 segments, one token each on its own slot. The
+    /// checks of `Held::check_batch` run first, so a refused batch changes nothing. Each slot at position 0 starts from
+    /// conv states of zeros, then one launch runs every row (`Pass::run_batch`). The outputs are the logits of each
+    /// segment, in the order of the segments. A failure after a slot changed (a zero or a launch) poisons every slot of
+    /// the batch (`held::failure_poisons`).
+    ///
+    /// Proposed: a pass of one segment keeps the plain path, so a lone decode keeps the plain form of the ops.
+    fn pass_batch(&mut self, segments: &[Segment]) -> Result<PassOut, PassError> {
+        let blocks = match self.held.check_batch(segments, self.config.max_block) {
+            Ok(blocks) => blocks,
+            Err(message) => return Err(self.refuse_pass(message)),
+        };
+        if let Some(block) = blocks.iter().find(|b| self.poisoned(b.slot)) {
+            return Err(self.refuse_pass(Self::poisoned_message(block.slot)));
+        }
+        for block in &blocks {
+            let position = self.owner.pass().slots[block.slot].position;
+            assert_eq!(
+                position, block.pos0,
+                "slot {} holds {position} positions in the pass, and the held state says {}. This is a defect of the \
+                 engine: report it",
+                block.slot, block.pos0
+            );
+        }
+        let start = Instant::now();
+        let zeroed = zero_conv_slots(&blocks);
+        for slot in &zeroed {
+            // A row at position 0 starts from conv states of zeros, as a pass at position 0 does.
+            if let Err(message) = self.owner.pass_mut().slots[*slot].clear() {
+                return Err(self.fail_batch(&blocks, message));
+            }
+        }
+        self.owner.pass_mut().launches.clear();
+        let cycles = blocks[0].cycles;
+        let result = self.owner.pass_mut().run_batch(cycles, &batch_rows(&blocks));
+        let logits = match result {
+            Ok(logits) => logits,
+            Err(message) => {
+                let launched = !self.owner.pass().launches.is_empty();
+                let poisoned = blocks.iter().any(|b| self.poisoned(b.slot));
+                if launched || !zeroed.is_empty() || poisoned {
+                    return Err(self.fail_batch(&blocks, message));
+                }
+                return Err(self.refuse_pass(message));
+            }
+        };
+        let outputs = logits
+            .as_chunks::<LOGITS>()
+            .0
+            .iter()
+            .map(|row| Output {
+                name: "logits".to_owned(),
+                dtype: Dtype::F32,
+                bytes: row.iter().flat_map(|value| value.to_le_bytes()).collect(),
+            })
+            .collect();
+        for block in &blocks {
+            self.held.ran(block);
+        }
+        Ok(PassOut {
+            status: PassStatus::Ok,
+            ms: start.elapsed().as_millis() as u64,
+            outputs,
+        })
+    }
+
+    /// A failure of a batch after it may have changed its slots: poison each slot of the batch, and keep the cause.
+    fn fail_batch(&mut self, blocks: &[Block], message: String) -> PassError {
+        self.note_failure(&message);
+        for slot in failure_poisons(blocks) {
+            self.poison(slot);
+        }
+        self.last_error = Some(message.clone());
+        PassError {
+            kind: PassErrorKind::Ran(PassStatus::Poison),
+            message,
+        }
+    }
+}
+
 impl Engine for Inkling2Sm121Engine {
     fn identity(&self) -> Identity {
         self.identity.clone()
@@ -422,6 +504,14 @@ impl Engine for Inkling2Sm121Engine {
     fn pass_bound_ms(&self, segments: &[Segment], taps: &[Tap]) -> Result<Option<std::num::NonZeroU32>, String> {
         if !taps.is_empty() {
             return Ok(None);
+        }
+        if segments.len() > 1 {
+            // A batch of decode rows: each row reads its own cache, so the depth of the rows adds up.
+            let Ok(blocks) = self.held.check_batch(segments, self.config.max_block) else {
+                return Ok(None);
+            };
+            let positions: Vec<usize> = blocks.iter().map(|b| b.pos0).collect();
+            return Ok(crate::bound::batch_bound_ms(&positions, blocks[0].cycles));
         }
         let Ok(block) = self.held.check_pass(segments, self.config.max_block) else {
             return Ok(None);
@@ -438,9 +528,12 @@ impl Engine for Inkling2Sm121Engine {
         self.last_error = None;
         if !taps.is_empty() {
             return Err(self.refuse_pass(format!(
-                "the pass names {} taps; the engine declares no taps yet",
+                "the pass names {} taps; the engine declares no taps yet, for a block or a batch",
                 taps.len()
             )));
+        }
+        if segments.len() > 1 {
+            return self.pass_batch(segments);
         }
         let block = match self.held.check_pass(segments, self.config.max_block) {
             Ok(block) => block,
