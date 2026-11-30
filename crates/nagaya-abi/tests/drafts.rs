@@ -219,7 +219,7 @@ fn right_drafts_follow_the_greedy_chain_or_the_truth_and_wrong_drafts_differ() {
     });
     feed(&mut wrong, 1, &[3, 4, 5]);
     let out = wrong.drafts().unwrap().draft(State::Slot(1), 9).unwrap();
-    assert_ne!(out.tokens[2], 6 % 7);
+    assert_ne!(out.tokens[2], 6);
     assert_eq!(out.tokens[..2], [4, 5]);
     // A rate of 0 gives no right draft.
     let mut none = engine(FakeDrafter {
