@@ -2,11 +2,13 @@
 //! visits 5, 23 and 41 and the output of the final norm, for each row of a block.
 //!
 //! - `taps_move_no_bit_and_do_not_depend_on_the_split`: a pass with taps gives the logits and the slot of a pass without
-//!   them, bit for bit, and the tap rows of a position are the same bits in a block of 17, 16 + 1, 9 + 8 and row by row
-//!   (design rule 4). The chat prompt of the golden file is the input.
-//! - `taps_follow_the_cpu_reference` (needs `MTP_TEXTS` and `MTP_CPU_FEATS`): the cosine of each tap against the features
-//!   of the CPU reference, for the text `MTP_TEXT_NAME`. A report with a loose bound: the quantizer flips of the engine
-//!   move a late row.
+//!   them, bit for bit, with a logit row and with none, and the tap rows and the slot after a position are the same bits
+//!   in a block of 17, 16 + 1, 9 + 8 and row by row (design rule 4). A read that does not match the last call is
+//!   refused. The chat prompt of the golden file is the input.
+//! - `taps_are_the_visits_of_the_golden_tape` (needs `INKLING2_GOLDEN_DIR`): each visit tap is nearest, among the 48 run
+//!   outputs of the tape of the quantized reference, to the output of the run before its visit (4, 22, 40), by a margin
+//!   of 2 times; and the fourth tap is near the tape's final-norm output. A full pass is not bit-close to the tape (the
+//!   quantizer flips grow over the runs), so this gate checks the identity of each row, not its bits.
 //! - `export_taps` (ignored; `MTP_TEXTS`, `MTP_NAMES`, `MTP_FEATS_OUT`): teacher-force the ids of texts through the pass in
 //!   blocks of 512 rows and write `NAME.safetensors` with `feat [T, 4, 2304]` bf16, the input of
 //!   `tools/inkling2_dspark_run.py`.
@@ -17,6 +19,7 @@
 #![cfg(feature = "cuda")]
 
 mod common;
+mod pass_support;
 
 use std::path::PathBuf;
 
@@ -144,6 +147,23 @@ fn taps_move_no_bit_and_do_not_depend_on_the_split() {
         plain_slot,
         "the slot after a pass with taps differs"
     );
+    // A read must name the last call: other rows, or a call with the taps off, are refused (not stale rows).
+    assert!(pass.tap_rows(16).unwrap_err().contains("17 rows"));
+    // A call with no logit row runs the output mix only for the taps: it must move no bit of the slot either.
+    pass.use_taps(false).unwrap();
+    pass.slots[0].zero().unwrap();
+    pass.run_slot(0, 3, &ids, &[]).unwrap_or_else(|e| panic!("{e}"));
+    let plain_quiet = slot_hashes(&pass);
+    assert!(pass.tap_rows(17).unwrap_err().contains("taps off"));
+    pass.use_taps(true).unwrap();
+    pass.slots[0].zero().unwrap();
+    pass.run_slot(0, 3, &ids, &[]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        slot_hashes(&pass),
+        plain_quiet,
+        "the slot after a call with taps and no logit row differs from the same call without taps"
+    );
+    pass.tap_rows(17).unwrap_or_else(|e| panic!("{e}"));
     let floats = |bits: &[u32]| bits.iter().map(|b| f32::from_bits(*b)).collect::<Vec<f32>>();
     let all = floats(&reference);
     assert_eq!(all.len(), 17 * 4 * HIDDEN);
@@ -164,7 +184,12 @@ fn taps_move_no_bit_and_do_not_depend_on_the_split() {
             "the taps of the split {split:?} differ from the block of 17 rows"
         );
         assert_eq!(logits, plain, "the logits of the split {split:?} differ");
-        eprintln!("split {split:?}: taps and logits equal");
+        assert_eq!(
+            slot_hashes(&pass),
+            plain_slot,
+            "the slot after the split {split:?} with taps differs"
+        );
+        eprintln!("split {split:?}: taps, logits and slot equal");
     }
 }
 
@@ -208,70 +233,65 @@ fn run_text(pass: &mut Pass<'_>, norm: &[f32], ids: &[u32]) -> Vec<f32> {
     feat
 }
 
+/// The relative distance `|a - b| / |b|` over whole planes.
+fn rel(a: &[f32], b: &[f32]) -> f64 {
+    let d: f64 = a
+        .iter()
+        .zip(b)
+        .map(|(x, y)| (f64::from(*x) - f64::from(*y)).powi(2))
+        .sum();
+    let n: f64 = b.iter().map(|y| f64::from(*y).powi(2)).sum();
+    (d / n).sqrt()
+}
+
 #[test]
-fn taps_follow_the_cpu_reference() {
-    let (Some(dir), Ok(feats), Ok(name)) = (
-        model_dir(),
-        std::env::var("MTP_CPU_FEATS"),
-        std::env::var("MTP_TEXT_NAME"),
-    ) else {
-        eprintln!("taps_follow_the_cpu_reference: skipped, MTP_CPU_FEATS or MTP_TEXT_NAME is not set");
+fn taps_are_the_visits_of_the_golden_tape() {
+    let Some(dir) = model_dir() else { return };
+    let Some(mut tape) = pass_support::tape("taps_are_the_visits_of_the_golden_tape") else {
         return;
     };
+    let ids = tape.ids();
+    let n = ids.len();
+    let outs: Vec<Vec<f32>> = (0..48).map(|r| tape.f32s(&format!("run{r:02}.out"))).collect();
+    let final_norm_tape = tape.f32s("final_norm");
     let dev = common::gpu::open();
     let weights = DeviceWeights::load(&dev, &dir, |_| {}).unwrap_or_else(|e| panic!("{e}"));
     let norm = final_norm(&weights);
-    let mut pass = open_taps(&dev, &weights, SEQ);
-    let text = texts()
-        .into_iter()
-        .find(|t| t["name"] == name.as_str())
-        .expect("the text is in MTP_TEXTS");
-    let ids = ids_of(&text);
-    let ours = run_text(&mut pass, &norm, &ids);
-    let bytes = std::fs::read(format!("{feats}/{name}.safetensors")).unwrap();
-    let header_len = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
-    let header: serde_json::Value = serde_json::from_slice(&bytes[8..8 + header_len]).unwrap();
-    let [lo, hi] = [0, 1].map(|i| header["feat"]["data_offsets"][i].as_u64().unwrap() as usize);
-    let theirs = bf16_to_f32(&bytes[8 + header_len + lo..8 + header_len + hi]);
-    assert_eq!(
-        theirs.len(),
-        ours.len(),
-        "the CPU features have another shape than the text"
-    );
-    for tap in 0..4 {
-        let mut cos_sum = 0.0;
-        let mut cos_min: f64 = 1.0;
-        let mut rel_sum = 0.0;
-        for r in 0..ids.len() {
-            let at = (r * 4 + tap) * HIDDEN;
-            let (a, b) = (&ours[at..at + HIDDEN], &theirs[at..at + HIDDEN]);
-            let dot: f64 = a.iter().zip(b).map(|(x, y)| *x as f64 * *y as f64).sum();
-            let na: f64 = a.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
-            let nb: f64 = b.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
-            let diff: f64 = a
-                .iter()
-                .zip(b)
-                .map(|(x, y)| (*x as f64 - *y as f64).powi(2))
-                .sum::<f64>()
-                .sqrt();
-            let cos = dot / (na * nb);
-            cos_sum += cos;
-            cos_min = cos_min.min(cos);
-            rel_sum += diff / nb;
-        }
-        let n = ids.len() as f64;
+    let mut pass = open_taps(&dev, &weights, 1024);
+    pass.slots[0].zero().unwrap();
+    pass.run_slot(0, 3, &ids, &[n - 1]).unwrap_or_else(|e| panic!("{e}"));
+    let taps = pass.tap_rows(n).unwrap_or_else(|e| panic!("{e}"));
+    let plane = |k: usize| -> Vec<f32> { (0..n).flat_map(|r| taps.features(r, &norm)[k].clone()).collect() };
+    for (k, visit) in spec::TAP_VISITS.iter().enumerate() {
+        let ours = plane(k);
+        let mut by_run: Vec<(f64, usize)> = outs.iter().enumerate().map(|(r, o)| (rel(&ours, o), r)).collect();
+        by_run.sort_by(|a, b| a.0.total_cmp(&b.0));
         eprintln!(
-            "{name} tap {tap}: mean cosine {:.5}, min cosine {:.5}, mean relative error {:.4}",
-            cos_sum / n,
-            cos_min,
-            rel_sum / n
+            "tap {k} (visit {visit}): nearest run outputs {:?}",
+            by_run[..3]
+                .iter()
+                .map(|(d, r)| format!("run {r}: {d:.4}"))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            by_run[0].1,
+            visit - 1,
+            "tap {k} is not the output of the run before visit {visit}"
         );
         assert!(
-            cos_sum / n > 0.98,
-            "tap {tap} is far from the CPU reference: mean cosine {}",
-            cos_sum / n
+            2.0 * by_run[0].0 < by_run[1].0,
+            "tap {k}: the run before visit {visit} is not nearer by a margin of 2: {:?}",
+            &by_run[..2]
         );
     }
+    let last = plane(3);
+    let to_norm = rel(&last, &final_norm_tape);
+    let to_runs = outs.iter().map(|o| rel(&last, o)).fold(f64::INFINITY, f64::min);
+    eprintln!("tap 3 (final norm): {to_norm:.4} from the tape's final norm, {to_runs:.4} from the nearest run output");
+    assert!(
+        2.0 * to_norm < to_runs,
+        "tap 3 is not the final-norm output: {to_norm} against {to_runs} for a run output"
+    );
 }
 
 #[test]

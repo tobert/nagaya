@@ -5,7 +5,8 @@
 
 TEXTS_JSON is the list of {"name", "kind", "ids", "start"} of prompt_lookup_sim.py. FEATS_DIR/NAME.safetensors holds
 "feat" [T, 4, 2304] bf16: the trunk's features at every position of ids (inputs of layer visits 5, 23, 41 and the
-final-norm output; the lane's features.py writes them with the f32 reference of inkling2_reference.py).
+final-norm output; the ignored test `export_taps` of crates/nagaya-mk-inkling2-sm121/tests/cuda_pass_taps.rs writes
+them from the engine's own taps).
 The blocks follow the real process: the first anchor is ids[start] (the first token the model wrote), the head drafts 7
 tokens, the longest prefix equal to the text is accepted, and the next anchor is the token after the accepted ones.
 Each block is exact given its features: a position's context K/V come from the features at that position only.
