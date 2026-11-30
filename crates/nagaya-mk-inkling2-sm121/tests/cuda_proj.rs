@@ -22,6 +22,8 @@ use nagaya_mk_cuda::repack::repack_bf16;
 use nagaya_mk_cuda::ring::{Ring, Task};
 use nagaya_mk_inkling2_bmg::host::ops::{self, HEAD_DIM};
 use nagaya_mk_inkling2_sm121::cache::{RunCache, pack_row, unpack_row};
+use nagaya_mk_inkling2_sm121::rewind::{ring_rows_written, ring_tail, ring_with_state};
+use nagaya_mk_inkling2_sm121::spec::CONV_RING;
 
 const Q: usize = 3072;
 const REL: usize = 384;
@@ -159,7 +161,7 @@ struct Block {
     /// The key and the value rows of the block, `[rows][1024]`.
     k: Vec<f32>,
     v: Vec<f32>,
-    /// The conv states after the block.
+    /// The conv rings after the block, `[16][1024]` in the order of the positions that end at the end of the block.
     k_state: Vec<f32>,
     v_state: Vec<f32>,
     /// The bytes of the two planes of the cache, as the device holds them after the block.
@@ -286,7 +288,14 @@ fn host_kv(layer: &Layer, inputs: &Inputs, key: bool, list: &[usize], rows: usiz
         }
         out.extend(o);
     }
-    let after: Vec<f32> = (0..3).flat_map(|j| raw(rows as isize - 3 + j)).collect();
+    // The conv ring after the block in the order of its 16 positions: the raw rows of the block, the 3 rows of the
+    // state, and the fill of the rows that hold no state.
+    let after: Vec<f32> = (0..CONV_RING as isize)
+        .flat_map(|j| {
+            let at = rows as isize - CONV_RING as isize + j;
+            if at >= -3 { raw(at) } else { vec![RING_FILL; KV] }
+        })
+        .collect();
     (out, after)
 }
 
@@ -321,7 +330,12 @@ struct Rig<'d> {
     owned: Vec<CUdeviceptr>,
     /// Run the block form (`FLAG_BLOCK_FORM`) instead of the decode form.
     block: bool,
+    /// The conv rings of the key and the value that the last `reset` put in place.
+    rings: std::cell::RefCell<[Vec<f32>; 2]>,
 }
+
+/// The value of the ring rows that hold no state: a wrong read of the ring cannot hide in the bounds.
+const RING_FILL: f32 = 1.0e6;
 
 impl<'d> Rig<'d> {
     fn new(
@@ -348,7 +362,11 @@ impl<'d> Rig<'d> {
         };
         let x = [0, 1, 2].map(|i| up(upload(dev, &inputs.x[i])));
         let rf = [0, 1, 2].map(|i| up(upload(dev, &inputs.rf[i])));
-        let (k_state, v_state) = (up(upload(dev, &inputs.state[0])), up(upload(dev, &inputs.state[1])));
+        let ring_bytes = CONV_RING * KV * 4;
+        let (k_state, v_state) = (
+            up(dev.alloc_device(ring_bytes).unwrap()),
+            up(dev.alloc_device(ring_bytes).unwrap()),
+        );
         let k_slot = up(dev.alloc_device(plane_bytes(plane_rows, format)).unwrap());
         let v_slot = up(dev.alloc_device(plane_bytes(plane_rows, format)).unwrap());
         let mut table = MkTaskTable::default();
@@ -390,6 +408,7 @@ impl<'d> Rig<'d> {
             shared: dev.max_dynamic_shared_bytes().unwrap(),
             owned: owned.into_inner(),
             block: false,
+            rings: std::cell::RefCell::new([Vec::new(), Vec::new()]),
         }
     }
 
@@ -425,18 +444,21 @@ impl<'d> Rig<'d> {
 
     /// One launch of a block of `rows` rows, with the state of `inputs` before it.
     fn run(&mut self, inputs: &Inputs, rows: usize, pos0: u32, grid: u32) -> Block {
-        self.reset(inputs);
+        self.reset(inputs, pos0);
         let task = self.task(rows, pos0);
         self.ring.set(&[task]);
         run_with_watchdog(&self.ring, grid, 288, self.shared);
         self.collect(rows, pos0)
     }
 
-    /// Put the state of `inputs` in place, and clear the output and the two planes.
-    fn reset(&self, inputs: &Inputs) {
-        for (ptr, state) in [(self.k_state, &inputs.state[0]), (self.v_state, &inputs.state[1])] {
-            unsafe { self.dev.copy_htod(ptr, state.as_ptr().cast(), state.len() * 4) }.unwrap();
+    /// Put the state of `inputs` in place in the conv rings for a block at `pos0`, and clear the output and the two
+    /// planes.
+    fn reset(&self, inputs: &Inputs, pos0: u32) {
+        let rings = [0, 1].map(|i| ring_with_state(&inputs.state[i], KV, pos0 as usize, RING_FILL));
+        for (ptr, ring) in [(self.k_state, &rings[0]), (self.v_state, &rings[1])] {
+            unsafe { self.dev.copy_htod(ptr, ring.as_ptr().cast(), ring.len() * 4) }.unwrap();
         }
+        *self.rings.borrow_mut() = rings;
         self.dev
             .memset_zero(self.out, ProjLayout::output_floats(self.max_rows) * 4)
             .unwrap();
@@ -470,6 +492,21 @@ impl<'d> Rig<'d> {
                 })
                 .collect()
         };
+        // The conv rings: the 3 raw rows before the end of the block, and no other row than those of the block moved.
+        let end = pos0 as usize + rows;
+        let written = ring_rows_written(pos0 as usize, rows);
+        let rings = [self.k_state, self.v_state].map(|p| download::<f32>(self.dev, p, CONV_RING * KV));
+        for (ring, before) in rings.iter().zip(self.rings.borrow().iter()) {
+            for r in (0..CONV_RING).filter(|r| !written.contains(r)) {
+                assert!(
+                    ring[r * KV..(r + 1) * KV]
+                        .iter()
+                        .zip(&before[r * KV..(r + 1) * KV])
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "ring row {r} is not a row of the block of {rows} at {pos0}, and it moved"
+                );
+            }
+        }
         Block {
             q: q.to_vec(),
             rel: rel.to_vec(),
@@ -477,8 +514,8 @@ impl<'d> Rig<'d> {
             gate: gate.to_vec(),
             k: unpack(&k_plane),
             v: unpack(&v_plane),
-            k_state: download(self.dev, self.k_state, 3 * KV),
-            v_state: download(self.dev, self.v_state, 3 * KV),
+            k_state: ring_tail(&rings[0], KV, end),
+            v_state: ring_tail(&rings[1], KV, end),
             k_plane,
             v_plane,
         }
@@ -565,7 +602,9 @@ fn the_outputs_equal_the_host_forms() {
         } else {
             (3_060, 1_536)
         };
-        for rows in [1usize, 16] {
+        // A block of 21 rows at position 1 reads the state from the ring rows 14, 15 and 0, and writes the ring from
+        // its row 5: the whole ring after it is checked.
+        for (rows, pos0) in [(1usize, pos0), (16, pos0), (21, 1)] {
             let inputs = make_inputs(&layer, rows, 100 + l as u64);
             let mut rig = Rig::new(&dev, &layer, &inputs, rows, plane_rows, CacheFormat::F32, false);
             let got = rig.run(&inputs, rows, pos0, 48);
@@ -1039,7 +1078,7 @@ impl Rig<'_> {
     /// `[rows][3072]`, and the projection outputs.
     fn chain(&mut self, inputs: &Inputs, rows: usize, pos0: u32, grid: u32, history: &RunCache) -> (Vec<f32>, Block) {
         use nagaya_mk_cuda::attn::{AttnBuffers, AttnShape, table};
-        self.reset(inputs);
+        self.reset(inputs, pos0);
         let dev = self.dev;
         unsafe {
             dev.copy_htod(self.k_slot, history.keys.as_ptr().cast(), history.keys.len())

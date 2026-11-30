@@ -13,7 +13,7 @@ use nagaya_mk_cuda::ring::Task;
 use super::arena::Arena;
 use super::desc::{self, ExpertAddrs, GateInputs, MixShape, MixTable, ProjTable, RouteAddrs};
 use super::layout::{Buf, RunPlan, ScratchKind, ScratchLayout, TaskKind};
-use super::slot::RunSlot;
+use super::slot::{RunSlot, conv_ring_bytes};
 use super::weights::{LayerWeights, expert_format};
 use crate::spec::{HIDDEN, INTERMEDIATE};
 
@@ -318,8 +318,8 @@ pub fn run_tasks(
             env.buf(Buf::ProjOut),
             (env.slot.k_plane.ptr(), env.slot.k_plane.bytes()),
             (env.slot.v_plane.ptr(), env.slot.v_plane.bytes()),
-            (env.slot.conv_ptr(0), 3 * 1024 * 4),
-            (env.slot.conv_ptr(1), 3 * 1024 * 4),
+            (env.slot.conv_ptr(0), conv_ring_bytes(0)),
+            (env.slot.conv_ptr(1), conv_ring_bytes(1)),
             (scratch, region),
         ];
         out.push((TaskKind::Proj, add_writes(task, &writes)));
@@ -371,7 +371,7 @@ pub fn run_tasks(
     {
         let (scratch, region) = env.region(ScratchKind::OutMix);
         let depth = plan.depth_mlp();
-        let om = OutMixShape::new(rows, depth, !plan.first_of_block, !plan.messages)?;
+        let om = OutMixShape::new(rows, depth, !plan.first_of_block, !plan.messages)?.with_pos0(shape.pos0);
         fits(ScratchKind::OutMix, outmix::scratch_floats(rows), region)?;
         let planes: Vec<(u64, u64)> = plan.stack_mlp[..depth - 1]
             .iter()
@@ -412,7 +412,7 @@ pub fn run_tasks(
             env.buf(Buf::R),
             env.rf(Buf::R, rows),
             env.buf(Buf::EOut),
-            (env.slot.conv_ptr(2), 3 * HIDDEN * 4),
+            (env.slot.conv_ptr(2), conv_ring_bytes(2)),
             (scratch, region),
         ];
         out.push((TaskKind::OutMix, add_writes(task, &writes)));
@@ -590,6 +590,7 @@ pub fn run_tasks(
             format,
             rows,
             desc::down_tiles_per_item(rows),
+            shape.pos0,
             &ExpertAddrs {
                 input: a.addr(Buf::Actq),
                 bank: bank.down.ptr(),
@@ -609,14 +610,14 @@ pub fn run_tasks(
                         (a.addr(Buf::Actq), actq_layout.bytes()),
                         (a.addr(Buf::Pairs), route_pair_list_bytes(rows)),
                         env.buf(Buf::R),
-                        (env.slot.conv_ptr(3), 3 * HIDDEN * 4),
+                        (env.slot.conv_ptr(3), conv_ring_bytes(3)),
                     ],
                 ),
                 &[
                     env.buf(Buf::Slots),
                     env.buf(plan.x_out),
                     env.rf(plan.x_out, rows),
-                    (env.slot.conv_ptr(3), 3 * HIDDEN * 4),
+                    (env.slot.conv_ptr(3), conv_ring_bytes(3)),
                     (counters, region),
                 ],
             ),

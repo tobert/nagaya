@@ -64,7 +64,8 @@ fn child(variant: &str) {
     let norm = zeros(2304 * 2);
     let scale = zeros(24 * 128 * 2);
     let conv = zeros(1024 * 4 * 2);
-    let state = zeros(3 * 1024 * 4);
+    // The conv rings of the key and the value: 16 rows (`CONV_RING`).
+    let state = zeros(16 * 1024 * 4);
     // Two planes of 64 rows for 8 heads, f32.
     let slot = zeros(8 * 64 * 512);
     let mut table = MkTaskTable::default();

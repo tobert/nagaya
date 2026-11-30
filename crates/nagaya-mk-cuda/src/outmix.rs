@@ -90,6 +90,9 @@ pub struct OutMixShape {
     /// Run the finisher in items after the matmul, over all the blocks, and not in the one item that arrives last. The
     /// bits are the same. `new` sets it for `SPREAD_MIN_ROWS` rows or more.
     pub spread: bool,
+    /// The position of the first row: the conv ring holds the raw row of position `p` in its row `p % CONV_RING`.
+    /// `new` sets 0; a pass sets the position of each call (`with_pos0`, or a patch of the field `pos0`).
+    pub pos0: usize,
 }
 
 impl OutMixShape {
@@ -112,7 +115,14 @@ impl OutMixShape {
             accumulate,
             norm,
             spread: rows >= SPREAD_MIN_ROWS,
+            pos0: 0,
         })
+    }
+
+    /// The same task at the position `pos0`.
+    pub fn with_pos0(mut self, pos0: usize) -> Self {
+        self.pos0 = pos0;
+        self
     }
 
     /// The same task with the finisher spread over the blocks or not (a test of the bits, a measure of the two forms).
@@ -140,6 +150,8 @@ impl OutMixShape {
         desc.d = buffers.table;
         desc.e = buffers.x;
         desc.layer = self.depth as u32;
+        desc.pos0 =
+            u32::try_from(self.pos0).map_err(|_| format!("the position {} does not fit in 32 bits", self.pos0))?;
         desc.p0 = score_scale();
         desc.scale_bytes = u32::try_from(scratch_floats(self.rows))
             .map_err(|_| "the scratch of OP_OUT_MIX does not fit in 32 bits".to_string())?;
@@ -162,7 +174,7 @@ pub struct OutMixTable {
     pub r_rf: u64,
     /// `r`: the same address as `OutMixBuffers::r`.
     pub r: u64,
-    /// The weight of the convolution (bf16, `[2304][4]`), the conv state (f32, `[3][2304]`), the norm weight of `h_e`
+    /// The weight of the convolution (bf16, `[2304][4]`), the conv ring (f32, `[CONV_RING][2304]`), the norm weight of `h_e`
     /// (f32, 2304, or 0 without the norm), the outputs (`out_floats`) and the query of the mix (f32, 2304).
     pub conv_weight: u64,
     pub conv_state: u64,

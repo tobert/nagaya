@@ -41,6 +41,58 @@ pub const fn conv_ring_row(position: i64) -> usize {
     position.rem_euclid(CONV_RING as i64) as usize
 }
 
+/// A conv ring of `width` columns whose rows of the positions `pos0 - 3 .. pos0` hold `state` (3 rows, oldest first) and
+/// whose other rows hold `fill`: the device form of a 3-row state before a block at `pos0`. A test of an op fills the
+/// other rows with a value that a wrong read cannot hide.
+pub fn ring_with_state<T: Copy>(state: &[T], width: usize, pos0: usize, fill: T) -> Vec<T> {
+    assert_eq!(state.len(), 3 * width, "a conv state holds 3 rows of {width} values");
+    let mut ring = vec![fill; CONV_RING * width];
+    for (j, row) in state.chunks(width).enumerate() {
+        let at = conv_ring_row(pos0 as i64 - 3 + j as i64) * width;
+        ring[at..at + width].copy_from_slice(row);
+    }
+    ring
+}
+
+/// The 3 rows of the positions `position - 3 .. position` of a conv ring of `width` columns, oldest first.
+pub fn state_of_ring<T: Copy>(ring: &[T], width: usize, position: usize) -> Vec<T> {
+    assert_eq!(
+        ring.len(),
+        CONV_RING * width,
+        "a conv ring holds {CONV_RING} rows of {width} values"
+    );
+    (0..3)
+        .flat_map(|j| {
+            let at = conv_ring_row(position as i64 - 3 + j) * width;
+            ring[at..at + width].iter().copied()
+        })
+        .collect()
+}
+
+/// The whole conv ring of `width` columns in the order of the positions `end - CONV_RING .. end`, oldest first. A test
+/// compares it with the host rows of those positions: those of the block, the 3 rows of the state before it, and the
+/// fill of the rows that hold no state.
+pub fn ring_tail<T: Copy>(ring: &[T], width: usize, end: usize) -> Vec<T> {
+    assert_eq!(
+        ring.len(),
+        CONV_RING * width,
+        "a conv ring holds {CONV_RING} rows of {width} values"
+    );
+    (0..CONV_RING as i64)
+        .flat_map(|j| {
+            let at = conv_ring_row(end as i64 - CONV_RING as i64 + j) * width;
+            ring[at..at + width].iter().copied()
+        })
+        .collect()
+}
+
+/// The ring rows that a block of `rows` rows at `pos0` writes: those of its last `min(rows, CONV_RING)` positions.
+pub fn ring_rows_written(pos0: usize, rows: usize) -> Vec<usize> {
+    (pos0 + rows.saturating_sub(CONV_RING)..pos0 + rows)
+        .map(|p| conv_ring_row(p as i64))
+        .collect()
+}
+
 /// How far back a slot can go: the end of the farthest pass and the restored count, since the last clear or restore.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Reach {
@@ -133,6 +185,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_state_goes_into_the_ring_rows_of_its_positions_and_back() {
+        let state: Vec<u32> = (1..=6).collect();
+        // Width 2. At pos0 1 the rows are the positions -2, -1 and 0: the ring rows 14, 15 and 0.
+        let ring = ring_with_state(&state, 2, 1, 0);
+        assert_eq!(&ring[28..32], &[1, 2, 3, 4]);
+        assert_eq!(&ring[0..2], &[5, 6]);
+        assert_eq!(ring.iter().filter(|v| **v != 0).count(), 6);
+        assert_eq!(state_of_ring(&ring, 2, 1), state);
+        for pos0 in [0usize, 2, 3, 15, 16, 17, 4_097] {
+            assert_eq!(state_of_ring(&ring_with_state(&state, 2, pos0, 0), 2, pos0), state);
+        }
+        let tail = ring_tail(&ring, 2, 1);
+        assert_eq!(
+            &tail[26..32],
+            &[1, 2, 3, 4, 5, 6],
+            "the last 3 positions of the tail are the state"
+        );
+        assert_eq!(ring_tail(&ring, 2, 17), tail, "a whole ring later is the same order");
+        assert_eq!(ring_rows_written(14, 3), vec![14, 15, 0]);
+        assert_eq!(ring_rows_written(0, 40), (8..16).chain(0..8).collect::<Vec<_>>());
     }
 
     #[test]

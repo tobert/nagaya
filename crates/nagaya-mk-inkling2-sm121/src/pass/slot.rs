@@ -4,18 +4,28 @@ use nagaya_mk_cuda::attn::{CacheFormat, plane_bytes, row_of};
 use nagaya_mk_cuda::driver::CudaDevice;
 
 use super::dev::Dev;
-use crate::spec::{CONV_ROW, CONV_ROWS, KV_HEADS, KV_ROW, LAYERS, WINDOW, is_full, plane_rows, state_layer};
+use crate::rewind::{Reach, conv_ring_row};
+use crate::spec::{CONV_RING, CONV_ROW, CONV_ROWS, KV_HEADS, KV_ROW, LAYERS, WINDOW, is_full, plane_rows, state_layer};
 
-/// The values of the 4 conv states of a run, in the order of their streams: k, v, attn, mlp. Each holds 3 rows.
+/// The values of the 4 conv states of a run, in the order of their streams: k, v, attn, mlp.
 pub const CONV_STREAM_WIDTHS: [usize; 4] = [KV_ROW, KV_ROW, 2304, 2304];
 
-/// The byte offset of the conv state of `stream` (0 k, 1 v, 2 attn, 3 mlp) in the conv buffer of a run.
+/// The byte offset of the conv ring of `stream` (0 k, 1 v, 2 attn, 3 mlp) in the conv buffer of a run.
 pub fn conv_offset(stream: usize) -> usize {
-    CONV_STREAM_WIDTHS[..stream].iter().sum::<usize>() * CONV_ROWS * 4
+    CONV_STREAM_WIDTHS[..stream].iter().sum::<usize>() * CONV_RING * 4
 }
 
-/// The bytes of the conv buffer of a run: 3 rows of each stream, `f32`.
+/// The bytes of the conv ring of `stream`: `CONV_RING` rows, `f32`.
+pub fn conv_ring_bytes(stream: usize) -> usize {
+    CONV_RING * CONV_STREAM_WIDTHS[stream] * 4
+}
+
+/// The bytes of the conv part of a run (`read_conv`, `write_conv`): 3 rows of 6,656 `f32`, the 4 streams in a row.
 pub const CONV_BYTES: usize = CONV_ROWS * CONV_ROW * 4;
+
+/// The bytes of the conv buffer of a run on the device: a ring of `CONV_RING` raw rows for each stream. The raw row of
+/// position `p` is the ring row `p % CONV_RING` (`rewind::conv_ring_row`), so a rewind needs no save of the state.
+pub const CONV_RING_BYTES: usize = CONV_RING * CONV_ROW * 4;
 
 /// The state of one run of a slot.
 pub struct RunSlot<'d> {
@@ -26,12 +36,15 @@ pub struct RunSlot<'d> {
     pub window: usize,
     pub k_plane: Dev<'d>,
     pub v_plane: Dev<'d>,
-    /// The conv states of the four streams, one after the other (`conv_offset`).
+    /// The conv rings of the four streams, one after the other (`conv_offset`).
     pub conv: Dev<'d>,
+    /// A restore wrote the conv rows in the ring rows 0 to 2 (`write_conv`), and `set_position` has not moved them to
+    /// the rows of their positions yet.
+    pub conv_staged: bool,
 }
 
 impl RunSlot<'_> {
-    /// The device address of the conv state of `stream`.
+    /// The device address of the conv ring of `stream`.
     pub fn conv_ptr(&self, stream: usize) -> u64 {
         self.conv.ptr() + conv_offset(stream) as u64
     }
@@ -46,6 +59,8 @@ pub struct Slot<'d> {
     /// A failed launch can leave the state wrong. A poisoned slot refuses a new pass until it is zeroed.
     pub poisoned: bool,
     pub runs: Vec<RunSlot<'d>>,
+    /// How far back a rewind can take the slot (`crate::rewind`).
+    pub reach: Reach,
 }
 
 impl<'d> Slot<'d> {
@@ -63,7 +78,8 @@ impl<'d> Slot<'d> {
                 window: if is_full(layer) { 0 } else { WINDOW },
                 k_plane: Dev::alloc(dev, bytes)?,
                 v_plane: Dev::alloc(dev, bytes)?,
-                conv: Dev::alloc(dev, CONV_BYTES)?,
+                conv: Dev::alloc(dev, CONV_RING_BYTES)?,
+                conv_staged: false,
             };
             run.k_plane.zero()?;
             run.v_plane.zero()?;
@@ -76,17 +92,20 @@ impl<'d> Slot<'d> {
             position: 0,
             poisoned: false,
             runs,
+            reach: Reach::cleared(),
         })
     }
 
     /// Set the state of every run to zero and the position to 0. This clears the poison.
     pub fn zero(&mut self) -> Result<(), String> {
-        for run in &self.runs {
+        for run in &mut self.runs {
             run.k_plane.zero()?;
             run.v_plane.zero()?;
             run.conv.zero()?;
+            run.conv_staged = false;
         }
         self.position = 0;
+        self.reach = Reach::cleared();
         self.poisoned = false;
         Ok(())
     }
@@ -95,10 +114,12 @@ impl<'d> Slot<'d> {
     /// that it or a restore wrote (the position bounds each read), so a stale row is never read. A zero of the planes
     /// would write the whole slot, which is tens of gigabytes at a long context.
     pub fn clear(&mut self) -> Result<(), String> {
-        for run in &self.runs {
+        for run in &mut self.runs {
             run.conv.zero()?;
+            run.conv_staged = false;
         }
         self.position = 0;
+        self.reach = Reach::cleared();
         self.poisoned = false;
         Ok(())
     }
@@ -212,29 +233,40 @@ impl<'d> Slot<'d> {
         Ok(())
     }
 
-    /// Read the conv state of `state` as `[3][6656]` `f32`, oldest row first. A row holds the four streams in the order
-    /// of [`CONV_STREAM_WIDTHS`]. The device holds one block for each stream.
+    /// The ring rows of the conv part: the rows of the positions `position - 3 .. position`, oldest first, or the rows
+    /// 0 to 2 while a restore has staged them (`write_conv`). A position below 0 is a row of the zero history.
+    fn conv_rows(&self, run: &RunSlot<'_>) -> [usize; CONV_ROWS] {
+        if run.conv_staged {
+            return std::array::from_fn(|j| j);
+        }
+        std::array::from_fn(|j| conv_ring_row(self.position as i64 - CONV_ROWS as i64 + j as i64))
+    }
+
+    /// Read the conv state of `state` as `[3][6656]` `f32`, oldest row first: the raw rows of the 3 positions before
+    /// the position of the slot. A row holds the four streams in the order of [`CONV_STREAM_WIDTHS`]. The device holds
+    /// a ring for each stream.
     pub fn read_conv(&self, state: usize) -> Result<Vec<u8>, String> {
         let run = self.run_of(state)?;
-        let device = run.conv.read(0, CONV_BYTES)?;
+        let device = run.conv.read(0, CONV_RING_BYTES)?;
+        let rows = self.conv_rows(run);
         let mut out = vec![0u8; CONV_BYTES];
-        let mut from = 0;
         let mut column = 0;
-        for width in CONV_STREAM_WIDTHS {
-            for row in 0..CONV_ROWS {
-                let src = from + row * width * 4;
-                let dst = (row * CONV_ROW + column) * 4;
+        for (stream, width) in CONV_STREAM_WIDTHS.into_iter().enumerate() {
+            for (j, ring_row) in rows.iter().enumerate() {
+                let src = conv_offset(stream) + ring_row * width * 4;
+                let dst = (j * CONV_ROW + column) * 4;
                 out[dst..dst + width * 4].copy_from_slice(&device[src..src + width * 4]);
             }
-            from += CONV_ROWS * width * 4;
             column += width;
         }
         Ok(out)
     }
 
-    /// Write the conv state of `state` from `[3][6656]` `f32`. A value must be finite.
-    pub fn write_conv(&self, state: usize, bytes: &[u8]) -> Result<(), String> {
-        let run = self.run_of(state)?;
+    /// Write the conv state of `state` from `[3][6656]` `f32`, oldest row first. A value must be finite. The rows go to
+    /// the ring rows 0 to 2 (the rows of the positions 0 to 2), and [`Slot::set_position`] moves them to the rows of the
+    /// 3 positions before the restored count.
+    pub fn write_conv(&mut self, state: usize, bytes: &[u8]) -> Result<(), String> {
+        self.run_of(state)?;
         if bytes.len() != CONV_BYTES {
             return Err(format!(
                 "a conv state holds {CONV_BYTES} bytes, and the call gives {}. Give {CONV_BYTES} bytes",
@@ -246,22 +278,24 @@ impl<'d> Slot<'d> {
                 "the conv value at byte {at} is not finite. Write the conv state of a real run"
             ));
         }
-        let mut device = vec![0u8; CONV_BYTES];
-        let mut to = 0;
+        let run = &mut self.runs[state];
         let mut column = 0;
-        for width in CONV_STREAM_WIDTHS {
-            for row in 0..CONV_ROWS {
-                let src = (row * CONV_ROW + column) * 4;
-                let dst = to + row * width * 4;
-                device[dst..dst + width * 4].copy_from_slice(&bytes[src..src + width * 4]);
+        for (stream, width) in CONV_STREAM_WIDTHS.into_iter().enumerate() {
+            let mut rows = Vec::with_capacity(CONV_ROWS * width * 4);
+            for j in 0..CONV_ROWS {
+                let src = (j * CONV_ROW + column) * 4;
+                rows.extend_from_slice(&bytes[src..src + width * 4]);
             }
-            to += CONV_ROWS * width * 4;
+            run.conv.write(conv_offset(stream), &rows)?;
             column += width;
         }
-        run.conv.write(0, &device)
+        run.conv_staged = true;
+        Ok(())
     }
 
     /// Set the position of the slot: the count of positions that a restore wrote. This is the position of the next row.
+    /// The conv rows that a restore staged move to the ring rows of the positions `position - 3 .. position`, and a
+    /// rewind cannot go below the restored count. A call with the same position and no staged rows changes nothing.
     pub fn set_position(&mut self, position: usize) -> Result<(), String> {
         if position > self.seq {
             return Err(format!(
@@ -269,7 +303,50 @@ impl<'d> Slot<'d> {
                 self.seq, self.seq
             ));
         }
+        let staged = self.runs.iter().any(|r| r.conv_staged);
+        if position == self.position && !staged {
+            return Ok(());
+        }
+        for run in &mut self.runs {
+            if !run.conv_staged {
+                continue;
+            }
+            for (stream, width) in CONV_STREAM_WIDTHS.into_iter().enumerate() {
+                let at = conv_offset(stream);
+                let rows = run.conv.read(at, CONV_ROWS * width * 4)?;
+                // The staged rows are the ring rows 0 to 2. Read them all before the moves write over them.
+                for j in 0..CONV_ROWS {
+                    let to = conv_ring_row(position as i64 - CONV_ROWS as i64 + j as i64);
+                    run.conv
+                        .write(at + to * width * 4, &rows[j * width * 4..(j + 1) * width * 4])?;
+                }
+            }
+            run.conv_staged = false;
+        }
         self.position = position;
+        self.reach = Reach::restored(position as u64);
+        Ok(())
+    }
+
+    /// Take a pass that ran `rows` rows from the position of the slot: the position moves on, and the reach of a rewind
+    /// with it.
+    pub fn ran(&mut self, rows: usize) {
+        self.position += rows;
+        self.reach.ran(self.position as u64);
+    }
+
+    /// Lower the position of the slot to `to`, after a block of drafts: the rows above it stay, and the next pass writes
+    /// over them before it reads them. It refuses a poisoned slot, staged conv rows and the bounds of
+    /// [`Reach::check`]; a refused call changes nothing.
+    pub fn rewind(&mut self, to: usize) -> Result<(), String> {
+        if self.poisoned {
+            return Err("the slot is poisoned by a failed launch. Clear the slot before a rewind".to_owned());
+        }
+        if self.runs.iter().any(|r| r.conv_staged) {
+            return Err("a restore staged conv rows and set no position. Call set_position first".to_owned());
+        }
+        self.reach.check(self.position as u64, to as u64)?;
+        self.position = to;
         Ok(())
     }
 
@@ -306,12 +383,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_conv_buffer_has_the_four_streams_in_order() {
+    fn a_conv_buffer_has_the_rings_of_the_four_streams_in_order() {
         assert_eq!(conv_offset(0), 0);
-        assert_eq!(conv_offset(1), 3 * 1024 * 4);
-        assert_eq!(conv_offset(2), 3 * 2048 * 4);
-        assert_eq!(conv_offset(3), (3 * 2048 + 3 * 2304) * 4);
-        assert_eq!(conv_offset(3) + 3 * 2304 * 4, CONV_BYTES);
-        assert_eq!(CONV_BYTES, 79_872);
+        assert_eq!(conv_offset(1), 16 * 1024 * 4);
+        assert_eq!(conv_offset(2), 16 * 2048 * 4);
+        assert_eq!(conv_offset(3), (16 * 2048 + 16 * 2304) * 4);
+        assert_eq!(conv_offset(3) + conv_ring_bytes(3), CONV_RING_BYTES);
+        assert_eq!(CONV_RING_BYTES, 425_984);
+        assert_eq!(CONV_BYTES, 79_872, "the part keeps 3 rows");
     }
 }

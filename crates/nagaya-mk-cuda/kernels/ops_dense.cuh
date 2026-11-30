@@ -40,10 +40,12 @@
 //   taps   The merge writes the raw taps to the scratch, `[rows][32]` for the key and again for the value.
 //   k, v   The merge writes the raw rows to the scratch, `[rows][1024]`. The item that merges the last tile of a head (the
 //          taps tile too, on a full layer) runs the finisher: for each row, the short convolution with the
-//          3 rows before it (the raw rows of the block, then the conv state), then the clip of the key to 22.627417 or the
+//          3 rows before it (the raw rows of the block, then the conv ring), then the clip of the key to 22.627417 or the
 //          rms of the value, written to the cache of the attention (see `cache_layout.cuh`): row `pos0 + row` of the head, modulo `layer` rows on a
 //          sliding layer, in f32 (FLAG_F32), bf16 (FLAG_BF16) or e4m3 with a unit scale (no flag).
-//          After the last row it pushes the last 3 raw rows into the conv state. A sliding layer has a fixed
+//          The conv state is a ring of MK_CONV_RING raw rows: position `p` is the row `p % MK_CONV_RING`. The rows
+//          before the block are those of `pos0 - 3 .. pos0`. After the last row the finisher writes the raw rows of the
+//          last `min(rows, MK_CONV_RING)` positions into the ring. A sliding layer has a fixed
 //          convolution (`[1024][4]`, tap 3 on the current row, divisor sqrt(5)). A full layer has a dynamic one
 //          (`[4][1024]` plus the 4 taps of the head, lag 0 on the current row, divisor 3).
 //
@@ -194,10 +196,12 @@ __device__ __forceinline__ void pr_finish_kv(const MkTaskDescriptor& task, const
     const uint32_t rows = task.rows;
     const uint32_t rsel = worker_id() >> 7;
     const uint32_t channel = head * PR_HEAD_DIM + (worker_id() & (PR_HEAD_DIM - 1));
-    // The three rows before the block, oldest first.
-    const float s0 = __ldcg(state + channel);
-    const float s1 = __ldcg(state + PR_KV_WIDTH + channel);
-    const float s2 = __ldcg(state + 2 * PR_KV_WIDTH + channel);
+    // The three rows before the block, oldest first: the ring rows of the positions `pos0 - 3 .. pos0`. The unsigned
+    // wrap below position 0 gives the rows 13 to 15, which hold zeros until a pass reaches position 13.
+    const uint32_t pos0 = task.pos0;
+    const float s0 = __ldcg(state + ((pos0 - 3) & (MK_CONV_RING - 1)) * PR_KV_WIDTH + channel);
+    const float s1 = __ldcg(state + ((pos0 - 2) & (MK_CONV_RING - 1)) * PR_KV_WIDTH + channel);
+    const float s2 = __ldcg(state + ((pos0 - 1) & (MK_CONV_RING - 1)) * PR_KV_WIDTH + channel);
     float w[4];
     for (uint32_t i = 0; i < 4; ++i) {
         // A full layer stores `[lag][1024]`, and a sliding layer stores `[1024][tap]`.
@@ -242,14 +246,12 @@ __device__ __forceinline__ void pr_finish_kv(const MkTaskDescriptor& task, const
         }
     }
     worker_sync();
-    // The conv state after the block: the last 3 of the three old rows and the raw rows.
-    if (rsel == 0) {
-        for (uint32_t j = 0; j < 3; ++j) {
-            const uint32_t index = rows + j;
-            const float v = index < 3 ? (index == 0 ? s0 : (index == 1 ? s1 : s2))
-                                      : __ldcg(raw + static_cast<uint64_t>(index - 3) * PR_KV_WIDTH + channel);
-            state[j * PR_KV_WIDTH + channel] = v;
-        }
+    // The conv ring after the block: the raw rows of the last `min(rows, MK_CONV_RING)` positions, each in the row of its
+    // position. The reads of the ring rows above are done: each worker read its rows before the barrier.
+    static_assert(MK_WORKERS == 2 * PR_HEAD_DIM, "two workers for each channel of a head: rsel is 0 or 1");
+    for (uint32_t r = (rows > MK_CONV_RING ? rows - MK_CONV_RING : 0) + rsel; r < rows; r += 2) {
+        __stcg(state + ((pos0 + r) & (MK_CONV_RING - 1)) * PR_KV_WIDTH + channel,
+               __ldcg(raw + static_cast<uint64_t>(r) * PR_KV_WIDTH + channel));
     }
     worker_sync();
 }

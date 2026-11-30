@@ -551,7 +551,7 @@ impl Parts for Inkling2Sm121Engine {
             self.held.wrote_count(slot, count);
             return WriteResult::Ok;
         }
-        if let Err(message) = self.owner.pass().slots[slot].write_conv(which.state(), bytes) {
+        if let Err(message) = self.owner.pass_mut().slots[slot].write_conv(which.state(), bytes) {
             self.fail_slot(slot, message);
             return WriteResult::Failed;
         }
@@ -640,6 +640,35 @@ impl Parts for Inkling2Sm121Engine {
 }
 
 impl Inkling2Sm121Engine {
+    /// Lower the token count of the slot of `state` to `n` after a block of drafts whose rows above `n` the sampler
+    /// refused. Every state a row writes is keyed by its position, so nothing is saved or run again: the next pass
+    /// writes over the refused rows before it reads them, and no read or snapshot reaches a row above the count. The
+    /// count goes back by at most one block (8 rows) from the end of the farthest pass since the last clear or restore,
+    /// and never below a restored count (`crate::rewind`). A refused call changes nothing.
+    ///
+    /// Proposed: an engine method, not yet the `Drafts` capability of `nagaya-abi`, which belongs to the stage of the
+    /// decode loop.
+    pub fn rewind(&mut self, state: State, n: u64) -> WriteResult {
+        self.guard();
+        self.last_error = None;
+        let slot = match self.held.check_rewind(state, n) {
+            Ok(slot) => slot,
+            Err(message) => return self.refuse(message),
+        };
+        if self.poisoned(slot) {
+            return self.refuse(Self::poisoned_message(slot));
+        }
+        if let Err(message) = self.owner.pass_mut().rewind(slot, n as usize) {
+            // The held rules and the slot keep the same reach, so this is a defect; the slot did not change.
+            return self.refuse(format!(
+                "the held state allows the rewind of slot {slot} to {n}, and the device slot refuses it: {message}. \
+                 This is a defect of the engine: report it"
+            ));
+        }
+        self.held.rewind(slot, n);
+        WriteResult::Ok
+    }
+
     /// Read the rows `from` to `from + n` of a row part of `slot` into `out`.
     fn read_rows(&self, slot: usize, part: Part, from: u64, n: u64, out: &mut [u8]) -> Result<(), String> {
         let value = matches!(part, Part::V(_));

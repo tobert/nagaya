@@ -24,6 +24,8 @@ use nagaya_mk_cuda::protocol::PROFILE_WORDS;
 use nagaya_mk_cuda::repack::repack_bf16;
 use nagaya_mk_cuda::ring::{Ring, Task};
 use nagaya_mk_inkling2_bmg::host::ops;
+use nagaya_mk_inkling2_sm121::rewind::{ring_rows_written, ring_tail, ring_with_state, state_of_ring};
+use nagaya_mk_inkling2_sm121::spec::CONV_RING;
 
 /// The weights of one layer that the task reads.
 struct Layer {
@@ -93,8 +95,14 @@ struct Inputs {
     attn: Vec<f32>,
     x: Vec<f32>,
     planes: Vec<Vec<f32>>,
+    /// The 3 raw rows before the block, oldest first, and the position of the first row: the op reads them from the
+    /// ring rows of the positions `pos0 - 3 .. pos0`.
     state: Vec<f32>,
+    pos0: usize,
 }
+
+/// The value of the ring rows that hold no state: a wrong read of the ring cannot hide in the bounds.
+const RING_FILL: f32 = 1.0e6;
 
 fn make_inputs(case: &Case, rows: usize, seed: u64) -> Inputs {
     let mut rng = Rng::new(seed);
@@ -107,6 +115,8 @@ fn make_inputs(case: &Case, rows: usize, seed: u64) -> Inputs {
             .map(|p| make_rows(rows, WIDTH, seed + 10 + p as u64))
             .collect(),
         state: (0..3 * WIDTH).map(|_| rng.value(2.0)).collect(),
+        // A position that moves with the seed, so that the cases read and write other rows of the ring.
+        pos0: (seed as usize * 7) % 37,
     }
 }
 
@@ -117,7 +127,9 @@ struct Out {
     e: Vec<f32>,
     h: Vec<f32>,
     rf: Vec<f32>,
+    /// The 3 raw rows before the end of the last task, oldest first, from the ring, and the whole ring.
     state: Vec<f32>,
+    ring: Vec<f32>,
 }
 
 /// The device side of one case.
@@ -135,6 +147,9 @@ struct Rig<'d> {
     ring: Ring<'d>,
     shared: u32,
     owned: Vec<CUdeviceptr>,
+    /// The position of the first row of the inputs of the last `prepare`, and the end of the last task built.
+    pos0: std::cell::Cell<usize>,
+    end: std::cell::Cell<usize>,
 }
 
 impl<'d> Rig<'d> {
@@ -148,7 +163,10 @@ impl<'d> Rig<'d> {
         let attn = up(dev.alloc_device(max_rows * K * 4).unwrap());
         let x = up(upload(dev, &inputs.x));
         let r = up(dev.alloc_device(max_rows * WIDTH * 4).unwrap());
-        let state = up(upload(dev, &inputs.state));
+        let state = up(upload(
+            dev,
+            &ring_with_state(&inputs.state, WIDTH, inputs.pos0, RING_FILL),
+        ));
         let out = up(dev.alloc_device(out_floats(max_rows) * 4).unwrap());
         let r_rf = up(dev.alloc_device(max_rows * 4 + 16).unwrap());
         let planes: Vec<(u64, u64)> = inputs
@@ -188,6 +206,8 @@ impl<'d> Rig<'d> {
             ring,
             shared: dev.max_dynamic_shared_bytes().unwrap(),
             owned: owned.into_inner(),
+            pos0: std::cell::Cell::new(inputs.pos0),
+            end: std::cell::Cell::new(inputs.pos0),
         }
     }
 
@@ -204,9 +224,16 @@ impl<'d> Rig<'d> {
     /// are not a prefix of another task's. The stack planes stay at row 0 (the table), so only `r` and the conv sums
     /// change, which is enough to tell a finisher that read `r` before the tiles wrote it.
     fn task_from(&self, rows: usize, spread: bool, row0: usize) -> Task {
+        self.task_at(rows, spread, row0, self.pos0.get())
+    }
+
+    /// `task_from` at the position `pos0` of its first row.
+    fn task_at(&self, rows: usize, spread: bool, row0: usize, pos0: usize) -> Task {
+        self.end.set(pos0 + rows);
         let shape = OutMixShape::new(rows, self.case.planes + 1, self.case.accumulate, true)
             .unwrap()
-            .with_spread(spread);
+            .with_spread(spread)
+            .with_pos0(pos0);
         let desc = shape
             .descriptor(&OutMixBuffers {
                 attn: self.attn + (row0 * K * 4) as u64,
@@ -252,9 +279,10 @@ impl<'d> Rig<'d> {
     /// Upload the state and the rows of `inputs`, and zero `r` and the outputs.
     fn prepare(&self, inputs: &Inputs, rows: usize) {
         let dev = self.dev;
+        self.pos0.set(inputs.pos0);
         unsafe {
-            dev.copy_htod(self.state, inputs.state.as_ptr().cast(), inputs.state.len() * 4)
-                .unwrap();
+            let ring = ring_with_state(&inputs.state, WIDTH, inputs.pos0, RING_FILL);
+            dev.copy_htod(self.state, ring.as_ptr().cast(), ring.len() * 4).unwrap();
             dev.copy_htod(self.attn, inputs.attn.as_ptr().cast(), rows * K * 4)
                 .unwrap();
             dev.copy_htod(self.x, inputs.x.as_ptr().cast(), rows * WIDTH * 4)
@@ -270,12 +298,14 @@ impl<'d> Rig<'d> {
         // The outputs sit at the offsets of `out_offsets(rows)`: `rows` is the count of the launch.
         let all: Vec<f32> = download(dev, self.out, out_floats(rows));
         let (e_at, h_at, rf_at) = out_offsets(rows);
+        let ring: Vec<f32> = download(dev, self.state, CONV_RING * WIDTH);
         Out {
             r: download(dev, self.r, rows * WIDTH),
             e: all[e_at..h_at].to_vec(),
             h: all[h_at..rf_at].to_vec(),
             rf: all[rf_at..].to_vec(),
-            state: download(dev, self.state, 3 * WIDTH),
+            state: state_of_ring(&ring, WIDTH, self.end.get()),
+            ring,
         }
     }
 
@@ -340,6 +370,25 @@ fn host_r(layer: &Layer, case: &Case, inputs: &Inputs, rows: usize) -> (Vec<f32>
     (r, after)
 }
 
+/// The host form of the whole conv ring after a block of `rows` rows, in the order of its 16 positions: the raw sums of
+/// the block, the 3 rows of the state, and the fill of the rows that hold no state.
+fn host_tail(layer: &Layer, inputs: &Inputs, rows: usize) -> Vec<f32> {
+    (0..CONV_RING as isize)
+        .flat_map(|j| {
+            let t = rows as isize - CONV_RING as isize + j;
+            if t >= 0 {
+                let mut o = vec![0f32; WIDTH];
+                ops::matvec_bf16(&layer.wo, &inputs.attn[t as usize * K..(t as usize + 1) * K], &mut o);
+                o
+            } else if t >= -3 {
+                row(&inputs.state, (3 + t) as usize).to_vec()
+            } else {
+                vec![RING_FILL; WIDTH]
+            }
+        })
+        .collect()
+}
+
 /// The host form of the mix, its row factor and `h_e`, for each row of `r`.
 fn host_mix(layer: &Layer, inputs: &Inputs, r: &[f32], rows: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let (mut e, mut rf, mut h) = (Vec::new(), Vec::new(), Vec::new());
@@ -378,18 +427,41 @@ fn the_outputs_equal_the_host_forms() {
     let dev = open();
     for case in CASES {
         let layer = load_layer(ck, case.layer);
-        for rows in [1usize, 16] {
-            let inputs = make_inputs(&case, rows, 100 + case.layer as u64);
+        for (rows, pos0) in [(1usize, 0usize), (1, 14), (16, 2), (16, 4_097), (21, 5)] {
+            let inputs = Inputs {
+                pos0,
+                ..make_inputs(&case, rows, 100 + case.layer as u64)
+            };
             let mut rig = Rig::new(&dev, &layer, case, &inputs, rows, false);
             let got = rig.run(&inputs, rows, 48);
             let (r, after) = host_r(&layer, &case, &inputs, rows);
-            let label = format!("layer {} ({} planes), {rows} rows", case.layer, case.planes);
+            let label = format!("layer {} ({} planes), {rows} rows at {pos0}", case.layer, case.planes);
+            // The op writes the ring rows of its last positions only; the other rows keep their bytes.
+            let before = ring_with_state(&inputs.state, WIDTH, pos0, RING_FILL);
+            let written = ring_rows_written(pos0, rows);
+            for r in (0..CONV_RING).filter(|r| !written.contains(r)) {
+                assert_eq!(
+                    bits(&got.ring[r * WIDTH..(r + 1) * WIDTH]),
+                    bits(&before[r * WIDTH..(r + 1) * WIDTH]),
+                    "{label}: ring row {r} is not a row of the block, and it moved"
+                );
+            }
             assert!(
                 got.r.iter().chain(&got.e).chain(&got.h).all(|v| v.is_finite()),
                 "{label}: not finite"
             );
             let r_err = scaled_error(&got.r, &r, WIDTH);
             let state_err = scaled_error(&got.state, &after, WIDTH);
+            // The whole ring: the raw sums of the last 16 positions, each in the row of its position.
+            let tail_err = scaled_error(
+                &ring_tail(&got.ring, WIDTH, pos0 + rows),
+                &host_tail(&layer, &inputs, rows),
+                WIDTH,
+            );
+            assert!(
+                tail_err <= R_BOUND_EPS,
+                "{label}: ring error {tail_err} over {R_BOUND_EPS}"
+            );
             // The mix of the device `r`: it isolates the finisher from the matmul.
             let (e, rf, h) = host_mix(&layer, &inputs, &got.r, rows);
             let e_err = scaled_error(&got.e, &e, WIDTH);
@@ -591,13 +663,13 @@ fn a_task_that_follows_another_reuses_the_counters_and_keeps_the_bits() {
         rig.ring.set(&[rig.task(first)]);
         run_with_watchdog(&rig.ring, grid, 288, rig.shared);
         rig.ring.zero_device().unwrap();
-        rig.ring.set(&[rig.task_from(second, true, row0)]);
+        rig.ring.set(&[rig.task_at(second, true, row0, inputs.pos0 + first)]);
         run_with_watchdog(&rig.ring, grid, 288, rig.shared);
         let alone = rig.collect(second);
         // Together: one ring of two tasks.
         rig.prepare(&inputs, first);
         rig.ring.zero_device().unwrap();
-        let list = [rig.task(first), rig.task_from(second, true, row0)];
+        let list = [rig.task(first), rig.task_at(second, true, row0, inputs.pos0 + first)];
         rig.ring.set(&list);
         run_with_watchdog(&rig.ring, grid, 288, rig.shared);
         assert!(rig.ring.read_scoreboard().is_ok());
@@ -646,12 +718,14 @@ fn finisher_items_that_spin_while_other_tasks_run_keep_the_bits() {
 
 /// The rows `from..to` of a block, with the conv state `state`.
 fn slice_inputs(all: &Inputs, from: usize, to: usize, state: Vec<f32>) -> Inputs {
+    let pos0 = all.pos0 + from;
     let cut = |v: &[f32], width: usize| v[from * width..to * width].to_vec();
     Inputs {
         attn: cut(&all.attn, K),
         x: cut(&all.x, WIDTH),
         planes: all.planes.iter().map(|p| cut(p, WIDTH)).collect(),
         state,
+        pos0,
     }
 }
 

@@ -61,15 +61,18 @@
 //                the token `t`, with the experts in ascending order.
 //   d            the table: MK_EXPERT_TABLE_AMAX; EXPERT_TABLE_RESIDUAL (`kt` rows of `n` floats, the residual `r`);
 //                EXPERT_TABLE_CONV_WEIGHT (`n` rows of 4 floats, tap 3 weights the current row);
-//                EXPERT_TABLE_CONV_STATE (3 rows of `n` floats, the 3 last sums, oldest first); EXPERT_TABLE_OUT
+//                EXPERT_TABLE_CONV_STATE (the conv ring: MK_CONV_RING rows of `n` floats, the sum of position `p`
+//                in the row `p % MK_CONV_RING`); EXPERT_TABLE_OUT
 //                (`kt` rows of `n` floats, the output `x`; it may be the residual).
 //                EXPERT_TABLE_OUT_RF (`kt` floats: the row factor of each row of `x`).
 //   f            the scratch, `ex_down_scratch_words(n, kt)` words, at 0 and left at 0: one `u32` counter for each column
 //                tile (`n / 64` of them), the counter of the row finisher, rounded up to a multiple of 4 words, and then
 //                2 floats for each token of each tile (the sums of squares of the two halves of the tile).
 // The last item of a column tile does the finisher of the tile. It waits for every live pair, so a pair with no rows
-// still counts. For each token in order it sums the 8 slots in slot order from 0, runs `ops::short_conv` with the state,
-// and writes `x = r + conv`. Then it pushes the last 3 sums into the state. A token has exactly 8 slots.
+// still counts. For each token in order it sums the 8 slots in slot order from 0, runs `ops::short_conv` with the 3 sums
+// before it (of the block, or of the ring at the positions `layer - 3 .. layer`), and writes `x = r + conv`. Then it
+// writes the sums of the last `min(kt, MK_CONV_RING)` tokens into the ring. A token has exactly 8 slots.
+//   layer        the position of the first token, for the conv ring (the DOWN mode only).
 // The row factor of `x`. The finisher of a tile also writes the sum of squares of its 64 values of each token, in two
 // halves of 32 columns, each half in the butterfly of the shuffles (offsets 16, 8, 4, 2, 1). Then it arrives at the
 // counter of the row finisher. The last tile to arrive is the row finisher: for each token it adds the 36 tiles in
@@ -296,7 +299,7 @@ constexpr uint32_t EX_DOWN = 2;
 constexpr uint32_t EXPERT_TABLE_QACT = 1;       // UP: the buffer of quantized activation rows, for `8 * kt` rows.
 constexpr uint32_t EXPERT_TABLE_RESIDUAL = 2;   // DOWN: the residual `r`, `kt` rows of `n` floats.
 constexpr uint32_t EXPERT_TABLE_CONV_WEIGHT = 3;  // DOWN: the weights of `mlp_conv`, `n` rows of 4 floats.
-constexpr uint32_t EXPERT_TABLE_CONV_STATE = 4;   // DOWN: the state of the convolution, 3 rows of `n` floats.
+constexpr uint32_t EXPERT_TABLE_CONV_STATE = 4;   // DOWN: the conv ring, MK_CONV_RING rows of `n` floats.
 constexpr uint32_t EXPERT_TABLE_OUT = 5;          // DOWN: the output `x`, `kt` rows of `n` floats.
 constexpr uint32_t EXPERT_TABLE_OUT_RF = 6;       // DOWN: the row factor of each row of `x`, `kt` floats.
 
@@ -403,8 +406,9 @@ __device__ __forceinline__ float down_slot_sum(const float* slots, uint32_t toke
 
 // The finisher of the column tile `tile` of the down op, in the last of the live pairs that arrive at the tile. For the
 // tokens of the task in order it sums the slots, runs the short convolution `(w0 f[t-3] + w1 f[t-2] + w2 f[t-1] +
-// w3 f[t] + f[t]) / sqrt(5)` (`ops::short_conv`), and writes `x = r + conv`. Then it pushes the last 3 sums into the
-// state. The output of a token does not need the output of the token before it, only the sums, so a chunk of tokens
+// w3 f[t] + f[t]) / sqrt(5)` (`ops::short_conv`), and writes `x = r + conv`. Then it writes the sums of the last
+// `min(tokens, MK_CONV_RING)` tokens into the conv ring: the sum of position `p` is the ring row `p % MK_CONV_RING`, and
+// the position of the first token is the field `layer` of the task (the rows before it are those of `layer - 3 ..`). The output of a token does not need the output of the token before it, only the sums, so a chunk of tokens
 // runs in parallel. A chunk reads the sums of the 3 tokens before it again, and the first chunk reads the state.
 __device__ __forceinline__ void down_finish_tile(const MkTaskDescriptor& task, const MkTaskTable* table, uint32_t tile) {
     const uint32_t n = task.n;
@@ -431,7 +435,8 @@ __device__ __forceinline__ void down_finish_tile(const MkTaskDescriptor& task, c
         for (uint32_t j = lane_row; j < count + 3; j += MK_CONSUMER_THREADS / MK_EXPERT_TILE_ROWS) {
             const int64_t token = static_cast<int64_t>(first) + j - 3;
             sums[j * MK_EXPERT_TILE_ROWS + column] =
-                token < 0 ? __ldcg(state + (3 + token) * n + col) : down_slot_sum(slots, static_cast<uint32_t>(token), n, col);
+                token < 0 ? __ldcg(state + ((task.layer + static_cast<uint32_t>(token)) & (MK_CONV_RING - 1)) * n + col)
+                          : down_slot_sum(slots, static_cast<uint32_t>(token), n, col);
         }
         worker_sync();
         for (uint32_t j = lane_row; j < count; j += MK_CONSUMER_THREADS / MK_EXPERT_TILE_ROWS) {
@@ -456,22 +461,12 @@ __device__ __forceinline__ void down_finish_tile(const MkTaskDescriptor& task, c
         }
         worker_sync();
     }
-    // The new state: the last 3 of the sums `state[0..3]`, `f[0..tokens]`. The values go to registers first, because
-    // the new rows overlap the old ones.
-    float next[3] = {0.0f, 0.0f, 0.0f};
-    if (tid < MK_EXPERT_TILE_ROWS) {
-#pragma unroll
-        for (uint32_t j = 0; j < 3; ++j) {
-            const int64_t token = static_cast<int64_t>(tokens) - 3 + j;
-            next[j] = token < 0 ? __ldcg(state + (3 + token) * n + col) : down_slot_sum(slots, static_cast<uint32_t>(token), n, col);
-        }
-    }
-    worker_sync();
-    if (tid < MK_EXPERT_TILE_ROWS) {
-#pragma unroll
-        for (uint32_t j = 0; j < 3; ++j) {
-            __stcg(state + static_cast<uint64_t>(j) * n + col, next[j]);
-        }
+    // The conv ring after the block: the sums of the last `min(tokens, MK_CONV_RING)` tokens, each in the ring row of
+    // its position. The ring rows were read in the first chunk, before its barrier.
+    for (uint32_t j = (tokens > MK_CONV_RING ? tokens - MK_CONV_RING : 0) + lane_row; j < tokens;
+         j += MK_CONSUMER_THREADS / MK_EXPERT_TILE_ROWS) {
+        __stcg(state + static_cast<uint64_t>((task.layer + j) & (MK_CONV_RING - 1)) * n + col,
+               down_slot_sum(slots, j, n, col));
     }
     // The row finisher: the last tile to arrive adds the sums of squares of all the tiles. The sums of this tile are
     // written, so the barrier comes first and the release of the add publishes them.

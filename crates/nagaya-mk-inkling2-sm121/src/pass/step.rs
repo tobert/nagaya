@@ -416,6 +416,17 @@ impl<'d> Pass<'d> {
         Ok(())
     }
 
+    /// Lower the position of slot `slot` to `to` after a block of drafts (`Slot::rewind`): by at most one block from
+    /// the end of its farthest pass. The rows above `to` stay, and the next call writes over them before it reads them.
+    /// A refused call changes nothing.
+    pub fn rewind(&mut self, slot: usize, to: usize) -> Result<(), String> {
+        let count = self.slots.len();
+        let state = self.slots.get_mut(slot).ok_or_else(|| {
+            format!("the pass has {count} slots, and the call names slot {slot}. Name a slot below {count}")
+        })?;
+        state.rewind(to).map_err(|why| format!("slot {slot}: {why}"))
+    }
+
     /// Drop the rings of all shapes. The next call builds its ring again.
     pub fn forget_rings(&mut self) {
         drop(self.ring.take_list());
@@ -495,7 +506,7 @@ impl<'d> Pass<'d> {
         self.host = HostTime::default();
         let result = self.run_with(slot, cycles, ids, logit_first, logit_span, pos0);
         if result.is_ok() {
-            self.slots[slot].position += rows;
+            self.slots[slot].ran(rows);
         }
         if let Some(launch) = self.launches.last() {
             self.host.prep = self.ring.last_prep();
@@ -589,8 +600,9 @@ impl<'d> Pass<'d> {
         Ok(())
     }
 
-    /// Set the fields of the loaded shape that move between calls: the position of the first row in PROJ and ATTN, and
-    /// the chunks of ATTN with the count of its items. The ranges of each task stay as they were, so the ring plans
+    /// Set the fields of the loaded shape that move between calls: the position of the first row in PROJ, ATTN and
+    /// OUT_MIX (`pos0`) and in DOWN (`layer`; its `pos0` is the tiles of an item), and the chunks of ATTN with the count
+    /// of its items. The three ops with a conv state index its ring by the position. The ranges of each task stay as they were, so the ring plans
     /// nothing (`Ring::patch`). A task that writes the cache or the scratch declares the whole plane or region.
     fn patch(&mut self, key: ShapeKey, rows: usize, pos0: usize) -> Result<(), String> {
         let built = &self.built[&key];
@@ -598,7 +610,8 @@ impl<'d> Pass<'d> {
         for p in &built.patches {
             let mut task = self.ring.task(p.input).clone();
             match p.kind {
-                TaskKind::Proj => task.desc.pos0 = pos0 as u32,
+                TaskKind::Proj | TaskKind::OutMix => task.desc.pos0 = pos0 as u32,
+                TaskKind::Down => task.desc.layer = pos0 as u32,
                 TaskKind::Attn => {
                     let run = &slot.runs[self.plans[key.cycles - 1][p.plan].state];
                     let shape = AttnShape::new(rows, pos0, run.window, run.plane_rows, slot.format)?;
@@ -683,7 +696,10 @@ impl<'d> Pass<'d> {
                 .then(|| TAP_VISITS.iter().position(|v| *v == plan.run + 1))
                 .flatten();
             for (kind, task) in tasks {
-                if matches!(kind, TaskKind::Proj | TaskKind::Attn) {
+                if matches!(
+                    kind,
+                    TaskKind::Proj | TaskKind::Attn | TaskKind::OutMix | TaskKind::Down
+                ) {
                     patches.push(Patch {
                         input: list.len(),
                         kind,

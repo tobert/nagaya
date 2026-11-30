@@ -66,7 +66,7 @@ pub const RING_ROWS: usize = sliding_ring_rows(WINDOW, MAX_BLOCK);
 pub const RING_ALLOC: usize = sliding_ring_rows(WINDOW, MAX_BLOCK + 8);
 /// The rows of the ring of each conv stream of a run. The raw row of position `p` lives in row `p % CONV_RING`
 /// (`rewind::conv_ring_row`), so a rewind needs no save of the conv state.
-pub const CONV_RING: usize = 16;
+pub const CONV_RING: usize = nagaya_mk_cuda::protocol::CONV_RING;
 /// The format of the cache when the config names none. An f32 cache is the oracle form (`CacheFormat`).
 pub const DEFAULT_CACHE: CacheFormat = CacheFormat::F32;
 pub const MAX_QUANTUM_MS: u32 = 5_000;
@@ -106,7 +106,7 @@ pub fn plane_rows(seq: usize, s: usize) -> usize {
     if is_full(state_layer(s)) {
         seq.next_multiple_of(ATTN_CHUNK_KEYS)
     } else {
-        RING_ROWS
+        RING_ALLOC
     }
 }
 
@@ -119,7 +119,7 @@ pub fn rounded(bytes: usize) -> usize {
 /// is always f32.
 pub fn slot_bytes(seq: usize, extra: usize, format: CacheFormat) -> u64 {
     (0..LAYERS + extra)
-        .map(|s| (rounded(plane_bytes(plane_rows(seq, s), format) * 2) + rounded(CONV_ROWS * CONV_ROW * 4)) as u64)
+        .map(|s| (rounded(plane_bytes(plane_rows(seq, s), format) * 2) + rounded(CONV_RING * CONV_ROW * 4)) as u64)
         .sum()
 }
 
@@ -550,6 +550,10 @@ pub fn identity_numbers(config: &Config) -> BTreeMap<String, String> {
     map.insert("quant".to_owned(), QUANT_MODE.to_owned());
     map.insert("max_block".to_owned(), config.max_block.to_string());
     map.insert("ring_rows".to_owned(), RING_ROWS.to_string());
+    // The layout of the device state that a rewind needs: the conv ring and the rows of a sliding plane. The parts that
+    // a snapshot holds do not change (`STATE_LAYOUT`), and the kernels that use the conv ring change `cubin_blake3`.
+    map.insert("conv_ring".to_owned(), CONV_RING.to_string());
+    map.insert("ring_alloc".to_owned(), RING_ALLOC.to_string());
     map.insert("cache".to_owned(), cache_name(config.cache).to_owned());
     map.insert("cycles".to_owned(), DEFAULT_CYCLES.to_string());
     map.insert("extra_runs".to_owned(), config.extra_runs.to_string());
@@ -641,11 +645,11 @@ mod tests {
         assert!(Config { extra_runs: 48, ..base }.check().is_ok());
     }
 
-    /// The bytes of the conv part of one state: 3 rows of 6,656 `f32` values.
-    const CONV_BYTES: u64 = 3 * 6_656 * 4;
-    /// The bytes of the two planes of a sliding state: 1,536 rows of 1,024 values, for the keys and the values.
-    const SLIDING_F32: u64 = 2 * 1_536 * 1_024 * 4;
-    const SLIDING_E4M3: u64 = 2 * 1_536 * 1_024;
+    /// The bytes of the conv rings of one state on the device: 16 rows of 6,656 `f32` values.
+    const CONV_BYTES: u64 = 16 * 6_656 * 4;
+    /// The bytes of the two planes of a sliding state: 1,792 rows of 1,024 values, for the keys and the values.
+    const SLIDING_F32: u64 = 2 * 1_792 * 1_024 * 4;
+    const SLIDING_E4M3: u64 = 2 * 1_792 * 1_024;
 
     #[test]
     fn the_state_plan_holds_eight_full_and_forty_sliding_states() {
@@ -667,36 +671,36 @@ mod tests {
         assert_eq!(plane_rows(409_600, 5), 409_600);
         assert_eq!(
             plane_rows(409_600, 0),
-            1_536,
-            "a ring of the window and a block of 512, with no spill"
+            1_792,
+            "a ring of the window, a block of 512 and a rewind of 8, in whole chunks of 256"
         );
-        assert_eq!(plane_rows(409_600, 24), 1_536, "state 24 is layer 6, a sliding layer");
+        assert_eq!(plane_rows(409_600, 24), 1_792, "state 24 is layer 6, a sliding layer");
         assert_eq!(plane_rows(1_000, 5), 1_024, "a full state rounds up to a chunk of 256");
         assert_eq!(plane_rows(409_600, 29), 409_600, "state 29 is layer 11, a full layer");
     }
 
     #[test]
     fn slot_bytes_are_exact_for_each_length_and_format() {
-        // Each full state holds two planes of `seq` rows of 1,024 values, and each sliding state two planes of 1,536
+        // Each full state holds two planes of `seq` rows of 1,024 values, and each sliding state two planes of 1,792
         // rows. A value is 4 bytes in an f32 cache and 1 byte in an e4m3 cache. Rows are 64-byte multiples.
         let formula =
             |seq: u64, per_value: u64, sliding: u64| 8 * (2 * seq * 1_024 * per_value) + 40 * sliding + 48 * CONV_BYTES;
-        assert_eq!(SLIDING_F32, 12_582_912);
-        assert_eq!(SLIDING_E4M3, 3_145_728);
-        assert_eq!(CONV_BYTES, 79_872);
+        assert_eq!(SLIDING_F32, 14_680_064);
+        assert_eq!(SLIDING_E4M3, 3_670_016);
+        assert_eq!(CONV_BYTES, 425_984);
         let f32_ = CacheFormat::F32;
         let e4m3 = CacheFormat::E4m3;
-        assert_eq!(slot_bytes(32_768, 24, f32_), 2_654_633_984);
-        assert_eq!(slot_bytes(409_600, 24, f32_), 27_350_695_936);
-        assert_eq!(slot_bytes(524_288, 24, f32_), 34_866_888_704);
-        assert_eq!(slot_bytes(32_768, 24, e4m3), 666_533_888);
-        assert_eq!(slot_bytes(409_600, 24, e4m3), 6_840_549_376);
-        assert_eq!(slot_bytes(524_288, 24, e4m3), 8_719_597_568);
+        assert_eq!(slot_bytes(32_768, 24, f32_), 2_755_133_440);
+        assert_eq!(slot_bytes(409_600, 24, f32_), 27_451_195_392);
+        assert_eq!(slot_bytes(524_288, 24, f32_), 34_967_388_160);
+        assert_eq!(slot_bytes(32_768, 24, e4m3), 704_118_784);
+        assert_eq!(slot_bytes(409_600, 24, e4m3), 6_878_134_272);
+        assert_eq!(slot_bytes(524_288, 24, e4m3), 8_757_182_464);
         // A bf16 cache has 2 bytes for each value: between the f32 and the e4m3 cache. Proposed.
         let bf16 = CacheFormat::Bf16;
-        assert_eq!(slot_bytes(32_768, 24, bf16), 1_329_233_920);
-        assert_eq!(slot_bytes(409_600, 24, bf16), 13_677_264_896);
-        assert_eq!(slot_bytes(524_288, 24, bf16), 17_435_361_280);
+        assert_eq!(slot_bytes(32_768, 24, bf16), 1_387_790_336);
+        assert_eq!(slot_bytes(409_600, 24, bf16), 13_735_821_312);
+        assert_eq!(slot_bytes(524_288, 24, bf16), 17_493_917_696);
         for seq in [32_768u64, 409_600, 524_288] {
             assert_eq!(slot_bytes(seq as usize, 24, bf16), formula(seq, 2, 2 * SLIDING_E4M3));
             assert_eq!(slot_bytes(seq as usize, 24, f32_), formula(seq, 4, SLIDING_F32));
@@ -777,14 +781,14 @@ mod tests {
         lim.check().unwrap();
         let bytes = |name: &str| lim.memory.mandatory.iter().find(|t| t.name == name).unwrap().bytes;
         assert_eq!(bytes("weights"), 18_889_360_896);
-        assert_eq!(bytes("kv"), 34_866_888_704);
+        assert_eq!(bytes("kv"), 34_967_388_160);
         // The work: 512 rows of 65,536 `f32` values, the scratch, and the ring. The tower of images has no reserve.
         assert_eq!(bytes("work"), 134_217_728 + 415_236_192 + (2_049 * 4 + 262_144));
         assert_eq!(bytes("pinned"), 262_144 + 6_144 + 67_108_864);
         assert_eq!(lim.slots.len(), 1);
         assert_eq!(
             (lim.slots[0].count, lim.slots[0].tokens, lim.slots[0].bytes),
-            (1, 524_288, 34_866_888_704)
+            (1, 524_288, 34_967_388_160)
         );
         let cycles = lim.cycles.unwrap();
         assert_eq!((cycles.min, cycles.max, cycles.default), (1, 3, 3));
@@ -843,10 +847,12 @@ mod tests {
             host,
             vec![
                 ("cache", "f32"),
+                ("conv_ring", "16"),
                 ("cycles", "3"),
                 ("extra_runs", "36"),
                 ("max_block", "256"),
                 ("quant", QUANT_MODE),
+                ("ring_alloc", "1792"),
                 ("ring_rows", "1536"),
                 ("state", "3"),
             ]

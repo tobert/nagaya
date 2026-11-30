@@ -15,9 +15,10 @@
 // arrives last in the group of a tile merges the 4 partials in slice order. Then, in the same item and for the 16
 // channels of the tile, over all the rows of the task:
 //   1. The merge writes the raw sums `o` to the scratch, as `[tile][row][16]`.
-//   2. The convolution: row `t` takes the 3 rows before it from the raw sums, or from the state before the block. The
-//      sum is `w0 p3 + w1 p2 + w2 p1 + w3 o`, as in `ops::short_conv`. The result goes to `c` (`r` with FLAG_ACCUMULATE:
-//      `x + conv`). The state after the block is the last 3 raw rows. The state rows of the tile are not read again.
+//   2. The convolution: row `t` takes the 3 rows before it from the raw sums, or from the conv ring: the raw row of
+//      position `p` is the ring row `p % MK_CONV_RING`, and the rows before the block are those of `pos0 - 3 .. pos0`.
+//      The sum is `w0 p3 + w1 p2 + w2 p1 + w3 o`, as in `ops::short_conv`. The result goes to `c` (`r` with
+//      FLAG_ACCUMULATE: `x + conv`). Then the raw rows of the last `min(rows, MK_CONV_RING)` positions go into the ring.
 //   3. The item arrives at the counter of the 144 tiles. With no finisher items (`items` = 576), the item that arrives last
 //      runs the finisher for every row, in order. With finisher items (below), it only arrives.
 // The finisher items. A task can have `ceil(rows / MK_OUT_MIX_FINISH_ROWS)` items after the 576 of the matmul. Item
@@ -37,7 +38,8 @@
 //
 // The descriptor: a = the attention output (f32, `[rows][3072]`), b = the repacked `wo`, c = `r` (f32, `[rows][2304]`),
 // d = the task table, e = `x` (f32, `[rows][2304]`, with FLAG_ACCUMULATE, else 0), f = the scratch, n = 2304, k = 3072,
-// kt = 768, group_items = 4, items = 576, item_bytes = 16 * kt * 2, rows = 1 to 512, layer = the depth of the stack
+// kt = 768, group_items = 4, items = 576, item_bytes = 16 * kt * 2, rows = 1 to 512, pos0 = the position of the first
+// row (the conv ring), layer = the depth of the stack
 // (the rows of the blocks, then `r`: 2 to 5), p0 = the scale of a score, 2304^-0.5, scale_bytes = the floats of the
 // scratch that the host gives (checked), flags = FLAG_ACCUMULATE and FLAG_NORM, in any mix.
 // The scratch, in floats: 144 counters of the tiles, the counter of the tiles that are done (word 144, used with
@@ -50,8 +52,8 @@
 //
 // The table (`OUT_MIX_TABLE_*` in `src/protocol.rs`): slots 0 to 4 are the stack as `OP_MIX` has it: the planes B[0..],
 // then `r` at the slot `layer - 1`, and slots 5 to 9 are their row factors. The slot of the factors of `r` points to
-// `rows` floats that this op writes. Slot 10 is the convolution weight (bf16, `[2304][4]`), 11 the conv state (f32,
-// `[3][2304]`, oldest row first), 12 the norm weight of `h_e` (f32, 2304, with FLAG_NORM), 13 the outputs (f32): `e`
+// `rows` floats that this op writes. Slot 10 is the convolution weight (bf16, `[2304][4]`), 11 the conv ring (f32,
+// `[MK_CONV_RING][2304]`), 12 the norm weight of `h_e` (f32, 2304, with FLAG_NORM), 13 the outputs (f32): `e`
 // `[rows][2304]`, then `h_e` `[rows][2304]`, then the row factors of `e` `[rows]`, 14 the query (f32, 2304), and slot 15
 // must be 0.
 
@@ -243,7 +245,7 @@ __device__ __forceinline__ bool om_tile_item(const MkTaskDescriptor& task, const
 #pragma unroll
         for (uint32_t lag = 1; lag <= 3; ++lag) {
             p[lag - 1] = t >= lag ? __ldcg(tile_raw + i - static_cast<uint64_t>(lag) * MM_TILE)
-                                  : __ldcg(state + static_cast<uint64_t>(3 + t - lag) * OM_WIDTH + channel);
+                                  : __ldcg(state + ((task.pos0 + t - lag) & (MK_CONV_RING - 1)) * OM_WIDTH + channel);
         }
         float w[4];
 #pragma unroll
@@ -259,22 +261,16 @@ __device__ __forceinline__ bool om_tile_item(const MkTaskDescriptor& task, const
     }
     worker_sync();
     OM_STAMP(3);
-    // The state after the block: the last 3 of the three old rows and the raw rows. Only this item reads these channels.
-    // A worker holds its new value in a register until every worker has read, because the new rows replace the old rows.
+    // The ring after the block: the raw rows of the last `min(rows, MK_CONV_RING)` positions, each in the row of its
+    // position. Only this item reads these channels, and the barrier above ends its reads of the ring.
+    static_assert(MK_CONV_RING * MM_TILE == MK_WORKERS, "one worker for each value of the last ring rows of a tile");
     {
         const uint32_t i = worker_id();
-        const bool mine = i < 3 * MM_TILE;
-        const uint32_t j = i / MM_TILE;
+        const uint32_t r = (rows > MK_CONV_RING ? rows - MK_CONV_RING : 0) + i / MM_TILE;
         const uint32_t c = i % MM_TILE;
-        const uint32_t index = rows + j;
-        float keep = 0.0f;
-        if (mine) {
-            keep = index < 3 ? __ldcg(state + index * OM_WIDTH + tile * MM_TILE + c)
-                             : __ldcg(tile_raw + static_cast<uint64_t>(index - 3) * MM_TILE + c);
-        }
-        worker_sync();
-        if (mine) {
-            __stcg(state + j * OM_WIDTH + tile * MM_TILE + c, keep);
+        if (r < rows) {
+            __stcg(state + ((task.pos0 + r) & (MK_CONV_RING - 1)) * OM_WIDTH + tile * MM_TILE + c,
+                   __ldcg(tile_raw + static_cast<uint64_t>(r) * MM_TILE + c));
         }
     }
 

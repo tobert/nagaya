@@ -66,7 +66,7 @@ fn child(variant: &str) {
         r,
         r_rf,
         conv_weight: zeros(2304 * 4 * 2),
-        conv_state: zeros(3 * 2304 * 4),
+        conv_state: zeros(16 * 2304 * 4),
         norm_weight: zeros(2304 * 4),
         out: zeros(out_floats(rows) * 4),
         query: zeros(2304 * 4),
