@@ -1834,7 +1834,8 @@ bootstrap config. The code takes it as a start parameter, so the tests use a sho
 timeout, and the watchdog would end the process. This is not measured.
 
 **A long pass (engine-abi D8).** An engine can declare a bound for one pass
-that is longer than `max_quantum_ms`. Then the watchdog keeps a deadline for that pass alone.
+that is longer than `max_quantum_ms`. Then the watchdog keeps a deadline for that pass alone. The pass is one segment,
+or a batch of decode rows: several segments of one token each.
 
 - Before each pass, the group asks the engine for the bound of the pass (`pass_bound_ms`). A pass with no bound runs
   under the timeout, as before.

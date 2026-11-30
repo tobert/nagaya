@@ -935,8 +935,11 @@ Before this rule, the watchdog did not read `max_quantum_ms`. It stopped the pro
   It is a host call that does no device work and changes no state. `Some(b)` declares a long pass. `Err` refuses the
   pass before it runs.
 - `Limits::check_pass_bound` holds the rules of `b`. The engine declares a ceiling, and `b` is more than
-  `max_quantum_ms` and at most the ceiling. The pass holds one segment. A bound that breaks a rule refuses the pass
-  before it runs.
+  `max_quantum_ms` and at most the ceiling. The pass holds one segment (a long block), or it is a batch of decode
+  rows: several segments, each one token with no rows. A bound that breaks a rule refuses the pass before it runs.
+  - The batch rule was decided 2026-11-29. Reason: in a batch each row reads its own cache, so 8 rows deep in long
+    slots pass the quantum (GB10 binding, "A batch of decode rows"). The watchdog arms the deadline of a batch as for
+    a long block.
 - The process asks for the bound of each pass just before the pass, after the scheduler chose the quantum. A long
   pass keeps the order of classes. The scheduler runs the ready quantum of the highest rank, and it joins only
   plain decode rows of one token.
