@@ -8,6 +8,7 @@ pub mod build;
 mod cartridges;
 pub mod control;
 pub mod decisions;
+pub mod drafts;
 pub mod ensemble;
 pub mod error;
 pub mod generations;
