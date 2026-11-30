@@ -1155,6 +1155,18 @@ Do the steps in this order. Each step ends with the checks green.
       the switch: `max_segments` 8 and `decode_rows_alone`) are built. Open: the measure of tokens each second at 1,
       2, 4 and 8 rows (`cuda_batch_rate`), which runs with the final gate run of the step. 16 rows are out of scope
       with one attention task for each row.
+    - **Known limits** (review of stage B2, 2026-11-29):
+      - A refused batch fails all of its jobs: `jobs::split` gives the error of a pass to each segment
+        (`crates/nagaya/src/jobs.rs`). It cannot happen today: the process joins only plain decode rows of distinct
+        jobs, and a job holds one slot. The process does not check that the slots are distinct, so a later change to
+        the joins must keep that true or split the refusal.
+      - The test that a reply of a shared pass keeps its head runs on the fake only, and its replies join only when
+        both are in decode at once. So it retries on a fresh nagaya up to 5 times. A deterministic join needs a hook
+        in the scheduler (a join window), which v0 sets to 0 ms.
+      - `fail_batch` is reached by a fault that a test asks for (`fail_next_batch_for_test`), after the zero of the
+        conv states and before the launch. A real failure of a launch needs a fault of the GPU.
+      - The conformance gate `decode_rows_alone_bits` checks the declaration of D11 rule 8 (`cuda_engine_conformance`
+        runs it at 2 rows).
 13. **Vision and the lab.** The vision tower, the taps and the control vectors.
 14. **Deploy and review.** Add `deploy/dgx-spark/` and a `nagaya.service` on the GB10 machine. Run `gogi-conformance`.
     Run kaibo review rounds with a cast of another model family.
