@@ -13,6 +13,11 @@
 //! the sliding plane (1791, 1792) and 4097; each runs every `(K, a)` back to back from its start, so the cases also
 //! cover every residue of the conv ring. Cycles 1 and 3, and the cache formats f32, bf16 and e4m3.
 //!
+//! The batch. In a case with an odd `K + a`, the first 2 of the 4 plain rows run as batches of decode rows
+//! (`Pass::run_batch`) of one row of each slot, right after the rewind: the rows form of PROJ, OUT_MIX and DOWN reads
+//! and writes the conv ring of each row's slot at that row's position, so the rewound slot must keep the bits of the
+//! plain one there too.
+//!
 //! `INKLING2_MODEL_DIR=<folder> NAGAYA_TEST_CARDS=<pci address> cargo test -p nagaya-mk-inkling2-sm121 --features cuda
 //!  --test cuda_pass_rewind -- --test-threads=1 --nocapture`
 
@@ -32,6 +37,8 @@ use nagaya_mk_inkling2_sm121::spec::{self, LOGITS, RING_ROWS, VOCAB};
 const SEQ: usize = 4_608;
 const STATES: usize = 48;
 const PLAIN_ROWS: usize = 4;
+/// The plain rows that a case with an odd `k + a` runs as batches of one row of each slot, before the others.
+const BATCH_ROWS: usize = 2;
 
 fn model_dir(who: &str) -> Option<PathBuf> {
     let require = std::env::var_os("NAGAYA_REQUIRE_MODELS").is_some();
@@ -131,7 +138,8 @@ fn convs(pass: &Pass<'_>, slot: usize) -> Vec<Vec<u8>> {
 }
 
 /// One case: a block of `1 + k` rows at the count of slot 1 whose drafts `1..=a` are right and draft `a + 1` is wrong,
-/// a rewind to the accepted count, and 4 plain rows; slot 0 runs the same accepted rows and the 4 rows plainly.
+/// a rewind to the accepted count, and 4 plain rows; slot 0 runs the same accepted rows and the 4 rows plainly. With an
+/// odd `k + a` the first 2 of the 4 rows are batches of one row of each slot.
 fn case(pass: &mut Pass<'_>, cycles: usize, k: usize, a: usize, label: &str) {
     let pos0 = pass.slots[1].position;
     assert_eq!(pass.slots[0].position, pos0, "{label}: the slots are not aligned");
@@ -153,15 +161,31 @@ fn case(pass: &mut Pass<'_>, cycles: usize, k: usize, a: usize, label: &str) {
         bits(&want_rows),
         "{label}: the logits of the accepted rows"
     );
-    let tail: Vec<u32> = (m..m + PLAIN_ROWS).map(plain).collect();
-    let rows: Vec<usize> = (0..PLAIN_ROWS).collect();
+    // With an odd `k + a`, the first `BATCH_ROWS` plain rows run as batches of decode rows (`Pass::run_batch`, the rows
+    // form of PROJ, OUT_MIX and DOWN) that hold one row of each slot: each row reads the conv ring of its own slot at its
+    // own position, so the rewound slot must give the bits of the plain one. The other rows run as one block.
+    let batched = if (k + a) % 2 == 1 { BATCH_ROWS } else { 0 };
+    for j in 0..batched {
+        let id = plain(m + j);
+        let out = pass
+            .run_batch(cycles, &[(0, id), (1, id)])
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(
+            bits(&out[LOGITS..]),
+            bits(&out[..LOGITS]),
+            "{label}: the logits of the batch row at {} after the rewind",
+            m + j
+        );
+    }
+    let tail: Vec<u32> = (m + batched..m + PLAIN_ROWS).map(plain).collect();
+    let rows: Vec<usize> = (0..PLAIN_ROWS - batched).collect();
     let want = pass.run_slot(0, cycles, &tail, &rows).unwrap_or_else(|e| panic!("{e}"));
     let got = pass.run_slot(1, cycles, &tail, &rows).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(want.len(), PLAIN_ROWS * LOGITS);
+    assert_eq!(want.len(), (PLAIN_ROWS - batched) * LOGITS);
     assert_eq!(
         bits(&got),
         bits(&want),
-        "{label}: the logits of the 4 rows after the rewind"
+        "{label}: the logits of the plain rows after the rewind"
     );
     let end = m + PLAIN_ROWS;
     let oldest = end.saturating_sub(RING_ROWS);
