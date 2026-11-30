@@ -2,7 +2,8 @@
 //! (17 ids) runs as one block, as 16 rows then 1 row (a decode step), as 9 rows then 8 rows, and row by row. The logits
 //! of the last row, every plane of the cache and every conv state must have the same bits in each run, and at each
 //! width of the grid (48, 24, 7 and 1). The comparison is of the whole slot, so it covers the plane rows of position 16
-//! and the 3 conv rows of each of the 4 streams of each of the 48 states.
+//! and the conv rings (16 raw rows) of each of the 4 streams of each of the 48 states: 17 positions fill each ring.
+//! Rule 4 for the blocks of a draft: a block of 2 to 8 rows after the others (`[17 - k, k]`) gives the same bits.
 //!
 //! `INKLING2_MODEL_DIR=<folder> INKLING2_GOLDEN_DIR=<folder> NAGAYA_TEST_CARDS=<pci address> cargo test -p
 //!  nagaya-mk-inkling2-sm121 --features cuda --test cuda_pass_decode -- --test-threads=1 --nocapture`
@@ -113,6 +114,9 @@ fn a_decode_step_and_a_block_give_the_same_bits_at_each_grid() {
             cases.push((vec![9, 8], grid));
         }
         cases.push((vec![1; 17], width));
+        for k in 2..=7 {
+            cases.push((vec![17 - k, k], width));
+        }
         cases.push((vec![17], 7));
     }
     for (split, grid) in cases {
