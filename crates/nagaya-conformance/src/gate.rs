@@ -1016,6 +1016,91 @@ pub fn segments_exact_bits<E: Engine>(make: &mut dyn FnMut() -> E) -> Outcome {
     }
 }
 
+/// The name of the gate of decode rows that keep their bits.
+const DECODE_ROWS_GATE: &str = "decode_rows_alone_bits";
+
+/// Check the declaration `decode_rows_alone` of a feed rule (engine-abi D11 rule 8, spec 8.3): each row of a shared
+/// pass of plain decode rows gives the bits of the same row in a pass alone.
+///
+/// The gate feeds a prefix of its own length to each of 2 to `max_segments` states (at most the states that the engine
+/// has) on two fresh engines, in passes alone. Then one engine runs a decode token on each state in a pass alone, and
+/// the other runs them in one pass. Each segment must give the outputs and the parts of its pass alone.
+pub fn decode_rows_alone_bits<E: Engine>(make: &mut dyn FnMut() -> E) -> Outcome {
+    let mut reference = make();
+    let limits = reference.limits();
+    if !limits.feed.is_some_and(|feed| feed.decode_rows_alone) {
+        return Outcome::NotApplicable("the feed rule does not declare decode_rows_alone".to_owned());
+    }
+    if !takes_tokens(&limits) {
+        return Outcome::NotApplicable("the gate makes token segments; this engine takes rows".to_owned());
+    }
+    if reference.parts().is_none() {
+        return Outcome::NotApplicable("the engine has no parts capability".to_owned());
+    }
+    let slots: u32 = limits.slots.iter().map(|class| class.count).sum();
+    let count = limits.max_segments.min(slots);
+    if count < 2 {
+        return Outcome::NotApplicable(format!(
+            "the engine takes {} segments and has {slots} states; the gate needs a pass of two",
+            limits.max_segments
+        ));
+    }
+    match decode_rows_alone_bits_inner(&mut reference, make, &limits, count) {
+        Ok(()) => Outcome::Pass,
+        Err(failure) => Outcome::Fail(failure),
+    }
+}
+
+fn decode_rows_alone_bits_inner<E: Engine>(
+    reference: &mut E,
+    make: &mut dyn FnMut() -> E,
+    limits: &Limits,
+    count: u32,
+) -> Result<(), Failure> {
+    let gate = DECODE_ROWS_GATE;
+    let mut shared = make();
+    // The prefix of state `i`: 1 to 3 tokens, so the rows sit at other positions.
+    let prefix = |i: u32| -> Vec<u32> { (0..1 + i % 3).map(|t| 3000 + 13 * i + 5 * t).collect() };
+    for engine in [&mut *reference, &mut shared] {
+        for i in 0..count {
+            run_pass(engine, &token_segment(State::Slot(i), 0, &prefix(i)), gate)?;
+        }
+    }
+    let decode = |i: u32| {
+        let at = prefix(i).len() as u64;
+        with_last_logit(token_segment(State::Slot(i), at, &[4000 + 7 * i]), limits)
+    };
+    let alone: Vec<Vec<Output>> = (0..count)
+        .map(|i| run_pass(reference, &decode(i), gate).map(|out| out.outputs))
+        .collect::<Result<_, _>>()?;
+    let segments: Vec<Segment> = (0..count).map(decode).collect();
+    let out = run_pass_of(&mut shared, &segments, gate)?;
+    let expected: usize = alone.iter().map(Vec::len).sum();
+    if out.outputs.len() != expected {
+        return Err(Failure::new(
+            gate,
+            format!(
+                "a pass of {count} decode rows gave {} outputs; the rows alone gave {expected}",
+                out.outputs.len()
+            ),
+        ));
+    }
+    let mut offset = 0;
+    for i in 0..count {
+        let wanted = &alone[i as usize];
+        let found = &out.outputs[offset..offset + wanted.len()];
+        offset += wanted.len();
+        let context = |failure: Failure| Failure {
+            message: format!("segment {i} of a pass of {count} decode rows: {}", failure.message),
+            ..failure
+        };
+        let rows = prefix(i).len() as u64 + 1;
+        compare_outputs(gate, wanted, found).map_err(context)?;
+        compare_state(gate, reference, &mut shared, State::Slot(i), limits, rows).map_err(context)?;
+    }
+    Ok(())
+}
+
 /// The segment for state `index`: its tokens and its length differ from the other segments.
 fn counted_segment(index: u32, limits: &Limits) -> Segment {
     let length = 1 + index % 2;

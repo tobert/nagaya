@@ -587,6 +587,11 @@ impl ControlLimit {
 pub struct FeedRule {
     /// The tokens of each pass from the start of a span. The last pass of a span holds the remainder.
     pub block: u64,
+    /// True when each row of a pass of plain decode rows (one token on each segment, no media) has the bits of the same
+    /// row in a pass alone (engine-abi D11, "Decode rows that keep their bits"). Then a reply whose decode rows shared
+    /// a pass keeps its decoded head (spec 6.14, "No head from a shared pass"). False for an engine whose rows depend
+    /// on the token count of a pass.
+    pub decode_rows_alone: bool,
 }
 
 /// The name of the mandatory host term that holds the residual buffers (engine-abi D1).
@@ -755,8 +760,9 @@ impl Limits {
     }
 
     /// Check the bound that `Engine::pass_bound_ms` declared for a pass of `segments`: the engine declares a ceiling,
-    /// the bound is more than `max_quantum_ms` and at most the ceiling, and the pass holds one segment (engine-abi
-    /// D8). The message says which rule breaks.
+    /// the bound is more than `max_quantum_ms` and at most the ceiling, and the pass holds one segment (a long block)
+    /// or is a batch of decode rows: several segments, each one token with no rows (engine-abi D8). The message says
+    /// which rule breaks.
     pub fn check_pass_bound(&self, segments: &[Segment], bound: NonZeroU32) -> Result<(), String> {
         let Some(ceiling) = self.max_long_quantum_ms else {
             return Err(format!(
@@ -776,11 +782,35 @@ impl Limits {
                  ({ceiling} ms)"
             ));
         }
-        if segments.len() != 1 {
+        if segments.is_empty() {
             return Err(format!(
-                "the engine declared a bound of {bound} ms for a pass of {} segments; a long pass holds one segment",
-                segments.len()
+                "the engine declared a bound of {bound} ms for a pass of no segments; a long pass holds one segment, \
+                 or one decode token in each segment of a batch"
             ));
+        }
+        // A batch of decode rows may declare a bound (decided 2026-11-29): each row reads its own cache, so a batch of
+        // deep rows can pass the quantum.
+        if segments.len() > 1 {
+            for (i, segment) in segments.iter().enumerate() {
+                match &segment.inputs {
+                    SegmentInputs::Tokens(tokens) if tokens.len() == 1 => {}
+                    SegmentInputs::Tokens(tokens) => {
+                        return Err(format!(
+                            "the engine declared a bound of {bound} ms for a pass of {} segments, and segment {i} has \
+                             {} inputs; a long pass holds one segment, or one decode token in each segment of a batch",
+                            segments.len(),
+                            tokens.len()
+                        ));
+                    }
+                    SegmentInputs::Rows(_) | SegmentInputs::TokensAndRows { .. } => {
+                        return Err(format!(
+                            "the engine declared a bound of {bound} ms for a pass of {} segments, and segment {i} has \
+                             rows; a long pass holds one segment, or one decode token in each segment of a batch",
+                            segments.len()
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
     }

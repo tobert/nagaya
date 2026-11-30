@@ -935,8 +935,11 @@ Before this rule, the watchdog did not read `max_quantum_ms`. It stopped the pro
   It is a host call that does no device work and changes no state. `Some(b)` declares a long pass. `Err` refuses the
   pass before it runs.
 - `Limits::check_pass_bound` holds the rules of `b`. The engine declares a ceiling, and `b` is more than
-  `max_quantum_ms` and at most the ceiling. The pass holds one segment. A bound that breaks a rule refuses the pass
-  before it runs.
+  `max_quantum_ms` and at most the ceiling. The pass holds one segment (a long block), or it is a batch of decode
+  rows: several segments, each one token with no rows. A bound that breaks a rule refuses the pass before it runs.
+  - The batch rule was decided 2026-11-29. Reason: in a batch each row reads its own cache, so 8 rows deep in long
+    slots pass the quantum (GB10 binding, "A batch of decode rows"). The watchdog arms the deadline of a batch as for
+    a long block.
 - The process asks for the bound of each pass just before the pass, after the scheduler chose the quantum. A long
   pass keeps the order of classes. The scheduler runs the ready quantum of the highest rank, and it joins only
   plain decode rows of one token.
@@ -1032,6 +1035,12 @@ The rules:
    such as reads and branch blocks. Their outputs fall under the tolerance of the served model.
 7. A slot can hold a span in part, when its last pass held fewer than `block` tokens. A job that continues the span
    feeds that last pass again, with the new tokens after it.
+8. **Decode rows that keep their bits** (decided 2026-11-29). `feed.decode_rows_alone` is true when each row of a
+   pass of plain decode rows has the bits of the same row in a pass alone. A plain decode row is one token on its
+   own segment, with its logit row and no media. Then the decode rows of several jobs may share a pass and still
+   write rows that the store keeps: a reply keeps its decoded head (spec 6.14, "No head from a shared pass"). The
+   engine must prove the declaration with a gate of bits. The GB10 Inkling 2 engine declares it
+   (`tests/cuda_pass_batch.rs`). Each other engine declares false.
 
 Spec 6.14 gives how decode steps, drafts and branch blocks meet the rule.
 
@@ -1039,7 +1048,8 @@ The store keeps the decode rows of a reply under the recipe of a decoded head. T
 
 - In rule 2, a span also starts at a decoded head. A decoded head is a seal, as a boundary is.
 - Rule 6 stays as it is. A reply whose decode row shared a pass holds no decoded head, so the store keeps no row of
-  a pass with two segments.
+  a pass with two segments. The exception is rule 8: an engine that declares `decode_rows_alone` keeps the bits of
+  each plain decode row of a shared pass, and its reply keeps its decoded head (spec 6.14).
 
 Reason: the feed rule keeps the recipe as tokens plus boundaries. The other way is a kernel whose reductions do not
 depend on the token count (spec 5.7). That costs speed on the one-token path.
@@ -3022,6 +3032,35 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
     - **Gates:** `cuda_proj`, `cuda_out_mix` and `cuda_down` compare N = 1, 2, 3 and 8 rows on slots of other plane
       lengths, at positions 0 to 3, past the window and past a ring wrap, with each row alone, bit for bit, at 4
       grids, in each cache format and the MXFP8 dense cubins; the trap files hold each refusal above.
+  - **A batch of decode rows** (milestone 37 step 12). Built (`gb10-batch`, `gb10-batch2`).
+    - **What:** a pass of 2 to 8 segments, each one decode token on its own slot at its own position
+      (`Pass::run_batch`, `Held::check_batch`). The weight ops run once over the rows. `OP_PROJ`, `OP_OUT_MIX` and the
+      down op take the rows form. `limits().max_segments` is `min(8, max_block)`.
+    - **The bits:** each row has the bits of the same step on its slot in a pass alone. `tests/cuda_pass_batch.rs`
+      proves it at 1, 2, 3 and 8 rows, at 1, 3 and 5 cycles, in each cache format and with the MXFP8 dense cubins, at
+      4 grids, at positions 0 to 3, past the window, past a wrap of the ring, and at the top of a band of the widened
+      chunk. So the feed rule declares `decode_rows_alone` (D11 rule 8), and a reply of a batch keeps its decoded
+      head.
+    - **One `OP_ATTN` task for each row.** Each row is a plain task of 1 row with the descriptor of its pass alone, so
+      its bits hold by construction and the attention kernel does not change. OUT_MIX waits on N tasks, so the graph
+      adds N - 2 JOINs to a run. The B70 binding instead runs one task with `FLAG_ATTN_ROWS` ("The first Inkling 2
+      binding"). On GB10 that form needs `op_attn_decode_row` to take its fields as arguments: a copy of the
+      descriptor makes a stack frame, which the build refuses, and one instance of the dispatch spilled 12 to 28
+      bytes. Revisit it if the JOINs show in the profile or if more than 8 rows are wanted.
+    - **The scratch of a row:** the region of `ScratchKind::Attn` holds one region of a row for each row, each
+      256-byte aligned. A row is sized for the most chunks at any position of the longest slot. The widened chunk of
+      a full decode row makes the count of chunks a sawtooth: 48 at 12,288 * j - 1. `spec::attn_region_bytes` gives
+      the region, and both the scratch layout and the `work` of the limits take it.
+    - **The ring:** the pass runs the rows in the order of their slots (Proposed), so one ring serves each set of
+      slots. `TABLES` is 2,048: 8 rows at 5 cycles hold 1,418 task tables. A batch of 8 rows has 1,106 tasks at 3
+      cycles and 1,706 at 5, under the ring of 2,048.
+    - **The host time:** `HostTime.build` of 8 rows at 5 cycles is 23 ms cold and 0.28 ms for a parked ring (debug
+      test build). `MAX_BUILT` stays 64 (Proposed): 4 slots at one count of cycles give 15 batch shapes. Raise it to
+      128 if several counts of cycles run at once.
+    - **The engine:** a pass of one segment keeps the plain path (Proposed), so a lone decode keeps the plain form of
+      the ops. A batch zeroes the conv state of each slot at position 0, and then one launch runs every row. A failure
+      after a slot changed poisons every slot of the batch. A batch declares a bound (`bound::batch_bound_ms`, D8)
+      when its rows are deep: each row reads its own cache.
   - **The block form of the matmul** (a prefill). **Proposed**, built.
     `FLAG_BLOCK_FORM` puts `OP_MATMUL_BF16` or `OP_PROJ` into the form for many rows. The host picks the form. The
     form is not part of the engine identity, because it gives the bits of the decode form.

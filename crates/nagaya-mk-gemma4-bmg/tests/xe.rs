@@ -280,7 +280,8 @@ fn the_conformance_suite_passes_on_the_cards() {
         vec![
             "seal_only_at_boundaries",
             "quantum_same_boundaries",
-            "segments_exact_bits"
+            "segments_exact_bits",
+            "decode_rows_alone_bits"
         ],
         "{suite}"
     );

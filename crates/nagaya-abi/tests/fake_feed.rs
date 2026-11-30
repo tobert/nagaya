@@ -279,3 +279,52 @@ fn the_history_fake_gives_other_bits_after_a_restore() {
     let out = restored.pass(&[segment(0, 4, &input[4..], true)], &[]).unwrap();
     assert_eq!(out.outputs[0].bytes, expected);
 }
+
+/// A fake that declares `decode_rows_alone` gives each row of a pass of decode rows the bits of its pass alone; the plain
+/// fake gives other bits when two rows share a pass (engine-abi D11, "Rows that keep their bits").
+#[test]
+fn a_fake_with_decode_rows_alone_gives_each_row_of_a_batch_its_bits_alone() {
+    let prefix = tokens(5);
+    let run = |alone: bool, together: bool| -> Vec<Vec<u8>> {
+        let mut engine = FakeFeed::new(4, slots()).with_vocab(VOCAB);
+        if alone {
+            engine = engine.with_decode_rows_alone();
+        }
+        assert_eq!(engine.limits().feed.unwrap().decode_rows_alone, alone);
+        engine.pass(&[segment(0, 0, &prefix, false)], &[]).unwrap();
+        engine.pass(&[segment(1, 0, &prefix[..3], false)], &[]).unwrap();
+        let (a, b) = (segment(0, 5, &[9], true), segment(1, 3, &[11], true));
+        let out: Vec<Vec<u8>> = if together {
+            engine
+                .pass(&[a, b], &[])
+                .unwrap()
+                .outputs
+                .into_iter()
+                .map(|o| o.bytes)
+                .collect()
+        } else {
+            [a, b]
+                .into_iter()
+                .map(|s| engine.pass(&[s], &[]).unwrap().outputs[0].bytes.clone())
+                .collect()
+        };
+        let mut all = out;
+        all.extend(rows(&mut engine));
+        all
+    };
+    assert_eq!(
+        run(true, true),
+        run(true, false),
+        "a batch of rows that keep their bits"
+    );
+    assert_eq!(
+        run(true, false),
+        run(false, false),
+        "a row alone has the bits of the plain fake"
+    );
+    assert_ne!(
+        run(false, true),
+        run(false, false),
+        "the plain fake gives other bits in a shared pass"
+    );
+}

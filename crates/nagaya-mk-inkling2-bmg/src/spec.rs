@@ -896,6 +896,7 @@ pub fn limits(config: &Config, weights: u64) -> Limits {
         control: Some(control),
         feed: Some(FeedRule {
             block: config.max_block as u64,
+            decode_rows_alone: false,
         }),
         // The engine runs cycles, not layer loops (engine-abi "Inkling 2").
         layer_loops: None,

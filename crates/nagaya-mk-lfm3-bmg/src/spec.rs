@@ -638,6 +638,7 @@ pub fn limits(b: &Backbone, config: &Config, weights: u64, vision: Option<Vision
         control,
         feed: Some(FeedRule {
             block: config.max_block as u64,
+            decode_rows_alone: false,
         }),
         layer_loops,
         cycles: None,

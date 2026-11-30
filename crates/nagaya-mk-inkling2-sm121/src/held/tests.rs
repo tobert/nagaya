@@ -681,7 +681,7 @@ fn a_batch_is_one_decode_token_on_each_of_2_to_8_slots_at_one_count_of_cycles() 
     for (segments, max_block, why) in [
         (nine, 512, "the pass has 9 segments; a batch has 2 to 8"),
         (eight[..5].to_vec(), 4, "the pass has 5 segments; a batch has 2 to 4"),
-        (vec![row(0, 3)], 512, "the pass has 1 segments; a batch has 2 to 8"),
+        (vec![row(0, 3)], 512, "the pass has 1 segment; a batch has 2 to 8"),
         (vec![], 512, "the pass has 0 segments; a batch has 2 to 8"),
         (vec![row(0, 3), row(0, 3)], 512, "segments 0 and 1 are both on slot 0"),
         (
@@ -711,4 +711,53 @@ fn a_batch_is_one_decode_token_on_each_of_2_to_8_slots_at_one_count_of_cycles() 
         let error = held.check_batch(&segments, max_block).unwrap_err();
         assert!(error.contains(why), "{why}: {error}");
     }
+}
+
+#[test]
+fn a_pass_of_several_segments_names_the_batch_cap_of_the_config() {
+    let held = Held::new(&[1024; 4], DEFAULT_EXTRA_RUNS, F32);
+    let two = [segment(0, 0, &[7], &[0]), segment(1, 0, &[7], &[0])];
+    let e = held.check_pass(&two, 4).unwrap_err();
+    assert!(
+        e.contains("the pass has 2 segments; a block has one segment, and a batch has 2 to 4"),
+        "{e}"
+    );
+    let e = held.check_pass(&two, 512).unwrap_err();
+    assert!(e.contains("a batch has 2 to 8"), "{e}");
+}
+
+/// The bound that the engine declares for a pass (`Engine::pass_bound_ms`): a block by `bound::pass_bound_ms`, a batch
+/// by `bound::batch_bound_ms`, and none for a pass that the checks refuse.
+#[test]
+fn the_bound_of_a_pass_is_the_bound_of_its_block_or_of_its_batch() {
+    let deep = crate::spec::MAX_SLOT_TOKENS;
+    let mut held = Held::new(&[deep; 8], DEFAULT_EXTRA_RUNS, F32);
+    for s in 0..8 {
+        held.n[s] = (deep - 1) as u64;
+        held.cycles[s] = Some(3);
+    }
+    let row = |slot: u32| segment(slot, (deep - 1) as u64, &[7], &[(deep - 1) as u64]);
+    let eight: Vec<Segment> = (0..8).map(row).collect();
+    let positions = [deep - 1; 8];
+    let want = crate::bound::batch_bound_ms(&positions, 3);
+    assert!(want.is_some(), "8 rows at 1M positions are long");
+    assert_eq!(crate::bound::pass_bound_of(&held, &eight, 512), want);
+    // One such row alone is not long, and a batch of 2 of them is not either.
+    assert_eq!(crate::bound::pass_bound_of(&held, &eight[..1], 512), None);
+    assert_eq!(
+        crate::bound::pass_bound_of(&held, &eight[..2], 512),
+        crate::bound::batch_bound_ms(&positions[..2], 3)
+    );
+    // A batch that the checks refuse declares none: two rows on one slot.
+    assert_eq!(crate::bound::pass_bound_of(&held, &[row(0), row(0)], 512), None);
+    // A block: the bound of its rows at its first position.
+    let mut block = Held::new(&[deep], DEFAULT_EXTRA_RUNS, F32);
+    block.n[0] = (deep - 512) as u64;
+    block.cycles[0] = Some(3);
+    let ids = vec![7u32; 512];
+    let seg = segment(0, (deep - 512) as u64, &ids, &[(deep - 1) as u64]);
+    assert_eq!(
+        crate::bound::pass_bound_of(&block, &[seg], 512),
+        crate::bound::pass_bound_ms(deep - 512, 512, 3)
+    );
 }

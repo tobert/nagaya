@@ -132,6 +132,15 @@ impl Block {
     }
 }
 
+/// A count of segments in words: "1 segment", "3 segments".
+fn count_of_segments(n: usize) -> String {
+    if n == 1 {
+        "1 segment".to_owned()
+    } else {
+        format!("{n} segments")
+    }
+}
+
 /// The rows of a batch that `check_batch` gave, for `Pass::run_batch`: the slot and the token of each block, in order.
 pub fn batch_rows(blocks: &[Block]) -> Vec<(usize, u32)> {
     blocks.iter().map(|b| (b.slot, b.tokens[0])).collect()
@@ -259,8 +268,9 @@ impl Held {
     pub fn check_pass(&self, segments: &[Segment], max_block: usize) -> Result<Block, String> {
         let [segment] = segments else {
             return Err(format!(
-                "the pass has {} segments; the engine takes {MAX_SEGMENTS}",
-                segments.len()
+                "the pass has {}; a block has one segment, and a batch has 2 to {} (`Held::check_batch`)",
+                count_of_segments(segments.len()),
+                (MAX_SEGMENTS as usize).min(max_block)
             ));
         };
         let slot = self
@@ -364,15 +374,12 @@ impl Held {
     ///   and its count of cycles is the one that fed the slot. It is one token, and it asks for the logits of its token.
     /// - Each segment is on a slot of its own: two rows on one slot would race on its conv state and its planes, a ring
     ///   of a sliding state too. The segments run one count of cycles.
-    ///
-    /// The bound of the count is not declared to the ABI yet: `limits().max_segments` stays 1 until the engine runs a
-    /// batch.
     pub fn check_batch(&self, segments: &[Segment], max_block: usize) -> Result<Vec<Block>, String> {
         let most = MAX_BATCH_ROWS.min(max_block);
         if !(2..=most).contains(&segments.len()) {
             return Err(format!(
-                "the pass has {} segments; a batch has 2 to {most}, each one decode token on its own slot",
-                segments.len()
+                "the pass has {}; a batch has 2 to {most}, each one decode token on its own slot",
+                count_of_segments(segments.len())
             ));
         }
         let mut blocks: Vec<Block> = Vec::with_capacity(segments.len());

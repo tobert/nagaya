@@ -95,6 +95,45 @@ fn a_bound_with_no_ceiling_is_refused() {
     assert!(message.contains("declares no max_long_quantum_ms"), "{message}");
 }
 
+/// One decode token on `slot`: a row of a batch.
+fn decode(slot: u32) -> Segment {
+    Segment {
+        inputs: SegmentInputs::Tokens(vec![5]),
+        positions: vec![9],
+        outputs: OutputsWanted { logit_rows: vec![9] },
+        ..segment(slot)
+    }
+}
+
+/// A batch of decode rows may declare a bound (decided 2026-11-29: the attention of each row reads its own cache, so 8
+/// deep rows can pass the quantum). A pass of several segments that are not all one token still may not.
+#[test]
+fn a_batch_of_decode_rows_may_declare_a_bound() {
+    let limits = long_limits(60_000);
+    limits.check_pass_bound(&[decode(0), decode(1)], ms(10_000)).unwrap();
+    limits
+        .check_pass_bound(&(0..8).map(decode).collect::<Vec<_>>(), ms(10_000))
+        .unwrap();
+    let message = limits
+        .check_pass_bound(&[decode(0), segment(1)], ms(10_000))
+        .unwrap_err();
+    assert!(message.contains("segment 1 has 3 inputs"), "{message}");
+    let rows = Segment {
+        inputs: SegmentInputs::TokensAndRows {
+            tokens: vec![5],
+            rows: vec![0; 16],
+        },
+        ..decode(1)
+    };
+    let message = limits.check_pass_bound(&[decode(0), rows], ms(10_000)).unwrap_err();
+    assert!(message.contains("segment 1 has rows"), "{message}");
+    let message = limits.check_pass_bound(&[], ms(10_000)).unwrap_err();
+    assert!(message.contains("no segments"), "{message}");
+    // The rules of the bound itself hold for a batch too.
+    let message = limits.check_pass_bound(&[decode(0), decode(1)], ms(5_000)).unwrap_err();
+    assert!(message.contains("more than max_quantum_ms"), "{message}");
+}
+
 #[test]
 fn a_long_pass_holds_one_segment() {
     let limits = long_limits(60_000);

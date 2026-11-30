@@ -28,7 +28,8 @@ fn the_conformance_suite_passes_on_the_card() {
                 "seal_only_at_boundaries",
                 "quantum_same_boundaries",
                 "segments_exact_bits",
-                "stage_path_bits"
+                "stage_path_bits",
+                "decode_rows_alone_bits"
             ],
             "{which:?}: {suite}"
         );

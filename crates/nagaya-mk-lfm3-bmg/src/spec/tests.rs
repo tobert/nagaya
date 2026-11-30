@@ -175,7 +175,13 @@ fn the_limits_keep_the_feed_rule_and_the_terms() {
     let c = config(3);
     let l = limits(&b, &c, 3_456_000_000, None);
     l.check().unwrap();
-    assert_eq!(l.feed, Some(FeedRule { block: 512 }));
+    assert_eq!(
+        l.feed,
+        Some(FeedRule {
+            block: 512,
+            decode_rows_alone: false,
+        })
+    );
     // Decode segments share a pass by D11 rule 6, so `segments_exact` stays false (engine-abi "Batched passes").
     assert!(!l.segments_exact && l.checkpoint_grain.is_none());
     assert_eq!(l.determinism, Determinism::Always);

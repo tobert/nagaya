@@ -1085,7 +1085,9 @@ In v0 the windows have no key in the bootstrap config. A measurement that
 changes them adds the key (2.1).
 
 An engine with a feed rule (6.14) declares no `segments_exact`. The scheduler joins its segments only when no
-segment writes rows that the store keeps, as for reads and branch blocks.
+segment writes rows that the store keeps, as for reads and branch blocks. The exception is an engine whose feed rule
+declares `decode_rows_alone` (engine-abi D11 rule 8): its plain decode rows keep the bits of their pass alone, so a
+reply whose decode rows shared a pass keeps its decoded head (6.14).
 
 **The first joins of an engine with `segments_exact`.** The process joins only the decode quanta of such an engine at
 first, as it does for a feed rule (engine-abi "Batched passes"):
@@ -1571,10 +1573,14 @@ The goal is that the nagaya does not run again what it has run. These rules foll
   token and the closing tokens in that way too, as decode quanta with no logit row.
 - **No head from a shared pass.** A reply holds no decoded head when one of its decode rows shared a pass with a
   row of another job. A reply of an ensemble (`docs/lab.md`) holds none. Reason: with a feed rule, the bits can
-  depend on the token count of the pass (engine-abi D11). The ABI has no declaration that they do not. Thus the
-  rule of 5.7 stays whole: no joined segment writes a row that the store keeps.
+  depend on the token count of the pass (engine-abi D11).
+- **The exception: decode rows that keep their bits.** An engine whose feed rule declares `decode_rows_alone`
+  (engine-abi D11 rule 8) gives each plain decode row of a shared pass the bits of its pass alone. Then a reply whose
+  decode rows shared a pass keeps its decoded head. Only the engine's declaration makes the exception: the rule of
+  5.7 stays whole for every other engine with a feed rule. The GB10 Inkling 2 engine declares it (decided
+  2026-11-29).
 - **LFM3 can do more later.** The bits of LFM3 do not depend on the other segments of a pass (engine-abi "Batched
-  passes"). A later declaration in the ABI can let it keep the head of a shared pass.
+  passes"). It can declare `decode_rows_alone` after a gate of its bits.
 - **The span after the head.** A decoded head is a seal, as a boundary is. A build that starts from it feeds the
   rest by the rule, as a new span from the head. Each later boundary chains from the recipe of the head. The
   response counts the tokens of the head in `usage.kept`.
@@ -1834,7 +1840,8 @@ bootstrap config. The code takes it as a start parameter, so the tests use a sho
 timeout, and the watchdog would end the process. This is not measured.
 
 **A long pass (engine-abi D8).** An engine can declare a bound for one pass
-that is longer than `max_quantum_ms`. Then the watchdog keeps a deadline for that pass alone.
+that is longer than `max_quantum_ms`. Then the watchdog keeps a deadline for that pass alone. The pass is one segment,
+or a batch of decode rows: several segments of one token each.
 
 - Before each pass, the group asks the engine for the bound of the pass (`pass_bound_ms`). A pass with no bound runs
   under the timeout, as before.

@@ -57,6 +57,9 @@ pub struct FeedFactory {
     /// shares a pass. With 1, as the Gemma 4 engine declares, no decode quantum joins, and the replies of a
     /// generation do not depend on the jobs in flight beside it.
     pub max_segments: Option<u32>,
+    /// The fake declares `decode_rows_alone` (engine-abi D11): each row of a pass of decode rows keeps the bits of its
+    /// pass alone, so a reply of a shared pass keeps its decoded head (spec 6.14).
+    pub rows_alone: bool,
 }
 
 /// The limits of the fake, with the segment count of `factory`.
@@ -96,6 +99,7 @@ impl FeedFactory {
             sizes: Arc::default(),
             devices: None,
             max_segments: None,
+            rows_alone: false,
         }
     }
 }
@@ -255,6 +259,18 @@ pub fn engine(stages: usize) -> FakeFeed {
         .with_logit_bias(nagaya_family_toy::speaking_bias())
 }
 
+impl FeedFactory {
+    /// The fake of this factory: `engine`, with `decode_rows_alone` when the factory names it.
+    fn engine(&self) -> FakeFeed {
+        let engine = engine(self.stages);
+        if self.rows_alone {
+            engine.with_decode_rows_alone()
+        } else {
+            engine
+        }
+    }
+}
+
 impl Factory for FeedFactory {
     fn plan(&self, _config: &toml::Table, devices: &[GroupDevice]) -> Result<Limits, PlanError> {
         if devices.len() != self.stages {
@@ -267,13 +283,13 @@ impl Factory for FeedFactory {
                 ),
             });
         }
-        Ok(limited(self, engine(self.stages).limits()))
+        Ok(limited(self, self.engine().limits()))
     }
 
     fn open(&self, _config: &toml::Table, devices: &[GroupDevice]) -> Result<Box<dyn Engine>, OpenError> {
         self.opened_on.lock().unwrap().push(devices.to_vec());
         Ok(Box::new(Traced {
-            inner: engine(self.stages),
+            inner: self.engine(),
             max_segments: self.max_segments,
             delay_ms: Arc::clone(&self.delay_ms),
             log: Arc::clone(&self.log),

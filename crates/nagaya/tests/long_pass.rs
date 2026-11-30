@@ -186,6 +186,17 @@ fn segment() -> Segment {
     }
 }
 
+/// One decode token on `slot`: a row of a batch.
+fn decode(slot: u32) -> Segment {
+    Segment {
+        state: State::Slot(slot),
+        inputs: SegmentInputs::Tokens(vec![5]),
+        positions: vec![3],
+        outputs: OutputsWanted { logit_rows: vec![3] },
+        ..segment()
+    }
+}
+
 /// Run one pass of `segments` on the engine of group 0, as a quantum. The receiver gets the result of the pass.
 fn pass(process: &Process, segments: Vec<Segment>) -> Receiver<Result<PassOut, PassError>> {
     let (result, results) = mpsc::channel();
@@ -303,6 +314,25 @@ fn a_bound_that_breaks_a_rule_refuses_the_pass_before_it_runs() {
         assert!(error.message.contains(words), "`{}` must name {words}", error.message);
         assert_eq!(ran.load(Ordering::SeqCst), 0, "nothing ran: {words}");
     }
+}
+
+/// A batch of decode rows with a bound runs under the deadline of the bound, as a long block does (decided
+/// 2026-11-29). Falsified by a watcher that refuses a bound on more than one segment.
+#[test]
+fn a_batch_of_decode_rows_with_a_bound_runs_under_its_deadline() {
+    let (process, ran) = started(Plan {
+        ceiling: Some(1_000),
+        bound: Ok(Some(400)),
+        sleep: Duration::from_millis(200),
+    });
+    let passes = process.ports().long_passes();
+    let results = pass(&process, vec![decode(0), decode(1)]);
+    thread::sleep(Duration::from_millis(100));
+    let shown = passes.on_device(0).expect("the batch runs as a long pass");
+    assert_eq!(shown.bound_ms, 400);
+    results.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    assert_eq!(passes.on_device(0), None::<LongPass>);
 }
 
 /// The table of long passes shows the pass while it runs, and not after it ends.
