@@ -1,8 +1,9 @@
 //! GPU gate: a split of a prompt into calls. The prompt of the chat (17 ids) runs as one block, as 16 rows then 1 row
-//! (a decode step), as 9 rows then 8 rows, and row by row, at each width of the grid (48, 24, 7 and 1).
+//! (a decode step), as 9 rows then 8 rows, as `[17 - k, k]` for k of 2 to 7 (rule 4 for the blocks of a draft), and row
+//! by row, at each width of the grid (48, 24, 7 and 1).
 //! - A split with no call of 1 row: the logits of the last row, every plane of the cache and every conv state have the
 //!   bits of the block of 17 rows. The comparison is of the whole slot, so it covers the plane rows of position 16 and
-//!   the 3 conv rows of each of the 4 streams of each of the 48 states.
+//!   the conv rings (16 raw rows) of each of the 4 streams of each of the 48 states: 17 positions fill each ring.
 //! - A split with a call of 1 row: a decode step runs the 1-row path of `OP_ATTN` (a warp per key), whose sums differ
 //!   from the block's (Decided 2026-11-29, spec 6.14 "Decode"). Its logits and slot have the same bits at each grid,
 //!   its top token is the block's, and its logits are within `LOGIT_GAP` of the block's (a bound of a broken pass).
@@ -149,6 +150,9 @@ fn the_splits_of_a_prompt_keep_the_bits_of_the_block_and_a_decode_step_keeps_its
             cases.push((vec![9, 8], grid));
         }
         cases.push((vec![1; 17], width));
+        for k in 2..=7 {
+            cases.push((vec![17 - k, k], width));
+        }
         cases.push((vec![17], 7));
     }
     // The first run of each split with a decode step: the other grids of that split must give its bits.

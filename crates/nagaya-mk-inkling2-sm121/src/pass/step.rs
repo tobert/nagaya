@@ -461,6 +461,17 @@ impl<'d> Pass<'d> {
         self.ring.planned(self.grid).len()
     }
 
+    /// Lower the position of slot `slot` to `to` after a block of drafts (`Slot::rewind`): by at most one block from
+    /// the end of its farthest pass. The rows above `to` stay, and the next call writes over them before it reads them.
+    /// A refused call changes nothing.
+    pub fn rewind(&mut self, slot: usize, to: usize) -> Result<(), String> {
+        let count = self.slots.len();
+        let state = self.slots.get_mut(slot).ok_or_else(|| {
+            format!("the pass has {count} slots, and the call names slot {slot}. Name a slot below {count}")
+        })?;
+        state.rewind(to).map_err(|why| format!("slot {slot}: {why}"))
+    }
+
     /// Drop the rings of all shapes. The next call builds its ring again.
     pub fn forget_rings(&mut self) {
         drop(self.ring.take_list());
@@ -540,7 +551,7 @@ impl<'d> Pass<'d> {
         self.host = HostTime::default();
         let result = self.run_with(slot, cycles, ids, logit_first, logit_span, pos0);
         if result.is_ok() {
-            self.slots[slot].position += rows;
+            self.slots[slot].ran(rows);
         }
         if let Some(launch) = self.launches.last() {
             self.host.prep = self.ring.last_prep();
@@ -636,7 +647,7 @@ impl<'d> Pass<'d> {
             .and_then(|()| self.launch_key(key, &positions, &slots[..n]));
         if result.is_ok() {
             for s in &slots[..n] {
-                self.slots[*s].position += 1;
+                self.slots[*s].ran(1);
             }
         }
         if let Some(launch) = self.launches.last() {
@@ -752,11 +763,12 @@ impl<'d> Pass<'d> {
         Ok(())
     }
 
-    /// Set the fields of the loaded shape that move between calls: the position of the first row in PROJ and ATTN, and
-    /// the chunks of ATTN with the count of its items. `positions` holds the position of the first row of a block, or of
-    /// each row of a batch; PROJ of a batch reads the positions from the device and has no patch. The ranges of each
-    /// task stay as they were, so the ring plans nothing (`Ring::patch`). A task that writes the cache or the scratch
-    /// declares the whole plane or region.
+    /// Set the fields of the loaded shape that move between calls: the position of the first row in PROJ, ATTN and
+    /// OUT_MIX (`pos0`) and in DOWN (`layer`; its `pos0` is the tiles of an item), and the chunks of ATTN with the count
+    /// of its items. The three ops with a conv state index its ring by the position. `positions` holds the position of
+    /// the first row of a block, or of each row of a batch; PROJ, OUT_MIX and DOWN of a batch (the rows form) read the
+    /// positions from the device and have no patch. The ranges of each task stay as they were, so the ring plans
+    /// nothing (`Ring::patch`). A task that writes the cache or the scratch declares the whole plane or region.
     fn patch(&mut self, key: ShapeKey, positions: &[usize]) -> Result<(), String> {
         let built = &self.built[&key];
         let rows = key.rows;
@@ -765,7 +777,8 @@ impl<'d> Pass<'d> {
             let mut task = self.ring.task(p.input).clone();
             let state = self.plans[key.cycles - 1][p.plan].state;
             match (p.kind, p.row) {
-                (TaskKind::Proj, None) => task.desc.pos0 = pos0 as u32,
+                (TaskKind::Proj | TaskKind::OutMix, None) => task.desc.pos0 = pos0 as u32,
+                (TaskKind::Down, None) => task.desc.layer = pos0 as u32,
                 (TaskKind::Attn, Some(r)) => {
                     let slot = &self.slots[key.slots[r]];
                     let run = &slot.runs[state];
@@ -908,7 +921,8 @@ impl<'d> Pass<'d> {
                 .then(|| TAP_VISITS.iter().position(|v| *v == plan.run + 1))
                 .flatten();
             for (kind, task) in tasks {
-                // PROJ of a batch reads the positions from the device; each ATTN task of a batch serves one row.
+                // PROJ, OUT_MIX and DOWN of a batch read the positions from the device; each ATTN task of a batch serves
+                // one row.
                 let row = match kind {
                     TaskKind::Attn if key.batch => {
                         attn_row += 1;
@@ -916,7 +930,8 @@ impl<'d> Pass<'d> {
                     }
                     _ => None,
                 };
-                if kind == TaskKind::Attn || (kind == TaskKind::Proj && !key.batch) {
+                let positioned = matches!(kind, TaskKind::Proj | TaskKind::OutMix | TaskKind::Down);
+                if kind == TaskKind::Attn || (positioned && !key.batch) {
                     patches.push(Patch {
                         input: list.len(),
                         kind,

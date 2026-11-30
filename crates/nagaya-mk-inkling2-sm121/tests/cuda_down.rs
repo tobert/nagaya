@@ -25,7 +25,7 @@ mod common;
 mod moe_support;
 
 use common::gpu::{
-    CONV_BYTES, GRIDS, RowSlot, download, open, open_cache, run_with_watchdog, upload, upload_row_table,
+    CONV_BYTES, GRIDS, ROW_POSITIONS, RowSlot, download, open, open_cache, run_with_watchdog, upload, upload_row_table,
 };
 use moe_support::expert::{
     Bank, Matrix, N, QuantRow, bank_pairs, bits, host_dot, quant_rows_bytes, quantize_row, upload_bank,
@@ -44,6 +44,8 @@ use nagaya_mk_cuda::protocol::{
 use nagaya_mk_cuda::repack::DenseFormat;
 use nagaya_mk_cuda::ring::{DEFAULT_BLOCK_THREADS, Ring, Task};
 use nagaya_mk_inkling2_bmg::host::ops;
+use nagaya_mk_inkling2_sm121::rewind::{ring_rows_written, ring_tail, ring_with_state, state_of_ring};
+use nagaya_mk_inkling2_sm121::spec::CONV_RING;
 
 const K: usize = 1152;
 
@@ -77,8 +79,14 @@ struct Inputs {
     act: Vec<QuantRow>,
     residual: Vec<f32>,
     conv_weight: Vec<f32>,
+    /// The 3 sums before the first token, oldest first, and the position of the first token: the op reads them from the
+    /// ring rows of the positions `pos0 - 3 .. pos0`.
     state: Vec<f32>,
+    pos0: usize,
 }
+
+/// The value of the ring rows that hold no state: a wrong read of the ring cannot hide.
+const RING_FILL: f32 = 1.0e6;
 
 fn inputs(m: &Matrix, tokens: usize) -> Inputs {
     let mut rng = Rng(0xD0D0_0000 + m.k as u64);
@@ -97,6 +105,9 @@ fn inputs(m: &Matrix, tokens: usize) -> Inputs {
         residual: residual[..tokens * N].to_vec(),
         conv_weight,
         state,
+        // A block of 16 tokens at 14 writes every ring row, and its writes wrap past row 15 (`tiny_inputs` runs at 0, where
+        // the reads wrap below row 0).
+        pos0: 14,
     }
 }
 
@@ -116,6 +127,7 @@ fn inputs_slice(m: &Matrix, from: usize, to: usize, state: Vec<f32>) -> Inputs {
         residual: long.residual[from * N..to * N].to_vec(),
         conv_weight: long.conv_weight,
         state,
+        pos0: long.pos0 + from,
     }
 }
 
@@ -123,6 +135,8 @@ struct DownRun {
     slots: Vec<f32>,
     out: Vec<f32>,
     state: Vec<f32>,
+    /// The whole conv ring after the call, in the order of the 16 positions that end at its last token.
+    tail: Vec<f32>,
     /// The row factor of each output row.
     rf: Vec<f32>,
     /// The counters of the scratch: one for each column tile, then the counter of the row finisher.
@@ -169,6 +183,7 @@ fn down_task(
     counters: CUdeviceptr,
     bound: usize,
     tpi: usize,
+    pos0: usize,
 ) -> MkTaskDescriptor {
     MkTaskDescriptor {
         opcode: match m.format {
@@ -189,6 +204,7 @@ fn down_task(
         k: K as u32,
         kt: tokens as u32,
         pos0: tpi as u32,
+        layer: pos0 as u32,
         p0: 1.0,
         p1: m.denominator,
         ..Default::default()
@@ -223,7 +239,8 @@ fn run_down(
         upload(dev, &vec![0xFFu8; tokens * N * 4])
     };
     let weight = upload(dev, &inp.conv_weight);
-    let state = upload(dev, &inp.state);
+    let start = ring_with_state(&inp.state, N, inp.pos0, RING_FILL);
+    let state = upload(dev, &start);
     let counters = upload(dev, &vec![0u32; down_scratch_words(N, tokens)]);
     let rf = upload(dev, &vec![0xFFu8; tokens * 4]);
     let mut table = MkTaskTable::default();
@@ -236,20 +253,19 @@ fn run_down(
     let table_ptr = upload(dev, &[table]);
     let mut ring = Ring::new(dev, 1, false).unwrap();
     ring.set(&[Task::with_items(down_task(
-        m, bank, x, tokens, slots, table_ptr, pair_ptr, counters, bound, tpi,
+        m, bank, x, tokens, slots, table_ptr, pair_ptr, counters, bound, tpi, inp.pos0,
     ))
     .reads(x, x_bytes.len())
     .reads(bank.ptr, bank.bytes)
     .writes(slots, 8 * tokens * N * 4)
     .writes(out, tokens * N * 4)
-    .writes(state, 3 * N * 4)
+    .writes(state, CONV_RING * N * 4)
     .writes(rf, tokens * 4)
     .writes(counters, down_scratch_words(N, tokens) * 4)]);
     for _ in 0..repeat {
         // Back to the start values.
         unsafe {
-            dev.copy_htod(state, inp.state.as_ptr().cast(), inp.state.len() * 4)
-                .unwrap();
+            dev.copy_htod(state, start.as_ptr().cast(), start.len() * 4).unwrap();
             dev.copy_htod(residual, inp.residual.as_ptr().cast(), inp.residual.len() * 4)
                 .unwrap();
         }
@@ -267,10 +283,22 @@ fn run_down(
                 .unwrap_or_else(|e| panic!("the launch in the block kernel: {e}"));
         }
     }
+    let ring_after: Vec<f32> = download(dev, state, CONV_RING * N);
+    // The op writes the ring rows of its last tokens only; the other rows keep their bytes.
+    let written = ring_rows_written(inp.pos0, tokens);
+    for r in (0..CONV_RING).filter(|r| !written.contains(r)) {
+        assert_eq!(
+            bits(&ring_after[r * N..(r + 1) * N]),
+            bits(&start[r * N..(r + 1) * N]),
+            "ring row {r} is not a row of the {tokens} tokens at {}, and it moved",
+            inp.pos0
+        );
+    }
     let result = DownRun {
         slots: download(dev, slots, 8 * tokens * N),
         out: download(dev, out, tokens * N),
-        state: download(dev, state, 3 * N),
+        state: state_of_ring(&ring_after, N, inp.pos0 + tokens),
+        tail: ring_tail(&ring_after, N, inp.pos0 + tokens),
         rf: download(dev, rf, tokens),
         counters: download(dev, counters, N / 64 + 1),
     };
@@ -323,6 +351,51 @@ fn host_finish(slots: &[f32], inp: &Inputs, tokens: usize) -> (Vec<f32>, Vec<f32
         }
     }
     (out, state)
+}
+
+/// The host form of the whole conv ring after a call, in the order of its 16 positions: the slot sums of the tokens,
+/// the 3 sums of the state, and the fill of the rows that hold no state.
+fn host_tail(slots: &[f32], inp: &Inputs, tokens: usize) -> Vec<f32> {
+    (0..CONV_RING as isize)
+        .flat_map(|j| {
+            let t = tokens as isize - CONV_RING as isize + j;
+            if t >= 0 {
+                let mut f = vec![0f32; N];
+                for s in 0..8 {
+                    let at = (t as usize * 8 + s) * N;
+                    f.iter_mut().zip(&slots[at..at + N]).for_each(|(a, b)| *a += *b);
+                }
+                f
+            } else if t >= -3 {
+                inp.state[(3 + t) as usize * N..(4 + t) as usize * N].to_vec()
+            } else {
+                vec![RING_FILL; N]
+            }
+        })
+        .collect()
+}
+
+/// The ring after a call of 5 tokens and of 21 tokens (its writes start at its token 5) holds the sums of the last
+/// 16 positions, bit for bit, each in the row of its position; the rows of no position hold the fill.
+#[test]
+fn the_ring_holds_the_sums_of_the_last_16_tokens() {
+    let Some(matrices) = matrices() else { return };
+    let dev = open();
+    for m in &matrices {
+        let bank = upload_bank(&dev, m, false);
+        for tokens in [5usize, 21] {
+            let inp = inputs(m, tokens);
+            let pairs = pairs_of(tokens);
+            let run = run_down(&dev, m, &bank, &inp, tokens, &pairs, pairs.len(), 48, 1, false, TPI);
+            assert_eq!(
+                bits(&run.tail),
+                bits(&host_tail(&run.slots, &inp, tokens)),
+                "{}: the ring after {tokens} tokens",
+                m.name
+            );
+        }
+        dev.free_device(bank.ptr).unwrap();
+    }
 }
 
 fn pairs_of(tokens: usize) -> Vec<ExpertPair> {
@@ -402,6 +475,7 @@ fn tiny_inputs(m: &Matrix, tokens: usize) -> Inputs {
         residual: (0..tokens * N).map(|i| (i / N) as f32 * 1.0e-5).collect(),
         conv_weight: (0..N * 4).map(|_| rng.unit() * 0.6).collect(),
         state: vec![0.0; 3 * N],
+        pos0: 0,
     }
 }
 
@@ -705,7 +779,7 @@ fn speed_of_the_down_op_for_8_experts_with_1_and_16_rows() {
         let out = upload(&dev, &vec![0u8; tokens * N * 4]);
         let rf = upload(&dev, &vec![0u8; tokens * 4]);
         let weight = upload(&dev, &inp.conv_weight);
-        let state = upload(&dev, &inp.state);
+        let state = upload(&dev, &ring_with_state(&inp.state, N, inp.pos0, RING_FILL));
         let counters = upload(&dev, &vec![0u32; down_scratch_words(N, tokens)]);
         let mut table = MkTaskTable::default();
         table.ptr[EXPERT_TABLE_AMAX] = bank.amax;
@@ -735,6 +809,7 @@ fn speed_of_the_down_op_for_8_experts_with_1_and_16_rows() {
             counters,
             pairs.len(),
             TPI,
+            inp.pos0,
         ))
         .after(0);
         ring.set(&[read, down]);
@@ -850,7 +925,8 @@ struct RowsRun {
     conv: Vec<Vec<f32>>,
 }
 
-/// One launch of the down op in the rows form on the first kernel: token `t` has the conv buffer `conv[t]`.
+/// One launch of the down op in the rows form on the first kernel: token `t` has the conv buffer `conv[t]` at the
+/// position `positions[t]`.
 #[allow(clippy::too_many_arguments)]
 fn run_down_rows(
     dev: &CudaDevice,
@@ -860,6 +936,7 @@ fn run_down_rows(
     tokens: usize,
     grid: u32,
     conv: &[Vec<f32>],
+    positions: &[u32],
 ) -> RowsRun {
     let pairs = pairs_of(tokens);
     let bound = pairs.len();
@@ -882,7 +959,7 @@ fn run_down_rows(
             plane_rows: 0,
         })
         .collect();
-    let (row_table, positions) = upload_row_table(dev, &vec![0; tokens], &row_slots);
+    let (row_table, positions) = upload_row_table(dev, positions, &row_slots);
     let mut table = MkTaskTable::default();
     table.ptr[EXPERT_TABLE_AMAX] = bank.amax;
     table.ptr[EXPERT_TABLE_RESIDUAL] = residual;
@@ -891,7 +968,8 @@ fn run_down_rows(
     table.ptr[EXPERT_TABLE_OUT] = out;
     table.ptr[EXPERT_TABLE_OUT_RF] = rf;
     let table_ptr = upload(dev, &[table]);
-    let mut desc = down_task(m, bank, x, tokens, slots, table_ptr, pair_ptr, counters, bound, TPI);
+    // The position field of the task (`layer`) is not read in the rows form: each token reads its own position.
+    let mut desc = down_task(m, bank, x, tokens, slots, table_ptr, pair_ptr, counters, bound, TPI, 0);
     desc.flags |= FLAG_ROWS;
     let mut ring = Ring::new(dev, 1, false).unwrap();
     ring.set(&[Task::with_items(desc)
@@ -945,17 +1023,27 @@ fn rows_gate(dev: &CudaDevice, matrices: &[Matrix], counts: &[usize], grids: &[u
                 (0..CONV_BYTES / 4).map(|_| rng.unit() * 2.0).collect()
             };
             let conv: Vec<Vec<f32>> = (0..tokens).map(conv_of).collect();
+            let ring_floats = CONV_RING * N;
+            // The lone call of token `t` runs at its position, with the 3 ring rows before it as its state.
             let lone: Vec<DownRun> = (0..tokens)
                 .map(|t| {
-                    let one = inputs_slice(m, t, t + 1, conv[t][at..at + 3 * N].to_vec());
+                    let state = state_of_ring(&conv[t][at..at + ring_floats], N, ROW_POSITIONS[t]);
+                    let one = Inputs {
+                        pos0: ROW_POSITIONS[t],
+                        ..inputs_slice(m, t, t + 1, state)
+                    };
                     let p = pairs_of(1);
                     run_down(dev, m, &bank, &one, 1, &p, p.len(), 48, 1, false, TPI)
                 })
                 .collect();
+            let positions: Vec<u32> = ROW_POSITIONS[..tokens].iter().map(|p| *p as u32).collect();
             for &grid in grids {
-                let got = run_down_rows(dev, m, &bank, &inp, tokens, grid, &conv);
+                let got = run_down_rows(dev, m, &bank, &inp, tokens, grid, &conv, &positions);
                 for t in 0..tokens {
-                    let label = format!("{}: {tokens} tokens, token {t}, grid {grid}", m.name);
+                    let label = format!(
+                        "{}: {tokens} tokens, token {t} at {}, grid {grid}",
+                        m.name, ROW_POSITIONS[t]
+                    );
                     assert_eq!(
                         bits(&got.out[t * N..(t + 1) * N]),
                         bits(&lone[t].out),
@@ -971,15 +1059,16 @@ fn rows_gate(dev: &CudaDevice, matrices: &[Matrix], counts: &[usize], grids: &[u
                         got.counters.iter().all(|c| *c == 0),
                         "{label}: a counter is not back at 0"
                     );
+                    // The token writes its sum into the ring row of its position, with the bits of the lone call (the
+                    // last row of its ring in the order of the positions), and leaves every other value as it was.
+                    let written = ROW_POSITIONS[t] % CONV_RING;
+                    let mut want = conv[t].clone();
+                    want[at + written * N..at + (written + 1) * N]
+                        .copy_from_slice(&lone[t].tail[(CONV_RING - 1) * N..CONV_RING * N]);
                     assert_eq!(
-                        bits(&got.conv[t][at..at + 3 * N]),
-                        bits(&lone[t].state),
-                        "{label}: the conv state 3"
-                    );
-                    assert_eq!(
-                        bits(&got.conv[t][..at]),
-                        bits(&conv[t][..at]),
-                        "{label}: a stream before the state 3"
+                        bits(&got.conv[t]),
+                        bits(&want),
+                        "{label}: the conv buffer (ring row {written} of the state 3, the rest unchanged)"
                     );
                 }
             }

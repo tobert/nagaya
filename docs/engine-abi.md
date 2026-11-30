@@ -3019,12 +3019,15 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
     rows.
     - **The table of rows** (`RowTable`, `protocol.rs`; `MkRowTable` in `megakernel.cu`, 16-byte aligned): the
       address of the positions (`u32` each), the count of rows (1 to 8, equal to the rows of the task), then for each
-      row its `conv` state (the 4 streams of `RunSlot::conv`, at `ROW_CONV_OFFSET_*`), `k_plane`, `v_plane` and
+      row its `conv` rings (the 4 streams of `RunSlot::conv`, at `ROW_CONV_OFFSET_*`), `k_plane`, `v_plane` and
       `plane_rows`. Its `window` is not read yet.
     - **Where an op finds it:** `OP_PROJ` table slot 15 (`PROJ_TABLE_ROWS`; slots 11 to 14 keep row 0's pointers,
       and `pos0` is 0); `OP_OUT_MIX` the state slot 11; the down mode of the expert op its conv-state slot 4.
-    - **The arithmetic:** each row takes its lags from its own state, as the first row of a block, and pushes
-      `[s1, s2, raw]`. The expression of the convolution is the one of the plain form.
+    - **The arithmetic:** each row takes its lags from its own conv ring, as the first row of a block: the ring rows of
+      the positions `p - 3 .. p` of its own position `p` (`CONV_RING` = 16 rows, the raw row of position `q` in the
+      row `q % 16`). It writes its raw row into the ring row of `p` (merged with the slot rewind of `gb10-mtp-rewind`,
+      2026-11-30; before, each row pushed `[s1, s2, raw]` into a state of 3 rows). The expression of the convolution
+      is the one of the plain form.
     - **The checks trap** on: a table that is null or not 16-byte aligned; a count that is 0, over 8 or not the rows
       of the task; a null or misaligned pointer of a row; `plane_rows` that is 0 or not a multiple of 64; on a full
       layer a position at or past `plane_rows`; two rows on one conv state, or (`OP_PROJ`) on one plane;

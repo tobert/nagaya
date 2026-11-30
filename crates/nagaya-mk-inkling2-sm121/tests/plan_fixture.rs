@@ -80,10 +80,10 @@ fn plan_sums_the_header_and_sizes_the_slots_with_no_model() {
         lim.memory.mandatory.iter().all(|t| t.name != "vision"),
         "the tower of images is not served yet"
     );
-    assert_eq!(bytes("kv"), 34_866_888_704 + 2 * 2_654_633_984);
+    assert_eq!(bytes("kv"), 34_967_388_160 + 2 * 2_755_133_440);
     // The classes of slots are sorted by length, and equal lengths make one class.
     let classes: Vec<(u32, u64, u64)> = lim.slots.iter().map(|s| (s.count, s.tokens, s.bytes)).collect();
-    assert_eq!(classes, vec![(2, 32_768, 2_654_633_984), (1, 524_288, 34_866_888_704)]);
+    assert_eq!(classes, vec![(2, 32_768, 2_755_133_440), (1, 524_288, 34_967_388_160)]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

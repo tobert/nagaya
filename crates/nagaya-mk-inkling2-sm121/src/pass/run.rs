@@ -14,7 +14,7 @@ use nagaya_mk_cuda::ring::Task;
 use super::arena::Arena;
 use super::desc::{self, ExpertAddrs, GateInputs, MixShape, MixTable, ProjTable, RouteAddrs};
 use super::layout::{Buf, RunPlan, ScratchKind, ScratchLayout, TaskKind};
-use super::slot::RunSlot;
+use super::slot::{RunSlot, conv_ring_bytes};
 use super::weights::{LayerWeights, expert_format};
 use crate::spec::{HIDDEN, INTERMEDIATE};
 
@@ -379,8 +379,8 @@ pub fn run_tasks(
             writes.extend([
                 (s.k_plane.ptr(), s.k_plane.bytes()),
                 (s.v_plane.ptr(), s.v_plane.bytes()),
-                (s.conv_ptr(0), 3 * 1024 * 4),
-                (s.conv_ptr(1), 3 * 1024 * 4),
+                (s.conv_ptr(0), conv_ring_bytes(0)),
+                (s.conv_ptr(1), conv_ring_bytes(1)),
             ]);
         }
         writes.push((scratch, region));
@@ -470,8 +470,10 @@ pub fn run_tasks(
         let depth = plan.depth_mlp();
         // A block of `outmix::SPLIT_MIN_ROWS` rows or more splits the matmul of `wo` into its own task in the block form: the raw sums keep the
         // bits of the fused op, and the block form reads `x` once for 8 tiles (`outmix::SPLIT_MIN_ROWS`).
+        // The position indexes the conv ring; a batch (rows form) reads the position of each row from its table of rows.
         let om = OutMixShape::new(rows, depth, !plan.first_of_block, !plan.messages)?
-            .with_split(env.dense == DenseFormat::Bf16 && rows >= outmix::SPLIT_MIN_ROWS);
+            .with_split(env.dense == DenseFormat::Bf16 && rows >= outmix::SPLIT_MIN_ROWS)
+            .with_pos0(shape.pos0);
         fits(ScratchKind::OutMix, outmix::scratch_floats(rows), region)?;
         let planes: Vec<(u64, u64)> = plan.stack_mlp[..depth - 1]
             .iter()
@@ -525,7 +527,7 @@ pub fn run_tasks(
         }
         let task = add_reads(Task::with_items(d), &reads);
         let mut writes = vec![env.buf(Buf::R), env.rf(Buf::R, rows), env.buf(Buf::EOut)];
-        writes.extend(states.iter().map(|s| (s.conv_ptr(2), 3 * HIDDEN * 4)));
+        writes.extend(states.iter().map(|s| (s.conv_ptr(2), conv_ring_bytes(2))));
         writes.push((scratch, region));
         out.push((TaskKind::OutMix, add_writes(task, &writes)));
     }
@@ -703,6 +705,7 @@ pub fn run_tasks(
             rows,
             desc::down_tiles_per_item(rows),
             env.block_kernel && rows > BLOCK_KERNEL_ROWS_ABOVE,
+            shape.pos0,
             &ExpertAddrs {
                 input: a.addr(Buf::Actq),
                 bank: bank.down.ptr(),
@@ -714,7 +717,7 @@ pub fn run_tasks(
             bank.down_denominator,
         )?;
         d.flags |= rows_flag;
-        let states_3: Vec<(u64, usize)> = states.iter().map(|s| (s.conv_ptr(3), 3 * HIDDEN * 4)).collect();
+        let states_3: Vec<(u64, usize)> = states.iter().map(|s| (s.conv_ptr(3), conv_ring_bytes(3))).collect();
         let mut reads = vec![
             (a.addr(Buf::Actq), actq_layout.bytes()),
             (a.addr(Buf::Pairs), route_pair_list_bytes(rows)),

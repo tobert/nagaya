@@ -15,7 +15,8 @@ mod common;
 mod dense_support;
 
 use common::gpu::{
-    CONV_BYTES, GRIDS, RowSlot, download, open, open_cache, open_profile, run_with_watchdog, upload, upload_row_table,
+    CONV_BYTES, GRIDS, ROW_POSITIONS, RowSlot, download, open, open_cache, open_profile, run_with_watchdog, upload,
+    upload_row_table,
 };
 use dense_support::*;
 use nagaya_mk_cuda::attn::CacheFormat;
@@ -27,6 +28,8 @@ use nagaya_mk_cuda::protocol::{FLAG_ROWS, MkTaskTable, OUT_MIX_TABLE_STATE, PROF
 use nagaya_mk_cuda::repack::{DenseFormat, repack_bf16, repack_mxfp8_from_bf16};
 use nagaya_mk_cuda::ring::{Ring, Task};
 use nagaya_mk_inkling2_bmg::host::ops;
+use nagaya_mk_inkling2_sm121::rewind::{ring_rows_written, ring_tail, ring_with_state, state_of_ring};
+use nagaya_mk_inkling2_sm121::spec::CONV_RING;
 
 /// The weights of one layer that the task reads.
 struct Layer {
@@ -96,8 +99,14 @@ struct Inputs {
     attn: Vec<f32>,
     x: Vec<f32>,
     planes: Vec<Vec<f32>>,
+    /// The 3 raw rows before the block, oldest first, and the position of the first row: the op reads them from the
+    /// ring rows of the positions `pos0 - 3 .. pos0`.
     state: Vec<f32>,
+    pos0: usize,
 }
+
+/// The value of the ring rows that hold no state: a wrong read of the ring cannot hide in the bounds.
+const RING_FILL: f32 = 1.0e6;
 
 fn make_inputs(case: &Case, rows: usize, seed: u64) -> Inputs {
     let mut rng = Rng::new(seed);
@@ -110,6 +119,8 @@ fn make_inputs(case: &Case, rows: usize, seed: u64) -> Inputs {
             .map(|p| make_rows(rows, WIDTH, seed + 10 + p as u64))
             .collect(),
         state: (0..3 * WIDTH).map(|_| rng.value(2.0)).collect(),
+        // A position that moves with the seed, so that the cases read and write other rows of the ring.
+        pos0: (seed as usize * 7) % 37,
     }
 }
 
@@ -120,10 +131,12 @@ struct Out {
     e: Vec<f32>,
     h: Vec<f32>,
     rf: Vec<f32>,
+    /// The 3 raw rows before the end of the last task, oldest first, from the ring, and the whole ring.
     state: Vec<f32>,
     /// The row factor of `r` for each row, and the counters of the scratch after the task (all 0).
     r_rf: Vec<f32>,
     counters: Vec<u32>,
+    ring: Vec<f32>,
 }
 
 /// The device side of one case.
@@ -145,6 +158,9 @@ struct Rig<'d> {
     /// The task table that the rig built, for a run of the rows form that changes its slot of the state.
     host_table: MkTaskTable,
     dense: DenseFormat,
+    /// The position of the first row of the inputs of the last `prepare`, and the end of the last task built.
+    pos0: std::cell::Cell<usize>,
+    end: std::cell::Cell<usize>,
 }
 
 impl<'d> Rig<'d> {
@@ -177,7 +193,10 @@ impl<'d> Rig<'d> {
         let attn = up(dev.alloc_device(max_rows * K * 4).unwrap());
         let x = up(upload(dev, &inputs.x));
         let r = up(dev.alloc_device(max_rows * WIDTH * 4).unwrap());
-        let state = up(upload(dev, &inputs.state));
+        let state = up(upload(
+            dev,
+            &ring_with_state(&inputs.state, WIDTH, inputs.pos0, RING_FILL),
+        ));
         let out = up(dev.alloc_device(out_floats(max_rows) * 4).unwrap());
         let r_rf = up(dev.alloc_device(max_rows * 4 + 16).unwrap());
         let planes: Vec<(u64, u64)> = inputs
@@ -221,6 +240,8 @@ impl<'d> Rig<'d> {
             owned: owned.into_inner(),
             host_table,
             dense,
+            pos0: std::cell::Cell::new(inputs.pos0),
+            end: std::cell::Cell::new(inputs.pos0),
         }
     }
 
@@ -237,9 +258,16 @@ impl<'d> Rig<'d> {
     /// are not a prefix of another task's. The stack planes stay at row 0 (the table), so only `r` and the conv sums
     /// change, which is enough to tell a finisher that read `r` before the tiles wrote it.
     fn task_from(&self, rows: usize, spread: bool, row0: usize) -> Task {
+        self.task_at(rows, spread, row0, self.pos0.get())
+    }
+
+    /// `task_from` at the position `pos0` of its first row.
+    fn task_at(&self, rows: usize, spread: bool, row0: usize, pos0: usize) -> Task {
+        self.end.set(pos0 + rows);
         let shape = OutMixShape::new(rows, self.case.planes + 1, self.case.accumulate, true)
             .unwrap()
-            .with_spread(spread);
+            .with_spread(spread)
+            .with_pos0(pos0);
         let desc = shape
             .descriptor(&OutMixBuffers {
                 attn: self.attn + (row0 * K * 4) as u64,
@@ -327,9 +355,10 @@ impl<'d> Rig<'d> {
     /// Upload the state and the rows of `inputs`, and zero `r` and the outputs.
     fn prepare(&self, inputs: &Inputs, rows: usize) {
         let dev = self.dev;
+        self.pos0.set(inputs.pos0);
         unsafe {
-            dev.copy_htod(self.state, inputs.state.as_ptr().cast(), inputs.state.len() * 4)
-                .unwrap();
+            let ring = ring_with_state(&inputs.state, WIDTH, inputs.pos0, RING_FILL);
+            dev.copy_htod(self.state, ring.as_ptr().cast(), ring.len() * 4).unwrap();
             dev.copy_htod(self.attn, inputs.attn.as_ptr().cast(), rows * K * 4)
                 .unwrap();
             dev.copy_htod(self.x, inputs.x.as_ptr().cast(), rows * WIDTH * 4)
@@ -345,14 +374,16 @@ impl<'d> Rig<'d> {
         // The outputs sit at the offsets of `out_offsets(rows)`: `rows` is the count of the launch.
         let all: Vec<f32> = download(dev, self.out, out_floats(rows));
         let (e_at, h_at, rf_at) = out_offsets(rows);
+        let ring: Vec<f32> = download(dev, self.state, CONV_RING * WIDTH);
         Out {
             r: download(dev, self.r, rows * WIDTH),
             e: all[e_at..h_at].to_vec(),
             h: all[h_at..rf_at].to_vec(),
             rf: all[rf_at..].to_vec(),
-            state: download(dev, self.state, 3 * WIDTH),
             r_rf: download(dev, self.r_rf, rows),
             counters: download(dev, self.ring.scratch(), 160),
+            state: state_of_ring(&ring, WIDTH, self.end.get()),
+            ring,
         }
     }
 
@@ -417,6 +448,25 @@ fn host_r(layer: &Layer, case: &Case, inputs: &Inputs, rows: usize) -> (Vec<f32>
     (r, after)
 }
 
+/// The host form of the whole conv ring after a block of `rows` rows, in the order of its 16 positions: the raw sums of
+/// the block, the 3 rows of the state, and the fill of the rows that hold no state.
+fn host_tail(layer: &Layer, inputs: &Inputs, rows: usize) -> Vec<f32> {
+    (0..CONV_RING as isize)
+        .flat_map(|j| {
+            let t = rows as isize - CONV_RING as isize + j;
+            if t >= 0 {
+                let mut o = vec![0f32; WIDTH];
+                ops::matvec_bf16(&layer.wo, &inputs.attn[t as usize * K..(t as usize + 1) * K], &mut o);
+                o
+            } else if t >= -3 {
+                row(&inputs.state, (3 + t) as usize).to_vec()
+            } else {
+                vec![RING_FILL; WIDTH]
+            }
+        })
+        .collect()
+}
+
 /// The host form of the mix, its row factor and `h_e`, for each row of `r`.
 fn host_mix(layer: &Layer, inputs: &Inputs, r: &[f32], rows: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let (mut e, mut rf, mut h) = (Vec::new(), Vec::new(), Vec::new());
@@ -455,18 +505,41 @@ fn the_outputs_equal_the_host_forms() {
     let dev = open();
     for case in CASES {
         let layer = load_layer(ck, case.layer);
-        for rows in [1usize, 16] {
-            let inputs = make_inputs(&case, rows, 100 + case.layer as u64);
+        for (rows, pos0) in [(1usize, 0usize), (1, 14), (16, 2), (16, 4_097), (21, 5)] {
+            let inputs = Inputs {
+                pos0,
+                ..make_inputs(&case, rows, 100 + case.layer as u64)
+            };
             let mut rig = Rig::new(&dev, &layer, case, &inputs, rows, false);
             let got = rig.run(&inputs, rows, 48);
             let (r, after) = host_r(&layer, &case, &inputs, rows);
-            let label = format!("layer {} ({} planes), {rows} rows", case.layer, case.planes);
+            let label = format!("layer {} ({} planes), {rows} rows at {pos0}", case.layer, case.planes);
+            // The op writes the ring rows of its last positions only; the other rows keep their bytes.
+            let before = ring_with_state(&inputs.state, WIDTH, pos0, RING_FILL);
+            let written = ring_rows_written(pos0, rows);
+            for r in (0..CONV_RING).filter(|r| !written.contains(r)) {
+                assert_eq!(
+                    bits(&got.ring[r * WIDTH..(r + 1) * WIDTH]),
+                    bits(&before[r * WIDTH..(r + 1) * WIDTH]),
+                    "{label}: ring row {r} is not a row of the block, and it moved"
+                );
+            }
             assert!(
                 got.r.iter().chain(&got.e).chain(&got.h).all(|v| v.is_finite()),
                 "{label}: not finite"
             );
             let r_err = scaled_error(&got.r, &r, WIDTH);
             let state_err = scaled_error(&got.state, &after, WIDTH);
+            // The whole ring: the raw sums of the last 16 positions, each in the row of its position.
+            let tail_err = scaled_error(
+                &ring_tail(&got.ring, WIDTH, pos0 + rows),
+                &host_tail(&layer, &inputs, rows),
+                WIDTH,
+            );
+            assert!(
+                tail_err <= R_BOUND_EPS,
+                "{label}: ring error {tail_err} over {R_BOUND_EPS}"
+            );
             // The mix of the device `r`: it isolates the finisher from the matmul.
             let (e, rf, h) = host_mix(&layer, &inputs, &got.r, rows);
             let e_err = scaled_error(&got.e, &e, WIDTH);
@@ -698,13 +771,13 @@ fn a_task_that_follows_another_reuses_the_counters_and_keeps_the_bits() {
         rig.ring.set(&[rig.task(first)]);
         run_with_watchdog(&rig.ring, grid, 288, rig.shared);
         rig.ring.zero_device().unwrap();
-        rig.ring.set(&[rig.task_from(second, true, row0)]);
+        rig.ring.set(&[rig.task_at(second, true, row0, inputs.pos0 + first)]);
         run_with_watchdog(&rig.ring, grid, 288, rig.shared);
         let alone = rig.collect(second);
         // Together: one ring of two tasks.
         rig.prepare(&inputs, first);
         rig.ring.zero_device().unwrap();
-        let list = [rig.task(first), rig.task_from(second, true, row0)];
+        let list = [rig.task(first), rig.task_at(second, true, row0, inputs.pos0 + first)];
         rig.ring.set(&list);
         run_with_watchdog(&rig.ring, grid, 288, rig.shared);
         assert!(rig.ring.read_scoreboard().is_ok());
@@ -816,12 +889,14 @@ fn finisher_items_that_spin_while_other_tasks_run_keep_the_bits() {
 
 /// The rows `from..to` of a block, with the conv state `state`.
 fn slice_inputs(all: &Inputs, from: usize, to: usize, state: Vec<f32>) -> Inputs {
+    let pos0 = all.pos0 + from;
     let cut = |v: &[f32], width: usize| v[from * width..to * width].to_vec();
     Inputs {
         attn: cut(&all.attn, K),
         x: cut(&all.x, WIDTH),
         planes: all.planes.iter().map(|p| cut(p, WIDTH)).collect(),
         state,
+        pos0,
     }
 }
 
@@ -1073,12 +1148,12 @@ fn the_speed_of_the_task() {
 // the bits of the same token as a block of one row alone on its own slot.
 
 impl Rig<'_> {
-    /// One launch of the rows form: row `r` has the conv buffer of `slots[r]`. The rig reads its inputs `inputs` (one row for
-    /// each slot).
-    fn run_rows(&mut self, inputs: &Inputs, slots: &[RowSlot], grid: u32) -> Out {
+    /// One launch of the rows form: row `r` has the conv buffer of `slots[r]` at the position `positions[r]`. The rig reads
+    /// its inputs `inputs` (one row for each slot).
+    fn run_rows(&mut self, inputs: &Inputs, slots: &[RowSlot], positions: &[u32], grid: u32) -> Out {
         let rows = slots.len();
         self.prepare(inputs, rows);
-        let (row_table, positions_ptr) = upload_row_table(self.dev, &vec![0; rows], slots);
+        let (row_table, positions_ptr) = upload_row_table(self.dev, positions, slots);
         let mut table = self.host_table;
         table.ptr[OUT_MIX_TABLE_STATE] = row_table;
         let table_ptr = upload(self.dev, &[table]);
@@ -1112,16 +1187,24 @@ fn rows_gate(dev: &CudaDevice, ck: &Checkpoint, dense: DenseFormat, cases: &[Cas
                 let mut rng = Rng::new(8_000 + 17 * r as u64 + case.layer as u64);
                 (0..CONV_BYTES / 4).map(|_| rng.value(2.0)).collect()
             };
+            // The conv ring 2 of the slot of row `r`, and the position of the row: the lone block of the row reads the 3 ring
+            // rows before its position, and the rows form must read the same rows of the slot's ring.
             let at = ROW_CONV_OFFSET_ATTN / 4;
+            let ring_floats = CONV_RING * WIDTH;
             let lone: Vec<Out> = (0..n)
                 .map(|r| {
-                    let li = lone_inputs(&inputs, r, conv_of(r)[at..at + 3 * WIDTH].to_vec());
+                    let ring = &conv_of(r)[at..at + ring_floats];
+                    let li = Inputs {
+                        pos0: ROW_POSITIONS[r],
+                        ..lone_inputs(&inputs, r, state_of_ring(ring, WIDTH, ROW_POSITIONS[r]))
+                    };
                     let mut rig = Rig::new_dense(dev, &layer, *case, &li, 1, false, dense);
                     let out = rig.run(&li, 1, 48);
                     rig.free();
                     out
                 })
                 .collect();
+            let positions: Vec<u32> = ROW_POSITIONS[..n].iter().map(|p| *p as u32).collect();
             let mut rig = Rig::new_dense(dev, &layer, *case, &inputs, n, false, dense);
             for grid in GRIDS {
                 let slots: Vec<RowSlot> = (0..n)
@@ -1132,9 +1215,12 @@ fn rows_gate(dev: &CudaDevice, ck: &Checkpoint, dense: DenseFormat, cases: &[Cas
                         plane_rows: 0,
                     })
                     .collect();
-                let got = rig.run_rows(&inputs, &slots, grid);
+                let got = rig.run_rows(&inputs, &slots, &positions, grid);
                 for r in 0..n {
-                    let label = format!("layer {}, {n} rows, row {r}, grid {grid}, {dense:?}", case.layer);
+                    let label = format!(
+                        "layer {}, {n} rows, row {r} at {}, grid {grid}, {dense:?}",
+                        case.layer, ROW_POSITIONS[r]
+                    );
                     assert_eq!(bits(row(&got.r, r)), bits(&lone[r].r), "{label}: r");
                     assert_eq!(bits(row(&got.e, r)), bits(&lone[r].e), "{label}: e");
                     assert_eq!(bits(row(&got.h, r)), bits(&lone[r].h), "{label}: h_e");
@@ -1152,22 +1238,17 @@ fn rows_gate(dev: &CudaDevice, ck: &Checkpoint, dense: DenseFormat, cases: &[Cas
                         lone[r].counters.iter().all(|c| *c == 0),
                         "{label}: a counter of the lone run is not back at 0"
                     );
+                    // The row writes its raw row into the ring row of its position, with the bits of the lone block, and
+                    // leaves every other value of the conv buffer as it was.
                     let conv: Vec<f32> = download(dev, slots[r].conv, CONV_BYTES / 4);
+                    let mut want = conv_of(r);
+                    let written = ROW_POSITIONS[r] % CONV_RING;
+                    want[at + written * WIDTH..at + (written + 1) * WIDTH]
+                        .copy_from_slice(&lone[r].ring[written * WIDTH..(written + 1) * WIDTH]);
                     assert_eq!(
-                        bits(&conv[at..at + 3 * WIDTH]),
-                        bits(&lone[r].state),
-                        "{label}: the conv state 2"
-                    );
-                    let before = conv_of(r);
-                    assert_eq!(
-                        bits(&conv[..at]),
-                        bits(&before[..at]),
-                        "{label}: a stream before the state 2"
-                    );
-                    assert_eq!(
-                        bits(&conv[at + 3 * WIDTH..]),
-                        bits(&before[at + 3 * WIDTH..]),
-                        "{label}: a stream after"
+                        bits(&conv),
+                        bits(&want),
+                        "{label}: the conv buffer (ring row {written} of the state 2, the rest unchanged)"
                     );
                 }
                 for s in &slots {

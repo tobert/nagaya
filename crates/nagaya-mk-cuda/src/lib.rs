@@ -253,11 +253,12 @@ mod tests {
         assert_eq!(offset_of!(RowTable, header), 0);
         assert_eq!(offset_of!(RowTable, entries), 16);
         assert_eq!(protocol::ROW_TABLE_MAX_ROWS, 8);
-        // The 4 conv states of a run, 3 rows each, one after the other.
+        // The 4 conv rings of a run, `CONV_RING` (16) rows each, one after the other.
+        assert_eq!(protocol::CONV_RING, 16);
         assert_eq!(protocol::ROW_CONV_OFFSET_K, 0);
-        assert_eq!(protocol::ROW_CONV_OFFSET_V, 12288);
-        assert_eq!(protocol::ROW_CONV_OFFSET_ATTN, 24576);
-        assert_eq!(protocol::ROW_CONV_OFFSET_MLP, 52224);
+        assert_eq!(protocol::ROW_CONV_OFFSET_V, 65_536);
+        assert_eq!(protocol::ROW_CONV_OFFSET_ATTN, 131_072);
+        assert_eq!(protocol::ROW_CONV_OFFSET_MLP, 278_528);
         const {
             assert!(
                 protocol::PROJ_TABLE_ROWS < protocol::TABLE_POINTERS
@@ -275,7 +276,8 @@ mod tests {
             "#define MK_ROW_HEADER_OFF_rows 8\n",
             "#define MK_ROW_ENTRY_OFF_plane_rows 24\n",
             "#define MK_ROW_ENTRY_OFF_window 28\n",
-            "#define MK_ROW_CONV_OFFSET_MLP 52224\n",
+            "#define MK_ROW_CONV_OFFSET_MLP 278528\n",
+            "#define MK_CONV_RING 16\n",
             "#define MK_PROJ_TABLE_ROWS 15\n",
             "#define FLAG_ROWS 4096u\n",
         ] {

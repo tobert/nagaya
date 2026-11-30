@@ -20,7 +20,7 @@ use nagaya_mk_cuda::{INKLING2_CUBIN, test_cards};
 use nagaya_mk_inkling2_sm121::pass::arena::Arena;
 use nagaya_mk_inkling2_sm121::pass::dev::Checkpoint;
 use nagaya_mk_inkling2_sm121::pass::layout::{Buf, LOGIT_COLUMNS, StepLayout};
-use nagaya_mk_inkling2_sm121::pass::slot::{CONV_BYTES, Slot, conv_offset};
+use nagaya_mk_inkling2_sm121::pass::slot::{CONV_RING_BYTES, Slot, conv_offset};
 use nagaya_mk_inkling2_sm121::pass::weights::DeviceWeights;
 use nagaya_mk_inkling2_sm121::spec::{self, HIDDEN, INTERMEDIATE, KV_ROW, LAYERS};
 
@@ -47,11 +47,11 @@ fn the_slot_and_the_arena_have_the_sizes_of_the_plan() {
     assert_eq!(slot.bytes() as u64, spec::slot_bytes(4096, 24, CacheFormat::F32));
     // A full run holds each position, and a sliding run holds the ring.
     assert_eq!(slot.runs[5].plane_rows, 4096);
-    assert_eq!(slot.runs[1].plane_rows, spec::RING_ROWS);
+    assert_eq!(slot.runs[1].plane_rows, spec::RING_ALLOC);
     assert_eq!((slot.runs[5].window, slot.runs[1].window), (0, 1024));
     assert_eq!(slot.runs[30].layer, spec::state_layer(30));
     let run = &slot.runs[2];
-    assert_eq!(run.conv.bytes(), CONV_BYTES);
+    assert_eq!(run.conv.bytes(), CONV_RING_BYTES);
     assert_eq!(run.conv_ptr(3) - run.conv.ptr(), conv_offset(3) as u64);
     // `zero` clears the bytes, the position and the poison.
     run.conv.write(0, &[0xAB; 64]).unwrap();
