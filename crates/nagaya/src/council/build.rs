@@ -770,6 +770,8 @@ pub struct ContextBody<T: Then> {
     /// The passes that began and have not ended, in order. On an engine with stages, a block can begin before the
     /// block before it ends (engine-abi D1).
     in_flight: VecDeque<Pending>,
+    /// The tokens of the slot before the last verify pass, until its truncate: a truncate stays inside that pass.
+    verified_from: Option<usize>,
     then: Option<T>,
     tx: Option<Sender<Result<Finished<T>, ServiceError>>>,
 }
@@ -846,6 +848,7 @@ impl<T: Then> ContextBody<T> {
             tracked: false,
             after_copy: None,
             in_flight: VecDeque::new(),
+            verified_from: None,
             then: Some(then),
             tx: Some(tx),
         }
@@ -1957,6 +1960,7 @@ impl<T: Then> ContextBody<T> {
         }
         let from = self.fed.len();
         let to = from + tokens.len();
+        self.verified_from = Some(from);
         let (inputs, meta) = self.inputs(tokens.clone(), from, to);
         let positions: Vec<u64> = (from as u64..to as u64).collect();
         let segment = Segment {
@@ -2007,9 +2011,11 @@ impl<T: Then> ContextBody<T> {
     /// The interval tracker never heard the count of the verify pass, so it needs no retrack.
     fn truncate(&mut self, to: usize, engine: &mut dyn Engine) -> Result<(), ServiceError> {
         let slot = self.slot();
-        if to > self.fed.len() {
+        // Inside the last verify pass only: below it, the interval tracker would be ahead of the slot.
+        let from = self.verified_from.take();
+        if from.is_none_or(|from| to < from) || to > self.fed.len() {
             return Err(ServiceError::internal(format!(
-                "a truncate of slot {slot} to {to} tokens, but the job fed {}",
+                "a truncate of slot {slot} to {to} tokens, outside the last verify pass ({from:?} to {} tokens)",
                 self.fed.len()
             )));
         }

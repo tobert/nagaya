@@ -285,6 +285,12 @@ fn a_rewind_out_of_its_bound_is_refused_and_changes_nothing() {
     e.parts().unwrap().part_read(slot, 0, &mut fixed).unwrap();
     assert_eq!(e.parts().unwrap().part_write(slot, 0, &fixed), WriteResult::Ok);
     assert_eq!(e.drafts().unwrap().rewind(slot, 4), WriteResult::Refused);
+    // A seal too: it changes the state in place.
+    feed(&mut e, 1, &[1, 2]);
+    e.seal().unwrap().seal(slot).unwrap();
+    // The pass took the count from 6 to 8, so 7 is inside it.
+    assert_eq!(e.slots().unwrap().slot_high(1), 8);
+    assert_eq!(e.drafts().unwrap().rewind(slot, 7), WriteResult::Refused);
     // A clear too.
     feed(&mut e, 1, &[1, 2]);
     assert_eq!(e.slots().unwrap().slot_clear(1), WriteResult::Ok);

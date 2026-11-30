@@ -1619,6 +1619,8 @@ impl Coverage for Fake {
 
 impl Seal for Fake {
     fn seal(&mut self, state: State) -> Result<(), SealError> {
+        // A seal changes the state in place, so it ends the reach of a rewind as a write does.
+        self.forget_last(state);
         let slot_id = Self::slot_id(state);
         let Some(slot) = self.slots.get_mut(slot_id) else {
             return Err(SealError::Refused);

@@ -23,8 +23,9 @@ pub const EDGES: [f64; 7] = [0.0, 0.2, 0.4, 0.6, 0.8, 0.9, 1.0];
 
 const BINS: usize = EDGES.len() - 1;
 
-/// The most weight of a prior bin: a bin of the prior with more counts is scaled down to this many, its rate kept.
-/// The online counts then move it within a few hundred blocks.
+/// The most weight of a prior bin: a bin of the prior with more counts is scaled down to this many, its hit rate kept.
+/// The estimate `(hits + 0.5) / (n + 1)` of a scaled bin then reads a little nearer 0.5 than the raw counts would (1.4
+/// points at most, on the confident bins), a conservative start. The online counts move it within a few hundred blocks.
 pub const PRIOR_WEIGHT: f64 = 32.0;
 
 /// When a bin's count passes this, both of its counts halve, so that recent outcomes weigh more.
@@ -73,8 +74,9 @@ impl Class {
         }
     }
 
-    /// The rate that a class starts from: the simulation's fixed point at a drafter cost of 0.33 steps for greedy,
-    /// and 0.9 of it for sampled (DFlash2 design 1.4).
+    /// The rate that a class starts from: 1.6, the simulation's fixed point at a drafter cost of 0.33 steps, for
+    /// greedy; 1.4 for sampled, lower because inkspren reports sampled drafts at 0.9 of its greedy speed (DFlash2
+    /// design 1.4).
     fn start_rate(self) -> f64 {
         match self {
             Class::Greedy => 1.6,
@@ -99,7 +101,7 @@ impl Calibration {
         }
     }
 
-    /// The prior: the D1b counts, each bin scaled down to at most [`PRIOR_WEIGHT`] counts with its rate kept.
+    /// The prior: the D1b counts, each bin scaled down to at most [`PRIOR_WEIGHT`] counts with its hit rate kept.
     pub fn prior() -> Self {
         let mut cal = Self::empty();
         for (d, bins) in D1B_PRIOR.iter().enumerate() {

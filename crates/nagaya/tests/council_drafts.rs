@@ -575,3 +575,20 @@ fn a_sampled_request_above_the_threshold_does_not_draft() {
     assert_eq!(ServiceConfig::new("toy", "toy").drafts_max_temperature, 0.0);
     assert!(ServiceConfig::new("toy", "toy").drafts);
 }
+
+#[test]
+fn a_confidence_outside_0_to_1_checks_no_draft_and_changes_no_token() {
+    for confidence in [1.5, f32::NAN, -0.1] {
+        let pattern = Pattern {
+            right: 256,
+            wrong_at: None,
+            confidence: Some(confidence),
+        };
+        let requests: Vec<_> = requests().into_iter().take(6).collect();
+        assert_eq!(
+            same_replies(pattern, &Setup::default(), &requests),
+            0,
+            "a confidence of {confidence} checks no draft"
+        );
+    }
+}

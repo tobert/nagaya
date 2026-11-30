@@ -675,11 +675,10 @@ impl GenerateThen {
             .min(by_context)
     }
 
-    /// Start a block after `anchor`, the last sampled token. A block that can check no draft is a plain step.
+    /// Start a block after `anchor`, the last sampled token. A block that can check no draft skips the drafter and
+    /// verifies the anchor alone: a verify never joins a batch, so a drafting job never does (decided 2026-11-30, Q2).
     fn start_block(&mut self, anchor: u32) -> Want {
-        if self.draft_bound() == 0 {
-            return self.row_feed(vec![anchor], Kind::Decode);
-        }
+        let bound = self.draft_bound();
         let n = self.prompt.len() + self.latent_steps() + self.sampled.len() - 1;
         let drafting = self.drafting.as_mut().expect("a block belongs to a reply that drafts");
         drafting.block = Some(Block {
@@ -687,6 +686,9 @@ impl GenerateThen {
             drafts: Vec::new(),
             then: None,
         });
+        if bound == 0 {
+            return Want::Verify { tokens: vec![anchor] };
+        }
         Want::Draft { anchor }
     }
 
@@ -699,6 +701,19 @@ impl GenerateThen {
         let drafting = self.drafting.as_mut().expect("a block belongs to a reply that drafts");
         let max_k = drafting.limits.max_k as usize;
         let k = match drafted {
+            // A confidence outside [0, 1] breaks the ABI; it would land in a bin that it does not mean. The drafts
+            // choose no token, so the block runs with no draft, and the line names the engine's defect.
+            Ok(out)
+                if out.tokens.len() == max_k
+                    && out.confidence.len() == max_k
+                    && out.confidence.iter().any(|c| !(0.0..=1.0).contains(c)) =>
+            {
+                tracing::warn!(
+                    confidence = ?out.confidence,
+                    "a block of drafts runs as a plain step: the engine gave a confidence outside [0, 1]"
+                );
+                0
+            }
             Ok(out) if out.tokens.len() == max_k && out.confidence.len() == max_k => {
                 let k = drafting
                     .stats
