@@ -29,8 +29,9 @@ mod suite;
 
 pub use compare::{Difference, Failure, compare_bytes, compare_f32_rows};
 pub use gate::{
-    Admit, Outcome, admission_refusal_changes_nothing, decode_rows_alone_bits, park_and_restore, quantum_identity,
-    quantum_isolation, quantum_resume_fit, quantum_same_boundaries, seal_only_at_boundaries, segments_exact_bits,
+    Admit, Outcome, admission_refusal_changes_nothing, decode_rows_alone_bits, drafts_rewind_bits, park_and_restore,
+    quantum_identity, quantum_isolation, quantum_resume_fit, quantum_same_boundaries, seal_only_at_boundaries,
+    segments_exact_bits,
 };
 pub use stages::{feed_rule_bits, stage_path_bits};
 pub use suite::{GateResult, Suite, run_all};

@@ -10,8 +10,9 @@ use nagaya_abi::{
     WriteResult,
 };
 use nagaya_conformance::{
-    Admit, Outcome, admission_refusal_changes_nothing, park_and_restore, quantum_identity, quantum_isolation,
-    quantum_resume_fit, quantum_same_boundaries, run_all, seal_only_at_boundaries, segments_exact_bits,
+    Admit, Outcome, admission_refusal_changes_nothing, drafts_rewind_bits, park_and_restore, quantum_identity,
+    quantum_isolation, quantum_resume_fit, quantum_same_boundaries, run_all, seal_only_at_boundaries,
+    segments_exact_bits,
 };
 use nagaya_ledger::{Admission, Budget, EnginePlan, Ledger, LedgerError, Profile};
 
@@ -1688,6 +1689,7 @@ fn the_suite_runs_every_gate_and_fake_always_passes() {
             "stage_path_bits",
             "feed_rule_bits",
             "decode_rows_alone_bits",
+            "drafts_rewind_bits",
         ]
     );
     assert!(suite.passed(), "{suite}");
@@ -1696,7 +1698,12 @@ fn the_suite_runs_every_gate_and_fake_always_passes() {
     let not_applicable: Vec<&str> = suite.not_applicable().map(|gate| gate.name).collect();
     assert_eq!(
         not_applicable,
-        vec!["stage_path_bits", "feed_rule_bits", "decode_rows_alone_bits"]
+        vec![
+            "stage_path_bits",
+            "feed_rule_bits",
+            "decode_rows_alone_bits",
+            "drafts_rewind_bits"
+        ]
     );
 }
 
@@ -2042,4 +2049,36 @@ fn the_suite_holds_at_most_three_engines_at_once() {
     assert!(suite.passed(), "{suite}");
     assert_eq!(alive.get(), 0, "an engine outlived the suite");
     assert!(most.get() <= 3, "the suite held {} engines at once", most.get());
+}
+
+/// A fake with a drafter, in roomy slots: the prefix of the gate and a block of 8 rows fit slot 0.
+fn drafted() -> FakeAlways {
+    let slots = vec![SlotLimit {
+        bytes: 4096,
+        count: 2,
+        tokens: 4096,
+    }];
+    FakeAlways::with_slots(slots)
+        .with_vocab(64)
+        .with_drafts(nagaya_abi::fake::FakeDrafter::new(nagaya_abi::DraftLimits {
+            max_k: 7,
+            cycles: Vec::new(),
+            block_cost: vec![1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7],
+            draft_cost: 0.3,
+            rows_exact: true,
+        }))
+}
+
+#[test]
+fn the_drafts_gate_passes_the_fake_with_a_drafter_and_runs_in_the_suite() {
+    assert_pass(drafts_rewind_bits(&mut drafted), "drafts_rewind_bits");
+    let suite = run_all(&mut drafted);
+    assert!(suite.passed(), "{suite}");
+    assert!(
+        suite
+            .gates
+            .iter()
+            .any(|gate| gate.name == "drafts_rewind_bits" && matches!(gate.outcome, Outcome::Pass)),
+        "{suite}"
+    );
 }

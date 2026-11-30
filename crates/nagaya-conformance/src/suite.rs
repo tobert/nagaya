@@ -8,8 +8,9 @@ use nagaya_abi::{
 use nagaya_ledger::{Budget, EnginePlan, Ledger, Profile};
 
 use crate::gate::{
-    Outcome, admission_refusal_changes_nothing, decode_rows_alone_bits, park_and_restore, quantum_identity,
-    quantum_isolation, quantum_resume_fit, quantum_same_boundaries, seal_only_at_boundaries, segments_exact_bits,
+    Outcome, admission_refusal_changes_nothing, decode_rows_alone_bits, drafts_rewind_bits, park_and_restore,
+    quantum_identity, quantum_isolation, quantum_resume_fit, quantum_same_boundaries, seal_only_at_boundaries,
+    segments_exact_bits,
 };
 use crate::stages::{feed_rule_bits, stage_path_bits};
 
@@ -73,6 +74,7 @@ pub fn run_all<E: Engine>(make: &mut dyn FnMut() -> E) -> Suite {
     let stages = stage_path_bits(make);
     let feed = feed_rule_bits(make);
     let decode_rows = decode_rows_alone_bits(make);
+    let drafts = drafts_rewind_bits(make);
     let gates = vec![
         GateResult {
             name: "park_and_restore",
@@ -117,6 +119,10 @@ pub fn run_all<E: Engine>(make: &mut dyn FnMut() -> E) -> Suite {
         GateResult {
             name: "decode_rows_alone_bits",
             outcome: decode_rows,
+        },
+        GateResult {
+            name: "drafts_rewind_bits",
+            outcome: drafts,
         },
     ];
     Suite { gates }
