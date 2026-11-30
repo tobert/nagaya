@@ -620,3 +620,70 @@ fn a_probe_is_checked_before_it_empties_its_slot() {
     let e = held.check_probe(1 << 32, &[1], 512).unwrap_err();
     assert!(e.contains("the engine has 1 slots, not slot 4294967296"), "{e}");
 }
+
+/// A rewind lowers the count of a slot after a block of drafts: by at most one block (8 rows) from the end of the
+/// farthest pass, never below a restored count, and never while a restore is open. The next pass runs on from the new
+/// count, and the reads stop at it.
+#[test]
+fn a_rewind_lowers_the_count_by_at_most_one_block_from_the_farthest_pass() {
+    let state = State::Slot(0);
+    let mut held = Held::new(&[4096], DEFAULT_EXTRA_RUNS, F32);
+    feed(&mut held, 0, 2000, 3);
+    let block = held
+        .check_pass(&[segment(0, 2000, &[1; 8], &[2000, 2007])], 512)
+        .unwrap();
+    held.ran(&block);
+    assert_eq!(
+        held.check_rewind(state, 2008),
+        Ok(0),
+        "a rewind to the count is a no-op"
+    );
+    assert!(held.check_rewind(state, 2009).unwrap_err().contains("only lowers"));
+    assert!(held.check_rewind(state, 1999).unwrap_err().contains("at most 8"));
+    assert_eq!(held.check_rewind(state, 2000), Ok(0));
+    held.rewind(0, 2003);
+    assert_eq!(held.n[0], 2003);
+    assert_eq!(held.cycles[0], Some(3), "a rewind keeps the count of cycles");
+    // The reads and the ring stop at the new count.
+    let row = held.row_bytes() as usize;
+    assert!(held.check_read(state, CELLS, 0, 2004, 2004 * row).is_err());
+    assert!(held.check_read(state, CELLS, 0, 2003, 2003 * row).is_ok());
+    assert_eq!(held.base(0, 4), 2003 - 1536);
+    // A second rewind stays within one block of the farthest pass, 2008.
+    assert!(held.check_rewind(state, 2000).is_ok());
+    assert!(held.check_rewind(state, 1999).is_err());
+    // The next pass runs on from the new count, and it moves the farthest pass only past 2008.
+    assert!(held.check_pass(&[segment(0, 2008, &[1], &[])], 512).is_err());
+    let next = held.check_pass(&[segment(0, 2003, &[1; 3], &[])], 512).unwrap();
+    held.ran(&next);
+    assert!(held.check_rewind(state, 2000).is_ok());
+    let far = held.check_pass(&[segment(0, 2006, &[1; 4], &[])], 512).unwrap();
+    held.ran(&far);
+    assert!(held.check_rewind(state, 2002).is_ok());
+    assert!(held.check_rewind(state, 2001).is_err());
+    assert!(held.check_rewind(State::Slot(1), 0).unwrap_err().contains("no Slot(1)"));
+}
+
+/// After a restore the ring holds the conv rows of the restored count only, so a rewind stays at or above it. An open
+/// restore (writes with no `set_n`) refuses a rewind, and a clear starts from the empty slot.
+#[test]
+fn a_rewind_stays_at_or_above_a_restore_and_refuses_an_open_one() {
+    let state = State::Slot(0);
+    let mut held = Held::new(&[4096], DEFAULT_EXTRA_RUNS, F32);
+    feed(&mut held, 0, 2000, 3);
+    restore(&mut held, 2000, 3);
+    assert!(held.check_rewind(state, 0).unwrap_err().contains("restore"));
+    held.check_set_n(state, 2000).unwrap();
+    held.set_n(0, 2000);
+    assert!(held.check_rewind(state, 1999).unwrap_err().contains("restored at 2000"));
+    let block = held.check_pass(&[segment(0, 2000, &[1; 5], &[])], 512).unwrap();
+    held.ran(&block);
+    assert!(held.check_rewind(state, 2000).is_ok());
+    assert!(held.check_rewind(state, 1999).is_err());
+    held.clear(0);
+    assert_eq!(held.check_rewind(state, 0), Ok(0));
+    feed(&mut held, 0, 6, 3);
+    assert_eq!(held.check_rewind(state, 0), Ok(0), "back to the empty slot");
+    held.rewind(0, 0);
+    assert_eq!((held.n[0], held.cycles[0]), (0, Some(3)));
+}

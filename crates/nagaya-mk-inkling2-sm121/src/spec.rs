@@ -60,6 +60,13 @@ pub const INTERMEDIATE: usize = 1152;
 /// The rows of the ring of a sliding state: the window and the longest block, rounded up to a chunk of the attention.
 /// The projection writes a new row over the row that is one ring older, so the ring has no spill.
 pub const RING_ROWS: usize = sliding_ring_rows(WINDOW, MAX_BLOCK);
+/// The rows of a plane of a sliding state: the ring of `RING_ROWS` and a spare chunk, so that the rows of a block that
+/// a rewind takes back (`rewind::MAX_REWIND`) overwrite no row of the exported `RING_ROWS`. A
+/// chunk of the attention never crosses the end of a ring, so the spare is a whole chunk of 256 rows: 1,792 rows.
+pub const RING_ALLOC: usize = sliding_ring_rows(WINDOW, MAX_BLOCK + 8);
+/// The rows of the ring of each conv stream of a run. The raw row of position `p` lives in row `p % CONV_RING`
+/// (`rewind::conv_ring_row`), so a rewind needs no save of the conv state.
+pub const CONV_RING: usize = 16;
 /// The format of the cache when the config names none. An f32 cache is the oracle form (`CacheFormat`).
 pub const DEFAULT_CACHE: CacheFormat = CacheFormat::F32;
 pub const MAX_QUANTUM_MS: u32 = 5_000;

@@ -12,6 +12,7 @@ use std::ops::Range;
 use nagaya_abi::{CoverageSpan, CyclesLimit, PartId, Segment, SegmentInputs, State};
 use nagaya_mk_cuda::attn::CacheFormat;
 
+use crate::rewind::Reach;
 use crate::spec::{
     CONV_ROW, CONV_ROWS, CYCLE_LAYERS, KV_HEADS, LAYERS, LOGITS, MAX_LOGIT_ROWS, MAX_SEGMENTS, RING_ROWS, WINDOW,
     cycles_limit, is_full, state_layer,
@@ -140,9 +141,10 @@ pub struct Write {
 
 /// The token count and the writes of each slot, and the rules of the part calls. The engine applies the device side.
 ///
-/// A slot never goes back: the conv state holds only the last inputs, so a pass starts at the token count. A write
-/// puts the token count at 0, and `set_n` takes a count only when every part got rows that end at it (engine-abi "The
-/// first LFM3 binding", "No way back").
+/// A pass starts at the token count. A write puts the token count at 0, and `set_n` takes a count only when every part
+/// got rows that end at it (engine-abi "The first LFM3 binding", "No way back"). The one way back is `rewind`, after
+/// a block of drafts: by at most one block, because the conv state keeps a ring of the last `CONV_RING` raw rows
+/// (`crate::rewind`).
 #[derive(Clone, Debug)]
 pub struct Held {
     pub list: Vec<Part>,
@@ -164,6 +166,8 @@ pub struct Held {
     pub cycles: Vec<Option<usize>>,
     /// The counts of cycles that a pass can run.
     limit: CyclesLimit,
+    /// How far back a rewind can take each slot.
+    reach: Vec<Reach>,
 }
 
 impl Held {
@@ -179,6 +183,7 @@ impl Held {
             ring_from: vec![0; seqs.len()],
             cycles: vec![None; seqs.len()],
             limit: cycles_limit(extra),
+            reach: vec![Reach::cleared(); seqs.len()],
         }
     }
 
@@ -351,6 +356,10 @@ impl Held {
     /// Take a pass that ran: the slot holds the block's positions, and the writes before it are gone.
     pub fn ran(&mut self, block: &Block) {
         self.n[block.slot] = (block.pos0 + block.tokens.len()) as u64;
+        if block.zero_conv() {
+            self.reach[block.slot] = Reach::cleared();
+        }
+        self.reach[block.slot].ran(self.n[block.slot]);
         self.writes[block.slot].clear();
         self.pending[block.slot] = None;
         self.cycles[block.slot] = Some(block.cycles);
@@ -614,8 +623,10 @@ impl Held {
         if n == 0 {
             self.ring_from[slot] = 0;
             self.cycles[slot] = None;
+            self.reach[slot] = Reach::cleared();
         } else if let Some(cycles) = restored {
             self.cycles[slot] = Some(cycles);
+            self.reach[slot] = Reach::restored(n);
             if let Some(from) = from {
                 self.ring_from[slot] = from;
             }
@@ -633,6 +644,28 @@ impl Held {
         self.writes[slot].clear();
         self.pending[slot] = None;
         self.cycles[slot] = None;
+        self.reach[slot] = Reach::cleared();
+    }
+
+    /// Check a rewind of the slot of `state` to `to` tokens, after a block of drafts, and give the slot. It refuses a
+    /// slot with an open restore and the bounds of [`Reach::check`]. The count of cycles stays.
+    pub fn check_rewind(&self, state: State, to: u64) -> Result<usize, String> {
+        let slot = self.slot(state).ok_or_else(|| format!("the engine has no {state:?}"))?;
+        if !self.writes[slot].is_empty() {
+            return Err(format!(
+                "slot {slot} has an open restore: parts got bytes and no set_n. Finish the restore with set_n first"
+            ));
+        }
+        self.reach[slot]
+            .check(self.n[slot], to)
+            .map_err(|why| format!("slot {slot}: {why}"))?;
+        Ok(slot)
+    }
+
+    /// Take a rewind that `check_rewind` passed: the slot holds `to` tokens. The rows above it stay on the device,
+    /// and the next pass writes over them before it reads them.
+    pub fn rewind(&mut self, slot: usize, to: u64) {
+        self.n[slot] = to;
     }
 
     /// The first position of the rings of `slot`: 0, or the start of the restored rows. A test and the engine read it.
