@@ -1152,9 +1152,11 @@ Do the steps in this order. Each step ends with the checks green.
       pass the ring of 2,048 tasks. The binding has the rules ("A batch of decode rows").
     - **Status:** stage A (the rows form of the ops), stage B1 (the batch pass, `cuda_pass_batch`,
       `Held::check_batch`, the bound of a batch) and stage B2 (the bound of a batch in the ABI, the engine path, and
-      the switch: `max_segments` 8 and `decode_rows_alone`) are built. Open: the measure of tokens each second at 1,
-      2, 4 and 8 rows (`cuda_batch_rate`), which runs with the final gate run of the step. 16 rows are out of scope
-      with one attention task for each row.
+      the switch: `max_segments` 8 and `decode_rows_alone`) are built and deployed. **Done on 2026-11-29.** The final
+      gate run on main (every matrix with `NAGAYA_FULL_MATRIX=1`, all pass and engine gates) passed 21 of 21 files.
+      The 1-row decode at 131,072 positions takes 40.7 ms (limit 42.0). `cuda_batch_rate` gives 96.2 tokens each
+      second at 8 rows and 4,096 positions (2.46x over 1 row), and 48.9 at 131,072 (1.79x); the binding has the
+      table. 16 rows are out of scope with one attention task for each row.
     - **Known limits** (review of stage B2, 2026-11-29):
       - A refused batch fails all of its jobs: `jobs::split` gives the error of a pass to each segment
         (`crates/nagaya/src/jobs.rs`). It cannot happen today: the process joins only plain decode rows of distinct

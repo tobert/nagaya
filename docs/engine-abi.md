@@ -3061,6 +3061,20 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
       the ops. A batch zeroes the conv state of each slot at position 0, and then one launch runs every row. A failure
       after a slot changed poisons every slot of the batch. A batch declares a bound (`bound::batch_bound_ms`, D8)
       when its rows are deep: each row reads its own cache.
+    - **The measure** (`tests/cuda_batch_rate.rs`, 2026-11-29, release, `e4m3` cache, MXFP8 dense, 3 cycles, 8 slots
+      filled with seeded rows): tokens each second of the batch, and the speedup over 1 row.
+
+      | Positions | 1 row | 2 rows | 4 rows | 8 rows |
+      |---|---|---|---|---|
+      | 4,096 | 39.1 (25.6 ms) | 56.3 (1.44x) | 79.8 (2.04x) | 96.2 (2.46x) |
+      | 131,072 | 27.3 (36.7 ms) | 35.4 (1.30x) | 44.3 (1.62x) | 48.9 (1.79x) |
+
+      The weight ops run once over the rows, but each row reads its own cache, so the gain falls with depth: at
+      131,072 positions a step of 8 rows takes 163.8 ms, 20.5 ms for each row. The gate times `Pass::run_slot` and
+      `Pass::run_batch` on a parked ring, not the engine: the 1-row step at 131,072 positions is 36.7 ms here and
+      40.7 ms through the engine (`cuda_latency`). The seeded rows set the attention's work exactly. They change the
+      routing of the experts, so the batch columns can move by a few percent: an earlier run that filled the slots by
+      prefill gave 101.9 tokens each second at 8 rows and 4,096 positions, within 6% of the table.
   - **The block form of the matmul** (a prefill). **Proposed**, built.
     `FLAG_BLOCK_FORM` puts `OP_MATMUL_BF16` or `OP_PROJ` into the form for many rows. The host picks the form. The
     form is not part of the engine identity, because it gives the bits of the decode form.
