@@ -17,6 +17,9 @@
 //! - Cycles 1, 3 and 5; cache formats f32, bf16 and e4m3; the MXFP8 dense cubins with e4m3 and f32.
 //! - The ring of a batch has the count of tasks of `layout::batch_task_count`; 8 rows at 5 cycles fit the ring.
 //!
+//! The run of a lane takes the reduced form: the `e4m3` cache, the grids 48 and 7, and 8 rows (with the refusals, the
+//! full slot and the band tops). `NAGAYA_FULL_MATRIX=1` runs the whole matrix above, as the final run of a step does.
+//!
 //! `INKLING2_MODEL_DIR=<folder> INKLING2_GOLDEN_DIR=<folder> NAGAYA_TEST_CARDS=<pci address> cargo test -p
 //!  nagaya-mk-inkling2-sm121 --features cuda --test cuda_pass_batch -- --test-threads=1 --nocapture`
 
@@ -78,6 +81,20 @@ fn chat_ids() -> Vec<u32> {
         .iter()
         .map(|v| v.as_u64().unwrap() as u32)
         .collect()
+}
+
+/// True when `NAGAYA_FULL_MATRIX=1` asks for the whole matrix of the gate.
+fn full_matrix() -> bool {
+    std::env::var("NAGAYA_FULL_MATRIX").is_ok_and(|v| v == "1")
+}
+
+/// The grids of a run: every grid of `common::gpu::GRIDS`, or 48 and 7 in the reduced form.
+fn grids() -> Vec<u32> {
+    if full_matrix() {
+        common::gpu::GRIDS.to_vec()
+    } else {
+        vec![48, 7]
+    }
 }
 
 fn bits(v: &[f32]) -> Vec<u32> {
@@ -205,9 +222,15 @@ fn each_row_of_a_batch_has_the_bits_of_its_step_alone_at_every_grid() {
         return;
     };
     let chat = chat_ids();
-    let dev = common::gpu::open();
+    // The full matrix runs the oracle format; the reduced form runs the format of the deploy.
+    let format = if full_matrix() {
+        CacheFormat::F32
+    } else {
+        CacheFormat::E4m3
+    };
+    let dev = common::gpu::open_cache(format);
     let weights = DeviceWeights::load(&dev, &dir, |_| {}).unwrap_or_else(|e| panic!("{e}"));
-    let mut pass = rig(&dev, &weights, CacheFormat::F32, 3, &chat);
+    let mut pass = rig(&dev, &weights, format, 3, &chat);
     let live = dev.live_buffers();
 
     // A batch leaves every slot outside it as it was, the twins too.
@@ -224,11 +247,13 @@ fn each_row_of_a_batch_has_the_bits_of_its_step_alone_at_every_grid() {
     }
     assert_eq!(dev.live_buffers(), live, "a batch allocated on the device");
 
-    step(&mut pass, &chat, &[1], 3, 48, "the rows form at 1 row");
-    step(&mut pass, &chat, &[6, 0, 3], 3, 48, "3 rows");
+    if full_matrix() {
+        step(&mut pass, &chat, &[1], 3, 48, "the rows form at 1 row");
+        step(&mut pass, &chat, &[6, 0, 3], 3, 48, "3 rows");
+    }
     let eight = [7, 2, 4, 0, 6, 1, 5, 3];
     let mut planned = Vec::new();
-    for grid in common::gpu::GRIDS {
+    for grid in grids() {
         planned.push(step(&mut pass, &chat, &eight, 3, grid, &format!("8 rows at grid {grid}")).tasks);
     }
     // The rows in the order of their slots: the pass sorts the rows by slot, so this is the same ring.
@@ -244,7 +269,7 @@ fn each_row_of_a_batch_has_the_bits_of_its_step_alone_at_every_grid() {
     eprintln!("8 rows at 3 cycles: {planned} tasks in the ring");
     assert_eq!(planned, batch_task_count(3, 8));
     assert_eq!(dev.live_buffers(), live, "a batch allocated on the device");
-    same_as_twins(&pass, "f32, 3 cycles");
+    same_as_twins(&pass, "3 cycles");
 
     // A refused batch changes nothing.
     let positions: Vec<usize> = pass.slots.iter().map(|s| s.position).collect();
@@ -382,10 +407,16 @@ fn a_batch_has_the_bits_of_its_steps_alone_at_1_3_and_5_cycles() {
         return;
     };
     let chat = chat_ids();
-    let dev = common::gpu::open();
+    let format = if full_matrix() {
+        CacheFormat::F32
+    } else {
+        CacheFormat::E4m3
+    };
+    let dev = common::gpu::open_cache(format);
     let weights = DeviceWeights::load(&dev, &dir, |_| {}).unwrap_or_else(|e| panic!("{e}"));
-    let mut pass = rig(&dev, &weights, CacheFormat::F32, 5, &chat);
-    for cycles in [1, 3] {
+    let mut pass = rig(&dev, &weights, format, 5, &chat);
+    let lower: &[usize] = if full_matrix() { &[1, 3] } else { &[] };
+    for &cycles in lower {
         step(
             &mut pass,
             &chat,
@@ -406,7 +437,7 @@ fn a_batch_has_the_bits_of_its_steps_alone_at_1_3_and_5_cycles() {
         "8 rows at 5 cycles: {planned} tasks in the ring; HostTime.build cold {:?}, after forget_rings {:?}, found {:?}",
         cold.build, again.build, warm.build
     );
-    same_as_twins(&pass, "f32, 1, 3 and 5 cycles");
+    same_as_twins(&pass, "1, 3 and 5 cycles");
     assert_eq!(planned, batch_task_count(5, 8));
     assert!(planned < nagaya_mk_cuda::protocol::MAX_TASKS_PER_CARD);
 }
@@ -417,19 +448,24 @@ fn a_batch_has_the_bits_of_its_steps_alone_in_each_cache_format_and_the_mxfp8_de
         return;
     };
     let chat = chat_ids();
-    for (format, dense) in [
+    let all = [
         (CacheFormat::Bf16, DenseFormat::Bf16),
         (CacheFormat::E4m3, DenseFormat::Bf16),
         (CacheFormat::E4m3, DenseFormat::Mxfp8),
         (CacheFormat::F32, DenseFormat::Mxfp8),
-    ] {
+    ];
+    // The reduced form runs the deploy config: the e4m3 cache with the MXFP8 dense cubins.
+    let formats: &[(CacheFormat, DenseFormat)] = if full_matrix() { &all } else { &all[2..3] };
+    for &(format, dense) in formats {
         let what = format!("{format:?} + {dense:?}");
         let dev = open(format, dense);
         let weights = DeviceWeights::load_with_dense(&dev, &dir, dense, |_| {}).unwrap_or_else(|e| panic!("{e}"));
         let mut pass = rig(&dev, &weights, format, 3, &chat);
-        step(&mut pass, &chat, &[1], 3, 48, &format!("{what}: 1 row"));
-        step(&mut pass, &chat, &[2, 7], 3, 48, &format!("{what}: 2 rows"));
-        step(&mut pass, &chat, &[6, 0, 3], 3, 48, &format!("{what}: 3 rows"));
+        if full_matrix() {
+            step(&mut pass, &chat, &[1], 3, 48, &format!("{what}: 1 row"));
+            step(&mut pass, &chat, &[2, 7], 3, 48, &format!("{what}: 2 rows"));
+            step(&mut pass, &chat, &[6, 0, 3], 3, 48, &format!("{what}: 3 rows"));
+        }
         step(
             &mut pass,
             &chat,
