@@ -257,6 +257,8 @@ pub struct Config {
     pub cache: CacheFormat,
     /// Export the taps of the draft head: the pass copies 4 feature rows for each position at 3 cycles, and the plan counts
     /// their region in the `work` term (`tap_bytes`). It moves no bit of a row, so it is not in the identity.
+    /// Decided 2026-11-30: these rows are internal to the engine, not ABI lab taps (`Limits.taps` stays empty;
+    /// docs/engine-abi.md, "The features of a drafter are not taps"), because the engine reads them itself per block row.
     pub taps: bool,
 }
 
