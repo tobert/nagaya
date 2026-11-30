@@ -78,6 +78,15 @@ impl FakeFeed {
         self
     }
 
+    /// Declare `decode_rows_alone` and keep the token count of the pass all the same: the rows of a shared pass get
+    /// other bits than alone. The conformance gate of the rule must fail it.
+    pub fn declares_decode_rows_alone_falsely(mut self) -> Self {
+        if let Some(feed) = self.limits.feed.as_mut() {
+            feed.decode_rows_alone = true;
+        }
+        self
+    }
+
     /// Give the engine logits over a vocabulary of `vocab` tokens (engine-abi, "Logit outputs").
     pub fn with_vocab(mut self, vocab: usize) -> Self {
         assert!(vocab > 0, "a vocabulary has at least one token");
