@@ -1160,6 +1160,30 @@ tuning pass takes it.
   - The order of the lag 1 and lag 2 terms in the dynamic convolution of `PROJ`.
   - The order of the slices in the merge of `GATE_DOWN`. No host model gives that rounding.
 
+### Open: the `work` term of the plan is not a bound
+
+Found by review on 2026-11-30 (stage (a) of the draft head); older than the taps. `spec::limits` counts `work` as
+`max_block x 65,536` floats + `attn_scratch_bytes` + the ring (`NUM_SCOREBOARD_EVENTS x 4 + RING_DEV_BYTES`) + the
+taps. What the pass allocates is not itemized against it:
+- The ring allocates `SCOREBOARD_WORDS x 4` bytes (`nagaya-mk-cuda/src/ring.rs:143`), 8,192 more than the plan
+  counts, and `dev_stats` (`ring.rs:144`); the pass allocates its task tables (`128 x 1,024` bytes, `step.rs`).
+- The arena is the largest `StepLayout::new(rows, min(rows, 16)).total_bytes()` over 1 to `max_block` rows
+  (`pass/arena.rs`). The 134,217,728 bytes of `block_work` at 512 rows are a rule of thumb, and the arena's own test
+  bounds it only above (`< 220,000,000`). A review estimate from the layout is about 195 MB.
+- Nothing checks the sum after the open: the health checks read the free-byte floor and the weights.
+
+The host test that would make it exact (3 lines in the `spec.rs` tests, with the config of
+`limits_pass_abi_check_for_512k_slot`):
+
+```rust
+let arena = (1..=512).map(|r| StepLayout::new(r, r.min(MAX_LOGIT_ROWS)).total_bytes()).max().unwrap() as u64;
+let ring = (SCOREBOARD_WORDS * 4 + RING_DEV_BYTES + 131_072) as u64; // the ring and the tables
+assert!(bytes("work") >= arena + attn_scratch_bytes(524_288, 512) + ring);
+```
+
+Then itemize `work` from those same functions (and the ring's `dev_stats` for the grid of the card), so that the
+plan and the allocation share one source.
+
 ### The lanes
 
 - The lead session plans, reviews each diff, and owns the GPU (rule 10). Subagents write the code. Use a stronger model
