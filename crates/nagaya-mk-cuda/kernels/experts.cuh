@@ -431,10 +431,15 @@ __device__ __forceinline__ uint32_t ex_row_position(const MkTaskTable* table, ui
 }
 
 // The rows form has at most 8 tokens, below EX_DOWN_CHUNK, so it takes the single-chunk path of `down_finish_tile` only.
-// The checks of the table of rows: the live count equals the tokens of the task, and each token has a conv buffer.
+// The checks of the table of rows: the live count equals the tokens of the task, the positions are a 4-byte aligned
+// address, and each token has a conv buffer.
 __device__ __forceinline__ void ex_check_rows(const MkTaskDescriptor& task, const MkTaskTable* table) {
     const MkRowTable* rt = reinterpret_cast<const MkRowTable*>(table->ptr[EXPERT_TABLE_CONV_STATE]);
     if (table->ptr[EXPERT_TABLE_CONV_STATE] == 0 || (table->ptr[EXPERT_TABLE_CONV_STATE] & 15) != 0 || task.kt > MK_ROW_TABLE_MAX_ROWS || rt->rows != task.kt) {
+        __trap();
+    }
+    // Each token reads its position there, for the rows of the conv ring that it reads and writes.
+    if (rt->positions == 0 || (rt->positions & 3) != 0) {
         __trap();
     }
 #pragma unroll 1

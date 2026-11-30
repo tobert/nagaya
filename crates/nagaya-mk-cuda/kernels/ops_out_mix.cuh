@@ -153,10 +153,15 @@ __device__ __forceinline__ uint32_t om_row_position(const MkTaskTable* table, ui
     return __ldcg(reinterpret_cast<const uint32_t*>(rt->positions) + t);
 }
 
-// The checks of the table of rows: the live count equals the rows of the task, and each row has a conv buffer.
+// The checks of the table of rows: the live count equals the rows of the task, the positions are a 4-byte aligned
+// address, and each row has a conv buffer.
 __device__ __forceinline__ void om_check_rows(const MkTaskDescriptor& task, const MkTaskTable* table) {
     const MkRowTable* rt = reinterpret_cast<const MkRowTable*>(table->ptr[MK_OUT_MIX_TABLE_STATE]);
     if ((task.flags & FLAG_BLOCK_FORM) != 0 || task.rows > MK_ROW_TABLE_MAX_ROWS || rt->rows != task.rows) {
+        __trap();
+    }
+    // Each row reads its position there, for the rows of the conv ring that it reads and writes.
+    if (rt->positions == 0 || (rt->positions & 3) != 0) {
         __trap();
     }
 #pragma unroll 1
