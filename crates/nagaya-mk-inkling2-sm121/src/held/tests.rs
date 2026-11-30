@@ -620,3 +620,95 @@ fn a_probe_is_checked_before_it_empties_its_slot() {
     let e = held.check_probe(1 << 32, &[1], 512).unwrap_err();
     assert!(e.contains("the engine has 1 slots, not slot 4294967296"), "{e}");
 }
+
+#[test]
+fn a_batch_is_one_decode_token_on_each_of_2_to_8_slots_at_one_count_of_cycles() {
+    // Slot 2 is longer than the ring of a sliding state, so its sliding states keep a ring.
+    let mut held = Held::new(
+        &[1024, 1024, 4096, 1024, 1024, 1024, 1024, 1024, 1024],
+        DEFAULT_EXTRA_RUNS,
+        F32,
+    );
+    held.n[0] = 3;
+    held.cycles[0] = Some(3);
+    held.n[1] = 5;
+    held.cycles[1] = Some(3);
+    held.n[2] = 2000;
+    held.cycles[2] = Some(3);
+    let row = |slot: u32, at: u64| segment(slot, at, &[7], &[at]);
+    let blocks = held
+        .check_batch(&[row(0, 3), row(1, 5), row(3, 0), row(2, 2000)], 512)
+        .unwrap();
+    type Row = (usize, usize, Vec<u32>, Vec<usize>, usize);
+    let got: Vec<Row> = blocks
+        .iter()
+        .map(|b| (b.slot, b.pos0, b.tokens.clone(), b.logit_rows.clone(), b.cycles))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (0, 3, vec![7], vec![0], 3),
+            (1, 5, vec![7], vec![0], 3),
+            (3, 0, vec![7], vec![0], 3),
+            (2, 2000, vec![7], vec![0], 3)
+        ]
+    );
+    // The rows of the pass, in the order of the segments; the slot at position 0 starts from conv states of zeros, and
+    // a failure poisons every slot of the batch.
+    assert_eq!(batch_rows(&blocks), [(0, 7), (1, 7), (3, 7), (2, 7)]);
+    assert_eq!(zero_conv_slots(&blocks), [3]);
+    assert_eq!(failure_poisons(&blocks), [0, 1, 3, 2]);
+    // A count of none is the default, so it joins a row that names 3.
+    let mut three = row(3, 0);
+    three.cycles = Some(3);
+    assert!(held.check_batch(&[row(0, 3), three], 512).is_ok());
+    let eight: Vec<Segment> = [row(0, 3), row(1, 5), row(2, 2000)]
+        .into_iter()
+        .chain((3..8).map(|s| row(s, 0)))
+        .collect();
+    assert_eq!(held.check_batch(&eight, 512).unwrap().len(), 8);
+
+    let nine: Vec<Segment> = eight.iter().cloned().chain([row(8, 0)]).collect();
+    let mut one_cycle = row(3, 0);
+    one_cycle.cycles = Some(1);
+    let rows = Segment {
+        inputs: SegmentInputs::TokensAndRows {
+            tokens: vec![7],
+            rows: vec![0; 16],
+        },
+        ..row(3, 0)
+    };
+    for (segments, max_block, why) in [
+        (nine, 512, "the pass has 9 segments; a batch has 2 to 8"),
+        (eight[..5].to_vec(), 4, "the pass has 5 segments; a batch has 2 to 4"),
+        (vec![row(0, 3)], 512, "the pass has 1 segments; a batch has 2 to 8"),
+        (vec![], 512, "the pass has 0 segments; a batch has 2 to 8"),
+        (vec![row(0, 3), row(0, 3)], 512, "segments 0 and 1 are both on slot 0"),
+        (
+            vec![row(2, 2000), row(1, 5), row(2, 2000)],
+            512,
+            "segments 0 and 2 are both on slot 2",
+        ),
+        (
+            vec![row(0, 3), segment(1, 5, &[7, 8], &[5])],
+            512,
+            "segment 1 has 2 tokens",
+        ),
+        (
+            vec![row(0, 3), segment(1, 5, &[7], &[])],
+            512,
+            "segment 1 asks for 0 logit rows",
+        ),
+        (
+            vec![row(0, 3), one_cycle],
+            512,
+            "segment 1 runs 1 cycles, and segment 0 runs 3",
+        ),
+        (vec![row(0, 3), row(1, 4)], 512, "segment 1: slot 1 holds 5 tokens"),
+        (vec![row(0, 3), row(9, 0)], 512, "segment 1: the engine has 9 slots"),
+        (vec![row(0, 3), rows], 512, "segment 1: the segment has rows"),
+    ] {
+        let error = held.check_batch(&segments, max_block).unwrap_err();
+        assert!(error.contains(why), "{why}: {error}");
+    }
+}

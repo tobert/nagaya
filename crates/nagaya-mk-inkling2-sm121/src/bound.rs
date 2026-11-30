@@ -66,6 +66,33 @@ pub fn pass_bound_ms(pos0: usize, rows: usize, cycles: usize) -> Option<NonZeroU
     NonZeroU32::new(u32::try_from(bound.min(u64::from(MAX_LONG_QUANTUM_MS))).expect("the bound fits 32 bits"))
 }
 
+/// The time of a batch of decode rows at `positions` (the position of each row) at `cycles` cycles, in milliseconds,
+/// rounded up: the base, a row of the weight ops for each row, and the attention of each row, which reads its own cache
+/// as a pass of 1 row does (design of step 12, section 3). A batch of 1 row is the block of 1 row.
+pub fn batch_estimate_ms(positions: &[usize], cycles: usize) -> u64 {
+    assert!(
+        (1..=5).contains(&cycles) && !positions.is_empty(),
+        "the model of time takes 1 to 5 cycles and a batch of 1 or more rows, and it got {cycles} cycles and a batch of \
+         {} rows. This is a defect of the engine: report it",
+        positions.len()
+    );
+    let (cycles, rows) = (cycles as u64, positions.len() as u64);
+    let ends: u64 = positions.iter().map(|p| *p as u64 + 1).sum();
+    let base_us = (BASE_US + ROW_US * rows) * runs(cycles) / runs(3);
+    let depth_us = full_runs(cycles) * ends * SINGLE_TILE_NS / 1_000;
+    (base_us + depth_us).div_ceil(1_000)
+}
+
+/// The bound of a batch of decode rows: 1.5 times the estimate, or `None` when that fits `MAX_QUANTUM_MS`. It is not
+/// declared to the ABI yet: a bound on a pass of more than one segment needs the ABI change of stage B2.
+pub fn batch_bound_ms(positions: &[usize], cycles: usize) -> Option<NonZeroU32> {
+    let bound = (batch_estimate_ms(positions, cycles) * 3).div_ceil(2);
+    if bound <= u64::from(MAX_QUANTUM_MS) {
+        return None;
+    }
+    NonZeroU32::new(u32::try_from(bound.min(u64::from(MAX_LONG_QUANTUM_MS))).expect("the bound fits 32 bits"))
+}
+
 const _: () = assert!(MAX_LONG_QUANTUM_MS <= nagaya_abi::LONG_QUANTUM_CEILING_MS);
 const _: () = assert!(MAX_LONG_QUANTUM_MS > MAX_QUANTUM_MS);
 
@@ -73,6 +100,45 @@ const _: () = assert!(MAX_LONG_QUANTUM_MS > MAX_QUANTUM_MS);
 mod tests {
     use super::*;
     use crate::spec::{MAX_BLOCK, MAX_SLOT_TOKENS};
+
+    #[test]
+    fn a_batch_costs_the_base_its_rows_and_the_depth_of_each_row() {
+        // One row is the block of one row.
+        for (pos, cycles) in [(0, 3), (5_000, 1), (131_071, 3), (MAX_SLOT_TOKENS - 1, 5)] {
+            assert_eq!(
+                batch_estimate_ms(&[pos], cycles),
+                estimate_ms(pos, 1, cycles),
+                "{pos} {cycles}"
+            );
+            assert_eq!(
+                batch_bound_ms(&[pos], cycles),
+                pass_bound_ms(pos, 1, cycles),
+                "{pos} {cycles}"
+            );
+        }
+        // Each row reads its own cache: the depth of the rows adds up, and the base grows by a row.
+        let (base, row) = (BASE_US * 48 / 48, ROW_US);
+        let depth = |end: u64| 8 * end * SINGLE_TILE_NS / 1_000;
+        assert_eq!(
+            batch_estimate_ms(&[0, 99_999, 999], 3),
+            (base + 3 * row + depth(1 + 100_000 + 1_000)).div_ceil(1_000)
+        );
+        // Small rows declare no bound; 8 rows deep in long slots do, under the ceiling.
+        assert_eq!(batch_bound_ms(&[100; 8], 3), None);
+        let deep = [MAX_SLOT_TOKENS - 1; 8];
+        let bound = ms(batch_bound_ms(&deep, 5)).expect("8 rows at 1M positions are long");
+        assert_eq!(u64::from(bound), (batch_estimate_ms(&deep, 5) * 3).div_ceil(2));
+        assert!(bound > MAX_QUANTUM_MS && bound <= MAX_LONG_QUANTUM_MS, "{bound}");
+        // One row at 1M positions is not long at 3 cycles; the attention of 8 such rows adds up past the quantum.
+        assert_eq!(batch_bound_ms(&[MAX_SLOT_TOKENS - 1], 3), None);
+        assert!(ms(batch_bound_ms(&[MAX_SLOT_TOKENS - 1; 8], 3)).is_some());
+    }
+
+    #[test]
+    #[should_panic(expected = "a batch of 0 rows")]
+    fn a_batch_of_no_rows_is_a_defect() {
+        batch_estimate_ms(&[], 3);
+    }
 
     fn ms(bound: Option<NonZeroU32>) -> Option<u32> {
         bound.map(NonZeroU32::get)

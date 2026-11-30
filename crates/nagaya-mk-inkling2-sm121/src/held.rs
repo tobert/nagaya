@@ -12,6 +12,7 @@ use std::ops::Range;
 use nagaya_abi::{CoverageSpan, CyclesLimit, PartId, Segment, SegmentInputs, State};
 use nagaya_mk_cuda::attn::CacheFormat;
 
+use crate::pass::batch::MAX_BATCH_ROWS;
 use crate::spec::{
     CONV_ROW, CONV_ROWS, CYCLE_LAYERS, KV_HEADS, LAYERS, LOGITS, MAX_LOGIT_ROWS, MAX_SEGMENTS, RING_ROWS, WINDOW,
     cycles_limit, is_full, state_layer,
@@ -129,6 +130,24 @@ impl Block {
     pub fn zero_conv(&self) -> bool {
         self.pos0 == 0
     }
+}
+
+/// The rows of a batch that `check_batch` gave, for `Pass::run_batch`: the slot and the token of each block, in order.
+pub fn batch_rows(blocks: &[Block]) -> Vec<(usize, u32)> {
+    blocks.iter().map(|b| (b.slot, b.tokens[0])).collect()
+}
+
+/// The slots of a batch whose row is at position 0: each one starts from conv states of zeros (`Block::zero_conv`),
+/// and the engine zeroes them before the launch.
+pub fn zero_conv_slots(blocks: &[Block]) -> Vec<usize> {
+    blocks.iter().filter(|b| b.zero_conv()).map(|b| b.slot).collect()
+}
+
+/// The slots that a failure of a batch poisons: every slot of the batch. A failed zero of one conv state comes after the
+/// zeros of the slots before it, and a launch writes the state of every row, so after either failure no slot of the
+/// batch is known to be good.
+pub fn failure_poisons(blocks: &[Block]) -> Vec<usize> {
+    blocks.iter().map(|b| b.slot).collect()
 }
 
 /// One write of a restore: the positions of a row part, and whether its bytes are all zeros.
@@ -334,6 +353,62 @@ impl Held {
             logit_rows,
             cycles,
         })
+    }
+
+    /// Check a batch of decode rows before it changes anything, and give the block of each segment, in the order of the
+    /// segments (milestone 37 step 12, "A batch of decode rows"; the B70 rule of `nagaya_mk_inkling2_bmg::spec`). The
+    /// message says which rule breaks.
+    ///
+    /// - A batch has 2 to `MAX_BATCH_ROWS` segments, and no more than `max_block`: the arena holds one row of each.
+    /// - Each segment passes the checks of a pass alone (`check_pass`): its position is the token count of its slot,
+    ///   and its count of cycles is the one that fed the slot. It is one token, and it asks for the logits of its token.
+    /// - Each segment is on a slot of its own: two rows on one slot would race on its conv state and its planes, a ring
+    ///   of a sliding state too. The segments run one count of cycles.
+    ///
+    /// The bound of the count is not declared to the ABI yet: `limits().max_segments` stays 1 until the engine runs a
+    /// batch.
+    pub fn check_batch(&self, segments: &[Segment], max_block: usize) -> Result<Vec<Block>, String> {
+        let most = MAX_BATCH_ROWS.min(max_block);
+        if !(2..=most).contains(&segments.len()) {
+            return Err(format!(
+                "the pass has {} segments; a batch has 2 to {most}, each one decode token on its own slot",
+                segments.len()
+            ));
+        }
+        let mut blocks: Vec<Block> = Vec::with_capacity(segments.len());
+        for (i, segment) in segments.iter().enumerate() {
+            let block = self
+                .check_pass(std::slice::from_ref(segment), max_block)
+                .map_err(|why| format!("segment {i}: {why}"))?;
+            if block.tokens.len() != 1 {
+                return Err(format!(
+                    "segment {i} has {} tokens; each segment of a batch is one decode token",
+                    block.tokens.len()
+                ));
+            }
+            if block.logit_rows != [0] {
+                return Err(format!(
+                    "segment {i} asks for {} logit rows; each segment of a batch gives the logits of its token",
+                    block.logit_rows.len()
+                ));
+            }
+            if let Some(j) = blocks.iter().position(|b| b.slot == block.slot) {
+                return Err(format!(
+                    "segments {j} and {i} are both on slot {}; a batch has one row on each slot",
+                    block.slot
+                ));
+            }
+            if let Some(first) = blocks.first()
+                && block.cycles != first.cycles
+            {
+                return Err(format!(
+                    "segment {i} runs {} cycles, and segment 0 runs {}; the rows of a batch run one count",
+                    block.cycles, first.cycles
+                ));
+            }
+            blocks.push(block);
+        }
+        Ok(blocks)
     }
 
     /// Check a probe of the oracle (8.3): `ids` from position 0 of `slot` at the default count, as if the slot were
