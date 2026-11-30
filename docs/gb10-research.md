@@ -283,6 +283,67 @@ the GPU report `cuda_block_cost` of the engine crate.
 - Open: the head cost on the card, and the acceptance with the features of the engine (the taps of step 13). Both
   can move the 1.25. The go or stop of step 3 is open for @tobert.
 
+### D1b. The DFlash2 drafter instead of the DSpark head
+
+- Fact: `incoai/Inkling-2-Mini-DFlash2` (rev 4f9088ea, Apache-2.0) is a third-party drafter for the model: 990 MB of
+  `bf16`, 4 taps (the inputs of visits 5, 23, 41 and the final-norm output) through `fc` 9216 -> 2304, 5 bidirectional
+  layers with a 2,048-position sliding window and 2-tap grouped convs, a block of 8 rows (the anchor and 7 masks),
+  the target's unembedding, and a low-rank path selector over the top 16 of each row. Each draft has a confidence:
+  the softmax probability of the chosen candidate among the 16 of its step.
+- Its tap 48 is our fourth tap: `sglang_inkling_dflash2.py` (shipped with the weights) captures the same features as
+  DSpark and requires the last id to be the visit count (48 at 3 cycles), the final-norm output. Stage (a)'s export
+  serves it as is.
+- Decided 2026-11-30: no fallback to the DSpark head. When the drafter is not confident, the engine drops the draft
+  and may skip the drafter for a token or two (backoff).
+- Measured 2026-11-30 (CPU oracle `tools/inkling2_dflash2.py`, `f32`, greedy, on the engine's own taps of the 9 texts
+  of stage (a); `tools/inkling2_dflash2_run.py` drafts at every anchor, so each policy below is simulated exactly):
+  - Acceptance on the chain of stage (a) (K = 7, 1,332 blocks): **1.99** drafts a block of 7, against 1.31 for
+    DSpark. Chat 1.72, code 3.00, prose 1.60, summary 1.93, thinking 2.10. P(draft d right | the drafts before it
+    right) is 0.65 to 0.73 at every depth (q1 0.68), not falling with depth as DSpark's 0.58 then 0.55.
+  - Calibration (3,972 anchors): a confidence of at least 0.9 (about half of the first drafts) is right 0.93 to 0.97
+    times at every depth. Lower bins are over-confident and more so with depth: 0.7 reads 0.67 at depth 1 and 0.47
+    to 0.61 at depths 4 to 7. So the policy calibrates per depth (here leave one text out), not the raw value.
+  - Head cost, estimated from the bytes a block reads: layers 741 MB + unembedding 922 MB + commit of the accepted
+    rows (`fc` and the context keys and values, 90 MB) + the context reads (21 MB at 1K positions, 42 MB at most:
+    every layer is sliding, so the cost stops growing at 2,048) = 1.77 to 1.80 GB, 7.6 to 7.7 ms at 232 GB/s, plus
+    about 95 small tasks: **0.29 to 0.30 steps** of 26.6 ms, as DSpark's 0.287. A step without the drafter still
+    commits its row: 0.015 steps (90 MB) plus a launch, or nothing extra if the rows wait for the next drafter run.
+  - Speed against plain decode, with the measured block costs (6 and 7 rows interpolated), at head costs 0.20 / 0.29
+    / 0.33 / 0.40 / 0.48 steps, and the break-even head cost (speed 1.0) and the head cost that gives DSpark's 1.23:
+
+    | policy | 0.20 | 0.29 | 0.33 | 0.40 | 0.48 | break-even | = 1.23x |
+    |---|---|---|---|---|---|---|---|
+    | fixed K = 2 | 1.49 | 1.41 | 1.37 | 1.31 | 1.25 | 0.93 | 0.52 |
+    | fixed K = 3 | 1.60 | 1.51 | 1.48 | 1.42 | 1.36 | 1.15 | 0.67 |
+    | fixed K = 4 (best fixed) | 1.61 | 1.53 | 1.50 | 1.45 | 1.39 | 1.25 | 0.73 |
+    | fixed K = 7 | 1.52 | 1.46 | 1.43 | 1.38 | 1.33 | 1.22 | 0.67 |
+    | confidence-truncated K (0 to 7) | **1.73** | **1.64** | **1.60** | **1.54** | **1.48** | 1.40 | 0.87 |
+    | truncated + backoff 1 | 1.64 | 1.57 | 1.54 | 1.49 | 1.44 | 1.45 | 0.85 |
+    | truncated + backoff 2 | 1.61 | 1.54 | 1.52 | 1.47 | 1.43 | 1.55 | 0.88 |
+    | truncated + backoff 4 | 1.49 | 1.45 | 1.43 | 1.40 | 1.36 | 1.59 | 0.81 |
+    | lookup (K 2, n >= 1) first, then truncated | 1.43 | 1.38 | 1.36 | 1.33 | 1.30 | 1.42 | 0.65 |
+    | lookup (K 2, n >= 3) first, then truncated | 1.70 | 1.62 | 1.58 | 1.52 | 1.46 | 1.41 | 0.86 |
+
+    Backoff with a commit cost of 0.03 a skipped step reads 0.01 lower. The truncated policy keeps 3.6 drafts a
+    block and drops the whole draft in 1% of blocks. By kind at 0.33: chat 1.49, code 2.06, prose 1.42, summary
+    1.56, thinking 1.61 (DSpark at K = 3: 1.16, 1.46, 1.15 for chat, code, prose).
+  - Backoff loses at every head cost in range: after a refused block the next first draft is still right 62% of the
+    time (437 cases), so a skipped drafter loses more tokens than the head it saves. Backoff 1 passes the truncated
+    policy only near a head cost of 1.0 step. Prompt lookup first loses too: with matches of 1 token its drafts are
+    worse than the drafter's; with matches of 3 or more it takes 5% of blocks and still reads 0.02 lower.
+- Limits of the measure: greedy only (inkspren, github.com/orual/inkspren at 8e35492, read only, reports 1.34 times
+  greedy and 1.20 sampled on an RX 9070 XT); 9 texts under 1,300 tokens, so the window never binds; an `f32` oracle
+  against a `bf16` head to come; the cost of 6 and 7 rows is interpolated.
+- **Proposed** (for @tobert): build DFlash2 in place of the DSpark head for stages (c) to (f), with the K of each
+  block cut by the per-depth calibrated confidence (rows 1 to 8; `DraftLimits.max_k` 7), and no backoff and no
+  lookup in v1. Reason: 1.60 times at the 0.33 head cost of the design against 1.23 for DSpark, with a break-even
+  head cost of 1.40 steps, so even a head twice the estimate keeps 1.4 times. The drafter needs no global layer, so
+  its context is a ring of 2,048 positions (5 layers x 4 KB = 42 MB) and its cost does not grow with depth.
+- Credits: the confidence-gated width follows the idea in inkspren `docs/rocm-architecture.md:108`; the shape of the
+  drafter, the confidence and the embedding of the anchor follow inkspren `docs/rocm-architecture.md:83-108` and the
+  nib DFlash2 sources vendored there (Chromadera/nib, Apache-2.0); the layer math follows vLLM's DFlash2 (Apache-2.0)
+  and the model's own config and sglang patch. No code or constant table was copied.
+
 ### D2. Fewer bytes in the dense weights
 
 - Fact: the dense weights are 2.79 GB of the 5.49 GB of a step, in `bf16`. The head is 0.92 GB.
