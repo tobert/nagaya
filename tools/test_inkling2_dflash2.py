@@ -285,6 +285,15 @@ class ChainTest(unittest.TestCase):
         self.assertFalse(blocks[0].head)
         self.assertGreater(blocks[0].accepted, 0)
 
+    def test_truncate_chain_returns_the_blocks_of_its_final_rate(self):
+        texts = [dict(self.text, name=n) for n in ("a", "b")]
+        # A third row so dear that the rate decides: at rate 1.0 the second draft is kept, at the run's rate not.
+        pts = [(1, 1.0), (2, 1.2), (3, 1.92), (8, 4.0)]
+        blocks, rate = run.truncate_chain(texts, pts, head=0.3, skip=0.05, rounds=1)
+        cal = run.calibrate(texts, skip_name="a")
+        self.assertEqual(blocks["a"], run.chain(texts[0], run.Truncate(cal, pts, rate)))
+        self.assertNotEqual(blocks["a"], run.chain(texts[0], run.Truncate(cal, pts, 1.0)))
+
     def test_break_even_head_cost_gives_speed_one(self):
         pts = [(1, 1.0), (8, 1.8)]
         blocks = run.chain(self.text, run.Fixed(2))

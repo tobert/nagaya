@@ -174,8 +174,9 @@ class Drafter:
     """The weights and one block's draft. `w` maps the checkpoint's names to tensors; embed, embed_norm and unembed are
     the target's (the drafter ships none)."""
 
-    def __init__(self, cfg, w, embed, embed_norm, unembed):
+    def __init__(self, cfg, w, embed, embed_norm, unembed, embed_eps=None):
         self.cfg = cfg
+        self.embed_eps = cfg.eps if embed_eps is None else embed_eps  # the target's rms_norm_eps
         f = lambda n: w[n].float()
         H, G = cfg.hidden, cfg.hidden // cfg.conv_group
         want = {"fc.weight": (H, cfg.n_taps * H), "candidate_selector.hidden_projection.weight": (cfg.rank, H)}
@@ -220,10 +221,10 @@ class Drafter:
             unembed = fh.get_tensor("model.llm.unembed.weight")
             embed = fh.get_tensor("model.llm.embed.weight")
             embed_norm = fh.get_tensor("model.llm.embed_norm.weight")
-        return cls(cfg, w, embed, embed_norm, unembed)
+        return cls(cfg, w, embed, embed_norm, unembed, embed_eps=float(tc["rms_norm_eps"]))
 
     def embed_rows(self, tokens):
-        return rms(self.embed[torch.tensor(tokens)].float(), self.embed_norm, self.cfg.eps)
+        return rms(self.embed[torch.tensor(tokens)].float(), self.embed_norm, self.embed_eps)
 
     def context_kv(self, features):
         """Per layer, (keys with k_norm and RoPE, values) [T, kv, D] of the context positions 0..T-1.

@@ -202,15 +202,19 @@ def calibrate(texts, skip_name=None, edges=None):
     return cal
 
 
-def truncate_chain(texts, pts, head, backoff=0, lookup_cfg=None, rounds=6):
-    """Blocks of the confidence-truncated policy, each text calibrated on the OTHER texts (leave one text out), with
-    the rate of the rule set to the run's own speed at `head` by a few rounds of fixed point."""
+def truncate_chain(texts, pts, head, skip=0.0, backoff=0, lookup_cfg=None, rounds=6):
+    """({name: blocks}, rate) of the confidence-truncated policy, each text calibrated on the OTHER texts (leave one
+    text out). The rate of the rule starts at 1.0 and takes the run's own speed at `head` and `skip` for `rounds`
+    rounds; the blocks returned are made with the last rate."""
     cals = {t["name"]: calibrate(texts, skip_name=t["name"]) for t in texts}
-    rate, blocks = 1.0, {}
+
+    def run_at(rate):
+        return {t["name"]: chain(t, Truncate(cals[t["name"]], pts, rate), backoff, lookup_cfg) for t in texts}
+
+    rate = 1.0
     for _ in range(rounds):
-        blocks = {t["name"]: chain(t, Truncate(cals[t["name"]], pts, rate), backoff, lookup_cfg) for t in texts}
-        rate = speed([b for bs in blocks.values() for b in bs], pts, head, 0.0)
-    return blocks
+        rate = speed([b for bs in run_at(rate).values() for b in bs], pts, head, skip)
+    return run_at(rate), rate
 
 
 def sim_main(args):
@@ -247,9 +251,9 @@ def sim_main(args):
         for skip in skips:
             row = []
             for h in heads:
-                bl = blocks_of_head(h)
+                bl = blocks_of_head(h, skip)
                 row.append(speed(bl, pts, h, skip))
-            bl0 = blocks_of_head(args.ref_head)
+            bl0 = blocks_of_head(args.ref_head, skip)
             be = break_even(bl0, pts, skip, 1.0)
             vs = break_even(bl0, pts, skip, args.dspark)
             runs = sum(b.head for b in bl0) / len(bl0)
@@ -266,23 +270,23 @@ def sim_main(args):
     print(f"\n## Speed vs plain decode (cost table {args.cost}); columns: head cost {heads} steps")
     print(f"   break-even columns use the policy's blocks at head {args.ref_head}; DSpark reference {args.dspark}x")
     for k in range(1, DEPTHS + 1):
-        report(f"fixed K={k}", lambda h, k=k: [b for t in texts for b in chain(t, Fixed(k))])
+        report(f"fixed K={k}", lambda h, s, k=k: [b for t in texts for b in chain(t, Fixed(k))])
     cache = {}
 
-    def trunc(h, backoff=0, lk=None):
-        key = (round(h, 6), backoff, lk)
+    def trunc(h, skip, backoff=0, lk=None):
+        key = (round(h, 6), skip, backoff, lk)
         if key not in cache:
-            cache[key] = flat(truncate_chain(texts, pts, h, backoff, lk))
+            cache[key] = flat(truncate_chain(texts, pts, h, skip, backoff, lk)[0])
         return cache[key]
 
-    report("confidence-truncated", lambda h: trunc(h))
+    report("confidence-truncated", lambda h, s: trunc(h, s))
     for n in (1, 2, 4):
-        report(f"truncated + backoff {n}", lambda h, n=n: trunc(h, n))
+        report(f"truncated + backoff {n}", lambda h, s, n=n: trunc(h, s, n))
     for lk in ((2, 1), (7, 1), (2, 3), (7, 3)):
-        report(f"lookup(K={lk[0]},min_n={lk[1]}) then truncated", lambda h, lk=lk: trunc(h, 0, lk))
+        report(f"lookup(K={lk[0]},min_n={lk[1]}) then truncated", lambda h, s, lk=lk: trunc(h, s, 0, lk))
 
     print("\n## By kind at head", args.ref_head, "skip", skips[0])
-    by_text = truncate_chain(texts, pts, args.ref_head)
+    by_text = truncate_chain(texts, pts, args.ref_head, skips[0])[0]
     for kind in kinds:
         sub = [t for t in texts if t["kind"] == kind]
         f3 = [b for t in sub for b in chain(t, Fixed(3))]
