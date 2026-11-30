@@ -2163,6 +2163,10 @@ the oracle have one layout.
 - **The rows of `blocks`.** Each row of `blocks` but the first is also a row of `residual`. The tap gives them in the
   shape that the attention residuals read.
 - **Taps and logit rows.** A tap needs a logit row. A pass with a tap and no logit row gives outputs of no bytes.
+- **The features of a drafter are not taps.** Decided 2026-11-30: the rows that the GB10 engine copies for its own
+  draft head (`Config.taps` of `nagaya-mk-inkling2-sm121`) are internal to that engine, so `limits().taps` stays
+  empty and the rules above do not apply to them. Reason: a drafter's features are internal state that the engine
+  reads itself, for each row of a block, so they are not lab taps.
 
 **Control vectors.** They follow "Control vectors". These rules are of this engine:
 
