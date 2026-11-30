@@ -83,14 +83,32 @@ pub fn batch_estimate_ms(positions: &[usize], cycles: usize) -> u64 {
     (base_us + depth_us).div_ceil(1_000)
 }
 
-/// The bound of a batch of decode rows: 1.5 times the estimate, or `None` when that fits `MAX_QUANTUM_MS`. It is not
-/// declared to the ABI yet: a bound on a pass of more than one segment needs the ABI change of stage B2.
+/// The bound of a batch of decode rows: 1.5 times the estimate, or `None` when that fits `MAX_QUANTUM_MS`. A batch
+/// declares it through `Engine::pass_bound_ms` (engine-abi D8: a batch of decode rows may declare a bound).
 pub fn batch_bound_ms(positions: &[usize], cycles: usize) -> Option<NonZeroU32> {
     let bound = (batch_estimate_ms(positions, cycles) * 3).div_ceil(2);
     if bound <= u64::from(MAX_QUANTUM_MS) {
         return None;
     }
     NonZeroU32::new(u32::try_from(bound.min(u64::from(MAX_LONG_QUANTUM_MS))).expect("the bound fits 32 bits"))
+}
+
+/// The bound that the engine declares for a pass of `segments` (`Engine::pass_bound_ms`): the bound of its block, or of
+/// its batch when it has more than one segment, through the checks of the held state. A pass that the checks refuse
+/// runs nothing, so it declares none, and the pass gives the refusal.
+pub fn pass_bound_of(
+    held: &crate::held::Held,
+    segments: &[nagaya_abi::Segment],
+    max_block: usize,
+) -> Option<NonZeroU32> {
+    if segments.len() > 1 {
+        // A batch of decode rows: each row reads its own cache, so the depth of the rows adds up.
+        let blocks = held.check_batch(segments, max_block).ok()?;
+        let positions: Vec<usize> = blocks.iter().map(|b| b.pos0).collect();
+        return batch_bound_ms(&positions, blocks[0].cycles);
+    }
+    let block = held.check_pass(segments, max_block).ok()?;
+    pass_bound_ms(block.pos0, block.tokens.len(), block.cycles)
 }
 
 const _: () = assert!(MAX_LONG_QUANTUM_MS <= nagaya_abi::LONG_QUANTUM_CEILING_MS);
