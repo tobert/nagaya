@@ -66,6 +66,18 @@ impl FakeFeed {
         Self::make(1, block, slots, Defect::History)
     }
 
+    /// Declare `decode_rows_alone`: in a pass of decode rows (more than one segment, each one token), each row takes the
+    /// token count of its own segment, so it has the bits of its pass alone.
+    pub fn with_decode_rows_alone(mut self) -> Self {
+        if let Some(feed) = self.limits.feed.as_mut() {
+            feed.decode_rows_alone = true;
+        }
+        for stage in self.stages.as_mut().expect("declare the rows before take_handles") {
+            stage.rows_alone = true;
+        }
+        self
+    }
+
     /// Give the engine logits over a vocabulary of `vocab` tokens (engine-abi, "Logit outputs").
     pub fn with_vocab(mut self, vocab: usize) -> Self {
         assert!(vocab > 0, "a vocabulary has at least one token");
@@ -180,7 +192,10 @@ impl FakeFeed {
             checkpoint_grain: None,
             residual_row_bytes: if stage_count == 1 { 0 } else { WIDTH as u64 },
             control: None,
-            feed: Some(FeedRule { block }),
+            feed: Some(FeedRule {
+                block,
+                decode_rows_alone: false,
+            }),
             layer_loops: None,
             cycles: None,
         };
@@ -208,6 +223,7 @@ impl FakeFeed {
                     vocab: None,
                     bias: None,
                     last_error: None,
+                    rows_alone: false,
                 }
             })
             .collect();
@@ -268,6 +284,8 @@ struct FakeStage {
     vocab: Option<usize>,
     bias: Option<Vec<f32>>,
     last_error: Option<String>,
+    /// The engine declares `decode_rows_alone`.
+    rows_alone: bool,
 }
 
 fn refused(message: String) -> PassError {
@@ -404,6 +422,9 @@ impl FakeStage {
             }
             rows
         };
+        // A pass of decode rows of an engine that declares `decode_rows_alone`: each row takes the count of its pass alone.
+        let decode_rows = segments.len() > 1 && segments.iter().all(|s| s.positions.len() == 1);
+        let total = if self.rows_alone && decode_rows { 1 } else { total };
         let mut outputs_of_pass = Vec::with_capacity(inputs.len());
         let mut outputs = Vec::new();
         let mut at = 0usize;

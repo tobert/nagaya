@@ -259,7 +259,7 @@ impl Held {
     pub fn check_pass(&self, segments: &[Segment], max_block: usize) -> Result<Block, String> {
         let [segment] = segments else {
             return Err(format!(
-                "the pass has {} segments; the engine takes {MAX_SEGMENTS}",
+                "the pass has {} segments; a block has one, and a batch has 2 to {MAX_SEGMENTS} (`Held::check_batch`)",
                 segments.len()
             ));
         };
@@ -365,8 +365,6 @@ impl Held {
     /// - Each segment is on a slot of its own: two rows on one slot would race on its conv state and its planes, a ring
     ///   of a sliding state too. The segments run one count of cycles.
     ///
-    /// The bound of the count is not declared to the ABI yet: `limits().max_segments` stays 1 until the engine runs a
-    /// batch.
     pub fn check_batch(&self, segments: &[Segment], max_block: usize) -> Result<Vec<Block>, String> {
         let most = MAX_BATCH_ROWS.min(max_block);
         if !(2..=most).contains(&segments.len()) {

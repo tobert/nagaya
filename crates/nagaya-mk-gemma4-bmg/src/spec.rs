@@ -249,7 +249,10 @@ pub fn limits(config: &Config, weights: [u64; 2]) -> Limits {
         checkpoint_grain: None,
         residual_row_bytes: RESIDUAL_ROW_BYTES,
         control: None,
-        feed: Some(FeedRule { block: block as u64 }),
+        feed: Some(FeedRule {
+            block: block as u64,
+            decode_rows_alone: false,
+        }),
         layer_loops: None,
         cycles: None,
     };
@@ -573,7 +576,13 @@ mod tests {
             .expect("a residual term");
         assert_eq!(residual.bytes, 11_534_336);
         assert_eq!(limits.devices, vec![0, 1]);
-        assert_eq!(limits.feed, Some(FeedRule { block: 512 }));
+        assert_eq!(
+            limits.feed,
+            Some(FeedRule {
+                block: 512,
+                decode_rows_alone: false,
+            })
+        );
         assert_eq!(limits.max_pass_inputs, 512);
         assert_eq!(limits.parts.len(), 60);
         assert_eq!(limits.parts[10].name, "k.05");

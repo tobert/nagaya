@@ -587,6 +587,11 @@ impl ControlLimit {
 pub struct FeedRule {
     /// The tokens of each pass from the start of a span. The last pass of a span holds the remainder.
     pub block: u64,
+    /// True when each row of a pass of plain decode rows (one token on each segment, no media) has the bits of the same
+    /// row in a pass alone (engine-abi D11, "Decode rows that keep their bits"). Then a reply whose decode rows shared
+    /// a pass keeps its decoded head (spec 6.14, "No head from a shared pass"). False for an engine whose rows depend
+    /// on the token count of a pass.
+    pub decode_rows_alone: bool,
 }
 
 /// The name of the mandatory host term that holds the residual buffers (engine-abi D1).

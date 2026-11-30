@@ -269,7 +269,13 @@ fn the_limits_hold_the_terms_the_taps_and_the_control_table_and_declare_no_loop(
         ..c.clone()
     };
     assert_eq!(limits(&small, 18_880_455_680).max_segments, 4);
-    assert_eq!(l.feed, Some(FeedRule { block: 512 }));
+    assert_eq!(
+        l.feed,
+        Some(FeedRule {
+            block: 512,
+            decode_rows_alone: false,
+        })
+    );
     assert!(!l.segments_exact && l.checkpoint_grain.is_none());
     assert_eq!(l.determinism, Determinism::Always);
     assert_eq!(l.parts, parts(24));

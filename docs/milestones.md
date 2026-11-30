@@ -1146,6 +1146,15 @@ Do the steps in this order. Each step ends with the checks green.
 12. **Rows.** A ring of several slots, as LFM3's `model::batch`. The ops take 16 rows from wave A, so this step is
     work of the ring and the scheduler. Measure tokens each second at 1, 2, 4, 8 and 16 rows. The MTP head waits
     for @tobert's word (milestone 35 step 10).
+    - **The plan** (design of step 12, review 1, decided 2026-11-29): a batch of 2 to 8 decode rows, each one token on
+      its own slot. The weight ops run once over the rows; `OP_PROJ`, `OP_OUT_MIX` and the down op take the rows form
+      (`FLAG_ROWS`); the attention is one plain task of 1 row for each row. The cap is 8, because 16 rows at 5 cycles
+      pass the ring of 2,048 tasks. The binding has the rules ("A batch of decode rows").
+    - **Status:** stage A (the rows form of the ops), stage B1 (the batch pass, `cuda_pass_batch`,
+      `Held::check_batch`, the bound of a batch) and stage B2 (the bound of a batch in the ABI, the engine path, and
+      the switch: `max_segments` 8 and `decode_rows_alone`) are built. Open: the measure of tokens each second at 1,
+      2, 4 and 8 rows (`cuda_batch_rate`), which runs with the final gate run of the step. 16 rows are out of scope
+      with one attention task for each row.
 13. **Vision and the lab.** The vision tower, the taps and the control vectors.
 14. **Deploy and review.** Add `deploy/dgx-spark/` and a `nagaya.service` on the GB10 machine. Run `gogi-conformance`.
     Run kaibo review rounds with a cast of another model family.

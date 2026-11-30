@@ -593,6 +593,56 @@ fn a_reply_whose_decode_rows_shared_a_pass_holds_no_decoded_head() {
     assert!(alone.head.is_some(), "{alone:?}");
 }
 
+/// An engine that declares `decode_rows_alone` keeps the bits of each decode row in a shared pass, so a reply whose
+/// decode rows shared a pass keeps its decoded head, the head of the same reply alone (spec 6.14, "No head from a
+/// shared pass", and its exception).
+///
+/// Falsified by a driver that tells each job of a shared pass, whatever the engine declares: no reply holds a head.
+#[test]
+fn a_reply_of_a_shared_pass_keeps_its_head_on_an_engine_whose_decode_rows_keep_their_bits() {
+    let contexts = [context(&[system(), first()]), context(&[system(), second()])];
+    let mut factory = FeedFactory::new(1);
+    factory.rows_alone = true;
+    // Each reply alone, on its own nagaya.
+    let alone: Vec<GenerationDone> = contexts
+        .iter()
+        .map(|context| {
+            let fixture = FeedFixture::with(factory.clone(), std::time::Duration::from_secs(10));
+            fixture.service.generate(&request(context, 48), None).unwrap()
+        })
+        .collect();
+    factory.delay_ms.store(3, std::sync::atomic::Ordering::SeqCst);
+    // The two replies share a pass only when both are in decode at once, which the timing of the threads decides. Each
+    // attempt runs on a fresh nagaya; an attempt whose rows joined must keep both heads, and one attempt must join.
+    let mut joined = 0;
+    for _ in 0..5 {
+        let mut attempt = factory.clone();
+        attempt.sizes = Default::default();
+        let fixture = FeedFixture::with(attempt, std::time::Duration::from_secs(10));
+        let replies: Vec<GenerationDone> = std::thread::scope(|scope| {
+            let runs: Vec<_> = contexts
+                .iter()
+                .map(|context| scope.spawn(|| fixture.service.generate(&request(context, 48), None).unwrap()))
+                .collect();
+            runs.into_iter().map(|run| run.join().unwrap()).collect()
+        });
+        let sizes = fixture.factory.sizes.lock().unwrap().clone();
+        if !sizes.contains(&2) {
+            continue;
+        }
+        joined += 1;
+        for (reply, alone) in replies.iter().zip(&alone) {
+            assert!(reply.head.is_some(), "{reply:?}");
+            assert_eq!(reply.head, alone.head, "the head differs from the reply alone");
+            assert_eq!(reply.content, alone.content);
+        }
+        if joined == 2 {
+            break;
+        }
+    }
+    assert!(joined > 0, "in 5 attempts no pass had the rows of both replies");
+}
+
 /// A reply that ends with `max_tokens` holds a decoded head at the seam of its open rendering, the position before
 /// its last token (spec 6.14, "A cut reply", and 11.3c). The record of the open context names it.
 ///

@@ -32,7 +32,10 @@ impl Rows {
         );
         let fake = FakeAlways::new();
         let mut limits = fake.limits();
-        limits.feed = feed.then_some(FeedRule { block: 512 });
+        limits.feed = feed.then_some(FeedRule {
+            block: 512,
+            decode_rows_alone: false,
+        });
         limits.segments_exact = exact;
         limits.max_segments = max_segments;
         Self {

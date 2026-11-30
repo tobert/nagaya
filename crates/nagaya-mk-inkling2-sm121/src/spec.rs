@@ -63,7 +63,9 @@ pub const RING_ROWS: usize = sliding_ring_rows(WINDOW, MAX_BLOCK);
 /// The format of the cache when the config names none. An f32 cache is the oracle form (`CacheFormat`).
 pub const DEFAULT_CACHE: CacheFormat = CacheFormat::F32;
 pub const MAX_QUANTUM_MS: u32 = 5_000;
-pub const MAX_SEGMENTS: u32 = 1;
+/// The most segments of a pass: a block of one segment, or a batch of up to 8 decode rows (`pass::batch::MAX_BATCH_ROWS`),
+/// one on each slot. A config of fewer rows than 8 caps the batch at `max_block`.
+pub const MAX_SEGMENTS: u32 = 8;
 pub const MAX_LOGIT_ROWS: usize = 16;
 pub const LATENT_TOKEN: u32 = 199_999;
 
@@ -492,7 +494,7 @@ pub fn limits(config: &Config, llm_weights: u64) -> Limits {
         inputs: Inputs::Tokens,
         devices: vec![0],
         stages: Vec::new(),
-        max_segments: MAX_SEGMENTS,
+        max_segments: MAX_SEGMENTS.min(config.max_block as u32),
         max_pass_inputs: config.max_block as u32,
         max_logit_rows: MAX_LOGIT_ROWS as u32,
         slots: slot_limits(&config.seqs(), config.extra_runs, config.cache),
@@ -521,8 +523,11 @@ pub fn limits(config: &Config, llm_weights: u64) -> Limits {
         checkpoint_grain: None,
         residual_row_bytes: 0,
         control: None,
+        // The rows of a batch keep the bits of their pass alone (`tests/cuda_pass_batch.rs`; engine-abi, the GB10
+        // binding, "A batch of decode rows").
         feed: Some(FeedRule {
             block: config.max_block as u64,
+            decode_rows_alone: true,
         }),
         layer_loops: None,
         cycles: Some(cycles_limit(config.extra_runs)),
@@ -817,6 +822,22 @@ mod tests {
             attn_scratch_bytes(131_072, 512).max(8 * row)
         );
         assert_eq!(attn_region_bytes(0, 4), 0);
+    }
+
+    /// The switch of the batch (milestone 37 step 12): a pass holds up to 8 decode rows, and the rows keep the bits of
+    /// their pass alone (`tests/cuda_pass_batch.rs`), so the feed rule declares `decode_rows_alone`.
+    #[test]
+    fn the_limits_declare_a_batch_of_8_decode_rows_that_keep_their_bits() {
+        let mut cfg = config_of(CacheFormat::F32);
+        let lim = limits(&cfg, 1_000);
+        assert_eq!(lim.max_segments, 8);
+        assert_eq!(MAX_SEGMENTS as usize, crate::pass::batch::MAX_BATCH_ROWS);
+        let feed = lim.feed.unwrap();
+        assert_eq!((feed.block, feed.decode_rows_alone), (256, true));
+        // A block of fewer rows than a batch caps the batch: the arena holds `max_block` rows.
+        cfg.max_block = 4;
+        assert_eq!(limits(&cfg, 1_000).max_segments, 4);
+        lim.check().unwrap();
     }
 
     #[test]

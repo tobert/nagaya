@@ -44,6 +44,11 @@ fn a_batch_through_the_engine_gives_the_bits_of_each_row_alone_and_a_refusal_cha
     let _guard = watchdog(Duration::from_secs(1800), "the batch gate of the engine");
     let chat = chat_ids();
     let mut engine = open(config(&dir, &[SEQ; 8], CacheFormat::E4m3));
+    assert_eq!(
+        engine.limits().max_segments,
+        8,
+        "the engine declares a batch of 8 decode rows"
+    );
     let mut at = [0u64; 8];
     for s in 0..2 * TWINS {
         let n = PREFIX[(s % TWINS) as usize];
