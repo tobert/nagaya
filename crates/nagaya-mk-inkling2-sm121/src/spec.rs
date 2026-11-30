@@ -877,7 +877,8 @@ mod tests {
             let plane = seq.next_multiple_of(ATTN_CHUNK_KEYS);
             for p in band_tops(seq) {
                 let full = AttnShape::new(1, p, 0, plane, CacheFormat::F32).unwrap();
-                let sliding = AttnShape::new(1, p, WINDOW, RING_ROWS, CacheFormat::F32).unwrap();
+                // A sliding plane holds `RING_ALLOC` rows on the device (the ring and the spare of a rewind).
+                let sliding = AttnShape::new(1, p, WINDOW, RING_ALLOC, CacheFormat::F32).unwrap();
                 for (what, shape) in [("full", full), ("sliding", sliding)] {
                     assert!(
                         (shape.scratch_floats() * 4) as u64 <= bound,
