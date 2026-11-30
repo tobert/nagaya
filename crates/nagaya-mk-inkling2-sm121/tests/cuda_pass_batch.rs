@@ -10,7 +10,10 @@
 //!   the conv states of its twin. A later step reads the cache and the conv state that a batch wrote.
 //! - The batches are of 1 row (the rows form at 1 row against the plain form), 2, 3 and 8 rows, with the rows given out of
 //!   the order of their slots, at the grids of `common::gpu::GRIDS`.
-//! - A batch leaves the slots outside it as they were.
+//! - A batch leaves the slots outside it as they were, and the poison of one slot stays on it. A batch refuses a full slot
+//!   and more rows than the pass holds.
+//! - A row at the top of a band of the widened chunk of a full run (12,287 and 24,575: 48 chunks, more than at the last
+//!   position of its slot) has the bits of its step alone.
 //! - Cycles 1, 3 and 5; cache formats f32, bf16 and e4m3; the MXFP8 dense cubins with e4m3 and f32.
 //! - The ring of a batch has the count of tasks of `layout::batch_task_count`; 8 rows at 5 cycles fit the ring.
 //!
@@ -262,10 +265,115 @@ fn each_row_of_a_batch_has_the_bits_of_its_step_alone_at_every_grid() {
             .unwrap_err()
             .contains("slot 3 is poisoned")
     );
-    pass.slots[3].poisoned = false;
     let after: Vec<usize> = pass.slots.iter().map(|s| s.position).collect();
     assert_eq!(after, positions, "a refused batch moved a position");
+    // The poison of one slot stays on that slot: the refusal poisons no other slot, and a batch without it runs.
+    let poisoned: Vec<usize> = (0..2 * TWINS).filter(|s| pass.slots[*s].poisoned).collect();
+    assert_eq!(poisoned, [3], "a refused batch poisoned another slot");
+    step(&mut pass, &chat, &[5, 0], 3, 48, "2 rows beside a poisoned slot");
+    let poisoned: Vec<usize> = (0..2 * TWINS).filter(|s| pass.slots[*s].poisoned).collect();
+    assert_eq!(poisoned, [3], "a batch beside a poisoned slot changed a poison");
+    pass.slots[3].poisoned = false;
     same_as_twins(&pass, "f32 after the refusals");
+}
+
+#[test]
+fn a_batch_refuses_a_full_slot_and_more_rows_than_the_pass_holds() {
+    let Some(dir) = model_dir("cuda_pass_batch") else {
+        return;
+    };
+    let chat = chat_ids();
+    let dev = common::gpu::open();
+    let weights = DeviceWeights::load(&dev, &dir, |_| {}).unwrap_or_else(|e| panic!("{e}"));
+    // A pass of 4 rows at most, with 5 slots of 16 positions.
+    let mut pass = Pass::open(
+        &dev,
+        &weights,
+        &PassConfig {
+            seqs: vec![16; 5],
+            max_rows: 4,
+            max_cycles: 3,
+            profile: false,
+            format: CacheFormat::F32,
+        },
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    // Slot 0 fills to its 16 positions in calls of the 4 rows that the pass holds.
+    for at in (0..16).step_by(4) {
+        let ids: Vec<u32> = (at..at + 4).map(|p| token(&chat, 0, p)).collect();
+        pass.run_slot(0, 3, &ids, &[]).unwrap();
+    }
+    let e = pass.run_batch(3, &[(1, 1), (0, 1)]).unwrap_err();
+    assert!(e.contains("slot 0 holds 16 positions"), "{e}");
+    let e = pass
+        .run_batch(3, &(0..5).map(|s| (s, 1)).collect::<Vec<_>>())
+        .unwrap_err();
+    assert!(e.contains("from 1 to 4 rows"), "{e}");
+    let positions: Vec<usize> = pass.slots.iter().map(|s| s.position).collect();
+    assert_eq!(positions, [16, 0, 0, 0, 0], "a refused batch moved a position");
+    // 4 rows run.
+    let got = pass
+        .run_batch(3, &(1..5).map(|s| (s, token(&chat, s, 0))).collect::<Vec<_>>())
+        .unwrap();
+    assert_eq!(got.len(), 4 * LOGITS);
+}
+
+#[test]
+fn a_row_at_the_top_of_a_band_of_the_widened_chunk_has_the_bits_of_its_step_alone() {
+    let Some(dir) = model_dir("cuda_pass_batch") else {
+        return;
+    };
+    let chat = chat_ids();
+    let dev = common::gpu::open_cache(CacheFormat::E4m3);
+    let weights = DeviceWeights::load(&dev, &dir, |_| {}).unwrap_or_else(|e| panic!("{e}"));
+    // Slots 0 and 1 take the batch, and slots 2 and 3 are their twins. A decode row of a full run has 48 chunks at
+    // 12,287 and 24,575, the top of a band, and the last position of these slots has fewer: the scratch of a row must
+    // hold the most (review of step 12).
+    let seqs = [16_384, 32_768, 16_384, 32_768];
+    let prefix = [12_287, 24_575];
+    let mut pass = Pass::open(
+        &dev,
+        &weights,
+        &PassConfig {
+            seqs: seqs.to_vec(),
+            max_rows: 512,
+            max_cycles: 3,
+            profile: false,
+            format: CacheFormat::E4m3,
+        },
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    for s in 0..4 {
+        let end = prefix[s % 2];
+        let mut at = 0;
+        while at < end {
+            let rows = (end - at).min(512);
+            let ids: Vec<u32> = (at..at + rows).map(|p| token(&chat, s % 2, p)).collect();
+            pass.run_slot(s, 3, &ids, &[]).unwrap_or_else(|e| panic!("{e}"));
+            at += rows;
+        }
+    }
+    // Two steps: at the top of the band, then the first position of the next band.
+    for i in 0..2 {
+        let batch: Vec<(usize, u32)> = (0..2).map(|s| (s, token(&chat, s, pass.slots[s].position))).collect();
+        let got = pass.run_batch(3, &batch).unwrap_or_else(|e| panic!("step {i}: {e}"));
+        for (r, (s, id)) in batch.iter().enumerate() {
+            let want = pass.run_slot(s + 2, 3, &[*id], &[0]).unwrap();
+            assert_eq!(
+                bits(&got[r * LOGITS..(r + 1) * LOGITS]),
+                bits(&want),
+                "step {i}: the row of slot {s} at {} differs from its step alone",
+                pass.slots[*s].position - 1
+            );
+        }
+    }
+    for s in 0..2 {
+        assert!(
+            snapshot(&pass, s) == snapshot(&pass, s + 2),
+            "slot {s} differs from its twin"
+        );
+    }
+    eprintln!("rows at 12,287 and 24,575 and the next positions have the bits of their steps alone");
 }
 
 #[test]
