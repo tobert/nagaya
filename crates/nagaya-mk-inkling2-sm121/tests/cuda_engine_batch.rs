@@ -131,3 +131,96 @@ fn step(engine: &mut Inkling2Sm121Engine, chat: &[u32], at: &mut [u64; 8], rows:
     }
 }
 
+/// The greedy token of a row of logits: the first id of the highest value.
+fn argmax(bits: &[u32]) -> u32 {
+    let mut best = 0usize;
+    for (i, b) in bits.iter().enumerate() {
+        if f32::from_bits(*b) > f32::from_bits(bits[best]) {
+            best = i;
+        }
+    }
+    best as u32
+}
+
+/// Concurrent decode through the engine: 2 to 4 slots decode greedily at once, one batch for each step, and the slots
+/// join the batch one after another, so the set of rows changes. Each slot's tokens and its last logits equal the same
+/// request run alone. The reduced form runs 4 slots; `NAGAYA_FULL_MATRIX=1` runs 2, 3 and 4.
+#[test]
+fn slots_that_decode_at_once_give_the_tokens_of_each_request_alone() {
+    let Some(dir) = model_dir("cuda_engine_batch") else {
+        return;
+    };
+    let _guard = watchdog(Duration::from_secs(1800), "the concurrent decode gate of the engine");
+    let chat = chat_ids();
+    let full = std::env::var("NAGAYA_FULL_MATRIX").is_ok_and(|v| v == "1");
+    let counts: &[usize] = if full { &[2, 3, 4] } else { &[4] };
+    const STEPS: usize = 12;
+    let prompts = [5usize, 17, 40, 100];
+    for &n in counts {
+        let mut engine = open(config(&dir, &[SEQ; 8], CacheFormat::E4m3));
+        // The prompts: slot `s` takes a prompt of its own length, and gives the logits of its last row.
+        let mut next = [0u32; 8];
+        let mut at = [0u64; 8];
+        for s in 0..2 * n {
+            let len = prompts[s % n];
+            let ids = ids_of(&chat, s % n, 0, len);
+            let out = engine
+                .pass(&[segment(s as u32, 0, &ids, vec![len as u64 - 1], None)], &[])
+                .unwrap();
+            next[s] = argmax(&logit_bits(&out)[0]);
+            at[s] = len as u64;
+        }
+        // Slots 0 to n-1 decode at once. Slot `s` joins at step `s`, and each runs STEPS steps.
+        let mut tokens: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let mut last: Vec<Vec<u32>> = vec![Vec::new(); n];
+        for t in 0..STEPS + n {
+            let live: Vec<usize> = (0..n).filter(|s| *s <= t && tokens[*s].len() < STEPS).collect();
+            if live.is_empty() {
+                continue;
+            }
+            let segments: Vec<Segment> = live
+                .iter()
+                .map(|s| segment(*s as u32, at[*s], &[next[*s]], vec![at[*s]], None))
+                .collect();
+            let out = engine
+                .pass(&segments, &[])
+                .unwrap_or_else(|e| panic!("{n} slots, step {t}: {}", e.message));
+            for (row, s) in logit_bits(&out).into_iter().zip(&live) {
+                tokens[*s].push(next[*s]);
+                next[*s] = argmax(&row);
+                at[*s] += 1;
+                last[*s] = row;
+            }
+        }
+        // The same requests alone, one slot at a time, on the twins n to 2n-1.
+        for s in 0..n {
+            let twin = s + n;
+            let mut alone = Vec::new();
+            let mut row = Vec::new();
+            for _ in 0..STEPS {
+                alone.push(next[twin]);
+                let out = engine
+                    .pass(
+                        &[segment(twin as u32, at[twin], &[next[twin]], vec![at[twin]], None)],
+                        &[],
+                    )
+                    .unwrap();
+                row = logit_bits(&out).remove(0);
+                next[twin] = argmax(&row);
+                at[twin] += 1;
+            }
+            assert_eq!(
+                tokens[s], alone,
+                "{n} slots: the tokens of slot {s} differ from the request alone"
+            );
+            assert_eq!(
+                last[s], row,
+                "{n} slots: the last logits of slot {s} differ from the request alone"
+            );
+        }
+        eprintln!(
+            "{n} slots that decode at once give the tokens of each request alone: {:?}",
+            tokens
+        );
+    }
+}
