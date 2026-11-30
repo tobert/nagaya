@@ -261,6 +261,7 @@ impl<'d> Rig<'d> {
             let env = RunEnv {
                 weights: &self.weights.layers[plan.layer],
                 slot: &slot.runs[plan.state],
+                batch: None,
                 arena: &arena,
                 scratch: scratch.ptr(),
                 scratch_layout: &scratch_layout,

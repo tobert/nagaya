@@ -10,7 +10,7 @@ use nagaya_abi::{
     BitClass, BitSetting, Capability, ChainLimits, CyclesLimit, Determinism, Dtype, FeedRule, Inputs, Kind, Lifetime,
     Limits, MandatoryTerm, MemoryLimits, PartKind, PartLimits, SlotLimit, Tier,
 };
-use nagaya_mk_cuda::attn::{AttnShape, CacheFormat, plane_bytes, sliding_ring_rows};
+use nagaya_mk_cuda::attn::{AttnShape, CacheFormat, DECODE_MAX_CHUNKS, plane_bytes, sliding_ring_rows};
 use nagaya_mk_cuda::protocol::{ATTN_CHUNK_KEYS, ATTN_SPLIT_ROWS, NUM_EXPERTS, NUM_SCOREBOARD_EVENTS, RING_DEV_BYTES};
 use nagaya_mk_cuda::safetensors::{SafeTensorsHeader, TensorMeta};
 
@@ -128,9 +128,32 @@ pub fn attn_scratch_bytes(max_seq: usize, max_block: usize) -> u64 {
         return 0;
     }
     let plane = max_seq.next_multiple_of(ATTN_CHUNK_KEYS);
-    let shape = AttnShape::new(rows, max_seq - rows, 0, plane, CacheFormat::F32)
-        .expect("a block of the split mode fits a full run of the longest slot");
-    (shape.scratch_floats() as u64).saturating_mul(4)
+    let floats = |pos0: usize| {
+        AttnShape::new(rows, pos0, 0, plane, CacheFormat::F32)
+            .expect("a block of the split mode fits a full run of the longest slot")
+            .scratch_floats()
+    };
+    // A block of 2 or more rows has chunks of 256 keys, so its last position has the most chunks. A decode row of a
+    // full run widens its chunk by 256 keys every `DECODE_MAX_CHUNKS` chunks, so its count of chunks is a sawtooth in
+    // the position: the most (`DECODE_MAX_CHUNKS`) is at the top of the first band, and the last position of a longer
+    // slot can have fewer. A sliding row has at most the chunks of a full row at the same position.
+    let band_top = (DECODE_MAX_CHUNKS * ATTN_CHUNK_KEYS).min(max_seq) - 1;
+    let most = if rows == 1 {
+        floats(max_seq - 1).max(floats(band_top))
+    } else {
+        floats(max_seq - rows)
+    };
+    (most as u64).saturating_mul(4)
+}
+
+/// The bytes of the region of the attention in the scratch of a pass of up to `max_rows` rows in slots of up to
+/// `max_seq` positions: the scratch of a block, or one region of a decode row for each row of a batch (at most
+/// `MAX_BATCH_ROWS`), each 256-byte aligned, whichever is larger. `pass::layout::ScratchLayout` and the `work` of the
+/// limits both take it, so the memory that the limits declare is the memory that the pass takes.
+pub fn attn_region_bytes(max_seq: usize, max_rows: usize) -> u64 {
+    let batch_rows = max_rows.min(crate::pass::batch::MAX_BATCH_ROWS) as u64;
+    let row = attn_scratch_bytes(max_seq, 1).next_multiple_of(crate::pass::layout::ALIGN as u64);
+    attn_scratch_bytes(max_seq, max_rows).max(batch_rows * row)
 }
 
 /// Supported Inkling 2 model variants.
@@ -455,7 +478,7 @@ pub fn cycles_limit(extra_runs: usize) -> CyclesLimit {
 pub fn limits(config: &Config, llm_weights: u64) -> Limits {
     let ring_bytes = (NUM_SCOREBOARD_EVENTS * 4 + RING_DEV_BYTES) as u64;
     let block_work = (config.max_block * BLOCK_WORK_FLOATS_PER_TOKEN * 4) as u64;
-    let work = block_work + attn_scratch_bytes(config.max_seq(), config.max_block) + ring_bytes;
+    let work = block_work + attn_region_bytes(config.max_seq(), config.max_block) + ring_bytes;
     let pinned = (RING_DEV_BYTES + 256 * 24 + STAGING_BYTES) as u64;
     Limits {
         capabilities: vec![
@@ -731,6 +754,82 @@ mod tests {
             slot_bytes(409_600, 36, e4m3) - slot_bytes(409_600, 24, e4m3),
             2 * (2 * 409_600 * 1_024) + 10 * SLIDING_E4M3 + 12 * CONV_BYTES
         );
+    }
+
+    /// The positions where a decode row of a full run has the most chunks: the top of each band of the widened chunk
+    /// (12,288 * j - 1), and the last position of the slot.
+    fn band_tops(seq: usize) -> Vec<usize> {
+        let band = nagaya_mk_cuda::attn::DECODE_MAX_CHUNKS * ATTN_CHUNK_KEYS;
+        (1..=seq / band).map(|j| band * j - 1).chain([seq - 1]).collect()
+    }
+
+    #[test]
+    fn the_scratch_of_a_decode_row_holds_the_most_chunks_at_any_position_of_the_slot() {
+        // Review of step 12: the chunk of a decode row of a full run widens by 256 keys every 12,288 * m positions, so
+        // the count of chunks is a sawtooth in the position, with 48 at the top of each band and fewer just past it.
+        for seq in [
+            1,
+            100,
+            4_096,
+            12_288,
+            12_289,
+            16_384,
+            65_536,
+            131_072,
+            262_144,
+            MAX_SLOT_TOKENS,
+        ] {
+            let bound = attn_scratch_bytes(seq, 1);
+            let plane = seq.next_multiple_of(ATTN_CHUNK_KEYS);
+            for p in band_tops(seq) {
+                let full = AttnShape::new(1, p, 0, plane, CacheFormat::F32).unwrap();
+                let sliding = AttnShape::new(1, p, WINDOW, RING_ROWS, CacheFormat::F32).unwrap();
+                for (what, shape) in [("full", full), ("sliding", sliding)] {
+                    assert!(
+                        (shape.scratch_floats() * 4) as u64 <= bound,
+                        "slot of {seq}: a {what} row at {p} needs {} bytes, the bound is {bound}",
+                        shape.scratch_floats() * 4
+                    );
+                }
+            }
+        }
+        // Past the first band the bound is 48 chunks, and a row at 12,287 uses all of it.
+        assert_eq!(attn_scratch_bytes(131_072, 1), (24 + 8 * 48 * 16 * 132) * 4);
+        assert_eq!(attn_scratch_bytes(16_384, 1), (24 + 8 * 48 * 16 * 132) * 4);
+        assert_eq!(attn_scratch_bytes(4_096, 1), (24 + 8 * 16 * 16 * 132) * 4);
+    }
+
+    #[test]
+    fn the_attention_region_holds_a_block_or_a_batch_of_decode_rows() {
+        let row = (attn_scratch_bytes(131_072, 1)).next_multiple_of(256);
+        assert_eq!(attn_region_bytes(131_072, 1), row);
+        assert_eq!(
+            attn_region_bytes(131_072, 4),
+            attn_scratch_bytes(131_072, 4).max(4 * row)
+        );
+        assert_eq!(
+            attn_region_bytes(131_072, 8),
+            attn_scratch_bytes(131_072, 8).max(8 * row)
+        );
+        // More rows than a batch: the batch term stays at 8 rows.
+        assert_eq!(
+            attn_region_bytes(131_072, 512),
+            attn_scratch_bytes(131_072, 512).max(8 * row)
+        );
+        assert_eq!(attn_region_bytes(0, 4), 0);
+    }
+
+    #[test]
+    fn the_work_holds_the_attention_region_of_a_batch() {
+        // In short slots the regions of 4 decode rows are larger than the scratch of a block of 4 rows.
+        let mut cfg = config_of(CacheFormat::F32);
+        cfg.max_block = 4;
+        cfg.slots = vec![4_096, 4_096];
+        let lim = limits(&cfg, 1_000);
+        let work = lim.memory.mandatory[2].bytes;
+        let ring = (NUM_SCOREBOARD_EVENTS * 4 + RING_DEV_BYTES) as u64;
+        assert_eq!(work, 4 * 65_536 * 4 + attn_region_bytes(4_096, 4) + ring);
+        assert!(attn_region_bytes(4_096, 4) > attn_scratch_bytes(4_096, 4));
     }
 
     #[test]
