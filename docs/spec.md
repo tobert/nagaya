@@ -1085,7 +1085,9 @@ In v0 the windows have no key in the bootstrap config. A measurement that
 changes them adds the key (2.1).
 
 An engine with a feed rule (6.14) declares no `segments_exact`. The scheduler joins its segments only when no
-segment writes rows that the store keeps, as for reads and branch blocks.
+segment writes rows that the store keeps, as for reads and branch blocks. The exception is an engine whose feed rule
+declares `decode_rows_alone` (engine-abi D11 rule 8): its plain decode rows keep the bits of their pass alone, so a
+reply whose decode rows shared a pass keeps its decoded head (6.14).
 
 **The first joins of an engine with `segments_exact`.** The process joins only the decode quanta of such an engine at
 first, as it does for a feed rule (engine-abi "Batched passes"):

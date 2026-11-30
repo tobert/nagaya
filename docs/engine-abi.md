@@ -1048,7 +1048,8 @@ The store keeps the decode rows of a reply under the recipe of a decoded head. T
 
 - In rule 2, a span also starts at a decoded head. A decoded head is a seal, as a boundary is.
 - Rule 6 stays as it is. A reply whose decode row shared a pass holds no decoded head, so the store keeps no row of
-  a pass with two segments.
+  a pass with two segments. The exception is rule 8: an engine that declares `decode_rows_alone` keeps the bits of
+  each plain decode row of a shared pass, and its reply keeps its decoded head (spec 6.14).
 
 Reason: the feed rule keeps the recipe as tokens plus boundaries. The other way is a kernel whose reductions do not
 depend on the token count (spec 5.7). That costs speed on the one-token path.
