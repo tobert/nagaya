@@ -266,6 +266,65 @@ pub const fn tap_bytes(max_rows: usize) -> usize {
     4 * max_rows * HIDDEN * 4 + max_rows * 4
 }
 
+/// The byte offset of the tap `plane` (0 to 2: the visits of `TAP_VISITS`; 3: the output row `F`) in the region. A plane
+/// holds `max_rows` rows, so an offset does not depend on the rows of a call.
+pub const fn tap_plane_offset(plane: usize, max_rows: usize) -> usize {
+    plane * max_rows * HIDDEN * 4
+}
+
+/// The byte offset of the row factors of the output row, after the 4 planes.
+pub const fn tap_rf_offset(max_rows: usize) -> usize {
+    tap_plane_offset(4, max_rows)
+}
+
+/// The runs whose input row is a tap at 3 cycles: the visits 5, 23 and 41 of the model (the inputs of the layers 5, 11
+/// and 17 of the passes 0, 1 and 2). The tap is the working row that the run before it wrote.
+pub const TAP_VISITS: [usize; 3] = [5, 23, 41];
+
+/// The cycles that the taps serve: the visits above are those of a model that runs 3 passes.
+pub const TAP_CYCLES: usize = 3;
+
+/// What the last call of a pass was, for a read of its taps: its rows, its cycles, and whether the taps were on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TapCall {
+    pub rows: usize,
+    pub cycles: usize,
+    pub taps_on: bool,
+}
+
+/// Check a read of the taps of `rows` rows against the last call (`None`: no call yet, or the last call failed). The
+/// region holds what the last exporting call wrote, so any other read would return stale or unwritten rows.
+pub fn check_tap_read(last: Option<TapCall>, rows: usize) -> Result<(), String> {
+    let Some(call) = last else {
+        return Err(
+            "no call exported taps: the pass has run no call since the open, or the last call failed. Run a \
+                    call at 3 cycles with the taps on, then read its rows"
+                .to_owned(),
+        );
+    };
+    if !call.taps_on {
+        return Err(
+            "the last call ran with the taps off, so the region holds no rows of it. Turn them on with \
+                    Pass::use_taps(true) and run the call again"
+                .to_owned(),
+        );
+    }
+    if call.cycles != TAP_CYCLES {
+        return Err(format!(
+            "the last call ran {} cycles, and the taps are written only at {TAP_CYCLES}. Run the call at {TAP_CYCLES} \
+             cycles",
+            call.cycles
+        ));
+    }
+    if call.rows != rows {
+        return Err(format!(
+            "the last call exported {} rows, and the read names {rows}. Read the rows of the last call",
+            call.rows
+        ));
+    }
+    Ok(())
+}
+
 impl Config {
     /// Validate all config values.
     pub fn check(&self) -> Result<(), String> {
@@ -956,5 +1015,46 @@ mod tests {
             let cfg = config_of(format);
             assert_eq!(limits(&cfg, 1_000).parts, parts(cfg.extra_runs, format));
         }
+    }
+
+    /// The region of the taps and its place in the plan (`Pass::open_with_taps` allocates `tap_bytes(max_rows)`, and the
+    /// copy tasks write the planes at these offsets; `op_copy` checks no bound, so the numbers are pinned here).
+    #[test]
+    fn the_tap_region_and_its_work_term_are_pinned() {
+        assert_eq!(tap_bytes(512), 18_876_416);
+        assert_eq!(tap_bytes(1), 4 * 2304 * 4 + 4);
+        let planes: Vec<usize> = (0..4).map(|p| tap_plane_offset(p, 512)).collect();
+        assert_eq!(planes, vec![0, 4_718_592, 9_437_184, 14_155_776]);
+        assert_eq!(tap_rf_offset(512), 18_874_368);
+        assert_eq!(tap_rf_offset(512) + 512 * 4, tap_bytes(512));
+        let work = |taps: bool| {
+            let lim = limits(
+                &Config {
+                    taps,
+                    max_block: 512,
+                    ..config_of(CacheFormat::F32)
+                },
+                1_000,
+            );
+            lim.memory.mandatory.iter().find(|t| t.name == "work").unwrap().bytes
+        };
+        assert_eq!(work(true) - work(false), 18_876_416);
+    }
+
+    /// A read of the taps names the rows of the last call, and that call ran at 3 cycles with the taps on.
+    #[test]
+    fn a_tap_read_must_match_the_last_export() {
+        let ok = TapCall {
+            rows: 17,
+            cycles: TAP_CYCLES,
+            taps_on: true,
+        };
+        assert_eq!(check_tap_read(Some(ok), 17), Ok(()));
+        let err = |last: Option<TapCall>, rows| check_tap_read(last, rows).unwrap_err();
+        assert!(err(None, 17).contains("no call"));
+        assert!(err(Some(ok), 16).contains("17 rows"));
+        assert!(err(Some(TapCall { rows: 1, ..ok }), 17).contains("1 rows"));
+        assert!(err(Some(TapCall { cycles: 4, ..ok }), 17).contains("4 cycles"));
+        assert!(err(Some(TapCall { taps_on: false, ..ok }), 17).contains("taps off"));
     }
 }

@@ -239,6 +239,24 @@ fn blocks_before(layer: usize, cycle: usize) -> Vec<Buf> {
     out
 }
 
+/// Check that each visit of `TAP_VISITS` reads `Buf::Xw` and that the run before it writes `Buf::Xw`: the copy of a tap
+/// reads `Xw` after that run. `plans` are the runs of a pass at `TAP_CYCLES` cycles.
+pub fn check_tap_sources(plans: &[RunPlan]) -> Result<(), String> {
+    for v in crate::spec::TAP_VISITS {
+        let (before, visit) = (&plans[v - 1], &plans[v]);
+        if before.x_out != Buf::Xw || visit.x_in != Buf::Xw {
+            return Err(format!(
+                "the tap of visit {v} copies Buf::Xw, but run {} writes {:?} and visit {v} reads {:?}. Change the copy \
+                 of the taps with the plan of the runs",
+                v - 1,
+                before.x_out,
+                visit.x_in
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The runs of a pass of `cycles` cycles, in the order of `run_layers` of the host form.
 ///
 /// # Panics
@@ -815,5 +833,20 @@ mod tests {
         let small = ScratchLayout::new(1, 4096);
         assert_eq!(small.offset(ScratchKind::Proj), 0);
         assert!(small.total_floats() < s.total_floats());
+    }
+
+    /// The copies of the taps read `Xw` after the runs before the visits of `TAP_VISITS`: the run before each visit must
+    /// write `Xw`, and the visit must read it (`Pass::build` refuses a plan that breaks this, with `check_tap_sources`).
+    #[test]
+    fn the_tap_visits_read_the_working_row_that_the_run_before_wrote() {
+        let plans = runs(crate::spec::TAP_CYCLES);
+        for v in crate::spec::TAP_VISITS {
+            assert_eq!(plans[v - 1].x_out, Buf::Xw, "run {} writes the tap of visit {v}", v - 1);
+            assert_eq!(plans[v].x_in, Buf::Xw, "visit {v} reads its tap");
+        }
+        assert_eq!(check_tap_sources(&plans), Ok(()));
+        let mut bad = plans.clone();
+        bad[4].x_out = Buf::B1;
+        assert!(check_tap_sources(&bad).unwrap_err().contains("run 4"));
     }
 }

@@ -6,7 +6,9 @@
 //!
 //! One thread owns a pass. A pass holds several slots. A call names its slot, its count of cycles and the rows that give
 //! logits. A launch that fails poisons the slot of the call, and the pass refuses the next call on that slot until the
-//! slot is cleared. The pass allocates nothing in a call: the arena, the scratch and the slots exist from the open.
+//! slot is cleared. A call allocates no device memory: the arena, the scratch, the slots and the region of the taps exist
+//! from the open. It does allocate on the host: the bytes of the ids, the logits it returns, and the tags of a list it
+//! activates; `tap_rows` returns host vectors of the rows it reads.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -18,11 +20,16 @@ use nagaya_mk_cuda::ring::{Ring, RingList, Task};
 use super::arena::Arena;
 use super::desc::{self, MixTable};
 use super::dev::Dev;
-use super::layout::{Buf, LOGIT_COLUMNS, MAX_CYCLES, RunPlan, ScratchKind, ScratchLayout, TaskKind, runs};
+use super::layout::{
+    Buf, LOGIT_COLUMNS, MAX_CYCLES, RunPlan, ScratchKind, ScratchLayout, TaskKind, check_tap_sources, runs,
+};
 use super::run::{BLOCK_FORM_ROWS_ABOVE, RunEnv, StepShape, TableSet, run_tasks};
 use super::slot::Slot;
 use super::weights::DeviceWeights;
-use crate::spec::{CYCLE_LAYERS, CYCLE_START, HIDDEN, LOGITS, MAX_LOGIT_ROWS, tap_bytes};
+use crate::spec::{
+    CYCLE_LAYERS, CYCLE_START, HIDDEN, LOGITS, MAX_LOGIT_ROWS, TapCall, check_tap_read, tap_bytes, tap_plane_offset,
+    tap_rf_offset,
+};
 
 /// The tables that a pass can hold: the embedding, 12 for each run of 5 cycles at most, and the output residual and head.
 const TABLES: usize = 1024;
@@ -239,14 +246,11 @@ pub struct Pass<'d> {
     /// The region of the taps (`TapLayout`), from `open_with_taps`.
     taps: Option<Dev<'d>>,
     taps_on: bool,
+    /// The last call that ran to its end, for `tap_rows`: `None` before the first call and after a failed one.
+    last_call: Option<TapCall>,
 }
 
-/// The runs whose input row is a tap at 3 cycles: the visits 5, 23 and 41 of the model (the inputs of the layers 5, 11 and
-/// 17 of the passes 0, 1 and 2). The tap is the working row that the run before it wrote.
-pub const TAP_VISITS: [usize; 3] = [5, 23, 41];
-
-/// The cycles that the taps serve: the visits above are those of a model that runs 3 passes.
-pub const TAP_CYCLES: usize = 3;
+pub use crate::spec::{TAP_CYCLES, TAP_VISITS};
 
 /// The rows that a pass exports as taps for the draft head (`docs/gb10-research.md`, D1; `Pass::open_with_taps`). A row `r`
 /// of a block gives the features of its position: the inputs of the visits 5, 23 and 41, and the output of the last mix.
@@ -386,6 +390,7 @@ impl<'d> Pass<'d> {
             host: HostTime::default(),
             taps: None,
             taps_on: false,
+            last_call: None,
         })
     }
 
@@ -521,6 +526,8 @@ impl<'d> Pass<'d> {
         pos0: usize,
     ) -> Result<Vec<f32>, String> {
         let rows = ids.len();
+        // A read of the taps after this call is refused unless the call runs to its end (`check_tap_read`).
+        self.last_call = None;
         self.arena
             .ids
             .write(0, &ids.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>())?;
@@ -544,6 +551,11 @@ impl<'d> Pass<'d> {
         self.clock += 1;
         self.built.get_mut(&key).expect("the shape is loaded").used = self.clock;
         self.launch("the pass", slot)?;
+        self.last_call = Some(TapCall {
+            rows,
+            cycles,
+            taps_on: self.taps_on,
+        });
         if logit_span == 0 {
             return Ok(Vec::new());
         }
@@ -625,6 +637,9 @@ impl<'d> Pass<'d> {
     fn build(&self, arena: &Arena<'d>, key: &ShapeKey, pos0: usize) -> Result<(Built, Vec<Task>), String> {
         let rows = key.rows;
         let plans = &self.plans[key.cycles - 1];
+        if key.taps {
+            check_tap_sources(plans)?;
+        }
         let slot = &self.slots[key.slot];
         let w = self.weights;
         let mut tables = TableSet::new(self.tables.ptr(), TABLES);
@@ -699,10 +714,10 @@ impl<'d> Pass<'d> {
                 list.push(task);
             }
             if let Some(plane) = tap_after {
-                // The input row of the next run is the tap. The copy reads `Xw` after the DOWN that wrote it, and the
-                // run after it waits for the copy, because the builder orders the ranges that the tasks declare.
-                let next = &plans[plan.run + 1];
-                debug_assert_eq!(next.x_in, Buf::Xw, "the tap run reads the working row");
+                // The input row of the next run is the tap (`check_tap_sources` above). The copy reads `Xw` after the
+                // DOWN that wrote it (read after write). What keeps the tap is the next writer of `Xw`: the DOWN of
+                // the visit itself waits for the copy (write after read). The visit's own reads of `Xw` do not wait,
+                // as two reads do not conflict. The builder orders all three from the ranges that the tasks declare.
                 let at = self.tap_addr(plane, rows);
                 let from = arena.addr(Buf::Xw);
                 list.push(
@@ -834,7 +849,7 @@ impl<'d> Pass<'d> {
         Ok((built, list))
     }
 
-    /// Open a pass with the region of the taps, so that no call allocates (engine-abi, the pass allocates nothing in a call).
+    /// Open a pass with the region of the taps, so that no call allocates device memory for them (the region is zeroed here).
     /// A pass at 3 cycles then copies, for each block, the rows that the draft head reads (`TapRows`) into the region. The
     /// taps only move rows; no value of the pass changes. `use_taps` turns the copies off and on.
     pub fn open_with_taps(
@@ -843,7 +858,9 @@ impl<'d> Pass<'d> {
         config: &PassConfig,
     ) -> Result<Self, String> {
         let mut pass = Self::open(dev, weights, config)?;
-        pass.taps = Some(Dev::alloc(dev, tap_bytes(pass.max_rows))?);
+        let region = Dev::alloc(dev, tap_bytes(pass.max_rows))?;
+        region.zero()?;
+        pass.taps = Some(region);
         pass.taps_on = true;
         Ok(pass)
     }
@@ -863,12 +880,13 @@ impl<'d> Pass<'d> {
     fn tap_addr(&self, plane: usize, _rows: usize) -> (u64, u64) {
         let base = self.taps.as_ref().expect("the taps are enabled").ptr();
         (
-            base + (plane * self.max_rows * HIDDEN * 4) as u64,
-            base + (4 * self.max_rows * HIDDEN * 4) as u64,
+            base + tap_plane_offset(plane, self.max_rows) as u64,
+            base + tap_rf_offset(self.max_rows) as u64,
         )
     }
 
-    /// The taps of the last call of `rows` rows, which must have run at 3 cycles with the taps enabled.
+    /// The taps of the last call, which must have run to its end at 3 cycles with the taps on, and had `rows` rows
+    /// (`check_tap_read`); any other read is refused, as the region would hold stale or unwritten rows.
     pub fn tap_rows(&self, rows: usize) -> Result<TapRows, String> {
         let region = self
             .taps
@@ -880,8 +898,9 @@ impl<'d> Pass<'d> {
                 self.max_rows
             ));
         }
+        check_tap_read(self.last_call, rows)?;
         let floats = |plane: usize, count: usize| -> Result<Vec<f32>, String> {
-            let bytes = region.read(plane * self.max_rows * HIDDEN * 4, count * 4)?;
+            let bytes = region.read(tap_plane_offset(plane, self.max_rows), count * 4)?;
             Ok(bytes
                 .as_chunks::<4>()
                 .0
@@ -894,7 +913,7 @@ impl<'d> Pass<'d> {
             visits.extend(floats(plane, rows * HIDDEN)?);
         }
         let last = floats(3, rows * HIDDEN)?;
-        let rf = region.read(4 * self.max_rows * HIDDEN * 4, rows * 4)?;
+        let rf = region.read(tap_rf_offset(self.max_rows), rows * 4)?;
         let last_rf = rf.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
         Ok(TapRows {
             rows,
