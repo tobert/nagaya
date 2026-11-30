@@ -1,6 +1,6 @@
 //! A pass of the model on the device: the embedding, the runs, the output residual and the head (`cuda` feature).
 //!
-//! One launch of one ring runs the whole pass: 1 + the tasks of the runs + 2 tasks. The DOWN op of each run writes the
+//! One launch of one ring runs the whole pass: 1 + the tasks of the runs + 2 tasks (+ 5 copies with taps). The DOWN op of each run writes the
 //! row factors of the row that it wrote, so no task waits for the host. The waits come from the ranges that each task
 //! declares (`nagaya_mk_cuda::graph`).
 //!
@@ -551,17 +551,20 @@ impl<'d> Pass<'d> {
         self.clock += 1;
         self.built.get_mut(&key).expect("the shape is loaded").used = self.clock;
         self.launch("the pass", slot)?;
+        let logits = if logit_span == 0 {
+            Vec::new()
+        } else {
+            let at = self.built[&key].logits_at;
+            let raw = self.arena.buffer.read(at, logit_span * LOGIT_COLUMNS * 4)?;
+            raw.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
+        };
+        // Only a call that returns its result counts for `tap_rows`.
         self.last_call = Some(TapCall {
             rows,
             cycles,
             taps_on: self.taps_on,
         });
-        if logit_span == 0 {
-            return Ok(Vec::new());
-        }
-        let at = self.built[&key].logits_at;
-        let raw = self.arena.buffer.read(at, logit_span * LOGIT_COLUMNS * 4)?;
-        Ok(raw.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
+        Ok(logits)
     }
 
     /// Put the list of the shape `key` in the ring: the list that an earlier call built, or a new one. The ring then
@@ -715,10 +718,11 @@ impl<'d> Pass<'d> {
             }
             if let Some(plane) = tap_after {
                 // The input row of the next run is the tap (`check_tap_sources` above). The copy reads `Xw` after the
-                // DOWN that wrote it (read after write). What keeps the tap is the next writer of `Xw`: the DOWN of
-                // the visit itself waits for the copy (write after read). The visit's own reads of `Xw` do not wait,
-                // as two reads do not conflict. The builder orders all three from the ranges that the tasks declare.
-                let at = self.tap_addr(plane, rows);
+                // DOWN that wrote it (read after write). What keeps the tap is the next writer of `Xw`, the DOWN of
+                // the run after the visit (runs 6, 24, 42; the visits write `B1`, `B2` and `B3`): it waits for the
+                // copy (write after read). The visit's own reads of `Xw` do not wait, as two reads do not conflict.
+                // The builder orders both edges from the ranges that the tasks declare.
+                let at = self.tap_addr(plane);
                 let from = arena.addr(Buf::Xw);
                 list.push(
                     Task::with_items(copy_desc(at.0, from, rows, HIDDEN))
@@ -774,7 +778,7 @@ impl<'d> Pass<'d> {
             });
             if key.taps {
                 // The output row and its row factors: the final norm applies in the consumer, from `w[k] * (F[k] * rf)`.
-                let (to, to_rf) = self.tap_addr(3, rows);
+                let (to, to_rf) = self.tap_addr(3);
                 list.push(
                     Task::with_items(copy_desc(to, f, rows, HIDDEN))
                         .reads(f, rows * HIDDEN * 4)
@@ -877,7 +881,7 @@ impl<'d> Pass<'d> {
 
     /// The device address of the tap `plane` (0 to 2 the visits, 3 the output row) of a block of `rows` rows, and of the
     /// row factors of the output row. A plane holds `max_rows` rows, so an address does not depend on the shape.
-    fn tap_addr(&self, plane: usize, _rows: usize) -> (u64, u64) {
+    fn tap_addr(&self, plane: usize) -> (u64, u64) {
         let base = self.taps.as_ref().expect("the taps are enabled").ptr();
         (
             base + tap_plane_offset(plane, self.max_rows) as u64,

@@ -243,6 +243,13 @@ fn blocks_before(layer: usize, cycle: usize) -> Vec<Buf> {
 /// reads `Xw` after that run. `plans` are the runs of a pass at `TAP_CYCLES` cycles.
 pub fn check_tap_sources(plans: &[RunPlan]) -> Result<(), String> {
     for v in crate::spec::TAP_VISITS {
+        if v >= plans.len() {
+            return Err(format!(
+                "the tap of visit {v} needs a pass of {} cycles, and the plan has {} runs",
+                crate::spec::TAP_CYCLES,
+                plans.len()
+            ));
+        }
         let (before, visit) = (&plans[v - 1], &plans[v]);
         if before.x_out != Buf::Xw || visit.x_in != Buf::Xw {
             return Err(format!(

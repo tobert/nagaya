@@ -163,7 +163,13 @@ fn taps_move_no_bit_and_do_not_depend_on_the_split() {
         plain_quiet,
         "the slot after a call with taps and no logit row differs from the same call without taps"
     );
-    pass.tap_rows(17).unwrap_or_else(|e| panic!("{e}"));
+    let quiet = pass.tap_rows(17).unwrap_or_else(|e| panic!("{e}"));
+    let quiet_bits: Vec<u32> = (0..17)
+        .flat_map(|r| quiet.features(r, &norm))
+        .flatten()
+        .map(f32::to_bits)
+        .collect();
+    assert_eq!(quiet_bits, reference, "the taps of a call with no logit row differ");
     let floats = |bits: &[u32]| bits.iter().map(|b| f32::from_bits(*b)).collect::<Vec<f32>>();
     let all = floats(&reference);
     assert_eq!(all.len(), 17 * 4 * HIDDEN);
@@ -235,6 +241,7 @@ fn run_text(pass: &mut Pass<'_>, norm: &[f32], ids: &[u32]) -> Vec<f32> {
 
 /// The relative distance `|a - b| / |b|` over whole planes.
 fn rel(a: &[f32], b: &[f32]) -> f64 {
+    assert_eq!(a.len(), b.len(), "the planes have other lengths");
     let d: f64 = a
         .iter()
         .zip(b)
@@ -254,6 +261,15 @@ fn taps_are_the_visits_of_the_golden_tape() {
     let n = ids.len();
     let outs: Vec<Vec<f32>> = (0..48).map(|r| tape.f32s(&format!("run{r:02}.out"))).collect();
     let final_norm_tape = tape.f32s("final_norm");
+    assert!(
+        outs.iter().all(|o| o.len() == n * HIDDEN),
+        "a run output of the tape is not [{n}, {HIDDEN}]"
+    );
+    assert_eq!(
+        final_norm_tape.len(),
+        n * HIDDEN,
+        "the tape's final norm is not [{n}, {HIDDEN}]"
+    );
     let dev = common::gpu::open();
     let weights = DeviceWeights::load(&dev, &dir, |_| {}).unwrap_or_else(|e| panic!("{e}"));
     let norm = final_norm(&weights);
