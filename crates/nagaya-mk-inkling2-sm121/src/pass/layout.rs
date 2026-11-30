@@ -536,9 +536,7 @@ impl ScratchLayout {
         // (review 1 of step 12: the larger of the two).
         let attn_rows = max_rows.min(crate::pass::batch::MAX_BATCH_ROWS);
         let attn_row_bytes = align(usize::try_from(attn_scratch_bytes(max_seq, 1)).expect("fits"));
-        let attn = usize::try_from(attn_scratch_bytes(max_seq, max_rows))
-            .expect("fits")
-            .max(attn_rows * attn_row_bytes);
+        let attn = usize::try_from(crate::spec::attn_region_bytes(max_seq, max_rows)).expect("fits");
         let sizes = [
             (ScratchKind::Proj, proj),
             (ScratchKind::Attn, attn / 4),
@@ -893,18 +891,40 @@ mod tests {
     fn the_attention_rows_of_a_batch_are_disjoint_aligned_and_inside_the_attention_region() {
         for (max_rows, seq) in [(1, 4096), (2, 4096), (8, 131_072), (16, 4096), (512, 4096), (8, 1)] {
             let s = ScratchLayout::new(max_rows, seq);
-            let row = usize::try_from(attn_scratch_bytes(seq, 1)).unwrap();
             let rows = max_rows.min(crate::pass::batch::MAX_BATCH_ROWS);
             let (base, region) = (s.offset(ScratchKind::Attn), s.bytes(ScratchKind::Attn));
             assert!(region >= usize::try_from(attn_scratch_bytes(seq, max_rows)).unwrap());
+            assert_eq!(region as u64, crate::spec::attn_region_bytes(seq, max_rows));
             for r in 0..rows {
                 let (at, bytes) = s.attn_row(r);
-                assert!(bytes >= row, "{max_rows} rows, row {r}");
                 assert_eq!(at % 16, 0);
                 assert!(at >= base && at + bytes <= base + region, "{max_rows} rows, row {r}");
                 if r > 0 {
                     let (prev, prev_bytes) = s.attn_row(r - 1);
                     assert!(prev + prev_bytes <= at);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_region_of_a_batch_row_holds_its_attention_at_the_top_of_each_band() {
+        // The positions where a decode row of a full run has the most chunks (spec `attn_scratch_bytes`).
+        let band = nagaya_mk_cuda::attn::DECODE_MAX_CHUNKS * nagaya_mk_cuda::protocol::ATTN_CHUNK_KEYS;
+        for seq in [16_384, 65_536, 131_072, 262_144] {
+            let s = ScratchLayout::new(8, seq);
+            let plane = seq.next_multiple_of(nagaya_mk_cuda::protocol::ATTN_CHUNK_KEYS);
+            for p in (1..=seq / band).map(|j| band * j - 1).chain([seq - 1]) {
+                let shape =
+                    nagaya_mk_cuda::attn::AttnShape::new(1, p, 0, plane, nagaya_mk_cuda::attn::CacheFormat::F32)
+                        .unwrap();
+                for r in 0..8 {
+                    assert!(
+                        shape.scratch_floats() * 4 <= s.attn_row(r).1,
+                        "slot of {seq}: row {r} at {p} needs {} bytes, its region has {}",
+                        shape.scratch_floats() * 4,
+                        s.attn_row(r).1
+                    );
                 }
             }
         }
