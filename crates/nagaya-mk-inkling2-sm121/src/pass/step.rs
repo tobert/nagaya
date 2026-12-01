@@ -793,7 +793,7 @@ impl<'d> Pass<'d> {
                     let slot = &self.slots[key.slots[0]];
                     let run = &slot.runs[state];
                     let shape = AttnShape::new(rows, pos0, run.window, run.plane_rows, slot.format)?;
-                    let region = self.scratch_layout.bytes(ScratchKind::Attn);
+                    let region = self.scratch_layout.attn_block().1;
                     if shape.scratch_floats() * 4 > region {
                         return Err(format!(
                             "the attention of {rows} rows at position {pos0} needs {} bytes of scratch, and its region has {region}. \
