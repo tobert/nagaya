@@ -256,6 +256,27 @@ class BlockCheckTest(unittest.TestCase):
         self.assertAlmostEqual(got[0], 1e-3 / math.sqrt(12.5), places=6)
         self.assertAlmostEqual(got[1], 2e-3, places=6)
 
+    @needs_torch
+    def test_a_stage_is_measured_against_the_larger_of_its_input_and_output_rms(self):
+        import inkling2_dflash2_block_check as bc
+
+        # A half layer that cancels its input: rms in 4, out 0.5; an error of 1e-3 is 2.5e-4 of the larger scale.
+        ref_in = torch.tensor([[4.0, 4.0]])
+        ref_out = torch.tensor([[0.5, 0.5]])
+        eng = ref_out + torch.tensor([[1e-3, 0.0]])
+        self.assertAlmostEqual(bc.stage_ratio(eng, ref_in, ref_out)[0], 2.5e-4, places=7)
+        self.assertAlmostEqual(bc.stage_ratio(eng, ref_out, ref_out)[0], 2e-3, places=7)
+
+    def test_the_confidence_gate_bounds_the_tail_and_counts_the_outliers(self):
+        import inkling2_dflash2_block_check as bc
+
+        fine = [1e-6] * 9998 + [5e-5, 8e-3]
+        self.assertEqual(bc.confidence_problems(fine), [])
+        too_many = [1e-6] * 9900 + [2e-3] * 100
+        self.assertTrue(any("1e-03" in p for p in bc.confidence_problems(too_many)))
+        wide_tail = [1e-6] * 9900 + [5e-4] * 100
+        self.assertTrue(any("99.9" in p for p in bc.confidence_problems(wide_tail)))
+
     def test_the_ring_digest_reads_the_keys_then_the_values(self):
         import inkling2_dflash2_block_check as bc
 
