@@ -12,11 +12,12 @@ use std::ops::Range;
 use nagaya_abi::{CoverageSpan, CyclesLimit, PartId, Segment, SegmentInputs, State};
 use nagaya_mk_cuda::attn::CacheFormat;
 
+use crate::drafter::context::DraftContext;
 use crate::pass::batch::MAX_BATCH_ROWS;
 use crate::rewind::Reach;
 use crate::spec::{
-    CONV_ROW, CONV_ROWS, CYCLE_LAYERS, KV_HEADS, LAYERS, LOGITS, MAX_LOGIT_ROWS, MAX_SEGMENTS, RING_ROWS, WINDOW,
-    cycles_limit, is_full, state_layer,
+    CONV_ROW, CONV_ROWS, CYCLE_LAYERS, KV_HEADS, LAYERS, LOGITS, MAX_LOGIT_ROWS, MAX_SEGMENTS, RING_ROWS, TAP_CYCLES,
+    WINDOW, cycles_limit, is_full, state_layer,
 };
 
 /// One part of the held state (engine-abi "Inkling 2", "The parts").
@@ -196,6 +197,9 @@ pub struct Held {
     limit: CyclesLimit,
     /// How far back a rewind can take each slot.
     reach: Vec<Reach>,
+    /// The context of the drafter (`drafter::context`), when the engine has one. Each event of the held record above
+    /// (a clear, a write, `set_n`, a pass, a row of a batch) moves it, so no restore path can skip it.
+    pub drafts: Option<DraftContext>,
 }
 
 impl Held {
@@ -212,6 +216,15 @@ impl Held {
             cycles: vec![None; seqs.len()],
             limit: cycles_limit(extra),
             reach: vec![Reach::cleared(); seqs.len()],
+            drafts: None,
+        }
+    }
+
+    /// The same rules, with the context of a drafter for each slot (DFlash2 design 5.3).
+    pub fn with_drafts(seqs: &[usize], extra: usize, format: CacheFormat) -> Self {
+        Self {
+            drafts: Some(DraftContext::new(seqs.len())),
+            ..Self::new(seqs, extra, format)
         }
     }
 
@@ -435,8 +448,23 @@ impl Held {
         empty.check_pass(&[probe_segment(slot, ids)], max_block)
     }
 
-    /// Take a pass that ran: the slot holds the block's positions, and the writes before it are gone.
+    /// Take a pass that ran: the slot holds the block's positions, and the writes before it are gone. A pass at
+    /// `TAP_CYCLES` wrote the taps of its rows, which wait for their commit in the drafter's context.
     pub fn ran(&mut self, block: &Block) {
+        self.ran_with(block, block.cycles == TAP_CYCLES);
+    }
+
+    /// Take the rows of a batch that ran: each is a pass of one row with no taps (a batch list writes none).
+    pub fn ran_batch(&mut self, blocks: &[Block]) {
+        for block in blocks {
+            self.ran_with(block, false);
+        }
+    }
+
+    fn ran_with(&mut self, block: &Block, tapped: bool) {
+        if let Some(drafts) = &mut self.drafts {
+            drafts.ran(block.slot, block.pos0 as u64, block.tokens.len(), tapped);
+        }
         self.n[block.slot] = (block.pos0 + block.tokens.len()) as u64;
         if block.zero_conv() {
             self.reach[block.slot] = Reach::cleared();
@@ -587,6 +615,9 @@ impl Held {
     /// Take a write that the device made: the slot holds no token until `set_n`. `zero` is true when its bytes are
     /// all zeros, the bytes of an inactive run.
     pub fn wrote(&mut self, slot: usize, id: PartId, rows: Option<Range<u64>>, zero: bool) {
+        if let Some(drafts) = &mut self.drafts {
+            drafts.wrote(slot);
+        }
         self.n[slot] = 0;
         self.cycles[slot] = None;
         self.writes[slot].insert(id, Write { rows, zero });
@@ -702,6 +733,13 @@ impl Held {
                 })
                 .max()
         });
+        if let Some(drafts) = &mut self.drafts {
+            if n == 0 {
+                drafts.cleared(slot);
+            } else if restored.is_some() {
+                drafts.restored(slot, n);
+            }
+        }
         if n == 0 {
             self.ring_from[slot] = 0;
             self.cycles[slot] = None;
@@ -721,6 +759,9 @@ impl Held {
     /// Empty a slot. It forgets the count, the restored start of the rings and the writes of a restore. The engine
     /// zeroes the conv state and the count on the card; the cache rows stay.
     pub fn clear(&mut self, slot: usize) {
+        if let Some(drafts) = &mut self.drafts {
+            drafts.cleared(slot);
+        }
         self.n[slot] = 0;
         self.ring_from[slot] = 0;
         self.writes[slot].clear();

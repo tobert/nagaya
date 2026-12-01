@@ -828,3 +828,59 @@ fn a_rewind_stays_at_or_above_a_restore_and_refuses_an_open_one() {
     held.rewind(0, 0);
     assert_eq!((held.n[0], held.cycles[0]), (0, Some(3)));
 }
+
+/// The drafter's context follows the held record (DFlash2 design 5.3): a pass at 3 cycles leaves its rows pending, a
+/// batch row and a pass at other cycles do not and move the start after them, a restore starts the context at its count,
+/// and a clear starts it at 0.
+#[test]
+fn the_drafters_context_follows_every_event_of_the_held_record() {
+    let mut held = Held::with_drafts(&[4096, 4096], DEFAULT_EXTRA_RUNS, F32);
+    feed(&mut held, 0, 100, 3);
+    let drafts = held.drafts.as_mut().unwrap();
+    assert_eq!(
+        drafts.take_flush(),
+        Some(crate::drafter::context::Pending {
+            slot: 0,
+            pos0: 0,
+            rows: 100
+        })
+    );
+    // A batch of two rows (3 cycles): no taps, so no pending rows, and each slot's context starts after its row.
+    feed(&mut held, 1, 10, 3);
+    held.drafts.as_mut().unwrap().take_flush();
+    let blocks = held
+        .check_batch(&[segment(0, 100, &[1], &[100]), segment(1, 10, &[1], &[10])], 512)
+        .unwrap();
+    held.ran_batch(&blocks);
+    let drafts = held.drafts.as_ref().unwrap();
+    assert_eq!(
+        (drafts.pending(), drafts.draft_from(0), drafts.draft_from(1)),
+        (None, 101, 11)
+    );
+    // A pass at 1 cycle writes no taps.
+    held.clear(1);
+    feed(&mut held, 1, 20, 1);
+    assert_eq!(held.drafts.as_ref().unwrap().draft_from(1), 20);
+    // A restore of slot 0 starts its context at the restored count.
+    restore(&mut held, 3000, 1);
+    assert_eq!(held.check_set_n(State::Slot(0), 3000), Ok(0));
+    held.set_n(0, 3000);
+    assert_eq!(held.drafts.as_ref().unwrap().draft_from(0), 3000);
+    // A clear starts it at 0.
+    held.clear(0);
+    assert_eq!(held.drafts.as_ref().unwrap().draft_from(0), 0);
+    // An engine with no drafter keeps no context.
+    let mut plain = Held::new(&[4096], DEFAULT_EXTRA_RUNS, F32);
+    feed(&mut plain, 0, 10, 3);
+    assert!(plain.drafts.is_none());
+}
+
+/// A restore's writes drop the slot's pending rows: they described the context that the restore replaces.
+#[test]
+fn a_restore_drops_the_pending_rows_of_its_slot() {
+    let mut held = Held::with_drafts(&[4096], DEFAULT_EXTRA_RUNS, F32);
+    feed(&mut held, 0, 64, 3);
+    assert!(held.drafts.as_ref().unwrap().pending().is_some());
+    restore(&mut held, 64, 3);
+    assert_eq!(held.drafts.as_ref().unwrap().pending(), None);
+}
