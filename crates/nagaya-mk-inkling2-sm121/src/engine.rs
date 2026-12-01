@@ -27,13 +27,14 @@ use nagaya_mk_cuda::NVCC_VERSION;
 use nagaya_mk_cuda::driver::CudaDevice;
 use nagaya_mk_cuda::memory::Available;
 
-use crate::drafter::commit::{Drafter, TapSource};
+use crate::drafter::commit::{Drafter, TapSource, TrunkSource};
 use crate::health::{after_open_problem, check_logit_rows, is_sticky, weights_problem};
 use crate::held::{Block, CONV_BYTES, Held, Part, Source, batch_rows, check_values, failure_poisons, zero_conv_slots};
 use crate::identity::{self, TextFacts};
 use crate::pass::step::{Pass, PassConfig};
 use crate::pass::weights::DeviceWeights;
 use crate::spec::{self, Config, FAMILY, LOGITS, Model, WEIGHTS_FILE};
+use nagaya_mk_cuda::protocol::DraftResult;
 
 /// The owner of the device, the weights and the pass.
 ///
@@ -117,7 +118,12 @@ impl Owner {
             max_rows,
             final_norm: weights.norm_bf16.ptr(),
         };
-        self.drafter = Some(Drafter::open(device, dir, slots, taps)?);
+        let trunk = TrunkSource {
+            embed: weights.embed.ptr(),
+            embed_norm: weights.embed_norm.ptr(),
+            head: weights.head.ptr(),
+        };
+        self.drafter = Some(Drafter::open(device, dir, slots, taps, trunk)?);
         Ok(())
     }
 
@@ -894,6 +900,56 @@ impl Inkling2Sm121Engine {
         }
         self.held.rewind(slot, n);
         WriteResult::Ok
+    }
+
+    /// One drafter launch for the slot of `state` (DFlash2 design 1.1, 4.3): the commit of the rows that wait, then the
+    /// draft of the block after `anchor` (the last sampled token, not fed) at the slot's count. The result holds 7
+    /// drafts and their confidences. A draft writes only the drafter's buffers, so no trunk byte changes and no slot is
+    /// poisoned by a failed draft: the slot's drafter context restarts at its count (and so does that of the rows that
+    /// waited, when the launch failed), and the error says why.
+    ///
+    /// Proposed: an engine method, not yet the `Drafts` capability of `nagaya-abi`, which stage d2 adds around it.
+    pub fn draft(&mut self, state: State, anchor: u32) -> Result<DraftResult, String> {
+        self.guard();
+        let slot = self
+            .held
+            .slot(state)
+            .ok_or_else(|| format!("the engine has no {state:?}"))?;
+        if self.held.drafts.is_none() {
+            return Err("the engine has no drafter. Open it with a drafter folder to draft".to_owned());
+        }
+        if self.poisoned(slot) {
+            return Err(Self::poisoned_message(slot));
+        }
+        if self.held.restoring(slot) {
+            return Err(format!(
+                "slot {slot} has an open restore: parts got bytes and no set_n. Finish the restore with set_n first"
+            ));
+        }
+        let n = self.held.n[slot];
+        let context = self.held.drafts.as_mut().expect("checked above");
+        let lo = context.lo(slot, n);
+        // The checks of the params come before the pending rows are taken, so a refused call changes nothing.
+        crate::drafter::draft::draft_params(&mut Default::default(), self.held.n.len(), slot, anchor, n, lo)?;
+        let pending = context.take_flush();
+        let pending_n = pending.map(|p| self.held.n[p.slot]);
+        let drafter = self
+            .owner
+            .drafter_mut()
+            .expect("an engine whose held state has a drafter context holds a drafter");
+        match drafter.draft(slot, pending.map(|p| (p.slot, p.pos0, p.rows)), anchor, n, lo) {
+            Ok(result) => Ok(result),
+            Err(message) => {
+                self.note_failure(&message);
+                let context = self.held.drafts.as_mut().expect("checked above");
+                if let (Some(p), Some(count)) = (pending, pending_n) {
+                    context.commit_failed(p, count);
+                }
+                context.draft_failed(slot, n);
+                self.last_error = Some(message.clone());
+                Err(message)
+            }
+        }
     }
 
     /// Read the rows `from` to `from + n` of a row part of `slot` into `out`.

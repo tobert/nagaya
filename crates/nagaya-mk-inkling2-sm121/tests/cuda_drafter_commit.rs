@@ -29,7 +29,7 @@ use std::path::PathBuf;
 use nagaya_abi::{Engine, Slots};
 use nagaya_mk_cuda::INKLING2_DRAFTER_CUBIN;
 use nagaya_mk_cuda::protocol::{DRAFT_HEAD_DIM, DRAFT_KV_HEADS, DRAFT_LAYERS, DRAFT_RING_ROWS};
-use nagaya_mk_inkling2_sm121::drafter::commit::{Drafter, TapSource};
+use nagaya_mk_inkling2_sm121::drafter::commit::{Drafter, TapSource, TrunkSource};
 use nagaya_mk_inkling2_sm121::drafter::context::Pending;
 use nagaya_mk_inkling2_sm121::pass::step::{Pass, PassConfig, TapRows};
 use nagaya_mk_inkling2_sm121::pass::weights::DeviceWeights;
@@ -79,6 +79,14 @@ fn tap_source(pass: &Pass<'_>, weights: &DeviceWeights<'_>) -> TapSource {
         region,
         max_rows,
         final_norm: weights.norm_bf16.ptr(),
+    }
+}
+
+fn trunk_source(weights: &DeviceWeights<'_>) -> TrunkSource {
+    TrunkSource {
+        embed: weights.embed.ptr(),
+        embed_norm: weights.embed_norm.ptr(),
+        head: weights.head.ptr(),
     }
 }
 
@@ -148,7 +156,7 @@ fn commits_of_any_cut_and_grid_give_the_same_ring() {
     let weights = DeviceWeights::load(&dev, &model, |_| {}).unwrap_or_else(|e| panic!("{e}"));
     let mut pass = open_pass(&dev, &weights);
     let source = tap_source(&pass, &weights);
-    let mut drafter = Drafter::open(&dev, &dflash, 1, source).unwrap_or_else(|e| panic!("{e}"));
+    let mut drafter = Drafter::open(&dev, &dflash, 1, source, trunk_source(&weights)).unwrap_or_else(|e| panic!("{e}"));
     let ids: Vec<u32> = (0..512u32).map(|i| (i * 7919 + 13) % 200_000).collect();
 
     run_and_commit(&mut pass, &mut drafter, &ids, 512, None);
@@ -274,7 +282,8 @@ fn export_commits_for_the_oracle() {
     let weights = DeviceWeights::load(&dev, &model, |_| {}).unwrap_or_else(|e| panic!("{e}"));
     let norm = bf16_to_f32(&weights.norm_bf16.read(0, weights.norm_bf16.bytes()).unwrap());
     let mut pass = open_pass(&dev, &weights);
-    let mut drafter = Drafter::open(&dev, &dflash, 1, tap_source(&pass, &weights)).unwrap_or_else(|e| panic!("{e}"));
+    let mut drafter = Drafter::open(&dev, &dflash, 1, tap_source(&pass, &weights), trunk_source(&weights))
+        .unwrap_or_else(|e| panic!("{e}"));
     for name in names.split(',') {
         let text = all
             .iter()

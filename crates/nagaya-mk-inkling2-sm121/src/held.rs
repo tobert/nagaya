@@ -785,6 +785,11 @@ impl Held {
         Ok(slot)
     }
 
+    /// True when `slot` has an open restore: parts got bytes and no `set_n` yet.
+    pub fn restoring(&self, slot: usize) -> bool {
+        !self.writes[slot].is_empty()
+    }
+
     /// Take a rewind that `check_rewind` passed: the slot holds `to` tokens. The rows above it stay on the device,
     /// and the next pass writes over them before it reads them.
     pub fn rewind(&mut self, slot: usize, to: u64) {
