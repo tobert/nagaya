@@ -516,7 +516,9 @@ pub enum ScratchKind {
 pub struct ScratchLayout {
     regions: Vec<(ScratchKind, usize, usize)>,
     total: usize,
-    /// The rows of a batch that the region of the attention holds, and the bytes of the region of one row.
+    /// The bytes of the scratch of a block at the start of the region of the attention, the rows of a batch that the
+    /// region holds after it, and the bytes of the region of one row.
+    attn_block_bytes: usize,
     attn_rows: usize,
     attn_row_bytes: usize,
 }
@@ -532,9 +534,10 @@ impl ScratchLayout {
         let head = MatmulShape::new(LOGIT_COLUMNS, HIDDEN)
             .expect("the shape of the head")
             .scratch_floats(max_rows.min(crate::spec::MAX_LOGIT_ROWS));
-        // The attention of a block, or of a batch: one task of 1 row for each row, each with its own region
-        // (review 1 of step 12: the larger of the two).
+        // The attention: the scratch of a block, then the region of each task of 1 row of a batch or of a verify block
+        // (`spec::attn_region_bytes`: the two parts do not overlap).
         let attn_rows = max_rows.min(crate::pass::batch::MAX_BATCH_ROWS);
+        let attn_block_bytes = align(usize::try_from(attn_scratch_bytes(max_seq, max_rows)).expect("fits"));
         let attn_row_bytes = align(usize::try_from(attn_scratch_bytes(max_seq, 1)).expect("fits"));
         let attn = usize::try_from(crate::spec::attn_region_bytes(max_seq, max_rows)).expect("fits");
         let sizes = [
@@ -563,6 +566,7 @@ impl ScratchLayout {
         Self {
             regions,
             total: at,
+            attn_block_bytes,
             attn_rows,
             attn_row_bytes,
         }
@@ -587,8 +591,14 @@ impl ScratchLayout {
         (offset, bytes)
     }
 
-    /// The offset and the bytes of the attention scratch of row `r` of a batch: the region of `ScratchKind::Attn` holds
-    /// one region of a row for each row, one after the other, each `ALIGN`-aligned.
+    /// The offset and the bytes of the attention scratch of a block: the start of the region of `ScratchKind::Attn`.
+    pub fn attn_block(&self) -> (usize, usize) {
+        (self.offset(ScratchKind::Attn), self.attn_block_bytes)
+    }
+
+    /// The offset and the bytes of the attention scratch of the task of row `r` of a batch or of a verify block: after
+    /// the scratch of a block, the region of `ScratchKind::Attn` holds one region of a row for each row, one after the
+    /// other, each `ALIGN`-aligned.
     pub fn attn_row(&self, r: usize) -> (usize, usize) {
         assert!(
             r < self.attn_rows,
@@ -596,7 +606,7 @@ impl ScratchLayout {
             self.attn_rows
         );
         (
-            self.offset(ScratchKind::Attn) + r * self.attn_row_bytes,
+            self.offset(ScratchKind::Attn) + self.attn_block_bytes + r * self.attn_row_bytes,
             self.attn_row_bytes,
         )
     }
@@ -904,6 +914,35 @@ mod tests {
                     assert!(prev + prev_bytes <= at);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_attention_rows_of_a_batch_lie_past_the_scratch_of_a_block() {
+        // A block of 2 to 16 rows (the split mode) writes its partials from the start of the region, and a task of 1 row
+        // of a batch or of a verify block keeps its merge counters at the start of its own region. The counters start at
+        // 0 and only their merger sets them back, so a partial left in them by an earlier block stops the merge of that
+        // row. Thus no region of a row may share a byte with the scratch of a block.
+        for (max_rows, seq) in [
+            (16, 8_192),
+            (512, 131_072),
+            (8, 131_072),
+            (512, 4_096),
+            (2, 4_096),
+            (1, 4_096),
+        ] {
+            let s = ScratchLayout::new(max_rows, seq);
+            let block_end = s.offset(ScratchKind::Attn) + usize::try_from(attn_scratch_bytes(seq, max_rows)).unwrap();
+            let rows = max_rows.min(crate::pass::batch::MAX_BATCH_ROWS);
+            for r in 0..rows {
+                assert!(
+                    s.attn_row(r).0 >= block_end,
+                    "{max_rows} rows in slots of {seq}: row {r} starts at {}, inside the scratch of a block (to {block_end})",
+                    s.attn_row(r).0
+                );
+            }
+            let (last, last_bytes) = s.attn_row(rows - 1);
+            assert!(last + last_bytes <= s.offset(ScratchKind::Attn) + s.bytes(ScratchKind::Attn));
         }
     }
 

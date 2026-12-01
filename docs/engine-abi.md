@@ -3047,10 +3047,15 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
       binding"). On GB10 that form needs `op_attn_decode_row` to take its fields as arguments: a copy of the
       descriptor makes a stack frame, which the build refuses, and one instance of the dispatch spilled 12 to 28
       bytes. Revisit it if the JOINs show in the profile or if more than 8 rows are wanted.
-    - **The scratch of a row:** the region of `ScratchKind::Attn` holds one region of a row for each row, each
-      256-byte aligned. A row is sized for the most chunks at any position of the longest slot. The widened chunk of
-      a full decode row makes the count of chunks a sawtooth: 48 at 12,288 * j - 1. `spec::attn_region_bytes` gives
-      the region, and both the scratch layout and the `work` of the limits take it.
+    - **The scratch of a row:** the region of `ScratchKind::Attn` holds the scratch of a block, then one region of a
+      row for each row, each 256-byte aligned. A row is sized for the most chunks at any position of the longest slot.
+      The widened chunk of a full decode row makes the count of chunks a sawtooth: 48 at 12,288 * j - 1.
+      `spec::attn_region_bytes` gives the region, and both the scratch layout and the `work` of the limits take it.
+      - The two parts do not overlap (found 2026-11-30, lane gb10-b2). A block of 2 to 16 rows writes its partials
+        from the start of the region, and the task of a row keeps its merge counters at the start of its own region.
+        A counter starts at 0 and only its merger sets it back. When the two parts shared bytes, a block at depth (a
+        block of 16 rows past about 4,096 positions in slots of 8,192) left partials in the counters of rows 1 to 7,
+        and the attention of those rows in a later batch never merged. The rows cost 8 * 3,244,288 bytes at most.
     - **The ring:** the pass runs the rows in the order of their slots (Proposed), so one ring serves each set of
       slots. `TABLES` is 2,048: 8 rows at 5 cycles hold 1,418 task tables. A batch of 8 rows has 1,106 tasks at 3
       cycles and 1,706 at 5, under the ring of 2,048.

@@ -424,7 +424,9 @@ pub fn run_tasks(
 
     // ATTN.
     if env.batch.is_none() {
-        let (scratch, region) = env.region(ScratchKind::Attn);
+        // The scratch of a block: the start of the region, before the regions of the rows (`ScratchLayout::attn_block`).
+        let (offset, region) = env.scratch_layout.attn_block();
+        let scratch = env.scratch + offset as u64;
         let attn_shape = AttnShape::new(rows, shape.pos0, env.slot.window, env.slot.plane_rows, env.format)?;
         fits(
             ScratchKind::Attn,
