@@ -48,7 +48,7 @@ const MAX_K: usize = 7;
 /// The positions that the blocks of 2 to 8 rows cover from a site: 2 + 3 + ... + 8.
 const SPAN: usize = (MAX_K + 1) * (MAX_K + 2) / 2 - 1;
 // Between grids the gate takes the verify slot back by a whole block of up to 8 rows, which a rewind allows.
-const _: () = assert!(MAX_K as u64 + 1 <= nagaya_mk_inkling2_sm121::rewind::MAX_REWIND);
+const _: () = assert!((MAX_K as u64) < nagaya_mk_inkling2_sm121::rewind::MAX_REWIND);
 
 /// The first position of each site. Its blocks cover `SPAN` positions from there.
 fn sites() -> [usize; 6] {
