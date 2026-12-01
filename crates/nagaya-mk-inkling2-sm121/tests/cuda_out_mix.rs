@@ -298,9 +298,13 @@ impl<'d> Rig<'d> {
 
     /// The two tasks of the split form: the block-form matmul of `wo` into the raw sums, then the rest.
     fn tasks_split(&self, rows: usize) -> [Task; 2] {
+        // The position of the first row picks the rows of the conv ring, as in `task_at`.
+        let pos0 = self.pos0.get();
+        self.end.set(pos0 + rows);
         let shape = OutMixShape::new(rows, self.case.planes + 1, self.case.accumulate, true)
             .unwrap()
-            .with_split(true);
+            .with_split(true)
+            .with_pos0(pos0);
         let buffers = OutMixBuffers {
             attn: self.attn,
             packed: self.packed,
