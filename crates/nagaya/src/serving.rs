@@ -54,13 +54,11 @@ pub struct Plan {
     pub config: ServiceConfig,
 }
 
-/// The keys of `[engines.family]` that are settings of the served model, not files of its family library: the drafts
-/// (spec 6.14, "Drafts are a setting of the served model"; DFlash2 design 6.4). The registry takes them out before
-/// the opener reads the table. Proposed: they live in the family table, the one table of the profile from which the
-/// served model is planned, so that no new table changes every placement of the profile.
-pub const SERVED_KEYS: [&str; 2] = ["drafts", "drafts_max_temperature"];
-
 /// The settings of a served model that `[engines.family]` names; `None` keeps the default of `ServiceConfig::new`.
+/// They are the keys `drafts` and `drafts_max_temperature` (spec 6.14, "Drafts are a setting of the served model";
+/// DFlash2 design 6.4), not files of the family library, so the registry takes them out before the opener reads the
+/// table. Proposed: they live in the family table, the one table of the profile from which the served model is
+/// planned, so that no new table changes every placement of the profile.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ServedSettings {
     /// `drafts = true | false`: whether a generation drafts on an engine that declares `drafts` (default true).
@@ -99,7 +97,7 @@ impl ServedSettings {
                     _ => {
                         return Err(format!(
                             "`drafts_max_temperature` in {what} is {value}; write a temperature of 0 or more, such as \
-                             0.7 (0 drafts greedy requests only)"
+                             0.7 (at 0, only greedy requests draft)"
                         ));
                     }
                 }
@@ -188,8 +186,8 @@ impl FamilyRegistry {
     /// The library and the config for an engine, or `None` when its family has no library.
     ///
     /// `table` is the `[engines.family]` table of the engine's entry in the profile. The context limit is the
-    /// largest slot of the engine, in tokens. The keys of `SERVED_KEYS` in the table set the served model's settings
-    /// (`ServedSettings`), and the opener reads the table without them.
+    /// largest slot of the engine, in tokens. The keys `drafts` and `drafts_max_temperature` of the table set the served
+    /// model's settings (`ServedSettings`), and the opener reads the table without them.
     pub fn plan(&self, engine: &OpenedEngine, table: &toml::Table) -> Result<Option<Plan>, String> {
         self.plan_with(engine, table, None)
     }
