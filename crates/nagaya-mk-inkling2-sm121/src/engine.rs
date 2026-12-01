@@ -24,6 +24,7 @@ use nagaya_mk_cuda::NVCC_VERSION;
 use nagaya_mk_cuda::driver::CudaDevice;
 use nagaya_mk_cuda::memory::Available;
 
+use crate::drafter::commit::{Drafter, TapSource};
 use crate::health::{after_open_problem, check_logit_rows, is_sticky, weights_problem};
 use crate::held::{Block, CONV_BYTES, Held, Part, Source, batch_rows, check_values, failure_poisons, zero_conv_slots};
 use crate::identity::{self, TextFacts};
@@ -43,6 +44,9 @@ use crate::spec::{self, Config, FAMILY, LOGITS, Model, WEIGHTS_FILE};
 /// - `release` drops the pass first, then the weights, then the device. Each one frees its buffers through the
 ///   device, so the device must live longest.
 struct Owner {
+    /// The DFlash2 drafter, when the engine has one. It reads the tap region of the pass and the final norm of the
+    /// weights, so `release` drops it before both.
+    drafter: Option<Drafter<'static>>,
     pass: Option<Pass<'static>>,
     weights: *mut DeviceWeights<'static>,
     device: *mut CudaDevice,
@@ -51,6 +55,7 @@ struct Owner {
 impl Owner {
     fn new(device: CudaDevice) -> Self {
         Self {
+            drafter: None,
             pass: None,
             weights: ptr::null_mut(),
             device: Box::into_raw(Box::new(device)),
@@ -87,6 +92,28 @@ impl Owner {
         Ok(())
     }
 
+    /// Load the drafter of the folder `dir` with context rings for `slots` slots. The pass must be open with taps.
+    fn open_drafter(&mut self, dir: &Path, slots: usize) -> Result<(), String> {
+        // SAFETY: as in `open_pass`: the device, the weights and the pass live until `release` drops the drafter first.
+        let (device, weights): (&'static CudaDevice, &'static DeviceWeights<'static>) =
+            unsafe { (&*self.device, self.weights.as_ref().expect("the weights are loaded")) };
+        let (region, max_rows) = self
+            .pass()
+            .tap_region()
+            .ok_or("the drafter reads the taps of the pass, and the pass has no tap region")?;
+        let taps = TapSource {
+            region,
+            max_rows,
+            final_norm: weights.norm_bf16.ptr(),
+        };
+        self.drafter = Some(Drafter::open(device, dir, slots, taps)?);
+        Ok(())
+    }
+
+    fn drafter_mut(&mut self) -> Option<&mut Drafter<'static>> {
+        self.drafter.as_mut()
+    }
+
     /// The bytes of device memory that the weights hold.
     fn weights_bytes(&self) -> u64 {
         // SAFETY: the pointer is a live `Box` pointer after `load_weights`, until `release`.
@@ -104,6 +131,7 @@ impl Owner {
     /// Drop the pass, the weights and the device, in this order. The result is the count of device buffers that the
     /// pass and the weights left behind: 0 when each one freed its buffers.
     fn release(&mut self) -> usize {
+        drop(self.drafter.take());
         drop(self.pass.take());
         if !self.weights.is_null() {
             // SAFETY: the pointer came from `Box::into_raw` in `load_weights`, and it is set to null here.
@@ -217,6 +245,26 @@ impl Inkling2Sm121Engine {
     /// only then it reads the whole checkpoint. After its allocations it checks that the GPU still holds a floor of
     /// available memory. The open refuses with a message that names the bytes, and it frees what it took.
     pub fn open(config: Config, pci: &str) -> Result<Self, String> {
+        Self::open_with(config, pci, None)
+    }
+
+    /// Like [`Inkling2Sm121Engine::open`], with the DFlash2 drafter of the folder `drafter` (DFlash2 design, stage c1):
+    /// the pass exports its taps, the device loads the drafter cubin, and the engine commits the rows of each pass at 3
+    /// cycles into the drafter's context ring of the slot, before the next trunk launch. No output bit changes: the
+    /// drafter writes only its own buffers.
+    ///
+    /// Proposed: an engine method until stage e adds the `drafter` config key, the plan's `drafter` term and the
+    /// refusals of design 6.4. Until then the plan does not count the drafter's bytes (about 1.1 GB and 47.2 MB a
+    /// slot); the after-open floor of available memory still holds.
+    pub fn open_with_drafter(config: Config, pci: &str, drafter: &Path) -> Result<Self, String> {
+        Self::open_with(config, pci, Some(drafter))
+    }
+
+    fn open_with(mut config: Config, pci: &str, drafter: Option<&Path>) -> Result<Self, String> {
+        if drafter.is_some() {
+            // The drafter reads the taps of each pass at 3 cycles.
+            config.taps = true;
+        }
         config.check()?;
         let dir = config.model_dir.clone();
         // The plan reads the folder, the generation config and the header of the checkpoint. It gives the limits.
@@ -225,6 +273,15 @@ impl Inkling2Sm121Engine {
         let mut device = CudaDevice::open_by_pci(pci, config.cache.cubin_for(config.dense))?;
         // The kernel of the blocks of a prefill. Its hash is in the identity (`block_cubin_blake3`).
         device.load_block_cubin(config.cache.block_cubin_for(config.dense))?;
+        if drafter.is_some() {
+            if config.dense != nagaya_mk_cuda::repack::DenseFormat::Bf16 {
+                return Err(
+                    "the drafter runs with bf16 dense weights only (its cubin reads bf16 items); set `dense` to bf16"
+                        .to_owned(),
+                );
+            }
+            device.load_drafter_cubin(nagaya_mk_cuda::INKLING2_DRAFTER_CUBIN)?;
+        }
         let planned = device_bytes(&limits);
         let (before, total) = device.available_bytes()?;
         if planned > before.bytes {
@@ -263,6 +320,9 @@ impl Inkling2Sm121Engine {
         } else {
             owner.open_pass(&pass_config)?;
         }
+        if let Some(dir) = drafter {
+            owner.open_drafter(dir, config.slots.len())?;
+        }
         // The pre-check counted the planned bytes against the free bytes. After the allocations the GPU must still hold
         // a floor of free memory, because the free bytes of a unified memory are the memory of the machine.
         let counted = owner.weights_bytes() + owner.pass().slots.iter().map(|slot| slot.bytes() as u64).sum::<u64>();
@@ -271,7 +331,11 @@ impl Inkling2Sm121Engine {
             return Err(message);
         }
         let identity = identity_of(model, digest, facts, &config, (driver, sms));
-        let held = Held::new(&config.seqs(), config.extra_runs, config.cache);
+        let held = if drafter.is_some() {
+            Held::with_drafts(&config.seqs(), config.extra_runs, config.cache)
+        } else {
+            Held::new(&config.seqs(), config.extra_runs, config.cache)
+        };
         Ok(Self {
             config,
             limits,
@@ -384,6 +448,61 @@ impl Inkling2Sm121Engine {
         self.last_error = Some(message);
     }
 
+    /// Commit the rows that wait in the tap region (`drafter::context`), before a trunk launch writes over it (DFlash2
+    /// design 5.2: the commit-only launch). A failed commit touches no trunk byte: the slot's drafter context restarts
+    /// at its count, and the pass goes on. After a sticky error the engine is dead, and the call returns it.
+    fn flush_drafts(&mut self) -> Result<(), PassError> {
+        let Some(pending) = self.held.drafts.as_mut().and_then(|d| d.take_flush()) else {
+            return Ok(());
+        };
+        let drafter = self
+            .owner
+            .drafter_mut()
+            .expect("an engine whose held state has a drafter context holds a drafter");
+        let Err(message) = drafter.commit(pending.slot, pending.pos0, pending.rows) else {
+            return Ok(());
+        };
+        self.note_failure(&message);
+        let n = self.held.n[pending.slot];
+        if let Some(drafts) = self.held.drafts.as_mut() {
+            drafts.commit_failed(pending, n);
+        }
+        if self.dead.is_some() {
+            self.last_error = Some(message.clone());
+            return Err(PassError {
+                kind: PassErrorKind::Ran(PassStatus::Poison),
+                message,
+            });
+        }
+        eprintln!(
+            "nagaya-mk-inkling2-sm121: {message}. The drafter's context of slot {} restarts at {n}; no trunk byte changed",
+            pending.slot
+        );
+        Ok(())
+    }
+
+    /// The count of the drafter's commits, or `None` with no drafter. For tests.
+    #[doc(hidden)]
+    pub fn drafter_commits(&self) -> Option<u64> {
+        self.owner.drafter.as_ref().map(|d| d.commits)
+    }
+
+    /// The bytes of the drafter's context ring of `slot`. For tests.
+    #[doc(hidden)]
+    pub fn drafter_ring(&self, slot: usize) -> Result<Vec<u8>, String> {
+        self.owner
+            .drafter
+            .as_ref()
+            .ok_or("the engine has no drafter")?
+            .ring_bytes(slot)
+    }
+
+    /// The drafter's context state (`draft_from` and the pending rows). For tests.
+    #[doc(hidden)]
+    pub fn drafter_context(&self) -> Option<&crate::drafter::context::DraftContext> {
+        self.held.drafts.as_ref()
+    }
+
     /// The pass of a block that the checks passed. Its error says whether the call changed the slot.
     fn run_block(&mut self, block: &Block) -> Result<Vec<f32>, PassError> {
         let slot = block.slot;
@@ -458,6 +577,7 @@ impl Inkling2Sm121Engine {
                 block.slot, block.pos0
             );
         }
+        self.flush_drafts()?;
         let start = Instant::now();
         let zeroed = zero_conv_slots(&blocks);
         for slot in &zeroed {
@@ -496,9 +616,7 @@ impl Inkling2Sm121Engine {
                 bytes: row.iter().flat_map(|value| value.to_le_bytes()).collect(),
             })
             .collect();
-        for block in &blocks {
-            self.held.ran(block);
-        }
+        self.held.ran_batch(&blocks);
         Ok(PassOut {
             status: PassStatus::Ok,
             ms: start.elapsed().as_millis() as u64,
@@ -560,6 +678,7 @@ impl Engine for Inkling2Sm121Engine {
         if let Err(message) = check_logit_rows(&block.logit_rows) {
             return Err(self.refuse_pass(message));
         }
+        self.flush_drafts()?;
         let start = Instant::now();
         let logits = self.run_block(&block)?;
         let outputs = logits
