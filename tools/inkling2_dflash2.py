@@ -226,9 +226,10 @@ class Drafter:
     def embed_rows(self, tokens):
         return rms(self.embed[torch.tensor(tokens)].float(), self.embed_norm, self.embed_eps)
 
-    def context_kv(self, features):
+    def context_kv(self, features, ring_bf16=False):
         """Per layer, (keys with k_norm and RoPE, values) [T, kv, D] of the context positions 0..T-1.
-        features [T, taps, H] in the order of target_layer_ids (visits 5, 23, 41 and the final-norm output)."""
+        features [T, taps, H] in the order of target_layer_ids (visits 5, 23, 41 and the final-norm output).
+        ring_bf16: round the keys and values to bf16 (nearest even), as the GB10 engine's context ring stores them."""
         c = self.cfg
         T = features.shape[0]
         ctx = rms(features.reshape(T, -1).float() @ self.fc.T, self.hidden_norm, c.eps)
@@ -237,7 +238,10 @@ class Drafter:
         for L in self.layers:
             k = rms((ctx @ L["self_attn.k_proj"].T).reshape(T, c.kv_heads, c.head_dim), L["self_attn.k_norm"], c.eps)
             v = (ctx @ L["self_attn.v_proj"].T).reshape(T, c.kv_heads, c.head_dim)
-            out.append((rope(k, pos, c.theta), v))
+            k = rope(k, pos, c.theta)
+            if ring_bf16:
+                k, v = k.to(torch.bfloat16).float(), v.to(torch.bfloat16).float()
+            out.append((k, v))
         return out
 
     def _conv(self, L, name, h):
@@ -246,15 +250,18 @@ class Drafter:
         first = grouped_conv(h, delta[:, 0], L[name + ".base"][0], c.block, c.conv_group)
         return first, lambda y: grouped_conv(y, delta[:, 1], L[name + ".base"][1], c.block, c.conv_group)
 
-    def block(self, anchor, first_pos, kv, hidden_out=False):
+    def block(self, anchor, first_pos, kv, hidden_out=False, trace=False):
         """The 7 drafts after `anchor` at position `first_pos` (= P), and their confidences. kv: context_kv of at least
-        positions 0..P-1 (later positions are not read). hidden_out: return the final-norm rows [8, H] instead."""
+        positions 0..P-1 (later positions are not read). hidden_out: return the final-norm rows [8, H] instead.
+        trace: also return the residual rows [8, H] after the embedding and after each attention and each mlp (the
+        stages the GB10 engine's gate compares), as (drafts, confidences, [residual, ...])."""
         c = self.cfg
         x = self.embed_rows([anchor] + [c.mask_token] * (c.block - 1))
         pos = torch.arange(first_pos, first_pos + c.block)
         lo = window_start(first_pos, c.window)
         mask = window_mask(first_pos, lo, c.block, c.window)
         residual = x
+        stages = [residual]
         h = rms(x, self.layers[0]["input_layernorm"], c.eps)
         for i, L in enumerate(self.layers):
             a, finish = self._conv(L, "attention_conv", h)
@@ -266,11 +273,13 @@ class Drafter:
             values = torch.cat([cv[lo:first_pos], v])
             o = attention(rope(q, pos, c.theta), keys, values, mask) @ L["self_attn.o_proj"].T
             residual = residual + finish(o)
+            stages.append(residual)
             h = rms(residual, L["post_attention_layernorm"], c.eps)
             m, finish = self._conv(L, "mlp_conv", h)
             g = m @ L["mlp.gate_proj"].T
             m = (torch.nn.functional.silu(g) * (m @ L["mlp.up_proj"].T)) @ L["mlp.down_proj"].T
             residual = residual + finish(m)
+            stages.append(residual)
             nxt = self.layers[i + 1]["input_layernorm"] if i + 1 < len(self.layers) else self.norm
             h = rms(residual, nxt, c.eps)
         if hidden_out:
@@ -279,4 +288,5 @@ class Drafter:
         vals, ids = top_candidates(rows @ self.unembed.T, c.vocab, c.top_k)
         edge = edge_scores(self.pred, self.succ, ids, torch.zeros_like(vals), rows @ self.sel.T, anchor)
         scores = cap_scores(vals[:, None, :], edge, c.softcap, c.softcap_after)
-        return walk(scores, ids)
+        tokens, conf = walk(scores, ids)
+        return (tokens, conf, stages) if trace else (tokens, conf)

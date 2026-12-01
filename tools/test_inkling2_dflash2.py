@@ -205,6 +205,22 @@ class DrafterTest(unittest.TestCase):
                 outs.append(dr.block(5, 12, dr.context_kv(self.feats), hidden_out=True))
             self.assertFalse(torch.allclose(outs[0], outs[1]), conv)
 
+    def test_ring_bf16_rounds_the_context_keys_and_values_as_the_engine_ring_does(self):
+        rounded = self.dr.context_kv(self.feats, ring_bf16=True)
+        for (k, v), (rk, rv) in zip(self.kv, rounded):
+            self.assertTrue(torch.equal(rk, k.to(torch.bfloat16).float()))
+            self.assertTrue(torch.equal(rv, v.to(torch.bfloat16).float()))
+        self.assertFalse(all(torch.equal(k, rk) for (k, _), (rk, _) in zip(self.kv, rounded)))
+
+    def test_the_trace_holds_the_residual_after_the_embedding_and_each_half_layer(self):
+        tokens, conf, trace = self.dr.block(5, 12, self.kv, trace=True)
+        self.assertEqual((tokens, conf), self.dr.block(5, 12, self.kv))
+        self.assertEqual(len(trace), 1 + 2 * self.cfg.layers)
+        self.assertTrue(torch.equal(trace[0], self.dr.embed_rows([5] + [self.cfg.mask_token] * 7)))
+        # The final hidden rows are the norm of the last residual.
+        h = self.dr.block(5, 12, self.kv, hidden_out=True)
+        self.assertTrue(torch.equal(h, d.rms(trace[-1], self.dr.norm, self.cfg.eps)))
+
     def test_vectorized_attention_equals_a_loop_over_query_rows(self):
         g = torch.Generator().manual_seed(2)
         q, k, v = torch.randn(8, 4, 4, generator=g), torch.randn(14, 2, 4, generator=g), torch.randn(14, 2, 4, generator=g)
@@ -217,6 +233,34 @@ class DrafterTest(unittest.TestCase):
                 s = (k[keep, kv] @ q[i, h]) / 2.0
                 ref = s.softmax(0) @ v[keep, kv]
                 self.assertTrue(torch.allclose(out[i, h * 4:(h + 1) * 4], ref, atol=1e-6))
+
+
+class BlockCheckTest(unittest.TestCase):
+    """The comparisons of inkling2_dflash2_block_check.py (the gates of stages c2 and c3)."""
+
+    def test_the_first_draft_agreement_and_the_agreeing_path(self):
+        import inkling2_dflash2_block_check as bc
+
+        eng = [[1, 2, 3], [4, 5, 6], [7, 8, 9], [1, 1, 1]]
+        ref = [[1, 2, 0], [4, 0, 6], [0, 8, 9], [1, 1, 1]]
+        self.assertEqual(bc.first_agreement(eng, ref), 0.75)
+        self.assertEqual([bc.agreeing_steps(e, r) for e, r in zip(eng, ref)], [2, 1, 0, 3])
+
+    @needs_torch
+    def test_the_row_ratio_is_the_largest_gap_over_the_rms_of_each_row(self):
+        import inkling2_dflash2_block_check as bc
+
+        ref = torch.tensor([[3.0, 4.0], [1.0, 1.0]])
+        eng = ref + torch.tensor([[0.0, 1e-3], [2e-3, -1e-3]])
+        got = bc.row_ratio(eng, ref)
+        self.assertAlmostEqual(got[0], 1e-3 / math.sqrt(12.5), places=6)
+        self.assertAlmostEqual(got[1], 2e-3, places=6)
+
+    def test_the_ring_digest_reads_the_keys_then_the_values(self):
+        import inkling2_dflash2_block_check as bc
+
+        self.assertNotEqual(bc.ring_digest(b"ab", b"c"), bc.ring_digest(b"a", b"bc"[::-1]))
+        self.assertEqual(bc.ring_digest(b"ab", b"c"), bc.ring_digest(b"ab", b"c"))
 
 
 class ChainTest(unittest.TestCase):
