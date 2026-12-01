@@ -110,6 +110,15 @@ define_u16_table! {
     // `kernels/ops_attn.cuh`.
     OP_ATTN = 80;
 
+    // The drafter lane F, 90 to 99 (`kernels/ops_drafter.cuh`; DFlash2 design 4.2). Only the drafter cubin
+    // (`MK_DRAFTER`) runs these ops, and a trunk cubin traps on them, as on any opcode it does not know.
+    // `OP_DF_CTX`: the commit's context row `ctx = ((p0 + p1) + p2) + p3` from the 4 parts of `fc`, and its row factor
+    // (the `hidden_norm` applies in the prologue of the next matmul).
+    OP_DF_CTX = 90;
+    // `OP_DF_KV`: the commit's keys and values of the 5 layers: `k_norm`, RoPE at the position, the `bf16` round, and
+    // the store at ring row `p % DRAFT_RING_ROWS` of the slot that the params block names.
+    OP_DF_KV = 91;
+
     OP_HALT = 255;
 
     // Probe opcodes. They measure the GB10 in `tests/cuda_probe.rs`. An engine does not use them. Each has its own
@@ -296,6 +305,43 @@ pub const ATTN_PARTIAL_ROW_FLOATS: usize = 132;
 
 /// Pointers in a task table.
 pub const TABLE_POINTERS: usize = 16;
+
+/// The rows of the drafter's context ring of a slot (DFlash2 design 5.1): 9 chunks of `ATTN_CHUNK_KEYS`, at least the
+/// window of 2,048 positions plus the 7 rows past the count that a block can leave. Position `p` sits at row
+/// `p % DRAFT_RING_ROWS`.
+pub const DRAFT_RING_ROWS: usize = 2304;
+
+/// The layers of the drafter, and the heads and width of its keys and values (`config.json` of DFlash2).
+pub const DRAFT_LAYERS: usize = 5;
+pub const DRAFT_KV_HEADS: usize = 8;
+pub const DRAFT_HEAD_DIM: usize = 128;
+
+/// The `bf16` bytes of the context ring of one slot: `[layer][K | V][kv head][row][128]`.
+pub const DRAFT_RING_BYTES: usize = DRAFT_LAYERS * 2 * DRAFT_KV_HEADS * DRAFT_RING_ROWS * DRAFT_HEAD_DIM * 2;
+
+/// The slots of the task table of `OP_DF_KV`: the `k_norm` weight of each layer (`bf16`, 128), then the inverse
+/// frequencies of RoPE (`f64`, 64), which the host computes as `theta^(-2i / 128)`.
+pub const DF_KV_TABLE_K_NORM: usize = 0;
+pub const DF_KV_TABLE_INV_FREQ: usize = DRAFT_LAYERS;
+
+/// The params block of a drafter launch (DFlash2 design 4.3): every position and ring address of a call. The host
+/// writes it before the launch, so a list depends on its shape only. 64 bytes at a 64-byte aligned address, `e` of an
+/// op that reads it. The draft fields are for stage c2; a commit reads `commit_*`.
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DraftParams {
+    /// The anchor token and the 7 mask tokens of the block.
+    pub tokens: [u32; 8],
+    /// The anchor's position `P`, and `lo`, the first context position that the draft reads.
+    pub draft_pos: u32,
+    pub draft_lo: u32,
+    /// The position of the first committed row, and the count of rows (it must equal the `rows` of the task).
+    pub commit_pos0: u32,
+    pub commit_rows: u32,
+    /// The context ring of the slot of the commit, and of the slot of the draft.
+    pub commit_ring: u64,
+    pub draft_ring: u64,
+}
 
 /// The task table of a task: 16 device pointers that stay the same for a slot and a run. The descriptor has room for
 /// the pointers `a` to `f` only, and a fused op of wave B needs more: planes of the residual, norm weights, the weight

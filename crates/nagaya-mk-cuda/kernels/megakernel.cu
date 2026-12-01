@@ -377,6 +377,15 @@ __device__ __forceinline__ void op_selftest_claim(const MkTaskDescriptor& task, 
 #include "ops_out_mix.cuh"
 #include "ops_moe.cuh"
 #include "ops_attn.cuh"
+// The drafter cubin (DFlash2 design 4.3): the drafter's ops, with OP_COPY, OP_MATMUL_BF16 and OP_EMBED of the cases
+// below. It leaves out the trunk-only ops, so its register peak is that of its own ops.
+#ifdef MK_DRAFTER
+#if defined(MK_BLOCK) || defined(MK_DENSE_MXFP8) || defined(MK_PROBES) || defined(MK_CACHE_F32) || \
+    defined(MK_CACHE_BF16) || defined(MK_CACHE_E4M3)
+#error "the drafter cubin (MK_DRAFTER) is the producer shape with bf16 dense weights and no cache or probe ops"
+#endif
+#include "ops_drafter.cuh"
+#endif
 
 // Thread 0 polls the event until it reaches the target. A lost signal traps at the spin limit.
 __device__ __forceinline__ void wait_for_event(const uint32_t* event, uint32_t target) {
@@ -439,6 +448,17 @@ __device__ __forceinline__ void run_op(const MkTaskDescriptor& task, const MkTas
             op_reduce_probe(task, item);
             break;
 #endif
+#ifdef MK_DRAFTER
+        case OP_EMBED:
+            op_embed(task, table, item);
+            break;
+        case OP_DF_CTX:
+            op_df_ctx(task, item);
+            break;
+        case OP_DF_KV:
+            op_df_kv(task, table, item);
+            break;
+#else
         case OP_QUANT_NVFP4:
             op_quant_nvfp4(task, item);
             break;
@@ -498,6 +518,7 @@ __device__ __forceinline__ void run_op(const MkTaskDescriptor& task, const MkTas
         case OP_ATTN:
             op_attn(task, table, item);
             break;
+#endif  // MK_DRAFTER
 
         default:
             // Unknown opcode: trap rather than silently corrupt state (spec 8.5).
@@ -508,7 +529,7 @@ __device__ __forceinline__ void run_op(const MkTaskDescriptor& task, const MkTas
 block_form:
     // The block form of the matmul and of the projection (a prefill) runs in the producer shape only. Both ops share
     // one copy of the loop. Under MK_DENSE_MXFP8, mm_item_partials handles all row counts directly.
-#if defined(MK_DENSE_MXFP8)
+#if defined(MK_DENSE_MXFP8) || defined(MK_DRAFTER)
     __trap();
 #elif defined(MK_BLOCK)
     op_block_form(task, table, item);

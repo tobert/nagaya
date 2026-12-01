@@ -177,6 +177,25 @@ fn protocol_header() -> String {
     writeln!(h, "#define MK_TABLE_POINTERS {}", protocol::TABLE_POINTERS).unwrap();
     offsets!(h, "MK_TABLE_OFF_", MkTaskTable: ptr);
     writeln!(h, "#define MK_EXPERT_TABLE_AMAX {}", protocol::EXPERT_TABLE_AMAX).unwrap();
+    writeln!(h, "#define MK_DRAFT_RING_ROWS {}", protocol::DRAFT_RING_ROWS).unwrap();
+    writeln!(h, "#define MK_DRAFT_LAYERS {}", protocol::DRAFT_LAYERS).unwrap();
+    writeln!(h, "#define MK_DRAFT_KV_HEADS {}", protocol::DRAFT_KV_HEADS).unwrap();
+    writeln!(h, "#define MK_DRAFT_HEAD_DIM {}", protocol::DRAFT_HEAD_DIM).unwrap();
+    writeln!(h, "#define MK_DF_KV_TABLE_K_NORM {}", protocol::DF_KV_TABLE_K_NORM).unwrap();
+    writeln!(h, "#define MK_DF_KV_TABLE_INV_FREQ {}", protocol::DF_KV_TABLE_INV_FREQ).unwrap();
+    writeln!(
+        h,
+        "#define MK_DRAFT_PARAMS_BYTES {}",
+        size_of::<protocol::DraftParams>()
+    )
+    .unwrap();
+    writeln!(
+        h,
+        "#define MK_DRAFT_PARAMS_ALIGN {}",
+        align_of::<protocol::DraftParams>()
+    )
+    .unwrap();
+    offsets!(h, "MK_DRAFT_PARAMS_OFF_", protocol::DraftParams: tokens, draft_pos, draft_lo, commit_pos0, commit_rows, commit_ring, draft_ring);
     writeln!(h, "#define MK_ATTN_CHUNK_KEYS {}", protocol::ATTN_CHUNK_KEYS).unwrap();
     writeln!(h, "#define MK_ATTN_SPLIT_ROWS {}", protocol::ATTN_SPLIT_ROWS).unwrap();
     writeln!(h, "#define MK_ATTN_SMEM_BYTES {}", protocol::ATTN_SMEM_BYTES).unwrap();
@@ -243,6 +262,8 @@ fn main() {
     // - The spin cubin has a small spin limit, so that a test can prove that a wait that never ends traps.
     // - A block cubin (`MK_BLOCK`) is the kernel of a pass of many rows: blocks of 256 threads in the flat shape, which
     //   can hold 255 registers for each thread. An engine loads it beside the cubin of its cache format.
+    // - The drafter cubin (`MK_DRAFTER`) runs the DFlash2 drafter's lists in its own ring. An engine with a drafter
+    //   loads it as a third module.
     let jobs: &[(&str, &[&str])] = &[
         ("megakernel_inkling2_sm121.cubin", &[]),
         ("megakernel_inkling2_profile_sm121.cubin", &["MK_PROFILE"]),
@@ -280,6 +301,14 @@ fn main() {
         (
             "megakernel_inkling2_block_profile_sm121_cache_bf16.cubin",
             &["MK_BLOCK", "MK_PROFILE", "MK_CACHE_BF16"],
+        ),
+        // The drafter cubin (`MK_DRAFTER`, DFlash2 design 4.3): the DFlash2 drafter's ops, the bf16 matmul and the
+        // embedding, in the producer shape. Its own cubin, so a drafter change moves no byte of a trunk cubin, whose
+        // hash is in the identity. The profile variant times each task.
+        ("megakernel_inkling2_drafter_sm121.cubin", &["MK_DRAFTER"]),
+        (
+            "megakernel_inkling2_drafter_profile_sm121.cubin",
+            &["MK_DRAFTER", "MK_PROFILE"],
         ),
         // MXFP8 dense cubins (`MK_DENSE_MXFP8`): J, wo, and head use block-scaled MXFP8 MMA.
         (
