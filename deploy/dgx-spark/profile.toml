@@ -24,7 +24,7 @@
 #   128K (1.58, 1.40 and 1.18 times the `bf16` reply with no drafts). `drafts_max_temperature` 1.0 is the highest
 #   temperature that stage f measured with drafts at or above the speed of no drafts (1.21 times at 1.0, 1.38 at 0.7,
 #   at 4K; 1.0 is not measured at depth, and 0.7 reads 1.11 at 128K). `drafts = false` in `[engines.family]` keeps
-#   the drafter loaded and drafts nothing.
+#   the drafter loaded and drafts nothing. Only a request at 3 cycles drafts; one at 1 or 2 cycles has no drafts.
 # - The plan is 29,895,437,320 bytes (`crates/nagaya/tests/deploy.rs` prints it), of which the drafter's term is
 #   1,396,382,980 (989,967,360 of weights, 47,185,920 a slot of context rings, 217,671,940 of work). The slots of the
 #   `f32` cache would take about four times the slot bytes (about 36 GB). That fits the pool too, but each decode step
@@ -47,7 +47,7 @@ drafts_max_temperature = 1.0
 
 # One pool of unified memory (spec 4.1): `device(0)` and `host` share the memory of the GB10. The host has 127,598,640
 # kB (about 121.7 GiB, `proc/meminfo`), and the safety floor of spec 4.7 is 12 GiB. The pool is 109 GiB, the whole
-# count of GiB below the floor. The engine and the store take 32.6 GB of it, so the rest is free room.
+# count of GiB below the floor. The engine and the store take 34.2 GB of it, so the rest is free room.
 [[budgets]]
 tiers = ["device(0)", "host"]
 bytes = 117037858816

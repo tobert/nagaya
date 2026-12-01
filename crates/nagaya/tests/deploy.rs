@@ -1,8 +1,9 @@
 //! The example files in `deploy/`: a Strix Halo machine and a machine with two B70 cards (spec 2.1, 2.4, 10.1). The
 //! real loaders read them, so a change to a schema breaks these tests before it breaks an install.
 //!
-//! The admission of the B70 profile plans from the Gemma 4 checkpoint. That test skips when `GEMMA4_MODEL_DIR` is not
-//! set, and fails then with `NAGAYA_REQUIRE_MODELS=1` (AGENTS "Tests that need a model file").
+//! The admission of the B70 profile plans from the Gemma 4 checkpoint, and that of the DGX Spark profile from Inkling 2
+//! Mini and its drafter. Those tests skip when `GEMMA4_MODEL_DIR`, or `INKLING2_MODEL_DIR` and `DFLASH2_DIR`, are not
+//! set, and fail then with `NAGAYA_REQUIRE_MODELS=1` (AGENTS "Tests that need a model file").
 //!
 //! A test must not depend on the layout of one machine. The admission test of the B70 profile reads no engine name and
 //! no count.
@@ -715,15 +716,19 @@ fn the_dgx_spark_profile_names_one_resident_engine_of_four_slots_of_128k() {
     let config = nagaya::inkling2_sm121::config(&table).unwrap();
     assert_eq!(config.slots, vec![131_072; 4]);
     assert_eq!(nagaya_mk_inkling2_sm121::spec::cache_name(config.cache), "e4m3");
-    assert!(
-        engine.family.contains_key("model_dir"),
-        "a resident engine has a family table"
+    assert_eq!(
+        engine.family.get("model_dir"),
+        engine.config.get("model_dir"),
+        "a resident engine's family table names the engine's model folder"
     );
     // The profile drafts (decided 2026-12-01, docs/gb10-research.md D1b): the DFlash2 drafter with `bf16` dense
     // weights (a drafter refuses `mxfp8`), and the threshold of sampled drafts that stage f measured.
     let (_, settings) = nagaya::serving::ServedSettings::split(&engine.family).unwrap();
     assert_eq!(settings.drafts_max_temperature, Some(1.0));
-    assert_ne!(settings.drafts, Some(false), "the example profile drafts");
+    let mut served = nagaya::council::ServiceConfig::new("inkling2-mini-gb10", "inkling2-mini-gb10");
+    settings.apply(&mut served);
+    assert!(served.drafts, "the example profile drafts");
+    assert_eq!(served.drafts_max_temperature, 1.0);
     assert!(config.drafter.is_some(), "the example profile drafts");
     assert_eq!(nagaya_mk_inkling2_sm121::spec::dense_name(config.dense), "bf16");
     let store = profile.store.expect("an engine needs a [store] table (spec 4.1a)");
@@ -748,8 +753,9 @@ impl Factory for SparkPlanOnly {
     }
 }
 
-/// The DGX Spark profile admits on the probed GB10 machine. The plan reads the model folder, so the test takes it from
-/// `INKLING2_MODEL_DIR`, and it skips when the variable is unset (AGENTS.md, "Tests that need a model file").
+/// The DGX Spark profile admits on the probed GB10 machine. The plan reads the model folder and the drafter folder, so
+/// the test takes them from `INKLING2_MODEL_DIR` and `DFLASH2_DIR`, and it skips when one is unset (AGENTS.md, "Tests
+/// that need a model file").
 #[test]
 fn the_dgx_spark_profile_admits_on_the_probed_gb10_machine() {
     let Some(model) = std::env::var_os("INKLING2_MODEL_DIR") else {
@@ -802,10 +808,15 @@ fn the_dgx_spark_profile_admits_on_the_probed_gb10_machine() {
         .find(|budget| budget.tiers == pool)
         .expect("one pool of unified memory");
     let store = profile.store.as_ref().unwrap().host.unwrap();
+    for term in &admitted.engines[0].limits.memory.mandatory {
+        println!("term {}: {} bytes", term.name, term.bytes);
+    }
     println!(
         "the engine plans {planned} bytes; the store takes {store}; the pool is {}",
         budget.bytes
     );
+    // Inkling 2 Mini with the drafter: the sum that the profile's comment and docs/deploy.md give.
+    assert_eq!(planned, 29_895_437_320);
     assert!(planned + store <= budget.bytes);
     assert!(
         budget.bytes + FLOOR <= inventory.host_bytes,
