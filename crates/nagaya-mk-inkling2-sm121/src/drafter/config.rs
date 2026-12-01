@@ -317,6 +317,10 @@ mod tests {
     #[test]
     fn the_config_of_the_pinned_rev_passes() {
         let Some(dir) = std::env::var_os("DFLASH2_DIR") else {
+            assert!(
+                std::env::var_os("NAGAYA_REQUIRE_MODELS").is_none(),
+                "DFLASH2_DIR is not set and NAGAYA_REQUIRE_MODELS is set"
+            );
             eprintln!("the_config_of_the_pinned_rev_passes: skipped, DFLASH2_DIR is not set");
             return;
         };
@@ -406,6 +410,10 @@ mod tests {
     #[test]
     fn the_folder_of_the_pinned_rev_passes() {
         let Some(dir) = std::env::var_os("DFLASH2_DIR") else {
+            assert!(
+                std::env::var_os("NAGAYA_REQUIRE_MODELS").is_none(),
+                "DFLASH2_DIR is not set and NAGAYA_REQUIRE_MODELS is set"
+            );
             eprintln!("the_folder_of_the_pinned_rev_passes: skipped, DFLASH2_DIR is not set");
             return;
         };

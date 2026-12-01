@@ -753,14 +753,28 @@ pub fn plan(config: &Config) -> Result<Limits, String> {
 }
 
 /// The `build` facts of the identity (spec 12.1): what runs that moves no bit of an output. With a drafter they name it:
-/// `drafter_digest`, the digest of its folder (`identity::drafter_digest`), and with the feature `cuda`
-/// `drafter_cubin_blake3`, the BLAKE3 of the drafter cubin. A drafter changes no bit of a row (`rows_exact`; DFlash2
+/// `drafter_digest`, the digest of its folder (`identity::drafter_digest`), `drafter_k_slices`, the K slice of each K
+/// of the drafter's matmuls (`K:slice`, a part of the order of their sums), `drafter_attn_chunk`, the keys of a chunk
+/// of its attention, and with the feature `cuda` `drafter_cubin_blake3`, the BLAKE3 of the drafter cubin (design 6.2). A drafter changes no bit of a row (`rows_exact`; DFlash2
 /// design 6.2), so it stays out of `numbers` and of the identity digest, and a change of the drafter keeps the store.
 /// With no drafter the map is empty.
 pub fn identity_build(drafter_digest: Option<&str>) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     if let Some(digest) = drafter_digest {
         map.insert("drafter_digest".to_owned(), digest.to_owned());
+        let slices: Vec<String> = [
+            HIDDEN,
+            crate::drafter::config::HEADS * HEAD_DIM,
+            crate::drafter::config::INTERMEDIATE,
+        ]
+        .iter()
+        .map(|&k| {
+            let kt = nagaya_mk_cuda::repack::k_slice(k).expect("each K of the drafter has a slice (drafter c1)");
+            format!("{k}:{kt}")
+        })
+        .collect();
+        map.insert("drafter_k_slices".to_owned(), slices.join(","));
+        map.insert("drafter_attn_chunk".to_owned(), ATTN_CHUNK_KEYS.to_string());
         #[cfg(feature = "cuda")]
         map.insert(
             "drafter_cubin_blake3".to_owned(),
@@ -1256,11 +1270,13 @@ mod tests {
         let build = identity_build(Some("blake3:ab"));
         assert_eq!(build.get("drafter_digest").map(String::as_str), Some("blake3:ab"));
         let keys: Vec<&str> = build.keys().map(String::as_str).collect();
+        let mut want = vec!["drafter_attn_chunk", "drafter_digest", "drafter_k_slices"];
         if cfg!(feature = "cuda") {
-            assert_eq!(keys, vec!["drafter_cubin_blake3", "drafter_digest"]);
-        } else {
-            assert_eq!(keys, vec!["drafter_digest"]);
+            want.insert(1, "drafter_cubin_blake3");
         }
+        assert_eq!(keys, want);
+        assert_eq!(build["drafter_attn_chunk"], "256");
+        assert!(build["drafter_k_slices"].starts_with("2304:"), "{build:?}");
     }
 
     /// A drafter needs blocks of 8 rows (a verify pass of the anchor and 7 drafts) and `bf16` dense weights (its cubin

@@ -7,7 +7,9 @@
 //! the commit's and the draft's matmuls), the params block, the task tables, the buffers of a draft, the result block
 //! and the commit's work buffer for `max_rows` rows. The ring also holds a pinned host copy of its descriptors (the
 //! plan's `pinned` term) and the stats of each block of a launch, 24 bytes a multiprocessor (1,152 on the GB10), which
-//! the plan leaves out, as it does for the trunk's ring (Proposed).
+//! the plan leaves out, as it does for the trunk's ring (Proposed). A drafter opened with `Drafter::open_profiled` (the
+//! cost tests) also holds a profile buffer of 2,359,296 bytes on the GB10; the engine never opens one, so the plan does
+//! not count it.
 
 use nagaya_mk_cuda::protocol::{
     DRAFT_RING_BYTES, DraftParams, DraftResult, MkTaskTable, RING_DEV_BYTES, SCOREBOARD_WORDS,
@@ -90,12 +92,12 @@ pub fn ring_bytes(slots: usize) -> u64 {
 
 /// The device bytes of the drafter's work for commits of up to `max_rows` rows: its ring (descriptors, scoreboard and
 /// scratch), the params block, the task tables, the buffers of a draft, the result block and the commit's work buffer.
-///
-/// # Panics
-/// When `max_rows` is 0 or above the rows of a matmul (`Config::check` refuses such a block first).
+/// `max_rows` is the engine's `max_block`, 1 to 512 after `Config::check`; the function does not check it.
 pub fn work_bytes(max_rows: usize) -> u64 {
+    // The shapes are constants and the start is a multiple of 64 floats, so this cannot fail.
     let scratch = draft_scratch(max_rows).expect("the drafter's matmuls have fixed shapes that fill their tiles");
-    let ring = dev(RING_DEV_BYTES) + dev(SCOREBOARD_WORDS * 4) + dev(scratch.end.max(1) * 4);
+    // `Ring::new` allocates these three directly, with no floor of 16 bytes.
+    let ring = (RING_DEV_BYTES + SCOREBOARD_WORDS * 4 + scratch.end.max(1) * 4) as u64;
     ring + dev(std::mem::size_of::<DraftParams>())
         + dev(TABLES * std::mem::size_of::<MkTaskTable>())
         + dev(BlockLayout::new().bytes)
