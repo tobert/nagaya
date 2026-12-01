@@ -13,13 +13,14 @@ use std::time::{Duration, Instant};
 use nagaya_mk_cuda::driver::CudaDevice;
 use nagaya_mk_cuda::protocol::{
     DF_KV_TABLE_INV_FREQ, DF_KV_TABLE_K_NORM, DRAFT_RING_BYTES, DraftParams, DraftResult, FLAG_NORM,
-    MATMUL_TABLE_NORM_WEIGHT, MkTaskDescriptor, MkTaskTable, OP_DF_CTX, OP_DF_KV,
+    MATMUL_TABLE_NORM_WEIGHT, MkTaskDescriptor, MkTaskTable, OP_DF_CTX, OP_DF_KV, RING_DEV_BYTES, SCOREBOARD_WORDS,
 };
 use nagaya_mk_cuda::repack::MatmulShape;
 use nagaya_mk_cuda::ring::{Ring, RingList, Task};
 
 use super::config::{KV_WIDTH, LAYERS, TAPS};
 use super::draft::TaskNames;
+use super::memory::{WorkLayout, commit_scratch_offsets};
 use super::weights::DrafterWeights;
 use crate::pass::dev::Dev;
 use crate::spec::{HIDDEN, tap_plane_offset, tap_rf_offset};
@@ -62,48 +63,6 @@ pub struct DraftSpan {
     pub layer: Option<usize>,
     pub items: u32,
     pub ns: u64,
-}
-
-/// The work buffer of a commit, in bytes from its start: the 4 `fc` outputs, `ctx`, its row factors, and the 5 K/V
-/// matmul outputs, each for `max_rows` rows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WorkLayout {
-    pub max_rows: usize,
-}
-
-impl WorkLayout {
-    /// The output of the `fc` part `j` (`f32`, rows of 2304).
-    pub fn fc_out(&self, j: usize) -> usize {
-        j * self.max_rows * HIDDEN * 4
-    }
-    pub fn ctx(&self) -> usize {
-        self.fc_out(TAPS)
-    }
-    pub fn ctx_rf(&self) -> usize {
-        self.ctx() + self.max_rows * HIDDEN * 4
-    }
-    /// The output of the K/V matmul of layer `l` (`f32`, rows of 2048: the keys, then the values). 16-byte aligned, as
-    /// `OP_DF_KV` loads `float4`.
-    pub fn kv_out(&self, l: usize) -> usize {
-        (self.ctx_rf() + self.max_rows * 4).next_multiple_of(256) + l * self.max_rows * KV_WIDTH * 4
-    }
-    pub fn bytes(&self) -> usize {
-        self.kv_out(LAYERS)
-    }
-}
-
-/// The scratch of the matmuls of a commit, in floats from the start of the ring's scratch: each matmul has its own
-/// counters and partials, so the 4 `fc` parts, and the 5 K/V matmuls, run side by side.
-fn scratch_offsets(max_rows: usize) -> Result<(Vec<usize>, usize), String> {
-    let fc = MatmulShape::new(HIDDEN, HIDDEN)?.scratch_floats(max_rows);
-    let kv = MatmulShape::new(KV_WIDTH, HIDDEN)?.scratch_floats(max_rows);
-    let mut at = 0;
-    let mut out = Vec::new();
-    for size in std::iter::repeat_n(fc, TAPS).chain(std::iter::repeat_n(kv, LAYERS)) {
-        out.push(at);
-        at += size.next_multiple_of(64);
-    }
-    Ok((out, at))
 }
 
 /// A message when `address` is 0 or not a multiple of `align`, which a kernel of the commit would trap on.
@@ -223,8 +182,9 @@ impl<'d> Drafter<'d> {
         let layout = WorkLayout {
             max_rows: taps.max_rows,
         };
-        let (scratch, commit_floats) = scratch_offsets(taps.max_rows)?;
-        let draft_scratch = super::draft::DraftScratch::new(commit_floats.next_multiple_of(64))?;
+        let (scratch, _) = commit_scratch_offsets(taps.max_rows)?;
+        // The plan's `drafter` term sizes the ring with the same function (`memory::work_bytes`).
+        let draft_scratch = super::memory::draft_scratch(taps.max_rows)?;
         let ring = Ring::new(dev, draft_scratch.end, profiled)?;
         ring.zero_device()?;
         let rings = Dev::alloc(dev, slots * DRAFT_RING_BYTES)?;
@@ -283,6 +243,22 @@ impl<'d> Drafter<'d> {
             drafts: 0,
             last_wall: Duration::ZERO,
         })
+    }
+
+    /// The device bytes that the drafter allocated, by what holds them, for the check against the plan's `drafter` term
+    /// (`health::drafter_problem`). The buffers give their own sizes; the ring's part is its descriptors, its scoreboard
+    /// and the scratch it was sized with, as `memory::work_bytes` counts them (the stats of its blocks are left out).
+    pub fn allocated(&self) -> super::memory::DrafterBytes {
+        let ring = RING_DEV_BYTES + SCOREBOARD_WORDS * 4 + self.draft_scratch.end.max(1) * 4;
+        let buffers = [&self.params, &self.tables, &self.block, &self.result, &self.work]
+            .iter()
+            .map(|d| d.bytes())
+            .sum::<usize>();
+        super::memory::DrafterBytes {
+            weights: self.weights.bytes() as u64,
+            rings: self.rings.bytes() as u64,
+            work: (ring + buffers) as u64,
+        }
     }
 
     /// The device address of the context ring of `slot`.
@@ -604,29 +580,6 @@ mod tests {
             address_problem("the tap region", 0, 16)
                 .unwrap()
                 .contains("the tap region is at 0x0")
-        );
-    }
-
-    #[test]
-    fn the_work_buffers_do_not_overlap_and_the_kv_outputs_are_16_byte_aligned() {
-        let w = WorkLayout { max_rows: 512 };
-        assert_eq!(w.fc_out(1), 512 * 2304 * 4);
-        assert_eq!(w.ctx_rf(), 5 * 512 * 2304 * 4);
-        assert!(w.kv_out(0) >= w.ctx_rf() + 512 * 4);
-        for l in 0..LAYERS {
-            assert_eq!(w.kv_out(l) % 16, 0);
-        }
-        assert_eq!(w.bytes(), w.kv_out(0) + 5 * 512 * 2048 * 4);
-        let (offsets, total) = scratch_offsets(512).unwrap();
-        assert_eq!(offsets.len(), 9);
-        assert!(offsets.windows(2).all(|p| p[0] < p[1]));
-        assert_eq!(
-            total,
-            offsets[8]
-                + MatmulShape::new(2048, 2304)
-                    .unwrap()
-                    .scratch_floats(512)
-                    .next_multiple_of(64)
         );
     }
 }

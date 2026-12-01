@@ -4,29 +4,83 @@
 //! The rule of the memory check needs no GPU. The two calls that use it open the GPU and its cubin, and they read no
 //! weights.
 
-use nagaya_mk_cuda::memory::Count;
+use nagaya_mk_cuda::attn::CacheFormat;
+use nagaya_mk_cuda::memory::{Available, Count};
 
+use crate::drafter::memory::DrafterBytes;
 use crate::health::MIN_FREE_AFTER_BYTES;
+
+/// The sentence of a refused open that names the drafter's share of the planned bytes and how to free it, or an empty
+/// text with no drafter (DFlash2 design 6.4).
+pub fn drafter_note(drafter: Option<&DrafterBytes>) -> String {
+    drafter.map_or_else(String::new, |d| {
+        format!(
+            " The plan holds {} bytes for the drafter: {} of weights, {} of context rings ({} a slot) and {} of work; \
+             remove `drafter` from the engine config to serve with no drafts.",
+            d.total(),
+            d.weights,
+            d.rings,
+            crate::drafter::memory::ring_bytes(1),
+            d.work
+        )
+    })
+}
 
 /// The problem of an open that the free memory cannot hold, or `None`.
 ///
-/// `planned` is the device bytes of the plan. `free` is the available bytes now, and `count` says which count that is
-/// (`nagaya_mk_cuda::memory`). `total` is the total of the GPU. `freed` is the most that the unload of a swap returns.
-/// The open fits when the available bytes with `freed` hold the plan and the floor of the engine's memory rule. The
-/// message names each number and the count.
-pub fn open_memory_problem(planned: u64, free: u64, total: u64, freed: u64, count: Count) -> Option<String> {
+/// `planned` is the device bytes of the plan, and `drafter` its drafter's share (the term `drafter`). `free` is the
+/// available bytes now, and `count` says which count that is (`nagaya_mk_cuda::memory`). `total` is the total of the
+/// GPU. `freed` is the most that the unload of a swap returns. The open fits when the available bytes with `freed`
+/// hold the plan and the floor of the engine's memory rule. The message names each number, the bytes that are short
+/// and the count.
+pub fn open_memory_problem(
+    planned: u64,
+    free: u64,
+    total: u64,
+    freed: u64,
+    count: Count,
+    drafter: Option<&DrafterBytes>,
+) -> Option<String> {
     let available = free.saturating_add(freed);
     let label = count.label();
-    if available >= planned.saturating_add(MIN_FREE_AFTER_BYTES) {
+    let needed = planned.saturating_add(MIN_FREE_AFTER_BYTES);
+    if available >= needed {
         return None;
     }
+    let short = needed - available;
+    let note = drafter_note(drafter);
     Some(format!(
         "the engine needs {planned} bytes of GPU memory for its weights, its slots and its work, and the machine needs \
-         {MIN_FREE_AFTER_BYTES} bytes available after the open. The {label} is {free} bytes, and the GPU has {total} bytes in all. The unload of \
-         the swap frees at most {freed} bytes. Name fewer slots or slots of fewer positions in `slots`, set `cache` \
-         to `bf16` or `e4m3`, name the loaded engines of the group in `unload`, or stop the programs that hold GPU \
-         memory"
+         {MIN_FREE_AFTER_BYTES} bytes available after the open. The {label} is {free} bytes, and the GPU has {total} \
+         bytes in all. The unload of the swap frees at most {freed} bytes, so {short} bytes are short.{note} Name fewer \
+         slots or slots of fewer positions in `slots`, set `cache` to `bf16` or `e4m3`, name the loaded engines of the \
+         group in `unload`, or stop the programs that hold GPU memory"
     ))
+}
+
+/// The message of an open whose planned device bytes pass the available bytes before the load (`planned` above
+/// `available.bytes`). It names the bytes, the bytes that are short, the drafter's share and what the reader can do.
+pub fn open_memory_message(
+    planned: u64,
+    available: Available,
+    total: u64,
+    cache: CacheFormat,
+    drafter: Option<&DrafterBytes>,
+) -> String {
+    let advice = if cache == CacheFormat::E4m3 {
+        "Name fewer slots or slots of fewer positions in `slots`"
+    } else {
+        "Name fewer slots or slots of fewer positions in `slots`, or set `cache` to `bf16` or `e4m3`"
+    };
+    let label = available.count.label();
+    let available_bytes = available.bytes;
+    let short = planned.saturating_sub(available_bytes);
+    let note = drafter_note(drafter);
+    format!(
+        "the engine needs {planned} bytes of GPU memory for its weights, its slots and its work, and the {label} is \
+         {available_bytes} bytes, with {total} bytes in all on the GPU, so {short} bytes are short.{note} {advice}, or \
+         stop the programs that hold GPU memory"
+    )
 }
 
 #[cfg(feature = "cuda")]
@@ -57,12 +111,15 @@ mod gpu {
             .map_err(|e| format!("cannot read `{}`: {e}", config_path.display()))?;
         let facts = identity::text_facts(dir)?;
         let digest = identity::checkpoint_digest_cached(&config_text, &dir.join(WEIGHTS_FILE))?;
+        // The build names the drafter (`spec::identity_build`); its digest comes through the same cache.
+        let drafter_digest = config.drafter.as_deref().map(identity::drafter_digest).transpose()?;
         let identity = identity_of(
             model,
             digest,
             facts,
             config,
             (device.driver_version(), device.sm_count()),
+            drafter_digest.as_deref(),
         );
         Ok((identity, limits))
     }
@@ -82,6 +139,7 @@ mod gpu {
                 total as u64,
                 freed_bytes,
                 available.count,
+                spec::drafter_bytes(config).as_ref(),
             ))
         };
         check().unwrap_or_else(Some)

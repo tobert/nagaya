@@ -112,3 +112,35 @@ fn plan_refuses_a_missing_expert_tensor_a_wrong_dtype_and_a_wrong_pad_token() {
     assert!(error.contains("pad_token_id") && error.contains("199999"), "{error}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// With the key `drafter` the plan checks the drafter's folder first (DFlash2 design 6.4) and adds the term `drafter`
+/// on `device(0)` (`spec::drafter_bytes`). A folder that is not there is refused by name. The real folder of rev
+/// 4f9088ea (`DFLASH2_DIR`) plans the term; the test skips that half when the variable is not set.
+#[test]
+fn plan_checks_the_drafter_folder_and_adds_its_term() {
+    let dir = write_model("drafter", &tensors(), GENERATION);
+    let missing = dir.join("no-drafter");
+    let e = spec::plan(&Config {
+        drafter: Some(missing.clone()),
+        ..config(&dir, vec![131_072; 4])
+    })
+    .unwrap_err();
+    assert!(e.contains("no-drafter") && e.contains("not a directory"), "{e}");
+    let plain = spec::plan(&config(&dir, vec![131_072; 4])).unwrap();
+    assert!(plain.memory.mandatory.iter().all(|t| t.name != "drafter"));
+    if let Some(drafter) = std::env::var_os("DFLASH2_DIR") {
+        let lim = spec::plan(&Config {
+            drafter: Some(PathBuf::from(drafter)),
+            ..config(&dir, vec![131_072; 4])
+        })
+        .unwrap();
+        let term = lim.memory.mandatory.iter().find(|t| t.name == "drafter").unwrap();
+        assert_eq!(term.bytes, 1_396_382_980);
+        assert_eq!(term.tier, nagaya_abi::Tier::Device(0));
+    } else {
+        eprintln!(
+            "plan_checks_the_drafter_folder_and_adds_its_term: the real folder is skipped, DFLASH2_DIR is not set"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
