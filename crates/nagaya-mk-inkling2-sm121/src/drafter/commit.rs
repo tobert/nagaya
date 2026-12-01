@@ -75,6 +75,16 @@ fn scratch_offsets(max_rows: usize) -> Result<(Vec<usize>, usize), String> {
     Ok((out, at))
 }
 
+/// A message when `address` is 0 or not a multiple of `align`, which a kernel of the commit would trap on.
+fn address_problem(what: &str, address: u64, align: u64) -> Option<String> {
+    (address == 0 || !address.is_multiple_of(align)).then(|| {
+        format!(
+            "{what} is at {address:#x}, and the drafter's kernels need a nonzero address that is a multiple of {align}. \
+             This is a defect of the allocation: report it"
+        )
+    })
+}
+
 /// The task tables of the drafter: the norm of the 4th `fc` part, the norm of the K/V matmuls (`hidden_norm`), and the
 /// table of `OP_DF_KV`. They do not depend on the rows.
 const TABLE_FC_NORM: usize = 0;
@@ -128,6 +138,11 @@ impl<'d> Drafter<'d> {
                 taps.max_rows
             ));
         }
+        if let Some(problem) = address_problem("the tap region", taps.region, 16)
+            .or_else(|| address_problem("the final norm", taps.final_norm, 4))
+        {
+            return Err(problem);
+        }
         let weights = DrafterWeights::load(dev, dir)?;
         let layout = WorkLayout {
             max_rows: taps.max_rows,
@@ -140,6 +155,12 @@ impl<'d> Drafter<'d> {
         let params = Dev::alloc(dev, std::mem::size_of::<DraftParams>())?;
         params.zero()?;
         let tables = Dev::alloc(dev, TABLES * std::mem::size_of::<MkTaskTable>())?;
+        // The kernel traps on a table that is not 128-byte aligned and on a params block that is not 64-byte aligned.
+        if let Some(problem) = address_problem("the task tables", tables.ptr(), 128)
+            .or_else(|| address_problem("the params block", params.ptr(), 64))
+        {
+            return Err(problem);
+        }
         let mut all = [MkTaskTable::default(); TABLES];
         all[TABLE_FC_NORM].ptr[MATMUL_TABLE_NORM_WEIGHT] = taps.final_norm;
         all[TABLE_KV_NORM].ptr[MATMUL_TABLE_NORM_WEIGHT] = weights.hidden_norm.ptr();
@@ -353,6 +374,21 @@ impl<'d> Drafter<'d> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_of_zero_or_off_its_alignment_is_refused() {
+        assert_eq!(address_problem("x", 256, 128), None);
+        assert!(
+            address_problem("the task tables", 64, 128)
+                .unwrap()
+                .contains("multiple of 128")
+        );
+        assert!(
+            address_problem("the tap region", 0, 16)
+                .unwrap()
+                .contains("the tap region is at 0x0")
+        );
+    }
 
     #[test]
     fn the_work_buffers_do_not_overlap_and_the_kv_outputs_are_16_byte_aligned() {

@@ -95,7 +95,10 @@ __device__ __forceinline__ void op_df_ctx(const MkTaskDescriptor& task, uint32_t
 // (the oracle's order, `tools/inkling2_dflash2.py`: the norm before the rotation). The value is stored as it is. Both
 // round to `bf16` (nearest even) at the ring row `p % DRAFT_RING_ROWS` of `commit_ring`.
 __device__ __forceinline__ void op_df_kv(const MkTaskDescriptor& task, const MkTaskTable* table, uint32_t item) {
+    // `n` is a multiple of 4 floats, so the `float4` loads of every layer stay aligned, and the rows of one commit
+    // are at most a ring of rows, so no two items store the same ring row.
     if (worker_count() != MK_WORKERS || task.k != 2 * DF_KV_WIDTH || task.rows == 0 ||
+        task.rows > MK_DRAFT_RING_ROWS || (task.n & 3) != 0 ||
         task.items != MK_DRAFT_LAYERS * task.rows || item >= task.items || table == nullptr || task.a == 0 ||
         (task.a & 15) != 0 || task.e == 0 || (task.e & (MK_DRAFT_PARAMS_ALIGN - 1)) != 0 ||
         static_cast<uint64_t>(task.n) < static_cast<uint64_t>(task.rows) * 2 * DF_KV_WIDTH ||

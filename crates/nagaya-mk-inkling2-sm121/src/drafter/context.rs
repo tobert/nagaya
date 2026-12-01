@@ -59,9 +59,11 @@ impl DraftContext {
         self.pending
     }
 
-    /// The first context position that a draft of `slot` at position `p` reads: `max(draft_from, p - (WINDOW - 1))`.
+    /// The first context position that a draft of `slot` at position `p` reads: `max(draft_from, p - (WINDOW - 1))`,
+    /// and at most `p` (an empty context). A rewind can take the count below a start that an untapped pass or a batch
+    /// set, and then the draft reads no context row.
     pub fn lo(&self, slot: usize, p: u64) -> u64 {
-        self.draft_from[slot].max(p.saturating_sub(WINDOW as u64 - 1))
+        self.draft_from[slot].max(p.saturating_sub(WINDOW as u64 - 1)).min(p)
     }
 
     fn drop_pending_of(&mut self, slot: usize) {
@@ -96,8 +98,8 @@ impl DraftContext {
     pub fn ran(&mut self, slot: usize, pos0: u64, rows: usize, tapped: bool) {
         assert!(
             self.pending.is_none(),
-            "the rows {:?} were not committed before the next pass of slot {slot}. This is a defect of the engine: \
-             report it",
+            "the rows {:?} were not committed before the next trunk pass (of slot {slot}). This is a defect of the \
+             engine: report it",
             self.pending
         );
         if pos0 == 0 {
@@ -221,5 +223,15 @@ mod tests {
         let c = DraftContext::new(1);
         assert_eq!(c.lo(0, 2047), 0);
         assert_eq!(c.lo(0, 2048), 1);
+    }
+
+    /// A rewind below a start that an untapped pass set gives an empty context, never a range past `p`.
+    #[test]
+    fn the_start_of_a_draft_is_never_past_its_position() {
+        let mut c = DraftContext::new(1);
+        c.ran(0, 0, 10, false);
+        assert_eq!(c.draft_from(0), 10);
+        assert_eq!(c.lo(0, 6), 6);
+        assert_eq!(c.lo(0, 12), 10);
     }
 }

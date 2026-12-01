@@ -2,7 +2,10 @@
 //! over the pass of `pass::step` (`cuda` feature; engine-abi "The GB10 Inkling 2 binding").
 //!
 //! Every check of a call is a rule of `held::Held`, and each check runs before the call changes anything. So a
-//! refused call changes nothing. The engine adds no numeric step: a pass gives the bits of `Pass::run_slot`.
+//! refused call changes nothing of the trunk. One exception touches the drafter only: a pass commits the rows that wait
+//! in the tap region (`flush_drafts`) before the steps of the pass that can still refuse it (the build of a list).
+//! The commit writes only the drafter's context ring, with the rows that the held record already claims, so a refused
+//! pass leaves every part and every output as it was. The engine adds no numeric step: a pass gives the bits of `Pass::run_slot`.
 //!
 //! Errors:
 //! - A refused check changes nothing, and the call says `Refused`.
@@ -77,6 +80,10 @@ impl Owner {
     }
 
     fn open_pass_with_taps(&mut self, config: &PassConfig) -> Result<(), String> {
+        assert!(
+            self.drafter.is_none(),
+            "a new pass would free the tap region that the drafter reads. This is a defect of the engine: report it"
+        );
         // SAFETY: as in `open_pass`.
         let (device, weights): (&'static CudaDevice, &'static DeviceWeights<'static>) =
             unsafe { (&*self.device, self.weights.as_ref().expect("the weights are loaded")) };
@@ -85,6 +92,10 @@ impl Owner {
     }
 
     fn open_pass(&mut self, config: &PassConfig) -> Result<(), String> {
+        assert!(
+            self.drafter.is_none(),
+            "a new pass would free the tap region that the drafter reads. This is a defect of the engine: report it"
+        );
         // SAFETY: as in `load_weights`: the device and the weights live until `release` drops the pass first.
         let (device, weights): (&'static CudaDevice, &'static DeviceWeights<'static>) =
             unsafe { (&*self.device, self.weights.as_ref().expect("the weights are loaded")) };
