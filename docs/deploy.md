@@ -411,6 +411,34 @@ the weights. The name differs from `inkling2-mini` of the B70 example, so both c
 The test `the_dgx_spark_profile_admits_on_the_probed_gb10_machine` plans the profile on a recorded GB10 machine. It
 reads the model folder from `INKLING2_MODEL_DIR`, and it skips when the variable is unset.
 
+### Drafts on the DGX Spark
+
+The engine drafts with the DFlash2 drafter (`docs/engine-abi.md`, the GB10 binding, "The drafts"). The drafts change
+no token and no bit of a kept row. The example profile does not turn them on yet: stage f of the drafter measures
+their speed first. To turn them on:
+
+1. Download `incoai/Inkling-2-Mini-DFlash2` at rev 4f9088ea (Apache-2.0) into the Hugging Face cache of the host.
+2. In `[engines.config]`, add `drafter = "<the folder of the snapshot>"`, and delete `dense = "mxfp8"`: the
+   drafter's cubin reads `bf16` items, so the engine refuses a drafter with `mxfp8` dense weights. `max_block` must
+   be 8 or more (the default is 512).
+3. Optional, in `[engines.family]`: `drafts = false` keeps the drafter loaded and drafts nothing, for an A/B on one
+   loaded engine. `drafts_max_temperature = <t>` lets a sampled request at a temperature up to `t` draft. The
+   default is 0: only greedy requests (temperature 0 or `top_k` 1) draft, until stage f measures the threshold.
+   A text engine on demand has no family table, so it keeps the defaults.
+4. Change the profile (below). A change of `[engines.config]` or `[engines.family]` reloads the engine.
+
+What changes:
+
+- The `dense` key is a bit setting, so its removal changes the identity of the engine, and the store keeps no state
+  of the old identity. The `drafter` key changes no identity number and no bit setting. The identity's `build`
+  names the drafter (`drafter_digest`, `drafter_cubin_blake3`).
+- The plan grows by 1,415,521,540 bytes with 4 slots and blocks of 512 rows: the term `drafter` of 1,396,382,980
+  bytes on `device(0)` (989,967,360 of weights, 47,185,920 a slot of context rings, 217,671,940 of work), the tap
+  region of 18,876,416 bytes in `work`, and 262,144 bytes of `pinned`. The pool of the example holds it.
+- The plan refuses a folder whose `config.json` or tensors differ from rev 4f9088ea, with the key or the tensor
+  named. The open refuses weights with another SHA-256, and a machine that cannot hold the plan, with the bytes that
+  are short and the drafter's part of them; remove `drafter` to serve with no drafts.
+
 ## A card test beside the service
 
 A card test needs a card that no loaded engine uses (spec 3.1). Release the card, run the test, and reclaim it:

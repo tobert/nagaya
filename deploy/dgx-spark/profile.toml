@@ -20,6 +20,10 @@
 #   the `bf16` checkpoint for the weights, so it holds about 1 GB more than the engine takes.
 # - One family table names the model folder, because a resident engine has no other source for it. The same folder
 #   goes in `model_dir` of the engine.
+# - No drafts yet. To turn on the DFlash2 drafter (docs/deploy.md, "Drafts on the DGX Spark"): add
+#   `drafter = "<folder of incoai/Inkling-2-Mini-DFlash2 at rev 4f9088ea>"` to `[engines.config]` and delete `dense`
+#   (the drafter reads `bf16` dense weights). The plan then grows by 1,415,521,540 bytes. The served model's settings
+#   `drafts` (default true) and `drafts_max_temperature` (default 0, greedy only) go in `[engines.family]`.
 # - The plan is 28,303,621,732 bytes: 18,889,360,896 for the weights, 9,108,586,496 for the four slots, 238,297,188
 #   for the work of a pass (all on `device(0)`), and 67,377,152 of pinned host memory. The slots of the `f32` cache
 #   would take about four times the slot bytes (about 36 GB). That fits the pool too, but each decode step at depth
