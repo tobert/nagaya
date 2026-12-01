@@ -458,6 +458,24 @@ __device__ __forceinline__ void run_op(const MkTaskDescriptor& task, const MkTas
         case OP_DF_KV:
             op_df_kv(task, table, item);
             break;
+        case OP_DF_CONV:
+            op_df_conv(task, table, item);
+            break;
+        case OP_DF_QK:
+            op_df_qk(task, table, item);
+            break;
+        case OP_DF_ATTN:
+            op_df_attn(task, item);
+            break;
+        case OP_DF_SWIGLU:
+            op_df_swiglu(task, item);
+            break;
+        case OP_DF_TOPK:
+            op_df_topk(task, item);
+            break;
+        case OP_DF_SELECT:
+            op_df_select(task, table, item);
+            break;
 #else
         case OP_QUANT_NVFP4:
             op_quant_nvfp4(task, item);

@@ -20,14 +20,14 @@ use std::ptr;
 use std::time::Instant;
 
 use nagaya_abi::{
-    Coverage, CoverageSpan, Dtype, Engine, Identity, Limits, Output, PartError, PartId, Parts, PassError,
-    PassErrorKind, PassOut, PassStatus, Segment, SlotId, Slots, State, Tap, Tier, WriteResult,
+    Coverage, CoverageSpan, DraftError, DraftOut, Dtype, Engine, Identity, Limits, Output, PartError, PartId, Parts,
+    PassError, PassErrorKind, PassOut, PassStatus, Segment, SlotId, Slots, State, Tap, Tier, WriteResult,
 };
 use nagaya_mk_cuda::NVCC_VERSION;
 use nagaya_mk_cuda::driver::CudaDevice;
 use nagaya_mk_cuda::memory::Available;
 
-use crate::drafter::commit::{Drafter, TapSource};
+use crate::drafter::commit::{Drafter, TapSource, TrunkSource};
 use crate::health::{after_open_problem, check_logit_rows, is_sticky, weights_problem};
 use crate::held::{Block, CONV_BYTES, Held, Part, Source, batch_rows, check_values, failure_poisons, zero_conv_slots};
 use crate::identity::{self, TextFacts};
@@ -117,7 +117,12 @@ impl Owner {
             max_rows,
             final_norm: weights.norm_bf16.ptr(),
         };
-        self.drafter = Some(Drafter::open(device, dir, slots, taps)?);
+        let trunk = TrunkSource {
+            embed: weights.embed.ptr(),
+            embed_norm: weights.embed_norm.ptr(),
+            head: weights.head.ptr(),
+        };
+        self.drafter = Some(Drafter::open(device, dir, slots, taps, trunk)?);
         Ok(())
     }
 
@@ -894,6 +899,74 @@ impl Inkling2Sm121Engine {
         }
         self.held.rewind(slot, n);
         WriteResult::Ok
+    }
+
+    /// One drafter launch for the slot of `state` (DFlash2 design 1.1, 4.3): the commit of the rows that wait, then the
+    /// draft of the block after `anchor` (the last sampled token, not fed) at the slot's count. The result holds 7
+    /// drafts and their confidences (`DraftOut`, the shape of `nagaya_abi::Drafts::draft`).
+    ///
+    /// `Refused` (nothing changed, the rows that wait still wait): no such state, no drafter, a poisoned slot, an open
+    /// restore, an anchor out of the vocabulary. `Failed`: the launch failed or met a value that was not finite; the
+    /// slot's drafter context restarts at its count (and that of the rows that waited, when they were part of the
+    /// launch). A draft writes only the drafter's buffers, so no trunk byte changes and no slot is poisoned.
+    ///
+    /// Proposed: an engine method; stage d2 calls it from `Drafts::draft` (another name, so the trait method and this
+    /// one never shadow each other).
+    pub fn draft_block(&mut self, state: State, anchor: u32) -> Result<DraftOut, DraftError> {
+        self.guard();
+        self.last_error = None;
+        let out = self.draft_block_inner(state, anchor);
+        if let Err(DraftError::Refused(message) | DraftError::Failed(message)) = &out {
+            self.last_error = Some(message.clone());
+        }
+        out
+    }
+
+    fn draft_block_inner(&mut self, state: State, anchor: u32) -> Result<DraftOut, DraftError> {
+        let slot = self
+            .held
+            .slot(state)
+            .ok_or_else(|| DraftError::Refused(format!("the engine has no {state:?}")))?;
+        if self.held.drafts.is_none() {
+            return Err(DraftError::Refused(
+                "the engine has no drafter. Open it with a drafter folder to draft".to_owned(),
+            ));
+        }
+        if self.poisoned(slot) {
+            return Err(DraftError::Refused(Self::poisoned_message(slot)));
+        }
+        if self.held.restoring(slot) {
+            return Err(DraftError::Refused(format!(
+                "slot {slot} has an open restore: parts got bytes and no set_n. Finish the restore with set_n first"
+            )));
+        }
+        let n = self.held.n[slot];
+        let context = self.held.drafts.as_mut().expect("checked above");
+        let lo = context.lo(slot, n);
+        // The checks of the params come before the pending rows are taken, so a refused call changes nothing.
+        crate::drafter::draft::draft_params(&mut Default::default(), self.held.n.len(), slot, anchor, n, lo)
+            .map_err(DraftError::Refused)?;
+        let pending = context.take_flush();
+        let pending_n = pending.map(|p| self.held.n[p.slot]);
+        let drafter = self
+            .owner
+            .drafter_mut()
+            .expect("an engine whose held state has a drafter context holds a drafter");
+        match drafter.draft(slot, pending.map(|p| (p.slot, p.pos0, p.rows)), anchor, n, lo) {
+            Ok(result) => Ok(DraftOut {
+                tokens: result.tokens.to_vec(),
+                confidence: result.confidence.to_vec(),
+            }),
+            Err(message) => {
+                self.note_failure(&message);
+                let context = self.held.drafts.as_mut().expect("checked above");
+                if let (Some(p), Some(count)) = (pending, pending_n) {
+                    context.commit_failed(p, count);
+                }
+                context.draft_failed(slot, n);
+                Err(DraftError::Failed(message))
+            }
+        }
     }
 
     /// Read the rows `from` to `from + n` of a row part of `slot` into `out`.

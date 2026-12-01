@@ -19,6 +19,11 @@
 //! | an untapped pass (other cycles) | after its rows | none for it |
 //! | a row of a batch (no taps) | after the row | none for it |
 //! | a failed commit | the slot's count | dropped |
+//! | a failed or non-finite draft | the slot's count | dropped (the launch held them; `commit_failed`) |
+//! | a poisoned trunk slot | unchanged | kept, then committed before the next launch or dropped by the clear |
+//!
+//! The last row differs from design 5.3 ("dropped"); Proposed: keep it. The pending rows came from a pass that
+//! completed, so their ring rows are true rows, and the slot refuses every call until its clear, which drops them.
 //!
 //! Why one interval and no tag per ring row (as inkspren's tagged ring, `docs/rocm-architecture.md:105` at 8e35492):
 //! with these rules the valid range is one interval by construction.
@@ -118,6 +123,13 @@ impl DraftContext {
         self.pending.take()
     }
 
+    /// A draft of `slot` failed, or met a value that was not finite: the slot's ring may hold a bad row, so its draft
+    /// reads only from its count `n` on (DFlash2 design 4.4). It does not touch the rows that wait: the engine took
+    /// them into the failed launch and calls `commit_failed` for them first.
+    pub fn draft_failed(&mut self, slot: usize, n: u64) {
+        self.draft_from[slot] = n;
+    }
+
     /// The commit of `pending` failed: its rows are not in the ring, so the slot's draft reads only from its count `n`.
     pub fn commit_failed(&mut self, pending: Pending, n: u64) {
         self.draft_from[pending.slot] = n;
@@ -208,6 +220,21 @@ mod tests {
         let p = c.take_flush().unwrap();
         c.commit_failed(p, 16);
         assert_eq!(c.draft_from(0), 16);
+    }
+
+    /// A failed or non-finite draft leaves the slot's ring in doubt: its context restarts at the count.
+    #[test]
+    fn a_failed_draft_starts_the_context_at_the_count() {
+        let mut c = DraftContext::new(2);
+        c.ran(1, 0, 40, true);
+        c.draft_failed(0, 12);
+        assert_eq!((c.draft_from(0), c.draft_from(1)), (12, 0));
+        assert!(c.pending().is_some(), "the rows of another slot still wait");
+        // The host form of the draft's window is this rule.
+        for (from, p) in [(0, 0), (0, 2047), (0, 2048), (12, 5), (12, 100), (12, 5000)] {
+            c.draft_failed(0, from);
+            assert_eq!(c.lo(0, p), crate::drafter::draft::lo_of(from, p));
+        }
     }
 
     #[test]

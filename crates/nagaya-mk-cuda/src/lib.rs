@@ -353,6 +353,53 @@ mod tests {
         }
     }
 
+    /// The draft's result block and the ops of the block (DFlash2 design 4.2, stages c2 and c3) have the layout and
+    /// the numbers that `ops_drafter.cuh` reads.
+    #[test]
+    fn the_draft_result_and_the_block_ops_have_the_layout_that_the_kernel_checks() {
+        use protocol::DraftResult;
+        assert_eq!(size_of::<DraftResult>(), 64);
+        assert_eq!(align_of::<DraftResult>(), 64);
+        assert_eq!(offset_of!(DraftResult, tokens), 0);
+        assert_eq!(offset_of!(DraftResult, status), 28);
+        assert_eq!(offset_of!(DraftResult, confidence), 32);
+        // The attention: 9 chunks of the context ring and one of the block's own keys.
+        assert_eq!(
+            protocol::DF_ATTN_CHUNKS,
+            protocol::DRAFT_RING_ROWS / protocol::ATTN_CHUNK_KEYS + 1
+        );
+        // The top-16 chunks cover the unpadded vocabulary, and the last one is not empty.
+        const { assert!(protocol::DF_TOPK_CHUNK * protocol::DF_TOPK_CHUNKS >= 200_058) };
+        const { assert!(protocol::DF_TOPK_CHUNK * (protocol::DF_TOPK_CHUNKS - 1) < 200_058) };
+        assert_eq!(
+            protocol::FLAGS
+                .iter()
+                .filter(|(_, v)| v & protocol::FLAG_DF_SECOND != 0)
+                .count(),
+            1,
+            "no other flag shares the bit of FLAG_DF_SECOND"
+        );
+        let header = include_str!(concat!(env!("OUT_DIR"), "/mk_protocol.h"));
+        for line in [
+            "#define OP_DF_CONV 92u\n",
+            "#define OP_DF_QK 93u\n",
+            "#define OP_DF_ATTN 94u\n",
+            "#define OP_DF_SWIGLU 95u\n",
+            "#define OP_DF_TOPK 96u\n",
+            "#define OP_DF_SELECT 97u\n",
+            "#define MK_DRAFT_RESULT_BYTES 64\n",
+            "#define MK_DRAFT_RESULT_OFF_status 28\n",
+            "#define MK_DRAFT_RESULT_OFF_confidence 32\n",
+            "#define MK_DRAFT_BLOCK 8\n",
+            "#define MK_DRAFT_HEADS 32\n",
+            "#define MK_DF_TOPK_CHUNK 2048\n",
+            "#define MK_DF_TOPK_CHUNKS 98\n",
+            "#define MK_DF_ATTN_CHUNKS 10\n",
+        ] {
+            assert!(header.contains(line), "{line:?} is not in the header");
+        }
+    }
+
     #[test]
     fn the_bound_of_the_pairs_is_exact_at_one_row_and_never_below_the_most_pairs() {
         assert_eq!(protocol::expert_pair_bound(1), 8);
@@ -445,7 +492,20 @@ mod tests {
                 &["OP_EMBED", "OP_MIX", "OP_GATE_DOWN", "OP_GATE_UP", "OP_MIX_OUT"],
             ),
             ("attention, lane A", 80..=89, &["OP_ATTN"]),
-            ("drafter, lane F", 90..=99, &["OP_DF_CTX", "OP_DF_KV"]),
+            (
+                "drafter, lane F",
+                90..=99,
+                &[
+                    "OP_DF_CTX",
+                    "OP_DF_KV",
+                    "OP_DF_CONV",
+                    "OP_DF_QK",
+                    "OP_DF_ATTN",
+                    "OP_DF_SWIGLU",
+                    "OP_DF_TOPK",
+                    "OP_DF_SELECT",
+                ],
+            ),
             ("shared", 0..=39, &["OP_NOP", "OP_COPY"]),
         ];
         let mut named = 0;
@@ -470,7 +530,7 @@ mod tests {
                 .any(|(_, range, names)| range.contains(value) && names.contains(name));
             assert!(in_lane || *value >= 230, "{name} = {value} is in no lane");
         }
-        assert_eq!(named, 18);
+        assert_eq!(named, 24);
     }
 
     #[test]

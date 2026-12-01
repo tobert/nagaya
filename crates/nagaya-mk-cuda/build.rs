@@ -196,6 +196,42 @@ fn protocol_header() -> String {
     )
     .unwrap();
     offsets!(h, "MK_DRAFT_PARAMS_OFF_", protocol::DraftParams: tokens, draft_pos, draft_lo, commit_pos0, commit_rows, commit_ring, draft_ring);
+    writeln!(
+        h,
+        "#define MK_DRAFT_RESULT_BYTES {}",
+        size_of::<protocol::DraftResult>()
+    )
+    .unwrap();
+    writeln!(
+        h,
+        "#define MK_DRAFT_RESULT_ALIGN {}",
+        align_of::<protocol::DraftResult>()
+    )
+    .unwrap();
+    offsets!(h, "MK_DRAFT_RESULT_OFF_", protocol::DraftResult: tokens, status, confidence);
+    for (name, value) in [
+        ("MK_DRAFT_BLOCK", protocol::DRAFT_BLOCK),
+        ("MK_DRAFT_STEPS", protocol::DRAFT_STEPS),
+        ("MK_DRAFT_HEADS", protocol::DRAFT_HEADS),
+        ("MK_DRAFT_TOP_K", protocol::DRAFT_TOP_K),
+        ("MK_DRAFT_RANK", protocol::DRAFT_RANK),
+        ("MK_DF_ATTN_CHUNKS", protocol::DF_ATTN_CHUNKS),
+        ("MK_DF_ATTN_PARTIAL_FLOATS", protocol::DF_ATTN_PARTIAL_FLOATS),
+        ("MK_DF_ATTN_SMEM_BYTES", protocol::DF_ATTN_SMEM_BYTES),
+        ("MK_DF_TOPK_CHUNK", protocol::DF_TOPK_CHUNK),
+        ("MK_DF_TOPK_CHUNKS", protocol::DF_TOPK_CHUNKS),
+        ("MK_DF_CONV_TABLE_BASE", protocol::DF_CONV_TABLE_BASE),
+        ("MK_DF_CONV_TABLE_NORM", protocol::DF_CONV_TABLE_NORM),
+        ("MK_DF_CONV_TABLE_RESIDUAL", protocol::DF_CONV_TABLE_RESIDUAL),
+        ("MK_DF_QK_TABLE_Q_NORM", protocol::DF_QK_TABLE_Q_NORM),
+        ("MK_DF_QK_TABLE_K_NORM", protocol::DF_QK_TABLE_K_NORM),
+        ("MK_DF_QK_TABLE_INV_FREQ", protocol::DF_QK_TABLE_INV_FREQ),
+        ("MK_DF_SELECT_TABLE_PRED", protocol::DF_SELECT_TABLE_PRED),
+        ("MK_DF_SELECT_TABLE_SUCC", protocol::DF_SELECT_TABLE_SUCC),
+        ("MK_DRAFT_STATUS_NOT_FINITE", protocol::DRAFT_STATUS_NOT_FINITE as usize),
+    ] {
+        writeln!(h, "#define {name} {value}").unwrap();
+    }
     writeln!(h, "#define MK_ATTN_CHUNK_KEYS {}", protocol::ATTN_CHUNK_KEYS).unwrap();
     writeln!(h, "#define MK_ATTN_SPLIT_ROWS {}", protocol::ATTN_SPLIT_ROWS).unwrap();
     writeln!(h, "#define MK_ATTN_SMEM_BYTES {}", protocol::ATTN_SMEM_BYTES).unwrap();

@@ -118,6 +118,23 @@ define_u16_table! {
     // `OP_DF_KV`: the commit's keys and values of the 5 layers: `k_norm`, RoPE at the position, the `bf16` round, and
     // the store at ring row `p % DRAFT_RING_ROWS` of the slot that the params block names.
     OP_DF_KV = 91;
+    // The block of a draft (stage c2): the 8 rows of the anchor and the 7 masks through the 5 layers.
+    // `OP_DF_CONV`: the 2-tap grouped conv of the rows of the block. The first half (no flag) reads the residual and
+    // applies its norm; the second half (`FLAG_DF_SECOND`) reads the output of `o_proj` or `down`, adds the residual
+    // and writes the row factor of the sum.
+    OP_DF_CONV = 92;
+    // `OP_DF_QK`: `q_norm` and `k_norm` per head, then RoPE at the position of the row, in place in the joined q, k, v.
+    OP_DF_QK = 93;
+    // `OP_DF_ATTN`: the block's attention over the context ring of the slot and the block's own keys, with no causal
+    // mask; items are kv head x 10 chunks, and the last item of a kv head merges its chunks in order.
+    OP_DF_ATTN = 94;
+    // `OP_DF_SWIGLU`: `silu(gate) * up` of the rows of the block.
+    OP_DF_SWIGLU = 95;
+    // The candidates of a draft (stage c3).
+    // `OP_DF_TOPK`: the 16 largest logits of each mask row over the unpadded vocabulary, sorted (value down, id up).
+    OP_DF_TOPK = 96;
+    // `OP_DF_SELECT`: the low-rank path selector's walk over the 7 steps, the drafts, their confidences, the status.
+    OP_DF_SELECT = 97;
 
     OP_HALT = 255;
 
@@ -323,6 +340,60 @@ pub const DRAFT_RING_BYTES: usize = DRAFT_LAYERS * 2 * DRAFT_KV_HEADS * DRAFT_RI
 /// frequencies of RoPE (`f64`, 64), which the host computes as `theta^(-2i / 128)`.
 pub const DF_KV_TABLE_K_NORM: usize = 0;
 pub const DF_KV_TABLE_INV_FREQ: usize = DRAFT_LAYERS;
+
+/// The rows of a draft's block: the anchor and 7 mask tokens (`dflash_config.block_size`).
+pub const DRAFT_BLOCK: usize = 8;
+/// The drafts of a block (the mask rows).
+pub const DRAFT_STEPS: usize = DRAFT_BLOCK - 1;
+/// The query heads of the drafter (4 for each kv head).
+pub const DRAFT_HEADS: usize = 32;
+/// The candidates of each step of the selector (`selector_top_k`) and its rank (`selector_rank`).
+pub const DRAFT_TOP_K: usize = 16;
+pub const DRAFT_RANK: usize = 256;
+
+/// The chunks of `OP_DF_ATTN` for each kv head: the 9 chunks of `ATTN_CHUNK_KEYS` positions that the window of a draft
+/// can touch, at multiples of the chunk (so a chunk is a run of ring rows), and one chunk of the 8 keys of the block. The
+/// count does not depend on the position, so neither does the list.
+pub const DF_ATTN_CHUNKS: usize = DRAFT_RING_ROWS / ATTN_CHUNK_KEYS + 1;
+/// The floats of one query row's partial of `OP_DF_ATTN`: the maximum, the sum, two spare words, 128 values.
+pub const DF_ATTN_PARTIAL_FLOATS: usize = 132;
+/// The dynamic shared bytes of `OP_DF_ATTN`: the 32 query rows of an item (`f32`, 128 each), then their scores against
+/// a chunk (`f32`, 256 each), then 16 bytes of flags.
+pub const DF_ATTN_SMEM_BYTES: usize = (4 * 8 * DRAFT_HEAD_DIM + 4 * 8 * ATTN_CHUNK_KEYS) * 4 + 16;
+
+/// The columns of one item of `OP_DF_TOPK`, and the items of a row: the chunks that cover the 200,058 logit columns.
+pub const DF_TOPK_CHUNK: usize = 2048;
+pub const DF_TOPK_CHUNKS: usize = 200_058usize.div_ceil(DF_TOPK_CHUNK);
+
+/// The slots of the task table of `OP_DF_CONV`: the base kernel (`bf16`, `[2 halves][2 taps][2304]`), the weight of the
+/// norm of the input (`bf16`, 2304; the first half), and the residual (`f32` rows of 2304; the second half).
+pub const DF_CONV_TABLE_BASE: usize = 0;
+pub const DF_CONV_TABLE_NORM: usize = 1;
+pub const DF_CONV_TABLE_RESIDUAL: usize = 2;
+/// The slots of the task table of `OP_DF_QK`: `q_norm` and `k_norm` (`bf16`, 128), and the inverse frequencies of RoPE
+/// (`f64`, 64).
+pub const DF_QK_TABLE_Q_NORM: usize = 0;
+pub const DF_QK_TABLE_K_NORM: usize = 1;
+pub const DF_QK_TABLE_INV_FREQ: usize = 2;
+/// The slots of the task table of `OP_DF_SELECT`: the predecessor and successor codebooks (`bf16`, `[vocab][256]`).
+pub const DF_SELECT_TABLE_PRED: usize = 0;
+pub const DF_SELECT_TABLE_SUCC: usize = 1;
+/// The bits of the status word of a [`DraftResult`]: a value of the walk (a candidate's logit, a score or a confidence)
+/// was not finite. The drafts of such a block mean nothing.
+pub const DRAFT_STATUS_NOT_FINITE: u32 = 1;
+
+/// The result of a draft (DFlash2 design 1.6, 4.2): the 7 drafts, the status word, and the 7 confidences, in one
+/// 64-byte readback. `OP_DF_SELECT` writes it.
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DraftResult {
+    pub tokens: [u32; DRAFT_STEPS],
+    /// 0, or the bits of `DRAFT_STATUS_*`.
+    pub status: u32,
+    /// The softmax probability of each chosen candidate among the 16 of its step.
+    pub confidence: [f32; DRAFT_STEPS],
+    pub reserved: u32,
+}
 
 /// The params block of a drafter launch (DFlash2 design 4.3): every position and ring address of a call. The host
 /// writes it before the launch, so a list depends on its shape only. 64 bytes at a 64-byte aligned address, `e` of an
@@ -540,6 +611,8 @@ define_u16_table! {
     // context (its own slot, at its own position), and the op reads the table of rows ([`RowTable`]) for the state of
     // each row. A row has the bits of a block of one token. Only the first cubins know it: a block cubin traps on it.
     FLAG_ROWS = 1 << 12;
+    // `OP_DF_CONV` runs the second half of the conv (the output of a matmul, plus the residual).
+    FLAG_DF_SECOND = 1 << 13;
     FLAG_MXFP8 = 1 << 15;
 }
 
