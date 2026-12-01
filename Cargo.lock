@@ -1533,6 +1533,7 @@ dependencies = [
  "nagaya-mk-cuda",
  "nagaya-mk-inkling2-bmg",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 
