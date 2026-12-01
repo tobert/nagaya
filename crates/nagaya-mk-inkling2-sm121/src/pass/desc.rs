@@ -690,6 +690,24 @@ pub fn head(rows: usize, f: u64, rf: u64, weights: u64, logits: u64, scratch: u6
     Ok(desc)
 }
 
+/// The drafter's head (DFlash2 design 4.2): the trunk's unembedding over `rows` mask rows, with the norm of the drafter
+/// in the prologue (`FLAG_NORM`; the table holds the drafter's `norm.weight`) and no softcap. The selector caps the sum
+/// of each logit and its edge score (`after_correction`), so a cap here would cap twice.
+pub fn drafter_head(
+    rows: usize,
+    x: u64,
+    rf: u64,
+    weights: u64,
+    logits: u64,
+    scratch: u64,
+) -> Result<MkTaskDescriptor, String> {
+    let shape = MatmulShape::new(crate::pass::layout::LOGIT_COLUMNS, HIDDEN)?;
+    let mut desc = shape.descriptor(rows, x, weights, logits, scratch)?;
+    desc.flags = FLAG_NORM;
+    desc.e = rf;
+    Ok(desc)
+}
+
 /// The table of the head: the norm weight (bf16).
 pub fn head_table(norm_bf16: u64) -> Result<MkTaskTable, String> {
     nonzero("the norm weight of the head", norm_bf16)?;
@@ -1002,5 +1020,17 @@ mod tests {
         assert!(head(17, 16, 32, 64, 128, 256).is_ok());
         assert_eq!(head_table(8).unwrap().ptr[0], 8);
         assert!(proj_layout(true).rows() > proj_layout(false).rows());
+    }
+
+    /// The drafter's head is the trunk's unembedding without the softcap: the selector caps the sum of the logit and
+    /// the edge score (`after_correction`, DFlash2 design 4.2).
+    #[test]
+    fn the_drafter_head_norms_its_rows_and_has_no_softcap() {
+        let h = drafter_head(7, 16, 32, 64, 128, 256).unwrap();
+        assert_eq!(
+            (h.n, h.k, h.items, h.rows, h.flags, h.e, h.a, h.c),
+            (200_064, 2304, 37_512, 7, FLAG_NORM, 32, 16, 128)
+        );
+        assert!(drafter_head(0, 16, 32, 64, 128, 256).is_err());
     }
 }
