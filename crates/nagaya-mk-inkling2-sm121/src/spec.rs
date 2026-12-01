@@ -60,6 +60,13 @@ pub const INTERMEDIATE: usize = 1152;
 /// The rows of the ring of a sliding state: the window and the longest block, rounded up to a chunk of the attention.
 /// The projection writes a new row over the row that is one ring older, so the ring has no spill.
 pub const RING_ROWS: usize = sliding_ring_rows(WINDOW, MAX_BLOCK);
+/// The rows of a plane of a sliding state: the ring of `RING_ROWS` and a spare chunk, so that the rows of a block that
+/// a rewind takes back (`rewind::MAX_REWIND`) overwrite no row of the exported `RING_ROWS`. A
+/// chunk of the attention never crosses the end of a ring, so the spare is a whole chunk of 256 rows: 1,792 rows.
+pub const RING_ALLOC: usize = sliding_ring_rows(WINDOW, MAX_BLOCK + 8);
+/// The rows of the ring of each conv stream of a run. The raw row of position `p` lives in row `p % CONV_RING`
+/// (`rewind::conv_ring_row`), so a rewind needs no save of the conv state.
+pub const CONV_RING: usize = nagaya_mk_cuda::protocol::CONV_RING;
 /// The format of the cache when the config names none. An f32 cache is the oracle form (`CacheFormat`).
 pub const DEFAULT_CACHE: CacheFormat = CacheFormat::F32;
 pub const MAX_QUANTUM_MS: u32 = 5_000;
@@ -101,7 +108,7 @@ pub fn plane_rows(seq: usize, s: usize) -> usize {
     if is_full(state_layer(s)) {
         seq.next_multiple_of(ATTN_CHUNK_KEYS)
     } else {
-        RING_ROWS
+        RING_ALLOC
     }
 }
 
@@ -114,7 +121,7 @@ pub fn rounded(bytes: usize) -> usize {
 /// is always f32.
 pub fn slot_bytes(seq: usize, extra: usize, format: CacheFormat) -> u64 {
     (0..LAYERS + extra)
-        .map(|s| (rounded(plane_bytes(plane_rows(seq, s), format) * 2) + rounded(CONV_ROWS * CONV_ROW * 4)) as u64)
+        .map(|s| (rounded(plane_bytes(plane_rows(seq, s), format) * 2) + rounded(CONV_RING * CONV_ROW * 4)) as u64)
         .sum()
 }
 
@@ -149,13 +156,18 @@ pub fn attn_scratch_bytes(max_seq: usize, max_block: usize) -> u64 {
 }
 
 /// The bytes of the region of the attention in the scratch of a pass of up to `max_rows` rows in slots of up to
-/// `max_seq` positions: the scratch of a block, or one region of a decode row for each row of a batch (at most
-/// `MAX_BATCH_ROWS`), each 256-byte aligned, whichever is larger. `pass::layout::ScratchLayout` and the `work` of the
+/// `max_seq` positions: the scratch of a block, then one region of a task of 1 row for each row of a batch or of a
+/// verify block (at most `MAX_BATCH_ROWS`), each 256-byte aligned. `pass::layout::ScratchLayout` and the `work` of the
 /// limits both take it, so the memory that the limits declare is the memory that the pass takes.
+///
+/// The parts do not overlap. A block of 2 to 16 rows writes partials from the start of the region, and a task of 1 row
+/// keeps its merge counters at the start of its own region. The counters start at 0, and only their merger sets them
+/// back, so a partial that a block left in them would stop the merge of the row (found 2026-11-30, gb10-b2).
 pub fn attn_region_bytes(max_seq: usize, max_rows: usize) -> u64 {
+    let align = crate::pass::layout::ALIGN as u64;
     let batch_rows = max_rows.min(crate::pass::batch::MAX_BATCH_ROWS) as u64;
-    let row = attn_scratch_bytes(max_seq, 1).next_multiple_of(crate::pass::layout::ALIGN as u64);
-    attn_scratch_bytes(max_seq, max_rows).max(batch_rows * row)
+    let row = attn_scratch_bytes(max_seq, 1).next_multiple_of(align);
+    attn_scratch_bytes(max_seq, max_rows).next_multiple_of(align) + batch_rows * row
 }
 
 /// Supported Inkling 2 model variants.
@@ -302,6 +314,76 @@ pub struct Config {
     pub cache: CacheFormat,
     /// The format of the dense weights (`J`, `wo`, `head`). Defaults to `Bf16`.
     pub dense: nagaya_mk_cuda::repack::DenseFormat,
+    /// Export the taps of the draft head: the pass copies 4 feature rows for each position at 3 cycles, and the plan counts
+    /// their region in the `work` term (`tap_bytes`). It moves no bit of a row, so it is not in the identity.
+    /// Decided 2026-11-30: these rows are internal to the engine, not ABI lab taps (`Limits.taps` stays empty;
+    /// docs/engine-abi.md, "The features of a drafter are not taps"), because the engine reads them itself per block row.
+    pub taps: bool,
+}
+
+/// The bytes of the region of the taps for blocks of `max_rows` rows: 4 planes of rows of `f32`, then the row factors of
+/// the output row.
+pub const fn tap_bytes(max_rows: usize) -> usize {
+    4 * max_rows * HIDDEN * 4 + max_rows * 4
+}
+
+/// The byte offset of the tap `plane` (0 to 2: the visits of `TAP_VISITS`; 3: the output row `F`) in the region. A plane
+/// holds `max_rows` rows, so an offset does not depend on the rows of a call.
+pub const fn tap_plane_offset(plane: usize, max_rows: usize) -> usize {
+    plane * max_rows * HIDDEN * 4
+}
+
+/// The byte offset of the row factors of the output row, after the 4 planes.
+pub const fn tap_rf_offset(max_rows: usize) -> usize {
+    tap_plane_offset(4, max_rows)
+}
+
+/// The runs whose input row is a tap at 3 cycles: the visits 5, 23 and 41 of the model (the inputs of the layers 5, 11
+/// and 17 of the passes 0, 1 and 2). The tap is the working row that the run before it wrote.
+pub const TAP_VISITS: [usize; 3] = [5, 23, 41];
+
+/// The cycles that the taps serve: the visits above are those of a model that runs 3 passes.
+pub const TAP_CYCLES: usize = 3;
+
+/// What the last call of a pass was, for a read of its taps: its rows, its cycles, and whether the taps were on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TapCall {
+    pub rows: usize,
+    pub cycles: usize,
+    pub taps_on: bool,
+}
+
+/// Check a read of the taps of `rows` rows against the last call (`None`: no call yet, or the last call failed). The
+/// region holds what the last exporting call wrote, so any other read would return stale or unwritten rows.
+pub fn check_tap_read(last: Option<TapCall>, rows: usize) -> Result<(), String> {
+    let Some(call) = last else {
+        return Err(
+            "no call exported taps: the pass has run no call since the open, or the last call failed. Run a \
+                    call at 3 cycles with the taps on, then read its rows"
+                .to_owned(),
+        );
+    };
+    if !call.taps_on {
+        return Err(
+            "the last call ran with the taps off, so the region holds no rows of it. Turn them on with \
+                    Pass::use_taps(true) and run the call again"
+                .to_owned(),
+        );
+    }
+    if call.cycles != TAP_CYCLES {
+        return Err(format!(
+            "the last call ran {} cycles, and the taps are written only at {TAP_CYCLES}. Run the call at {TAP_CYCLES} \
+             cycles",
+            call.cycles
+        ));
+    }
+    if call.rows != rows {
+        return Err(format!(
+            "the last call exported {} rows, and the read names {rows}. Read the rows of the last call",
+            call.rows
+        ));
+    }
+    Ok(())
 }
 
 impl Config {
@@ -480,7 +562,12 @@ pub fn cycles_limit(extra_runs: usize) -> CyclesLimit {
 pub fn limits(config: &Config, llm_weights: u64) -> Limits {
     let ring_bytes = (NUM_SCOREBOARD_EVENTS * 4 + RING_DEV_BYTES) as u64;
     let block_work = (config.max_block * BLOCK_WORK_FLOATS_PER_TOKEN * 4) as u64;
-    let work = block_work + attn_region_bytes(config.max_seq(), config.max_block) + ring_bytes;
+    let taps = if config.taps {
+        tap_bytes(config.max_block) as u64
+    } else {
+        0
+    };
+    let work = block_work + attn_region_bytes(config.max_seq(), config.max_block) + ring_bytes + taps;
     let pinned = (RING_DEV_BYTES + 256 * 24 + STAGING_BYTES) as u64;
     Limits {
         capabilities: vec![
@@ -592,6 +679,10 @@ pub fn identity_numbers(config: &Config) -> BTreeMap<String, String> {
         "attn_decode_chunks".to_owned(),
         nagaya_mk_cuda::attn::DECODE_MAX_CHUNKS.to_string(),
     );
+    // The layout of the device state that a rewind needs: the conv ring and the rows of a sliding plane. The parts that
+    // a snapshot holds do not change (`STATE_LAYOUT`), and the kernels that use the conv ring change `cubin_blake3`.
+    map.insert("conv_ring".to_owned(), CONV_RING.to_string());
+    map.insert("ring_alloc".to_owned(), RING_ALLOC.to_string());
     map.insert("cache".to_owned(), cache_name(config.cache).to_owned());
     if config.dense != nagaya_mk_cuda::repack::DenseFormat::Bf16 {
         map.insert("dense".to_owned(), dense_name(config.dense).to_owned());
@@ -627,6 +718,7 @@ mod tests {
             slots: vec![SLOT_TOKENS],
             max_block: DEFAULT_MAX_BLOCK,
             extra_runs: DEFAULT_EXTRA_RUNS,
+            taps: false,
             cache: DEFAULT_CACHE,
             dense: nagaya_mk_cuda::repack::DenseFormat::Bf16,
         };
@@ -674,6 +766,7 @@ mod tests {
         assert!(
             Config {
                 extra_runs: 12,
+                taps: false,
                 ..base.clone()
             }
             .check()
@@ -682,6 +775,7 @@ mod tests {
         assert!(
             Config {
                 extra_runs: 36,
+                taps: false,
                 ..base.clone()
             }
             .check()
@@ -690,11 +784,11 @@ mod tests {
         assert!(Config { extra_runs: 48, ..base }.check().is_ok());
     }
 
-    /// The bytes of the conv part of one state: 3 rows of 6,656 `f32` values.
-    const CONV_BYTES: u64 = 3 * 6_656 * 4;
-    /// The bytes of the two planes of a sliding state: 1,536 rows of 1,024 values, for the keys and the values.
-    const SLIDING_F32: u64 = 2 * 1_536 * 1_024 * 4;
-    const SLIDING_E4M3: u64 = 2 * 1_536 * 1_024;
+    /// The bytes of the conv rings of one state on the device: 16 rows of 6,656 `f32` values.
+    const CONV_BYTES: u64 = 16 * 6_656 * 4;
+    /// The bytes of the two planes of a sliding state: 1,792 rows of 1,024 values, for the keys and the values.
+    const SLIDING_F32: u64 = 2 * 1_792 * 1_024 * 4;
+    const SLIDING_E4M3: u64 = 2 * 1_792 * 1_024;
 
     #[test]
     fn the_state_plan_holds_eight_full_and_forty_sliding_states() {
@@ -716,36 +810,36 @@ mod tests {
         assert_eq!(plane_rows(409_600, 5), 409_600);
         assert_eq!(
             plane_rows(409_600, 0),
-            1_536,
-            "a ring of the window and a block of 512, with no spill"
+            1_792,
+            "a ring of the window, a block of 512 and a rewind of 8, in whole chunks of 256"
         );
-        assert_eq!(plane_rows(409_600, 24), 1_536, "state 24 is layer 6, a sliding layer");
+        assert_eq!(plane_rows(409_600, 24), 1_792, "state 24 is layer 6, a sliding layer");
         assert_eq!(plane_rows(1_000, 5), 1_024, "a full state rounds up to a chunk of 256");
         assert_eq!(plane_rows(409_600, 29), 409_600, "state 29 is layer 11, a full layer");
     }
 
     #[test]
     fn slot_bytes_are_exact_for_each_length_and_format() {
-        // Each full state holds two planes of `seq` rows of 1,024 values, and each sliding state two planes of 1,536
+        // Each full state holds two planes of `seq` rows of 1,024 values, and each sliding state two planes of 1,792
         // rows. A value is 4 bytes in an f32 cache and 1 byte in an e4m3 cache. Rows are 64-byte multiples.
         let formula =
             |seq: u64, per_value: u64, sliding: u64| 8 * (2 * seq * 1_024 * per_value) + 40 * sliding + 48 * CONV_BYTES;
-        assert_eq!(SLIDING_F32, 12_582_912);
-        assert_eq!(SLIDING_E4M3, 3_145_728);
-        assert_eq!(CONV_BYTES, 79_872);
+        assert_eq!(SLIDING_F32, 14_680_064);
+        assert_eq!(SLIDING_E4M3, 3_670_016);
+        assert_eq!(CONV_BYTES, 425_984);
         let f32_ = CacheFormat::F32;
         let e4m3 = CacheFormat::E4m3;
-        assert_eq!(slot_bytes(32_768, 24, f32_), 2_654_633_984);
-        assert_eq!(slot_bytes(409_600, 24, f32_), 27_350_695_936);
-        assert_eq!(slot_bytes(524_288, 24, f32_), 34_866_888_704);
-        assert_eq!(slot_bytes(32_768, 24, e4m3), 666_533_888);
-        assert_eq!(slot_bytes(409_600, 24, e4m3), 6_840_549_376);
-        assert_eq!(slot_bytes(524_288, 24, e4m3), 8_719_597_568);
+        assert_eq!(slot_bytes(32_768, 24, f32_), 2_755_133_440);
+        assert_eq!(slot_bytes(409_600, 24, f32_), 27_451_195_392);
+        assert_eq!(slot_bytes(524_288, 24, f32_), 34_967_388_160);
+        assert_eq!(slot_bytes(32_768, 24, e4m3), 704_118_784);
+        assert_eq!(slot_bytes(409_600, 24, e4m3), 6_878_134_272);
+        assert_eq!(slot_bytes(524_288, 24, e4m3), 8_757_182_464);
         // A bf16 cache has 2 bytes for each value: between the f32 and the e4m3 cache. Proposed.
         let bf16 = CacheFormat::Bf16;
-        assert_eq!(slot_bytes(32_768, 24, bf16), 1_329_233_920);
-        assert_eq!(slot_bytes(409_600, 24, bf16), 13_677_264_896);
-        assert_eq!(slot_bytes(524_288, 24, bf16), 17_435_361_280);
+        assert_eq!(slot_bytes(32_768, 24, bf16), 1_387_790_336);
+        assert_eq!(slot_bytes(409_600, 24, bf16), 13_735_821_312);
+        assert_eq!(slot_bytes(524_288, 24, bf16), 17_493_917_696);
         for seq in [32_768u64, 409_600, 524_288] {
             assert_eq!(slot_bytes(seq as usize, 24, bf16), formula(seq, 2, 2 * SLIDING_E4M3));
             assert_eq!(slot_bytes(seq as usize, 24, f32_), formula(seq, 4, SLIDING_F32));
@@ -789,7 +883,8 @@ mod tests {
             let plane = seq.next_multiple_of(ATTN_CHUNK_KEYS);
             for p in band_tops(seq) {
                 let full = AttnShape::new(1, p, 0, plane, CacheFormat::F32).unwrap();
-                let sliding = AttnShape::new(1, p, WINDOW, RING_ROWS, CacheFormat::F32).unwrap();
+                // A sliding plane holds `RING_ALLOC` rows on the device (the ring and the spare of a rewind).
+                let sliding = AttnShape::new(1, p, WINDOW, RING_ALLOC, CacheFormat::F32).unwrap();
                 for (what, shape) in [("full", full), ("sliding", sliding)] {
                     assert!(
                         (shape.scratch_floats() * 4) as u64 <= bound,
@@ -806,22 +901,15 @@ mod tests {
     }
 
     #[test]
-    fn the_attention_region_holds_a_block_or_a_batch_of_decode_rows() {
+    fn the_attention_region_holds_a_block_then_a_batch_of_decode_rows() {
+        // The scratch of a block, then the regions of the rows: the two do not overlap.
         let row = (attn_scratch_bytes(131_072, 1)).next_multiple_of(256);
-        assert_eq!(attn_region_bytes(131_072, 1), row);
-        assert_eq!(
-            attn_region_bytes(131_072, 4),
-            attn_scratch_bytes(131_072, 4).max(4 * row)
-        );
-        assert_eq!(
-            attn_region_bytes(131_072, 8),
-            attn_scratch_bytes(131_072, 8).max(8 * row)
-        );
+        let block = |rows: usize| attn_scratch_bytes(131_072, rows).next_multiple_of(256);
+        assert_eq!(attn_region_bytes(131_072, 1), block(1) + row);
+        assert_eq!(attn_region_bytes(131_072, 4), block(4) + 4 * row);
+        assert_eq!(attn_region_bytes(131_072, 8), block(8) + 8 * row);
         // More rows than a batch: the batch term stays at 8 rows.
-        assert_eq!(
-            attn_region_bytes(131_072, 512),
-            attn_scratch_bytes(131_072, 512).max(8 * row)
-        );
+        assert_eq!(attn_region_bytes(131_072, 512), block(512) + 8 * row);
         assert_eq!(attn_region_bytes(0, 4), 0);
     }
 
@@ -911,6 +999,7 @@ mod tests {
             slots: vec![524_288],
             max_block: 512,
             extra_runs: 24,
+            taps: false,
             cache: DEFAULT_CACHE,
             dense: nagaya_mk_cuda::repack::DenseFormat::Bf16,
         };
@@ -919,14 +1008,18 @@ mod tests {
         lim.check().unwrap();
         let bytes = |name: &str| lim.memory.mandatory.iter().find(|t| t.name == name).unwrap().bytes;
         assert_eq!(bytes("weights"), 18_889_360_896);
-        assert_eq!(bytes("kv"), 34_866_888_704);
-        // The work: 512 rows of 65,536 `f32` values, the scratch, and the ring. The tower of images has no reserve.
-        assert_eq!(bytes("work"), 134_217_728 + 415_236_192 + (2_049 * 4 + 262_144));
+        assert_eq!(bytes("kv"), 34_967_388_160);
+        // The work: 512 rows of 65,536 `f32` values, the scratch of the attention (a block of 16 rows at the end of the
+        // slot, aligned, then 8 regions of a decode row of 48 chunks), and the ring. The tower of images has no reserve.
+        assert_eq!(
+            bytes("work"),
+            134_217_728 + (415_236_352 + 8 * 3_244_288) + (2_049 * 4 + 262_144)
+        );
         assert_eq!(bytes("pinned"), 262_144 + 6_144 + 67_108_864);
         assert_eq!(lim.slots.len(), 1);
         assert_eq!(
             (lim.slots[0].count, lim.slots[0].tokens, lim.slots[0].bytes),
-            (1, 524_288, 34_866_888_704)
+            (1, 524_288, 34_967_388_160)
         );
         let cycles = lim.cycles.unwrap();
         assert_eq!((cycles.min, cycles.max, cycles.default), (1, 3, 3));
@@ -958,10 +1051,10 @@ mod tests {
         );
         let names: Vec<&str> = lim.memory.mandatory.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, vec!["weights", "kv", "work", "pinned"]);
-        // The work holds the block rows, the scratch of the attention and the ring, and no reserve for a tower.
+        // The work holds the block rows, the region of the attention and the ring, and no reserve for a tower.
         let work = lim.memory.mandatory[2].bytes;
         let ring = (NUM_SCOREBOARD_EVENTS * 4 + RING_DEV_BYTES) as u64;
-        assert_eq!(work, 256 * 65_536 * 4 + attn_scratch_bytes(409_600, 256) + ring);
+        assert_eq!(work, 256 * 65_536 * 4 + attn_region_bytes(409_600, 256) + ring);
     }
 
     #[test]
@@ -971,6 +1064,7 @@ mod tests {
             slots: vec![SLOT_TOKENS],
             max_block: 256,
             extra_runs: 36,
+            taps: false,
             cache: DEFAULT_CACHE,
             dense: nagaya_mk_cuda::repack::DenseFormat::Bf16,
         };
@@ -986,10 +1080,12 @@ mod tests {
             vec![
                 ("attn_decode_chunks", "48"),
                 ("cache", "f32"),
+                ("conv_ring", "16"),
                 ("cycles", "3"),
                 ("extra_runs", "36"),
                 ("max_block", "256"),
                 ("quant", QUANT_MODE),
+                ("ring_alloc", "1792"),
                 ("ring_rows", "1536"),
                 ("state", "3"),
             ]
@@ -1005,6 +1101,7 @@ mod tests {
             slots: vec![SLOT_TOKENS, 409_600],
             max_block: 256,
             extra_runs: 24,
+            taps: false,
             cache,
             dense: nagaya_mk_cuda::repack::DenseFormat::Bf16,
         }
@@ -1129,5 +1226,46 @@ mod tests {
             let cfg = config_of(format);
             assert_eq!(limits(&cfg, 1_000).parts, parts(cfg.extra_runs, format));
         }
+    }
+
+    /// The region of the taps and its place in the plan (`Pass::open_with_taps` allocates `tap_bytes(max_rows)`, and the
+    /// copy tasks write the planes at these offsets; `op_copy` checks no bound, so the numbers are pinned here).
+    #[test]
+    fn the_tap_region_and_its_work_term_are_pinned() {
+        assert_eq!(tap_bytes(512), 18_876_416);
+        assert_eq!(tap_bytes(1), 4 * 2304 * 4 + 4);
+        let planes: Vec<usize> = (0..4).map(|p| tap_plane_offset(p, 512)).collect();
+        assert_eq!(planes, vec![0, 4_718_592, 9_437_184, 14_155_776]);
+        assert_eq!(tap_rf_offset(512), 18_874_368);
+        assert_eq!(tap_rf_offset(512) + 512 * 4, tap_bytes(512));
+        let work = |taps: bool| {
+            let lim = limits(
+                &Config {
+                    taps,
+                    max_block: 512,
+                    ..config_of(CacheFormat::F32)
+                },
+                1_000,
+            );
+            lim.memory.mandatory.iter().find(|t| t.name == "work").unwrap().bytes
+        };
+        assert_eq!(work(true) - work(false), 18_876_416);
+    }
+
+    /// A read of the taps names the rows of the last call, and that call ran at 3 cycles with the taps on.
+    #[test]
+    fn a_tap_read_must_match_the_last_export() {
+        let ok = TapCall {
+            rows: 17,
+            cycles: TAP_CYCLES,
+            taps_on: true,
+        };
+        assert_eq!(check_tap_read(Some(ok), 17), Ok(()));
+        let err = |last: Option<TapCall>, rows| check_tap_read(last, rows).unwrap_err();
+        assert!(err(None, 17).contains("no call"));
+        assert!(err(Some(ok), 16).contains("17 rows"));
+        assert!(err(Some(TapCall { rows: 1, ..ok }), 17).contains("1 rows"));
+        assert!(err(Some(TapCall { cycles: 4, ..ok }), 17).contains("4 cycles"));
+        assert!(err(Some(TapCall { taps_on: false, ..ok }), 17).contains("taps off"));
     }
 }

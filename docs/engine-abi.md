@@ -2193,6 +2193,10 @@ the oracle have one layout.
 - **The rows of `blocks`.** Each row of `blocks` but the first is also a row of `residual`. The tap gives them in the
   shape that the attention residuals read.
 - **Taps and logit rows.** A tap needs a logit row. A pass with a tap and no logit row gives outputs of no bytes.
+- **The features of a drafter are not taps.** Decided 2026-11-30: the rows that the GB10 engine copies for its own
+  draft head (`Config.taps` of `nagaya-mk-inkling2-sm121`) are internal to that engine, so `limits().taps` stays
+  empty and the rules above do not apply to them. Reason: a drafter's features are internal state that the engine
+  reads itself, for each row of a block, so they are not lab taps.
 
 **Control vectors.** They follow "Control vectors". These rules are of this engine:
 
@@ -3045,12 +3049,15 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
     rows.
     - **The table of rows** (`RowTable`, `protocol.rs`; `MkRowTable` in `megakernel.cu`, 16-byte aligned): the
       address of the positions (`u32` each), the count of rows (1 to 8, equal to the rows of the task), then for each
-      row its `conv` state (the 4 streams of `RunSlot::conv`, at `ROW_CONV_OFFSET_*`), `k_plane`, `v_plane` and
+      row its `conv` rings (the 4 streams of `RunSlot::conv`, at `ROW_CONV_OFFSET_*`), `k_plane`, `v_plane` and
       `plane_rows`. Its `window` is not read yet.
     - **Where an op finds it:** `OP_PROJ` table slot 15 (`PROJ_TABLE_ROWS`; slots 11 to 14 keep row 0's pointers,
       and `pos0` is 0); `OP_OUT_MIX` the state slot 11; the down mode of the expert op its conv-state slot 4.
-    - **The arithmetic:** each row takes its lags from its own state, as the first row of a block, and pushes
-      `[s1, s2, raw]`. The expression of the convolution is the one of the plain form.
+    - **The arithmetic:** each row takes its lags from its own conv ring, as the first row of a block: the ring rows of
+      the positions `p - 3 .. p` of its own position `p` (`CONV_RING` = 16 rows, the raw row of position `q` in the
+      row `q % 16`). It writes its raw row into the ring row of `p` (merged with the slot rewind of `gb10-mtp-rewind`,
+      2026-11-30; before, each row pushed `[s1, s2, raw]` into a state of 3 rows). The expression of the convolution
+      is the one of the plain form.
     - **The checks trap** on: a table that is null or not 16-byte aligned; a count that is 0, over 8 or not the rows
       of the task; a null or misaligned pointer of a row; `plane_rows` that is 0 or not a multiple of 64; on a full
       layer a position at or past `plane_rows`; two rows on one conv state, or (`OP_PROJ`) on one plane;
@@ -3077,10 +3084,15 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
       binding"). On GB10 that form needs `op_attn_decode_row` to take its fields as arguments: a copy of the
       descriptor makes a stack frame, which the build refuses, and one instance of the dispatch spilled 12 to 28
       bytes. Revisit it if the JOINs show in the profile or if more than 8 rows are wanted.
-    - **The scratch of a row:** the region of `ScratchKind::Attn` holds one region of a row for each row, each
-      256-byte aligned. A row is sized for the most chunks at any position of the longest slot. The widened chunk of
-      a full decode row makes the count of chunks a sawtooth: 48 at 12,288 * j - 1. `spec::attn_region_bytes` gives
-      the region, and both the scratch layout and the `work` of the limits take it.
+    - **The scratch of a row:** the region of `ScratchKind::Attn` holds the scratch of a block, then one region of a
+      row for each row, each 256-byte aligned. A row is sized for the most chunks at any position of the longest slot.
+      The widened chunk of a full decode row makes the count of chunks a sawtooth: 48 at 12,288 * j - 1.
+      `spec::attn_region_bytes` gives the region, and both the scratch layout and the `work` of the limits take it.
+      - The two parts do not overlap (found 2026-11-30, lane gb10-b2). A block of 2 to 16 rows writes its partials
+        from the start of the region, and the task of a row keeps its merge counters at the start of its own region.
+        A counter starts at 0 and only its merger sets it back. When the two parts shared bytes, a block at depth (a
+        block of 16 rows past about 4,096 positions in slots of 8,192) left partials in the counters of rows 1 to 7,
+        and the attention of those rows in a later batch never merged. The rows cost 8 * 3,244,288 bytes at most.
     - **The ring:** the pass runs the rows in the order of their slots (Proposed), so one ring serves each set of
       slots. `TABLES` is 2,048: 8 rows at 5 cycles hold 1,418 task tables. A batch of 8 rows has 1,106 tasks at 3
       cycles and 1,706 at 5, under the ring of 2,048.

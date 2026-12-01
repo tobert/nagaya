@@ -266,6 +266,31 @@ fn blocks_before(layer: usize, cycle: usize) -> Vec<Buf> {
     out
 }
 
+/// Check that each visit of `TAP_VISITS` reads `Buf::Xw` and that the run before it writes `Buf::Xw`: the copy of a tap
+/// reads `Xw` after that run. `plans` are the runs of a pass at `TAP_CYCLES` cycles.
+pub fn check_tap_sources(plans: &[RunPlan]) -> Result<(), String> {
+    for v in crate::spec::TAP_VISITS {
+        if v >= plans.len() {
+            return Err(format!(
+                "the tap of visit {v} needs a pass of {} cycles, and the plan has {} runs",
+                crate::spec::TAP_CYCLES,
+                plans.len()
+            ));
+        }
+        let (before, visit) = (&plans[v - 1], &plans[v]);
+        if before.x_out != Buf::Xw || visit.x_in != Buf::Xw {
+            return Err(format!(
+                "the tap of visit {v} copies Buf::Xw, but run {} writes {:?} and visit {v} reads {:?}. Change the copy \
+                 of the taps with the plan of the runs",
+                v - 1,
+                before.x_out,
+                visit.x_in
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The runs of a pass of `cycles` cycles, in the order of `run_layers` of the host form.
 ///
 /// # Panics
@@ -516,7 +541,9 @@ pub enum ScratchKind {
 pub struct ScratchLayout {
     regions: Vec<(ScratchKind, usize, usize)>,
     total: usize,
-    /// The rows of a batch that the region of the attention holds, and the bytes of the region of one row.
+    /// The bytes of the scratch of a block at the start of the region of the attention, the rows of a batch that the
+    /// region holds after it, and the bytes of the region of one row.
+    attn_block_bytes: usize,
     attn_rows: usize,
     attn_row_bytes: usize,
 }
@@ -532,9 +559,10 @@ impl ScratchLayout {
         let head = MatmulShape::new(LOGIT_COLUMNS, HIDDEN)
             .expect("the shape of the head")
             .scratch_floats(max_rows.min(crate::spec::MAX_LOGIT_ROWS));
-        // The attention of a block, or of a batch: one task of 1 row for each row, each with its own region
-        // (review 1 of step 12: the larger of the two).
+        // The attention: the scratch of a block, then the region of each task of 1 row of a batch or of a verify block
+        // (`spec::attn_region_bytes`: the two parts do not overlap).
         let attn_rows = max_rows.min(crate::pass::batch::MAX_BATCH_ROWS);
+        let attn_block_bytes = align(usize::try_from(attn_scratch_bytes(max_seq, max_rows)).expect("fits"));
         let attn_row_bytes = align(usize::try_from(attn_scratch_bytes(max_seq, 1)).expect("fits"));
         let attn = usize::try_from(crate::spec::attn_region_bytes(max_seq, max_rows)).expect("fits");
         let sizes = [
@@ -563,6 +591,7 @@ impl ScratchLayout {
         Self {
             regions,
             total: at,
+            attn_block_bytes,
             attn_rows,
             attn_row_bytes,
         }
@@ -587,8 +616,14 @@ impl ScratchLayout {
         (offset, bytes)
     }
 
-    /// The offset and the bytes of the attention scratch of row `r` of a batch: the region of `ScratchKind::Attn` holds
-    /// one region of a row for each row, one after the other, each `ALIGN`-aligned.
+    /// The offset and the bytes of the attention scratch of a block: the start of the region of `ScratchKind::Attn`.
+    pub fn attn_block(&self) -> (usize, usize) {
+        (self.offset(ScratchKind::Attn), self.attn_block_bytes)
+    }
+
+    /// The offset and the bytes of the attention scratch of the task of row `r` of a batch or of a verify block: after
+    /// the scratch of a block, the region of `ScratchKind::Attn` holds one region of a row for each row, one after the
+    /// other, each `ALIGN`-aligned.
     pub fn attn_row(&self, r: usize) -> (usize, usize) {
         assert!(
             r < self.attn_rows,
@@ -596,7 +631,7 @@ impl ScratchLayout {
             self.attn_rows
         );
         (
-            self.offset(ScratchKind::Attn) + r * self.attn_row_bytes,
+            self.offset(ScratchKind::Attn) + self.attn_block_bytes + r * self.attn_row_bytes,
             self.attn_row_bytes,
         )
     }
@@ -897,13 +932,42 @@ mod tests {
             assert_eq!(region as u64, crate::spec::attn_region_bytes(seq, max_rows));
             for r in 0..rows {
                 let (at, bytes) = s.attn_row(r);
-                assert_eq!(at % 16, 0);
+                assert_eq!(at % ALIGN, 0);
                 assert!(at >= base && at + bytes <= base + region, "{max_rows} rows, row {r}");
                 if r > 0 {
                     let (prev, prev_bytes) = s.attn_row(r - 1);
                     assert!(prev + prev_bytes <= at);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_attention_rows_of_a_batch_lie_past_the_scratch_of_a_block() {
+        // A block of 2 to 16 rows (the split mode) writes its partials from the start of the region, and a task of 1 row
+        // of a batch or of a verify block keeps its merge counters at the start of its own region. The counters start at
+        // 0 and only their merger sets them back, so a partial left in them by an earlier block stops the merge of that
+        // row. Thus no region of a row may share a byte with the scratch of a block.
+        for (max_rows, seq) in [
+            (16, 8_192),
+            (512, 131_072),
+            (8, 131_072),
+            (512, 4_096),
+            (2, 4_096),
+            (1, 4_096),
+        ] {
+            let s = ScratchLayout::new(max_rows, seq);
+            let block_end = s.offset(ScratchKind::Attn) + usize::try_from(attn_scratch_bytes(seq, max_rows)).unwrap();
+            let rows = max_rows.min(crate::pass::batch::MAX_BATCH_ROWS);
+            for r in 0..rows {
+                assert!(
+                    s.attn_row(r).0 >= block_end,
+                    "{max_rows} rows in slots of {seq}: row {r} starts at {}, inside the scratch of a block (to {block_end})",
+                    s.attn_row(r).0
+                );
+            }
+            let (last, last_bytes) = s.attn_row(rows - 1);
+            assert!(last + last_bytes <= s.offset(ScratchKind::Attn) + s.bytes(ScratchKind::Attn));
         }
     }
 
@@ -968,5 +1032,20 @@ mod tests {
         let small = ScratchLayout::new(1, 4096);
         assert_eq!(small.offset(ScratchKind::Proj), 0);
         assert!(small.total_floats() < s.total_floats());
+    }
+
+    /// The copies of the taps read `Xw` after the runs before the visits of `TAP_VISITS`: the run before each visit must
+    /// write `Xw`, and the visit must read it (`Pass::build` refuses a plan that breaks this, with `check_tap_sources`).
+    #[test]
+    fn the_tap_visits_read_the_working_row_that_the_run_before_wrote() {
+        let plans = runs(crate::spec::TAP_CYCLES);
+        for v in crate::spec::TAP_VISITS {
+            assert_eq!(plans[v - 1].x_out, Buf::Xw, "run {} writes the tap of visit {v}", v - 1);
+            assert_eq!(plans[v].x_in, Buf::Xw, "visit {v} reads its tap");
+        }
+        assert_eq!(check_tap_sources(&plans), Ok(()));
+        let mut bad = plans.clone();
+        bad[4].x_out = Buf::B1;
+        assert!(check_tap_sources(&bad).unwrap_err().contains("run 4"));
     }
 }

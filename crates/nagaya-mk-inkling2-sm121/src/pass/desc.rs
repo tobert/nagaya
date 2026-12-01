@@ -553,12 +553,14 @@ pub fn up_table(amax: Option<u64>, qact: u64) -> Result<MkTaskTable, String> {
 }
 
 /// The down op of the experts for `tokens` tokens: `FLAG_PAIRS | FLAG_DOWN`. The input is `8 * tokens` quantized rows.
-/// An item covers `tiles_per_item` of the 36 tiles of a pair, and the count must divide 36.
+/// An item covers `tiles_per_item` of the 36 tiles of a pair, and the count must divide 36. `pos0` is the position of
+/// the first token, for the conv ring (the field `layer`; a pass patches it for each call).
 pub fn down(
     format: ExpertFormat,
     tokens: usize,
     tiles_per_item: usize,
     finisher_items: bool,
+    pos0: usize,
     a: &ExpertAddrs,
     denominator: f32,
 ) -> Result<MkTaskDescriptor, String> {
@@ -596,6 +598,7 @@ pub fn down(
         k: INTERMEDIATE as u32,
         kt: tokens as u32,
         pos0: tiles_per_item as u32,
+        layer: count("position of the first token", pos0)?,
         p0: 1.0,
         p1: denominator,
         ..Default::default()
@@ -923,20 +926,25 @@ mod tests {
                 (36 / tu, tu, 2304, 2304, tokens)
             );
             assert_eq!(u.flags, FLAG_PAIRS | FLAG_UP);
-            let d = down(ExpertFormat::Mxfp8, tokens, td, false, &a, 1.25).unwrap();
+            let d = down(ExpertFormat::Mxfp8, tokens, td, false, 4_097 + tokens, &a, 1.25).unwrap();
             assert_eq!((u.p0, u.p1, d.p0, d.p1), (1.0, 1.5, 1.0, 1.25));
             assert_eq!(d.items as usize, bound * 36 / td);
             assert_eq!(d.pos0 as usize, td);
+            assert_eq!(
+                d.layer as usize,
+                4_097 + tokens,
+                "the position of the first token, for the conv ring"
+            );
             assert_eq!((d.rows as usize, d.k, d.n, d.item_bytes), (8 * tokens, 1152, 2304, 0));
             assert_eq!(d.opcode, OP_EXPERT_MXFP8);
             assert_eq!(d.flags & (FLAG_UP | FLAG_DOWN), FLAG_DOWN);
         }
         // A token has 8 pairs at most, so a decode step has 8 pairs of 4 up items or 12 down items: 32 and 96.
         assert_eq!(up(ExpertFormat::Nvfp4, 1, 1, 9, &a, 1.0).unwrap().items, 32);
-        assert_eq!(down(ExpertFormat::Nvfp4, 1, 3, false, &a, 1.0).unwrap().items, 96);
+        assert_eq!(down(ExpertFormat::Nvfp4, 1, 3, false, 0, &a, 1.0).unwrap().items, 96);
         // With finisher items, a task has one more item for each of the 36 tiles, and `group_items` is their count.
-        let plain = down(ExpertFormat::Nvfp4, 512, 3, false, &a, 1.0).unwrap();
-        let spread = down(ExpertFormat::Nvfp4, 512, 3, true, &a, 1.0).unwrap();
+        let plain = down(ExpertFormat::Nvfp4, 512, 3, false, 0, &a, 1.0).unwrap();
+        let spread = down(ExpertFormat::Nvfp4, 512, 3, true, 0, &a, 1.0).unwrap();
         assert_eq!((plain.group_items, spread.group_items), (0, 36));
         assert_eq!(spread.items, plain.items + 36);
         // A count of tiles that does not divide the 36 tiles of a pair is an error.
@@ -947,7 +955,7 @@ mod tests {
                     .contains("do not divide")
             );
             assert!(
-                down(ExpertFormat::Nvfp4, 1, bad, false, &a, 1.0)
+                down(ExpertFormat::Nvfp4, 1, bad, false, 0, &a, 1.0)
                     .unwrap_err()
                     .contains("do not divide")
             );

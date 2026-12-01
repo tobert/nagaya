@@ -101,7 +101,7 @@ pub fn row_attn_shape(
 mod tests {
     use super::*;
     use crate::pass::layout::ScratchLayout;
-    use crate::spec::{MAX_SLOT_TOKENS, RING_ROWS, WINDOW};
+    use crate::spec::{MAX_SLOT_TOKENS, RING_ALLOC, WINDOW};
     use nagaya_mk_cuda::protocol::ATTN_CHUNK_KEYS;
 
     #[test]
@@ -166,7 +166,8 @@ mod tests {
             let plane = seq.next_multiple_of(ATTN_CHUNK_KEYS);
             for p in [0, seq / 2, seq - 1] {
                 row_attn_shape(p, 0, plane, CacheFormat::E4m3, region).unwrap();
-                row_attn_shape(p, WINDOW, RING_ROWS, CacheFormat::E4m3, region).unwrap();
+                // A sliding plane holds `RING_ALLOC` rows on the device (the ring and the spare of a rewind).
+                row_attn_shape(p, WINDOW, RING_ALLOC, CacheFormat::E4m3, region).unwrap();
             }
         }
         let e = row_attn_shape(100_000, 0, 131_072, CacheFormat::F32, 64).unwrap_err();

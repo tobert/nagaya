@@ -40,10 +40,12 @@
 //   taps   The merge writes the raw taps to the scratch, `[rows][32]` for the key and again for the value.
 //   k, v   The merge writes the raw rows to the scratch, `[rows][1024]`. The item that merges the last tile of a head (the
 //          taps tile too, on a full layer) runs the finisher: for each row, the short convolution with the
-//          3 rows before it (the raw rows of the block, then the conv state), then the clip of the key to 22.627417 or the
+//          3 rows before it (the raw rows of the block, then the conv ring), then the clip of the key to 22.627417 or the
 //          rms of the value, written to the cache of the attention (see `cache_layout.cuh`): row `pos0 + row` of the head, modulo `layer` rows on a
 //          sliding layer, in f32 (FLAG_F32), bf16 (FLAG_BF16) or e4m3 with a unit scale (no flag).
-//          After the last row it pushes the last 3 raw rows into the conv state. A sliding layer has a fixed
+//          The conv state is a ring of MK_CONV_RING raw rows: position `p` is the row `p % MK_CONV_RING`. The rows
+//          before the block are those of `pos0 - 3 .. pos0`. After the last row the finisher writes the raw rows of the
+//          last `min(rows, MK_CONV_RING)` positions into the ring. A sliding layer has a fixed
 //          convolution (`[1024][4]`, tap 3 on the current row, divisor sqrt(5)). A full layer has a dynamic one
 //          (`[4][1024]` plus the 4 taps of the head, lag 0 on the current row, divisor 3).
 //
@@ -60,7 +62,7 @@
 //
 // The rows form (FLAG_ROWS, the first cubins only): each of the 1 to 8 rows is one token of its own context. The slot
 // MK_PROJ_TABLE_ROWS of the table holds the address of a table of rows (`RowTable`): the position of the row, and its
-// conv state, planes and plane rows. Row r reads and pushes its own conv state as a block of one token does, and writes
+// conv ring, planes and plane rows. Row r reads and writes its own conv ring at its own position as a block of one token does, and writes
 // its own position in its own plane. The slots 11 to 14 keep the pointers of row 0, so that the checks stay true. pos0 is 0.
 //
 // The table slots are named in `src/protocol.rs` (`PROJ_TABLE_*`).
@@ -209,9 +211,9 @@ __device__ __forceinline__ void pr_finish_q(const MkTaskDescriptor& task, const 
 }
 
 // The finisher of one head of k or of v: the short convolution over the raw rows of the block and the conv state, then
-// the clip of a key or the rms of a value, written to the slot rows. Then the last 3 raw rows go into the conv state.
-// In the rows form each row is a block of one token: its lags are its own state, it writes the row of its own plane at its own
-// position, and it pushes its own state (`s1`, `s2`, and its raw row).
+// the clip of a key or the rms of a value, written to the slot rows. Then the last raw rows go into the conv ring.
+// In the rows form each row is a block of one token: its lags are the ring rows of its own conv ring at its own position,
+// it writes the row of its own plane at its own position, and it writes its raw row into the ring row of that position.
 __device__ __forceinline__ void pr_finish_kv(const MkTaskDescriptor& task, const MkTaskTable* table, bool key,
                                              uint32_t head, bool full) {
     const float* raw = pr_raw(task, key ? 0 : 1);
@@ -223,14 +225,17 @@ __device__ __forceinline__ void pr_finish_kv(const MkTaskDescriptor& task, const
     const bool rows_form = pr_rows_form(task);
     const uint32_t rsel = worker_id() >> 7;
     const uint32_t channel = head * PR_HEAD_DIM + (worker_id() & (PR_HEAD_DIM - 1));
-    // The three rows before the block, oldest first. The rows form reads them again for each row.
+    // The three rows before the block, oldest first: the ring rows of the positions `pos0 - 3 .. pos0`. The unsigned
+    // wrap below position 0 gives the rows 13 to 15, which hold zeros until a pass reaches position 13. The rows form
+    // reads them again for each row, from its own ring at its own position.
+    const uint32_t pos0 = task.pos0;
     float s0 = 0.0f;
     float s1 = 0.0f;
     float s2 = 0.0f;
     if (!rows_form) {
-        s0 = __ldcg(state + channel);
-        s1 = __ldcg(state + PR_KV_WIDTH + channel);
-        s2 = __ldcg(state + 2 * PR_KV_WIDTH + channel);
+        s0 = __ldcg(state + ((pos0 - 3) & (MK_CONV_RING - 1)) * PR_KV_WIDTH + channel);
+        s1 = __ldcg(state + ((pos0 - 2) & (MK_CONV_RING - 1)) * PR_KV_WIDTH + channel);
+        s2 = __ldcg(state + ((pos0 - 1) & (MK_CONV_RING - 1)) * PR_KV_WIDTH + channel);
     }
     float w[4];
     for (uint32_t i = 0; i < 4; ++i) {
@@ -254,9 +259,9 @@ __device__ __forceinline__ void pr_finish_kv(const MkTaskDescriptor& task, const
             row_out = reinterpret_cast<uint8_t*>(key ? entry.k_plane : entry.v_plane);
             row_position = pr_position(task, table, r);
             row_plane_rows = entry.plane_rows;
-            s0 = __ldcg(row_state + channel);
-            s1 = __ldcg(row_state + PR_KV_WIDTH + channel);
-            s2 = __ldcg(row_state + 2 * PR_KV_WIDTH + channel);
+            s0 = __ldcg(row_state + ((row_position - 3) & (MK_CONV_RING - 1)) * PR_KV_WIDTH + channel);
+            s1 = __ldcg(row_state + ((row_position - 2) & (MK_CONV_RING - 1)) * PR_KV_WIDTH + channel);
+            s2 = __ldcg(row_state + ((row_position - 1) & (MK_CONV_RING - 1)) * PR_KV_WIDTH + channel);
         }
         float result = 0.0f;
         if (valid) {
@@ -283,11 +288,9 @@ __device__ __forceinline__ void pr_finish_kv(const MkTaskDescriptor& task, const
                 result = (sum + x) / __uint_as_float(0x400f1bbdu);
             }
             if (rows_form) {
-                // The state after a block of this one row: `s1`, `s2` and the raw row. Only this thread reads and writes
-                // these channels of this state.
-                row_state[channel] = s1;
-                row_state[PR_KV_WIDTH + channel] = s2;
-                row_state[2 * PR_KV_WIDTH + channel] = x;
+                // The ring after a block of this one row: its raw row in the ring row of its position, which is none of
+                // the 3 rows read above (MK_CONV_RING > 3). Only this thread reads and writes these channels of this ring.
+                __stcg(row_state + (row_position & (MK_CONV_RING - 1)) * PR_KV_WIDTH + channel, x);
             }
         }
         const float total = pr_head_sum(result * result, slot);
@@ -300,14 +303,13 @@ __device__ __forceinline__ void pr_finish_kv(const MkTaskDescriptor& task, const
         }
     }
     worker_sync();
-    // The conv state after the block: the last 3 of the three old rows and the raw rows. The rows form has pushed each state.
-    if (rsel == 0 && !rows_form) {
-        for (uint32_t j = 0; j < 3; ++j) {
-            const uint32_t index = rows + j;
-            const float v = index < 3 ? (index == 0 ? s0 : (index == 1 ? s1 : s2))
-                                      : __ldcg(raw + static_cast<uint64_t>(index - 3) * PR_KV_WIDTH + channel);
-            state[j * PR_KV_WIDTH + channel] = v;
-        }
+    // The conv ring after the block: the raw rows of the last `min(rows, MK_CONV_RING)` positions, each in the row of its
+    // position. The reads of the ring rows above are done: each worker read its rows before the barrier. The rows form
+    // has written the ring row of each row in the loop above.
+    static_assert(MK_WORKERS == 2 * PR_HEAD_DIM, "two workers for each channel of a head: rsel is 0 or 1");
+    for (uint32_t r = (rows > MK_CONV_RING ? rows - MK_CONV_RING : 0) + rsel; !rows_form && r < rows; r += 2) {
+        __stcg(state + ((pos0 + r) & (MK_CONV_RING - 1)) * PR_KV_WIDTH + channel,
+               __ldcg(raw + static_cast<uint64_t>(r) * PR_KV_WIDTH + channel));
     }
     worker_sync();
 }

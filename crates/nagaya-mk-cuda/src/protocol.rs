@@ -359,12 +359,13 @@ pub struct RowTable {
 /// The slot of the task table of `OP_PROJ` that holds the address of the [`RowTable`] under [`FLAG_ROWS`].
 pub const PROJ_TABLE_ROWS: usize = 15;
 
-/// The byte offsets of the 4 conv states in the conv buffer of a run (`RunSlot::conv`): k, v, attn, mlp. Each state is 3
-/// rows of `f32`, and the widths are 1,024, 1,024, 2,304 and 2,304.
+/// The byte offsets of the 4 conv rings in the conv buffer of a run (`RunSlot::conv`): k, v, attn, mlp. Each ring is
+/// [`CONV_RING`] rows of `f32`, and the widths are 1,024, 1,024, 2,304 and 2,304. A row of the rows form reads and writes
+/// the ring rows of its own position, as a block does.
 pub const ROW_CONV_OFFSET_K: usize = 0;
-pub const ROW_CONV_OFFSET_V: usize = 3 * 1024 * 4;
-pub const ROW_CONV_OFFSET_ATTN: usize = 6 * 1024 * 4;
-pub const ROW_CONV_OFFSET_MLP: usize = 6 * 1024 * 4 + 3 * 2304 * 4;
+pub const ROW_CONV_OFFSET_V: usize = CONV_RING * 1024 * 4;
+pub const ROW_CONV_OFFSET_ATTN: usize = 2 * CONV_RING * 1024 * 4;
+pub const ROW_CONV_OFFSET_MLP: usize = 2 * CONV_RING * 1024 * 4 + CONV_RING * 2304 * 4;
 
 /// The slot of the pointer to the amax of each expert (`f32`, 128 of them) in the table of `OP_EXPERT_NVFP4`.
 pub const EXPERT_TABLE_AMAX: usize = 0;
@@ -406,6 +407,7 @@ pub const DENSE_CONSTANTS: &[(&str, usize)] = &[
     ("OUT_MIX_TABLE_QUERY", OUT_MIX_TABLE_QUERY),
     ("OUT_MIX_FINISH_ROWS", OUT_MIX_FINISH_ROWS),
     ("GATE_UP_NORM_ROWS", GATE_UP_NORM_ROWS),
+    ("CONV_RING", CONV_RING),
 ];
 
 /// The most rows of one `OP_MATMUL_BF16` task. The op loops over tiles of 16 rows.
@@ -432,7 +434,7 @@ pub const PROJ_TABLE_REL_SCALE: usize = 8;
 /// The convolution weights (`bf16`): `[1024][4]` on a sliding layer, `[4][1024]` on a full layer.
 pub const PROJ_TABLE_K_CONV: usize = 9;
 pub const PROJ_TABLE_V_CONV: usize = 10;
-/// The conv states (`f32`, `[3][1024]`, the oldest row first). The op reads them and writes them after the block.
+/// The conv states (`f32`, rings `[CONV_RING][1024]`). The op reads the rows before the block and writes its last rows.
 pub const PROJ_TABLE_K_STATE: usize = 11;
 pub const PROJ_TABLE_V_STATE: usize = 12;
 /// The planes of the cache of the key and of the value (`f32` or `e4m3`, the layout of `src/attn.rs`).
@@ -443,7 +445,7 @@ pub const PROJ_TABLE_V_OUT: usize = 14;
 // as `OP_MIX` has it: the planes of the blocks, then `r` at the slot `depth - 1`.
 /// The row factors of the rows of the stack: the slots 5 to 9.
 pub const OUT_MIX_TABLE_STACK_RF: usize = 5;
-/// The weight of the attention convolution (`bf16`, `[2304][4]`) and its state (`f32`, `[3][2304]`, oldest row first).
+/// The weight of the attention convolution (`bf16`, `[2304][4]`) and its state (`f32`, a ring `[CONV_RING][2304]`).
 pub const OUT_MIX_TABLE_CONV: usize = 10;
 pub const OUT_MIX_TABLE_STATE: usize = 11;
 /// The norm weight of `h_e` (`f32`, 2304; 0 without `FLAG_NORM`).
@@ -452,6 +454,11 @@ pub const OUT_MIX_TABLE_NORM: usize = 12;
 pub const OUT_MIX_TABLE_OUT: usize = 13;
 /// The query of the mix of the MLP input (`f32`, 2304).
 pub const OUT_MIX_TABLE_QUERY: usize = 14;
+/// The rows of the ring of a conv state that `OP_PROJ` (k and v), `OP_OUT_MIX` and the DOWN mode of the expert ops keep:
+/// the raw row of position `p` is the row `p % CONV_RING`. An op reads the rows of `pos0 - 3 .. pos0` and writes the rows
+/// of its last `min(rows, CONV_RING)` positions, so a rewind of the token count by up to `CONV_RING - 3` rows needs no
+/// save of the state. A power of two: the kernels index with a mask.
+pub const CONV_RING: usize = 16;
 /// The rows that one finisher item of `OP_OUT_MIX` runs (the items after the 576 of the matmul).
 pub const OUT_MIX_FINISH_ROWS: usize = 2;
 /// The rows that one norm item of `OP_GATE_UP` runs (the items after the 36 of the gate, with `FLAG_NORM`).

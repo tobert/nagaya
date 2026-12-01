@@ -71,6 +71,14 @@ impl Owner {
         Ok(())
     }
 
+    fn open_pass_with_taps(&mut self, config: &PassConfig) -> Result<(), String> {
+        // SAFETY: as in `open_pass`.
+        let (device, weights): (&'static CudaDevice, &'static DeviceWeights<'static>) =
+            unsafe { (&*self.device, self.weights.as_ref().expect("the weights are loaded")) };
+        self.pass = Some(Pass::open_with_taps(device, weights, config)?);
+        Ok(())
+    }
+
     fn open_pass(&mut self, config: &PassConfig) -> Result<(), String> {
         // SAFETY: as in `load_weights`: the device and the weights live until `release` drops the pass first.
         let (device, weights): (&'static CudaDevice, &'static DeviceWeights<'static>) =
@@ -243,13 +251,18 @@ impl Inkling2Sm121Engine {
             return Err(message);
         }
         let extra_cycles = 1 + config.extra_runs / spec::CYCLE_LAYERS;
-        owner.open_pass(&PassConfig {
+        let pass_config = PassConfig {
             seqs: config.seqs(),
             max_rows: config.max_block,
             max_cycles: extra_cycles,
             profile: false,
             format: config.cache,
-        })?;
+        };
+        if config.taps {
+            owner.open_pass_with_taps(&pass_config)?;
+        } else {
+            owner.open_pass(&pass_config)?;
+        }
         // The pre-check counted the planned bytes against the free bytes. After the allocations the GPU must still hold
         // a floor of free memory, because the free bytes of a unified memory are the memory of the machine.
         let counted = owner.weights_bytes() + owner.pass().slots.iter().map(|slot| slot.bytes() as u64).sum::<u64>();
@@ -635,7 +648,7 @@ impl Parts for Inkling2Sm121Engine {
             self.held.wrote_count(slot, count);
             return WriteResult::Ok;
         }
-        if let Err(message) = self.owner.pass().slots[slot].write_conv(which.state(), bytes) {
+        if let Err(message) = self.owner.pass_mut().slots[slot].write_conv(which.state(), bytes) {
             self.fail_slot(slot, message);
             return WriteResult::Failed;
         }
@@ -724,6 +737,35 @@ impl Parts for Inkling2Sm121Engine {
 }
 
 impl Inkling2Sm121Engine {
+    /// Lower the token count of the slot of `state` to `n` after a block of drafts whose rows above `n` the sampler
+    /// refused. Every state a row writes is keyed by its position, so nothing is saved or run again: the next pass
+    /// writes over the refused rows before it reads them, and no read or snapshot reaches a row above the count. The
+    /// count goes back by at most one block (8 rows) from the end of the farthest pass since the last clear or restore,
+    /// and never below a restored count (`crate::rewind`). A refused call changes nothing.
+    ///
+    /// Proposed: an engine method, not yet the `Drafts` capability of `nagaya-abi`, which belongs to the stage of the
+    /// decode loop.
+    pub fn rewind(&mut self, state: State, n: u64) -> WriteResult {
+        self.guard();
+        self.last_error = None;
+        let slot = match self.held.check_rewind(state, n) {
+            Ok(slot) => slot,
+            Err(message) => return self.refuse(message),
+        };
+        if self.poisoned(slot) {
+            return self.refuse(Self::poisoned_message(slot));
+        }
+        if let Err(message) = self.owner.pass_mut().rewind(slot, n as usize) {
+            // The held rules and the slot keep the same reach, so this is a defect; the slot did not change.
+            return self.refuse(format!(
+                "the held state allows the rewind of slot {slot} to {n}, and the device slot refuses it: {message}. \
+                 This is a defect of the engine: report it"
+            ));
+        }
+        self.held.rewind(slot, n);
+        WriteResult::Ok
+    }
+
     /// Read the rows `from` to `from + n` of a row part of `slot` into `out`.
     fn read_rows(&self, slot: usize, part: Part, from: u64, n: u64, out: &mut [u8]) -> Result<(), String> {
         let value = matches!(part, Part::V(_));

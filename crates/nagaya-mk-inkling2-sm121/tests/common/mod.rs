@@ -177,8 +177,13 @@ pub mod gpu {
         });
     }
 
-    /// The bytes of the conv buffer of a run: the 4 streams (k, v, attn, mlp), 3 rows of `f32` each.
-    pub const CONV_BYTES: usize = nagaya_mk_cuda::protocol::ROW_CONV_OFFSET_MLP + 3 * 2304 * 4;
+    /// The bytes of the conv buffer of a run: the 4 streams (k, v, attn, mlp), a ring of `CONV_RING` rows of `f32` each.
+    pub const CONV_BYTES: usize =
+        nagaya_mk_cuda::protocol::ROW_CONV_OFFSET_MLP + nagaya_mk_cuda::protocol::CONV_RING * 2304 * 4;
+
+    /// The positions of the rows of a rows-form gate: each row reads and writes the ring rows of its own position, so the
+    /// rows sit at other places of their rings, around the wrap of position 0 and of the ring (16), and far out.
+    pub const ROW_POSITIONS: [usize; 8] = [3, 14, 0, 4_097, 22, 1, 31, 15];
 
     /// One slot of the rows form: a conv buffer, two planes, and the plane rows. The planes of an op that has none (`OP_OUT_MIX`
     /// and the down op) are 0.

@@ -54,6 +54,7 @@ fn d2_mxfp8_dense_is_coherent_and_faster_at_short_and_long_context() {
         extra_runs: spec::DEFAULT_EXTRA_RUNS,
         cache: CacheFormat::E4m3,
         dense: DenseFormat::Mxfp8,
+        taps: false,
     };
     let t_open = Instant::now();
     let mut engine = open(cfg);

@@ -99,19 +99,19 @@ fn tokens_each_second_of_a_batch_at_1_2_4_and_8_rows() {
         let conv = latency_support::seeded_conv(31);
         let row = format.row_bytes() * nagaya_mk_inkling2_sm121::spec::KV_HEADS;
         for slot in pass.slots.iter_mut() {
-            for run in &slot.runs {
+            // A write of the conv rows stages them in the slot (`Slot::write_conv` takes the slot mutably), so the loop
+            // takes the fields of each run first.
+            let runs: Vec<(usize, usize, usize)> =
+                slot.runs.iter().map(|r| (r.state, r.window, r.plane_rows)).collect();
+            for (state, window, plane_rows) in runs {
                 // A sliding run keeps the last rows of its ring; a full run keeps every row from 0.
-                let from = if run.window != 0 {
-                    p.saturating_sub(run.plane_rows)
-                } else {
-                    0
-                };
+                let from = if window != 0 { p.saturating_sub(plane_rows) } else { 0 };
                 let n = p - from;
-                slot.write_cells(run.state, false, from, n, &keys[from * row..p * row])
+                slot.write_cells(state, false, from, n, &keys[from * row..p * row])
                     .unwrap_or_else(|e| panic!("{e}"));
-                slot.write_cells(run.state, true, from, n, &values[from * row..p * row])
+                slot.write_cells(state, true, from, n, &values[from * row..p * row])
                     .unwrap_or_else(|e| panic!("{e}"));
-                slot.write_conv(run.state, &conv).unwrap_or_else(|e| panic!("{e}"));
+                slot.write_conv(state, &conv).unwrap_or_else(|e| panic!("{e}"));
             }
             slot.set_position(p).unwrap_or_else(|e| panic!("{e}"));
         }

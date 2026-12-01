@@ -4,8 +4,9 @@
 
 #![cfg(feature = "cuda")]
 
+use nagaya_mk_cuda::protocol::CONV_RING;
 use nagaya_mk_cuda::protocol::{ROW_CONV_OFFSET_ATTN, ROW_CONV_OFFSET_K, ROW_CONV_OFFSET_MLP, ROW_CONV_OFFSET_V};
-use nagaya_mk_inkling2_sm121::pass::slot::{CONV_BYTES, conv_offset};
+use nagaya_mk_inkling2_sm121::pass::slot::{CONV_RING_BYTES, conv_offset};
 
 #[test]
 fn the_conv_offsets_of_the_kernels_are_those_of_the_conv_buffer_of_a_run() {
@@ -13,5 +14,5 @@ fn the_conv_offsets_of_the_kernels_are_those_of_the_conv_buffer_of_a_run() {
     assert_eq!(conv_offset(1), ROW_CONV_OFFSET_V);
     assert_eq!(conv_offset(2), ROW_CONV_OFFSET_ATTN);
     assert_eq!(conv_offset(3), ROW_CONV_OFFSET_MLP);
-    assert_eq!(CONV_BYTES, ROW_CONV_OFFSET_MLP + 3 * 2304 * 4);
+    assert_eq!(CONV_RING_BYTES, ROW_CONV_OFFSET_MLP + CONV_RING * 2304 * 4);
 }

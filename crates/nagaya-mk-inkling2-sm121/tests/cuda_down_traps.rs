@@ -29,7 +29,7 @@ const VARIABLE: &str = "NAGAYA_DOWN_VARIANT";
 const TEST: &str = "a_task_that_the_rows_form_cannot_run_traps_and_a_good_task_runs";
 
 /// The variants: a name, and whether the launch must run.
-const VARIANTS: [(&str, bool); 14] = [
+const VARIANTS: [(&str, bool); 16] = [
     // The plain form runs in the first kernel and in the block kernel.
     ("plain", true),
     ("block_plain", true),
@@ -46,6 +46,8 @@ const VARIANTS: [(&str, bool); 14] = [
     // Two tokens on one conv buffer race; a conv buffer of 0; more than 8 tokens.
     ("rows_shared_conv", false),
     ("rows_conv_zero", false),
+    ("rows_positions_zero", false),
+    ("rows_positions_align", false),
     ("rows_over", false),
 ];
 
@@ -95,7 +97,16 @@ fn child(variant: &str) {
             "rows_conv_zero" => (conv, 0),
             _ => (conv, zeros(CONV_BYTES)),
         };
-        let (row_table, _) = upload_row_table(&dev, &[0, 0], &[slot(first), slot(second)]);
+        let (row_table, positions) = upload_row_table(&dev, &[0, 0], &[slot(first), slot(second)]);
+        // The address of the positions is the first word of the header: each row reads its position for the conv ring.
+        let bad_positions = match variant {
+            "rows_positions_zero" => Some(0u64),
+            "rows_positions_align" => Some(positions + 2),
+            _ => None,
+        };
+        if let Some(bad) = bad_positions {
+            unsafe { dev.copy_htod(row_table, (&raw const bad).cast(), 8) }.unwrap();
+        }
         let count = match variant {
             "rows_count_zero" => Some(0u32),
             "rows_count_other" => Some(1),

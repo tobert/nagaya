@@ -1,13 +1,15 @@
 //! A pass of the model on the device: the embedding, the runs, the output residual and the head (`cuda` feature).
 //!
-//! One launch of one ring runs the whole pass: 1 + the tasks of the runs + 2 tasks. The DOWN op of each run writes the
+//! One launch of one ring runs the whole pass: 1 + the tasks of the runs + 2 tasks (+ 5 copies with taps). The DOWN op of each run writes the
 //! row factors of the row that it wrote, so no task waits for the host. The waits come from the ranges that each task
 //! declares (`nagaya_mk_cuda::graph`).
 //!
 //! One thread owns a pass. A pass holds several slots. A call names its slot, its count of cycles and the rows that give
 //! logits, or it is a batch of decode rows (`Pass::run_batch`): one token on each of several slots. A launch that fails
-//! poisons the slots of the call, and the pass refuses the next call on such a slot until the slot is cleared. The pass
-//! allocates nothing in a call: the arena, the scratch and the slots exist from the open.
+//! poisons the slots of the call, and the pass refuses the next call on such a slot until the slot is cleared. A call
+//! allocates no device memory: the arena, the scratch, the slots and the region of the taps exist from the open. It does
+//! allocate on the host: the bytes of the ids, the logits it returns, and the tags of a list it activates; `tap_rows`
+//! returns host vectors of the rows it reads.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -22,11 +24,16 @@ use super::arena::Arena;
 use super::batch::{MAX_BATCH_ROWS, row_attn_shape, row_table, slot_order};
 use super::desc::{self, MixTable};
 use super::dev::Dev;
-use super::layout::{Buf, LOGIT_COLUMNS, MAX_CYCLES, RunPlan, ScratchKind, ScratchLayout, TaskKind, runs};
+use super::layout::{
+    Buf, LOGIT_COLUMNS, MAX_CYCLES, RunPlan, ScratchKind, ScratchLayout, TaskKind, check_tap_sources, runs,
+};
 use super::run::{BLOCK_FORM_ROWS_ABOVE, BLOCK_KERNEL_ROWS_ABOVE, BatchRun, RunEnv, StepShape, TableSet, run_tasks};
 use super::slot::Slot;
 use super::weights::DeviceWeights;
-use crate::spec::{CYCLE_LAYERS, CYCLE_START, HIDDEN, LOGITS, MAX_LOGIT_ROWS};
+use crate::spec::{
+    CYCLE_LAYERS, CYCLE_START, HIDDEN, LOGITS, MAX_LOGIT_ROWS, TapCall, check_tap_read, tap_bytes, tap_plane_offset,
+    tap_rf_offset,
+};
 
 /// The tables that a pass can hold: the embedding, 12 for each run of 5 cycles at most, and the output residual and head.
 /// A batch of 8 rows at 5 cycles holds 1,418: one more ATTN table for each row after the first, and a table of rows of
@@ -116,6 +123,18 @@ fn weight_bytes(kind: TaskKind, plan: &RunPlan, rows: usize) -> usize {
     }
 }
 
+/// An `OP_COPY` task: `items` items of `n` floats from `from` to `to`.
+fn copy_desc(to: u64, from: u64, items: usize, n: usize) -> nagaya_mk_cuda::protocol::MkTaskDescriptor {
+    nagaya_mk_cuda::protocol::MkTaskDescriptor {
+        opcode: nagaya_mk_cuda::protocol::OP_COPY,
+        items: items as u32,
+        a: to,
+        b: from,
+        n: n as u32,
+        ..Default::default()
+    }
+}
+
 /// The lists that the pass keeps. A list holds a few hundred tasks, so the bound costs little host memory. A call that
 /// needs a list that the bound dropped builds it again.
 pub const MAX_BUILT: usize = 64;
@@ -137,6 +156,8 @@ struct ShapeKey {
     /// A list also depends on whether the device holds a block cubin (the finisher items of the down op), which the
     /// key does not hold: a device keeps or lacks its block cubin for the whole life of a pass.
     block: bool,
+    /// The list holds the copy tasks of the taps (`Pass::open_with_taps`, 3 cycles only).
+    taps: bool,
 }
 
 /// The first row and the count of rows of the span that holds `logit_rows`, a list of rows below `rows`.
@@ -248,6 +269,37 @@ pub struct Pass<'d> {
     clock: u64,
     /// The host time of the last call.
     pub host: HostTime,
+    /// The region of the taps (`TapLayout`), from `open_with_taps`.
+    taps: Option<Dev<'d>>,
+    taps_on: bool,
+    /// The last call that ran to its end, for `tap_rows`: `None` before the first call and after a failed one.
+    last_call: Option<TapCall>,
+}
+
+pub use crate::spec::{TAP_CYCLES, TAP_VISITS};
+
+/// The rows that a pass exports as taps for the draft head (`docs/gb10-research.md`, D1; `Pass::open_with_taps`). A row `r`
+/// of a block gives the features of its position: the inputs of the visits 5, 23 and 41, and the output of the last mix.
+#[derive(Clone, Debug)]
+pub struct TapRows {
+    pub rows: usize,
+    /// `[3][rows][HIDDEN]`: the working rows entering the visits of `TAP_VISITS`, in `f32`.
+    pub visits: Vec<f32>,
+    /// `[rows][HIDDEN]`: the row `F` before the final norm, and its row factors `[rows]`.
+    pub last: Vec<f32>,
+    pub last_rf: Vec<f32>,
+}
+
+impl TapRows {
+    /// The features of row `r` as 4 rows of `HIDDEN` values: the three visit rows, then the final-norm output
+    /// `w[k] * (F[k] * rf)` (the order of `ops::rms_norm`) with the weight `norm` of the final norm.
+    pub fn features(&self, r: usize, norm: &[f32]) -> [Vec<f32>; 4] {
+        let row =
+            |plane: usize| self.visits[(plane * self.rows + r) * HIDDEN..(plane * self.rows + r + 1) * HIDDEN].to_vec();
+        let f = &self.last[r * HIDDEN..(r + 1) * HIDDEN];
+        let last = f.iter().zip(norm).map(|(v, w)| w * (v * self.last_rf[r])).collect();
+        [row(0), row(1), row(2), last]
+    }
 }
 
 impl<'d> Pass<'d> {
@@ -363,6 +415,9 @@ impl<'d> Pass<'d> {
             loaded: None,
             clock: 0,
             host: HostTime::default(),
+            taps: None,
+            taps_on: false,
+            last_call: None,
         })
     }
 
@@ -404,6 +459,17 @@ impl<'d> Pass<'d> {
     /// The count of tasks of the loaded ring at the width of the pass, with the JOINs that the graph put in.
     pub fn planned_tasks(&self) -> usize {
         self.ring.planned(self.grid).len()
+    }
+
+    /// Lower the position of slot `slot` to `to` after a block of drafts (`Slot::rewind`): by at most one block from
+    /// the end of its farthest pass. The rows above `to` stay, and the next call writes over them before it reads them.
+    /// A refused call changes nothing.
+    pub fn rewind(&mut self, slot: usize, to: usize) -> Result<(), String> {
+        let count = self.slots.len();
+        let state = self.slots.get_mut(slot).ok_or_else(|| {
+            format!("the pass has {count} slots, and the call names slot {slot}. Name a slot below {count}")
+        })?;
+        state.rewind(to).map_err(|why| format!("slot {slot}: {why}"))
     }
 
     /// Drop the rings of all shapes. The next call builds its ring again.
@@ -485,7 +551,7 @@ impl<'d> Pass<'d> {
         self.host = HostTime::default();
         let result = self.run_with(slot, cycles, ids, logit_first, logit_span, pos0);
         if result.is_ok() {
-            self.slots[slot].position += rows;
+            self.slots[slot].ran(rows);
         }
         if let Some(launch) = self.launches.last() {
             self.host.prep = self.ring.last_prep();
@@ -569,7 +635,11 @@ impl<'d> Pass<'d> {
             logit_first: 0,
             logit_span: n,
             block: false,
+            // A batch writes no taps: a drafting job never joins a batch (DFlash2 design). The region keeps the rows
+            // of the last block call, and `last_call` is cleared below so that no read returns them as this call's.
+            taps: false,
         };
+        self.last_call = None;
         let result = self
             .arena
             .ids
@@ -577,7 +647,7 @@ impl<'d> Pass<'d> {
             .and_then(|()| self.launch_key(key, &positions, &slots[..n]));
         if result.is_ok() {
             for s in &slots[..n] {
-                self.slots[*s].position += 1;
+                self.slots[*s].ran(1);
             }
         }
         if let Some(launch) = self.launches.last() {
@@ -605,6 +675,8 @@ impl<'d> Pass<'d> {
         pos0: usize,
     ) -> Result<Vec<f32>, String> {
         let rows = ids.len();
+        // A read of the taps after this call is refused unless the call runs to its end (`check_tap_read`).
+        self.last_call = None;
         self.arena
             .ids
             .write(0, &ids.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>())?;
@@ -618,8 +690,16 @@ impl<'d> Pass<'d> {
             logit_first,
             logit_span,
             block: rows > BLOCK_FORM_ROWS_ABOVE,
+            taps: self.taps_on && cycles == TAP_CYCLES,
         };
-        self.launch_key(key, &[pos0], &[slot])
+        let logits = self.launch_key(key, &[pos0], &[slot])?;
+        // Only a call that returns its result counts for `tap_rows`.
+        self.last_call = Some(TapCall {
+            rows,
+            cycles,
+            taps_on: self.taps_on,
+        });
+        Ok(logits)
     }
 
     /// Put the ring of `key` in place for the rows at `positions` (the first row of a block, or each row of a batch),
@@ -683,11 +763,12 @@ impl<'d> Pass<'d> {
         Ok(())
     }
 
-    /// Set the fields of the loaded shape that move between calls: the position of the first row in PROJ and ATTN, and
-    /// the chunks of ATTN with the count of its items. `positions` holds the position of the first row of a block, or of
-    /// each row of a batch; PROJ of a batch reads the positions from the device and has no patch. The ranges of each
-    /// task stay as they were, so the ring plans nothing (`Ring::patch`). A task that writes the cache or the scratch
-    /// declares the whole plane or region.
+    /// Set the fields of the loaded shape that move between calls: the position of the first row in PROJ, ATTN and
+    /// OUT_MIX (`pos0`) and in DOWN (`layer`; its `pos0` is the tiles of an item), and the chunks of ATTN with the count
+    /// of its items. The three ops with a conv state index its ring by the position. `positions` holds the position of
+    /// the first row of a block, or of each row of a batch; PROJ, OUT_MIX and DOWN of a batch (the rows form) read the
+    /// positions from the device and have no patch. The ranges of each task stay as they were, so the ring plans
+    /// nothing (`Ring::patch`). A task that writes the cache or the scratch declares the whole plane or region.
     fn patch(&mut self, key: ShapeKey, positions: &[usize]) -> Result<(), String> {
         let built = &self.built[&key];
         let rows = key.rows;
@@ -696,7 +777,8 @@ impl<'d> Pass<'d> {
             let mut task = self.ring.task(p.input).clone();
             let state = self.plans[key.cycles - 1][p.plan].state;
             match (p.kind, p.row) {
-                (TaskKind::Proj, None) => task.desc.pos0 = pos0 as u32,
+                (TaskKind::Proj | TaskKind::OutMix, None) => task.desc.pos0 = pos0 as u32,
+                (TaskKind::Down, None) => task.desc.layer = pos0 as u32,
                 (TaskKind::Attn, Some(r)) => {
                     let slot = &self.slots[key.slots[r]];
                     let run = &slot.runs[state];
@@ -711,7 +793,7 @@ impl<'d> Pass<'d> {
                     let slot = &self.slots[key.slots[0]];
                     let run = &slot.runs[state];
                     let shape = AttnShape::new(rows, pos0, run.window, run.plane_rows, slot.format)?;
-                    let region = self.scratch_layout.bytes(ScratchKind::Attn);
+                    let region = self.scratch_layout.attn_block().1;
                     if shape.scratch_floats() * 4 > region {
                         return Err(format!(
                             "the attention of {rows} rows at position {pos0} needs {} bytes of scratch, and its region has {region}. \
@@ -737,6 +819,9 @@ impl<'d> Pass<'d> {
         let rows = key.rows;
         let pos0 = if key.batch { 0 } else { positions[0] };
         let plans = &self.plans[key.cycles - 1];
+        if key.taps {
+            check_tap_sources(plans)?;
+        }
         let slot = &self.slots[key.slots[0]];
         let w = self.weights;
         let mut tables = TableSet::new(self.tables.ptr(), TABLES);
@@ -831,8 +916,13 @@ impl<'d> Pass<'d> {
                 ));
             }
             let mut attn_row = 0;
+            let tap_after = key
+                .taps
+                .then(|| TAP_VISITS.iter().position(|v| *v == plan.run + 1))
+                .flatten();
             for (kind, task) in tasks {
-                // PROJ of a batch reads the positions from the device; each ATTN task of a batch serves one row.
+                // PROJ, OUT_MIX and DOWN of a batch read the positions from the device; each ATTN task of a batch serves
+                // one row.
                 let row = match kind {
                     TaskKind::Attn if key.batch => {
                         attn_row += 1;
@@ -840,7 +930,8 @@ impl<'d> Pass<'d> {
                     }
                     _ => None,
                 };
-                if kind == TaskKind::Attn || (kind == TaskKind::Proj && !key.batch) {
+                let positioned = matches!(kind, TaskKind::Proj | TaskKind::OutMix | TaskKind::Down);
+                if kind == TaskKind::Attn || (positioned && !key.batch) {
                     patches.push(Patch {
                         input: list.len(),
                         kind,
@@ -856,9 +947,30 @@ impl<'d> Pass<'d> {
                 });
                 list.push(task);
             }
+            if let Some(plane) = tap_after {
+                // The input row of the next run is the tap (`check_tap_sources` above). The copy reads `Xw` after the
+                // DOWN that wrote it (read after write). What keeps the tap is the next writer of `Xw`, the DOWN of
+                // the run after the visit (runs 6, 24, 42; the visits write `B1`, `B2` and `B3`): it waits for the
+                // copy (write after read). The visit's own reads of `Xw` do not wait, as two reads do not conflict.
+                // The builder orders both edges from the ranges that the tasks declare.
+                let at = self.tap_addr(plane);
+                let from = arena.addr(Buf::Xw);
+                list.push(
+                    Task::with_items(copy_desc(at.0, from, rows, HIDDEN))
+                        .reads(from, rows * HIDDEN * 4)
+                        .writes(at.0, rows * HIDDEN * 4),
+                );
+                tags.push(OpTag {
+                    name: "TAP",
+                    run: Some(plan.run),
+                    layer: Some(plan.layer),
+                    weight_bytes: 0,
+                });
+            }
         }
-        // The output residual and the head. A call that asks for no logits ends after the last run.
-        if key.logit_span > 0 {
+        // The output residual and the head. A call that asks for no logits ends after the last run, unless the taps need
+        // the output row.
+        if key.logit_span > 0 || key.taps {
             let last = plans.last().expect("a pass has runs");
             let r0 = key.logit_first;
             let logit_rows = key.logit_span;
@@ -895,32 +1007,57 @@ impl<'d> Pass<'d> {
                 layer: None,
                 weight_bytes: 0,
             });
-            let head_table = tables.add(desc::head_table(w.norm_bf16.ptr())?)?;
-            let scratch = self.ring.scratch() + self.scratch_layout.offset(ScratchKind::Head) as u64;
-            let mut head_desc = desc::head(
-                logit_rows,
-                f + (r0 * HIDDEN * 4) as u64,
-                f_rf + (r0 * 4) as u64,
-                w.head.ptr(),
-                arena.addr(Buf::Logits),
-                scratch,
-            )?;
-            head_desc.item_bytes = nagaya_mk_cuda::repack::MatmulShape::new(crate::pass::layout::LOGIT_COLUMNS, HIDDEN)?
-                .item_bytes_for(w.dense) as u32;
-            head_desc.d = head_table;
-            list.push(
-                Task::with_items(head_desc)
-                    .reads(f + (r0 * HIDDEN * 4) as u64, logit_rows * HIDDEN * 4)
-                    .reads(f_rf + (r0 * 4) as u64, logit_rows * 4)
-                    .writes(arena.addr(Buf::Logits), logit_rows * LOGIT_COLUMNS * 4)
-                    .writes(scratch, self.scratch_layout.bytes(ScratchKind::Head)),
-            );
-            tags.push(OpTag {
-                name: "HEAD",
-                run: None,
-                layer: None,
-                weight_bytes: LOGIT_COLUMNS * HIDDEN * 2,
-            });
+            if key.taps {
+                // The output row and its row factors: the final norm applies in the consumer, from `w[k] * (F[k] * rf)`.
+                let (to, to_rf) = self.tap_addr(3);
+                list.push(
+                    Task::with_items(copy_desc(to, f, rows, HIDDEN))
+                        .reads(f, rows * HIDDEN * 4)
+                        .writes(to, rows * HIDDEN * 4),
+                );
+                list.push(
+                    Task::with_items(copy_desc(to_rf, f_rf, 1, rows))
+                        .reads(f_rf, rows * 4)
+                        .writes(to_rf, rows * 4),
+                );
+                for _ in 0..2 {
+                    tags.push(OpTag {
+                        name: "TAP",
+                        run: None,
+                        layer: None,
+                        weight_bytes: 0,
+                    });
+                }
+            }
+            if key.logit_span > 0 {
+                let head_table = tables.add(desc::head_table(w.norm_bf16.ptr())?)?;
+                let scratch = self.ring.scratch() + self.scratch_layout.offset(ScratchKind::Head) as u64;
+                let mut head_desc = desc::head(
+                    logit_rows,
+                    f + (r0 * HIDDEN * 4) as u64,
+                    f_rf + (r0 * 4) as u64,
+                    w.head.ptr(),
+                    arena.addr(Buf::Logits),
+                    scratch,
+                )?;
+                head_desc.item_bytes =
+                    nagaya_mk_cuda::repack::MatmulShape::new(crate::pass::layout::LOGIT_COLUMNS, HIDDEN)?
+                        .item_bytes_for(w.dense) as u32;
+                head_desc.d = head_table;
+                list.push(
+                    Task::with_items(head_desc)
+                        .reads(f + (r0 * HIDDEN * 4) as u64, logit_rows * HIDDEN * 4)
+                        .reads(f_rf + (r0 * 4) as u64, logit_rows * 4)
+                        .writes(arena.addr(Buf::Logits), logit_rows * LOGIT_COLUMNS * 4)
+                        .writes(scratch, self.scratch_layout.bytes(ScratchKind::Head)),
+                );
+                tags.push(OpTag {
+                    name: "HEAD",
+                    run: None,
+                    layer: None,
+                    weight_bytes: LOGIT_COLUMNS * HIDDEN * 2,
+                });
+            }
         }
         let proj_block_form = list
             .iter()
@@ -948,6 +1085,80 @@ impl<'d> Pass<'d> {
             used: 0,
         };
         Ok((built, list))
+    }
+
+    /// Open a pass with the region of the taps, so that no call allocates device memory for them (the region is zeroed here).
+    /// A pass at 3 cycles then copies, for each block, the rows that the draft head reads (`TapRows`) into the region. The
+    /// taps only move rows; no value of the pass changes. `use_taps` turns the copies off and on.
+    pub fn open_with_taps(
+        dev: &'d CudaDevice,
+        weights: &'d DeviceWeights<'d>,
+        config: &PassConfig,
+    ) -> Result<Self, String> {
+        let mut pass = Self::open(dev, weights, config)?;
+        let region = Dev::alloc(dev, tap_bytes(pass.max_rows))?;
+        region.zero()?;
+        pass.taps = Some(region);
+        pass.taps_on = true;
+        Ok(pass)
+    }
+
+    /// Turn the copies of the taps off or on. It needs the region of `open_with_taps`. The lists of the other setting stay
+    /// built, because the setting is part of the shape of a list.
+    pub fn use_taps(&mut self, on: bool) -> Result<(), String> {
+        if on && self.taps.is_none() {
+            return Err("the pass has no region for taps. Open it with Pass::open_with_taps".to_owned());
+        }
+        self.taps_on = on;
+        Ok(())
+    }
+
+    /// The device address of the tap `plane` (0 to 2 the visits, 3 the output row) of a block of `rows` rows, and of the
+    /// row factors of the output row. A plane holds `max_rows` rows, so an address does not depend on the shape.
+    fn tap_addr(&self, plane: usize) -> (u64, u64) {
+        let base = self.taps.as_ref().expect("the taps are enabled").ptr();
+        (
+            base + tap_plane_offset(plane, self.max_rows) as u64,
+            base + tap_rf_offset(self.max_rows) as u64,
+        )
+    }
+
+    /// The taps of the last call, which must have run to its end at 3 cycles with the taps on, and had `rows` rows
+    /// (`check_tap_read`); any other read is refused, as the region would hold stale or unwritten rows.
+    pub fn tap_rows(&self, rows: usize) -> Result<TapRows, String> {
+        let region = self
+            .taps
+            .as_ref()
+            .ok_or("the taps are not enabled. Open the pass with Pass::open_with_taps")?;
+        if rows == 0 || rows > self.max_rows {
+            return Err(format!(
+                "the taps hold 1 to {} rows, and the call names {rows}",
+                self.max_rows
+            ));
+        }
+        check_tap_read(self.last_call, rows)?;
+        let floats = |plane: usize, count: usize| -> Result<Vec<f32>, String> {
+            let bytes = region.read(tap_plane_offset(plane, self.max_rows), count * 4)?;
+            Ok(bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect())
+        };
+        let mut visits = Vec::with_capacity(3 * rows * HIDDEN);
+        for plane in 0..3 {
+            visits.extend(floats(plane, rows * HIDDEN)?);
+        }
+        let last = floats(3, rows * HIDDEN)?;
+        let rf = region.read(tap_rf_offset(self.max_rows), rows * 4)?;
+        let last_rf = rf.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+        Ok(TapRows {
+            rows,
+            visits,
+            last,
+            last_rf,
+        })
     }
 
     /// The times of each block of each task of the last profiled call. A block that had no item of the task is left out.
