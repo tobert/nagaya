@@ -19,7 +19,11 @@
 //! | an untapped pass (other cycles) | after its rows | none for it |
 //! | a row of a batch (no taps) | after the row | none for it |
 //! | a failed commit | the slot's count | dropped |
-//! | a failed or non-finite draft | the slot's count | unchanged |
+//! | a failed or non-finite draft | the slot's count | dropped (the launch held them; `commit_failed`) |
+//! | a poisoned trunk slot | unchanged | kept, then committed before the next launch or dropped by the clear |
+//!
+//! The last row differs from design 5.3 ("dropped"); Proposed: keep it. The pending rows came from a pass that
+//! completed, so their ring rows are true rows, and the slot refuses every call until its clear, which drops them.
 //!
 //! Why one interval and no tag per ring row (as inkspren's tagged ring, `docs/rocm-architecture.md:105` at 8e35492):
 //! with these rules the valid range is one interval by construction.
@@ -120,7 +124,8 @@ impl DraftContext {
     }
 
     /// A draft of `slot` failed, or met a value that was not finite: the slot's ring may hold a bad row, so its draft
-    /// reads only from its count `n` on (DFlash2 design 4.4). Rows that wait (of any slot) stay.
+    /// reads only from its count `n` on (DFlash2 design 4.4). It does not touch the rows that wait: the engine took
+    /// them into the failed launch and calls `commit_failed` for them first.
     pub fn draft_failed(&mut self, slot: usize, n: u64) {
         self.draft_from[slot] = n;
     }

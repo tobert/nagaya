@@ -34,7 +34,9 @@ pub struct TapSource {
     pub final_norm: u64,
 }
 
-/// The trunk's weights that a draft reads (DFlash2 design 4.1, 4.2): the embedding (`bf16`, `[201024][2304]`) and its
+/// The trunk's weights that a draft reads (DFlash2 design 4.1, 4.2). No task of the drafter declares a read of a weight,
+/// because no task writes one: the engine loads the trunk's weights once, in `bf16` for a drafting engine (the open
+/// refuses `dense = mxfp8` with a drafter), and they stay. The embedding (`bf16`, `[201024][2304]`) and its
 /// norm (`f32`, 2304), which make the anchor and mask rows, and the repacked unembedding of 200,064 rows, the head of the
 /// draft.
 #[derive(Clone, Copy, Debug)]
@@ -444,8 +446,13 @@ impl<'d> Drafter<'d> {
         // the drafter first).
         let ran = unsafe { self.ring.run_drafter_grid(self.grid, shared) };
         if let Err(e) = ran {
-            let _ = self.ring.zero_device();
-            return Err(e);
+            // A launch of the same shape after counters left counting would wait forever on a merge: say so.
+            return Err(match self.ring.zero_device() {
+                Ok(()) => e,
+                Err(zero) => format!(
+                    "{e}; and the zeros of the ring's scratch after it failed too ({zero}), so a later launch could                      wait on a merge forever. Close the engine"
+                ),
+            });
         }
         Ok(())
     }

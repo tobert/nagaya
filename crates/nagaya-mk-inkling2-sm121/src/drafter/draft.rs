@@ -215,6 +215,11 @@ pub const TOPK_SCRATCH_FLOATS: usize = 16 + DRAFT_STEPS * DF_TOPK_CHUNKS * 2 * D
 impl DraftScratch {
     /// The scratch of a draft from the float `start` on (a multiple of 64).
     pub fn new(start: usize) -> Result<Self, String> {
+        if !start.is_multiple_of(64) {
+            return Err(format!(
+                "the draft's scratch starts at float {start}, and its ops need a multiple of 64 floats (256 bytes).                  This is a defect: report it"
+            ));
+        }
         let mut at = start;
         let mut take = |floats: usize| {
             let here = at;
@@ -852,6 +857,7 @@ mod tests {
         assert!(starts.windows(2).all(|p| p[0] < p[1]), "in order and distinct");
         assert!(starts.iter().all(|a| a % 64 == 0));
         assert_eq!(s.end, (s.topk + TOPK_SCRATCH_FLOATS).next_multiple_of(64));
+        assert!(DraftScratch::new(1000).unwrap_err().contains("multiple of 64"));
         assert_eq!(s.attn[1] - s.attn[0], {
             let mm: usize = LAYER_MATMULS
                 .iter()

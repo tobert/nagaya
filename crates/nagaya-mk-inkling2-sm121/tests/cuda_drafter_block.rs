@@ -10,8 +10,9 @@
 //!   the same launch, refuses an anchor out of the vocabulary with nothing taken, and refuses a poisoned slot.
 //! - `export_drafts_for_the_oracle` (`DRAFTER_BLOCK_OUT`, `MTP_TEXTS`, `MTP_NAMES`; skips when unset): each text runs in
 //!   passes of 512 rows with a commit after each, then the drafter drafts at every anchor of the text (`start` to the
-//!   end). `NAME.safetensors` gets the drafts and confidences of every anchor, the residual rows of every stage and the
-//!   top 16 of every 16th anchor, and the committed ring rows. `tools/inkling2_dflash2_block_check.py` compares them
+//!   end). `NAME.safetensors` gets the drafts and confidences of every anchor, the residual rows of every stage of
+//!   every 16th anchor (with their row factors and top 16, for diagnosis; the check does not read them), and the
+//!   committed ring rows. `tools/inkling2_dflash2_block_check.py` compares them
 //!   with the f32 oracle: that is the numeric gate of c2 and c3 (the rows within 1e-4 of their rms, 98% of first drafts
 //!   equal, the acceptance within 0.05).
 //! - `the_drafters_cost_by_depth` (ignored; a report, with the profile cubin): the wall time of a draft at 4K, 32K and

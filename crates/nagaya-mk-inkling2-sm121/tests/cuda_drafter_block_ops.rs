@@ -481,6 +481,12 @@ fn df_topk_gives_the_top_16_of_the_unpadded_columns_value_down_then_id_up() {
         for (i, c) in [150_000usize, 3, 4097, 4096, 199_999].iter().enumerate() {
             logits[r * N + c] = 50.0 + (i / 2) as f32;
         }
+        // 10 more above every random logit, then a tie at the 16th place across two chunks: the smaller id is kept.
+        for i in 0..10 {
+            logits[r * N + 20_000 + i * 9_000] = 45.0 + i as f32 * 0.25;
+        }
+        logits[r * N + 180_001] = 40.0;
+        logits[r * N + 70] = 40.0;
     }
     // A NaN counts as +inf: it is the first candidate, and the selector reports it.
     logits[2 * N + 77_777] = f32::NAN;
@@ -510,6 +516,13 @@ fn df_topk_gives_the_top_16_of_the_unpadded_columns_value_down_then_id_up() {
             })
             .collect();
         all.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap().then(a.1.cmp(&b.1)));
+        if r != 2 {
+            assert_eq!(
+                (all[15], all[16]),
+                ((40.0, 70), (40.0, 180_001)),
+                "the tie sits at the 16th place"
+            );
+        }
         for i in 0..16 {
             let (v, id) = (f32::from_bits(got[r * 16 + i]), got[rows * 16 + r * 16 + i]);
             assert_eq!((v, id), all[i], "row {r}: candidate {i}");

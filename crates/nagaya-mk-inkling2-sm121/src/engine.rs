@@ -914,6 +914,15 @@ impl Inkling2Sm121Engine {
     /// one never shadow each other).
     pub fn draft_block(&mut self, state: State, anchor: u32) -> Result<DraftOut, DraftError> {
         self.guard();
+        self.last_error = None;
+        let out = self.draft_block_inner(state, anchor);
+        if let Err(DraftError::Refused(message) | DraftError::Failed(message)) = &out {
+            self.last_error = Some(message.clone());
+        }
+        out
+    }
+
+    fn draft_block_inner(&mut self, state: State, anchor: u32) -> Result<DraftOut, DraftError> {
         let slot = self
             .held
             .slot(state)
@@ -955,7 +964,6 @@ impl Inkling2Sm121Engine {
                     context.commit_failed(p, count);
                 }
                 context.draft_failed(slot, n);
-                self.last_error = Some(message.clone());
                 Err(DraftError::Failed(message))
             }
         }

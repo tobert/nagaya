@@ -172,8 +172,11 @@ __device__ __forceinline__ void op_df_kv(const MkTaskDescriptor& task, const MkT
 // Then the head (the trunk's unembedding with FLAG_NORM and the drafter's `norm`, no softcap) and the selector
 // projection read mask rows 1 .. 7; OP_DF_TOPK and OP_DF_SELECT give the drafts and their confidences.
 //
-// Activations are f32, and every op reads the outputs of earlier tasks with `__ldcg` (L2), never through L1. Every sum
-// has a fixed order; no op adds with an atomic (design 4.4).
+// Activations are f32. The ops of this file read the outputs of earlier tasks with `__ldcg` (L2); the matmul reads its
+// `x` with plain loads, as in the trunk, and the task boundary (the scoreboard's release and acquire) orders both.
+// Every sum has a fixed order; no op adds with an atomic (design 4.4). The cubins build with `--fmad=false`, so a plain
+// `a * b + c` rounds twice; the attention's dot products and the selector's edge score call `fmaf` on purpose (one
+// rounding each, still a fixed order).
 // ---------------------------------------------------------------------------------------------------------------
 
 constexpr uint32_t DF_BLOCK = MK_DRAFT_BLOCK;
