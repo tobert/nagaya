@@ -412,7 +412,7 @@ fn a_batch_after_a_block_of_16_rows_at_depth_has_the_bits_of_its_steps_alone() {
     let dev = common::gpu::open_cache(CacheFormat::E4m3);
     let weights = DeviceWeights::load(&dev, &dir, |_| {}).unwrap_or_else(|e| panic!("{e}"));
     // Slots 0 and 1 take the batch, and slots 2 and 3 are their twins. Slot 0 ends its prefix with a block of 16 rows
-    // at 4,080 (the split mode of the attention, 17 chunks). In slots of 8,192 its partials pass the 2,162,784 bytes of
+    // at 4,080 (the split mode of the attention, 16 chunks). In slots of 8,192 its partials pass the 2,162,784 bytes of
     // the scratch of a decode row, so they reached the counters of the regions of rows 1 to 7 while the regions shared
     // bytes with the scratch of a block. Row 1 of the next batch then never merged its attention (found 2026-11-30).
     let seqs = [8_192; 4];
