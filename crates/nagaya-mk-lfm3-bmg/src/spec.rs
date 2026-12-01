@@ -642,6 +642,7 @@ pub fn limits(b: &Backbone, config: &Config, weights: u64, vision: Option<Vision
         }),
         layer_loops,
         cycles: None,
+        drafts: None,
     }
 }
 

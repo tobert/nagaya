@@ -75,11 +75,15 @@ impl TableSet {
     }
 }
 
-/// The rows of a step and the position of its first row.
+/// The rows of a step, the position of its first row, and the order of its rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StepShape {
     pub rows: usize,
     pub pos0: usize,
+    /// A verify block (`Pass::run_verify`): each row takes the bits of a call of 1 row at its position. The attention is
+    /// one task of 1 row for each row, at the position `pos0 + r` on the slot of the step; every other op is the op of a
+    /// block, which gives each row of a block of at most `batch::MAX_BATCH_ROWS` rows its bits of 1 row.
+    pub decode_order: bool,
 }
 
 /// The rows of a batch in one run: the state of the run on the slot of each row, the position of each row, and the
@@ -177,6 +181,13 @@ pub fn run_tasks(
         ));
     }
     let rows = shape.rows;
+    if shape.decode_order && (env.batch.is_some() || rows > super::batch::MAX_BATCH_ROWS) {
+        return Err(format!(
+            "a verify block runs 1 to {} rows on one slot, and this step has {rows} rows{}",
+            super::batch::MAX_BATCH_ROWS,
+            if env.batch.is_some() { " in a batch" } else { "" }
+        ));
+    }
     if let Some(b) = &env.batch
         && (b.slots.len() != rows || b.positions.len() != rows || shape.pos0 != 0 || b.row_table == 0)
     {
@@ -387,12 +398,20 @@ pub fn run_tasks(
         out.push((TaskKind::Proj, add_writes(task, &writes)));
     }
 
-    // ATTN of a batch: one task of 1 row for each row, the task of the same row in a pass alone. Task `r` reads the
-    // outputs of PROJ and the planes of its slot, and writes its row of `AttnOut` and its own region of the scratch, so the
-    // tasks run side by side.
-    if let Some(b) = &env.batch {
+    // ATTN of a batch or of a verify block: one task of 1 row for each row, the task of the same row in a call of 1 row.
+    // Task `r` reads the outputs of PROJ and the planes of its slot, and writes its row of `AttnOut` and its own region of
+    // the scratch, so the tasks run side by side. In a verify block every row is on the slot of the step, at `pos0 + r`:
+    // PROJ of the block wrote the keys and values of all its rows before, and the task of row `r` reads only the keys up
+    // to its own position. A sliding plane holds `RING_ALLOC` rows, at least the window and a block, so the rows after
+    // `r` overwrite no key of its window.
+    let row_attn: Option<Vec<(&RunSlot<'_>, usize)>> = match &env.batch {
+        Some(b) => Some(b.slots.iter().copied().zip(b.positions.iter().copied()).collect()),
+        None if shape.decode_order => Some((0..rows).map(|r| (env.slot, shape.pos0 + r)).collect()),
+        None => None,
+    };
+    if let Some(row_attn) = &row_attn {
         let q_all = a.addr(Buf::ProjOut);
-        for (r, (s, pos)) in b.slots.iter().zip(&b.positions).enumerate() {
+        for (r, (s, pos)) in row_attn.iter().enumerate() {
             let (offset, region) = env.scratch_layout.attn_row(r);
             let scratch = env.scratch + offset as u64;
             let attn_shape = super::batch::row_attn_shape(*pos, s.window, s.plane_rows, env.format, region)?;
@@ -422,9 +441,11 @@ pub fn run_tasks(
         }
     }
 
-    // ATTN.
-    if env.batch.is_none() {
-        let (scratch, region) = env.region(ScratchKind::Attn);
+    // ATTN of a block.
+    if row_attn.is_none() {
+        // The scratch of a block: the start of the region, before the regions of the rows (`ScratchLayout::attn_block`).
+        let (offset, region) = env.scratch_layout.attn_block();
+        let scratch = env.scratch + offset as u64;
         let attn_shape = AttnShape::new(rows, shape.pos0, env.slot.window, env.slot.plane_rows, env.format)?;
         fits(
             ScratchKind::Attn,

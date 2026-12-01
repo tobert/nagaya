@@ -256,7 +256,11 @@ impl<'d> Rig<'d> {
         let scratch = Dev::alloc(dev, scratch_layout.total_floats() * 4).unwrap();
         let table_dev = Dev::alloc(dev, 128 * 64).unwrap();
         let mut tables = TableSet::new(table_dev.ptr(), 64);
-        let shape = StepShape { rows, pos0: 0 };
+        let shape = StepShape {
+            rows,
+            pos0: 0,
+            decode_order: false,
+        };
         let tasks = {
             let env = RunEnv {
                 weights: &self.weights.layers[plan.layer],

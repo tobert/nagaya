@@ -7,8 +7,8 @@
 use std::fmt;
 
 use nagaya_abi::{
-    CoverageSpan, Dtype, Engine, Inputs, Limits, Output, OutputsWanted, PartId, PartKind, PartLimits, PassOut,
-    PassStatus, Segment, SegmentInputs, State, WriteResult,
+    Capability, CoverageSpan, DraftError, Dtype, Engine, Inputs, Limits, Output, OutputsWanted, PartId, PartKind,
+    PartLimits, PassOut, PassStatus, Segment, SegmentInputs, State, WriteResult,
 };
 use nagaya_ledger::{Admission, Ledger, LedgerError, Profile};
 use nagaya_store::{EngineFacts, Put, Reason, Restored, Snapshot, Store, StoreError, Tensor, Tier, recipe_root};
@@ -1099,6 +1099,148 @@ fn decode_rows_alone_bits_inner<E: Engine>(
         compare_state(gate, reference, &mut shared, State::Slot(i), limits, rows).map_err(context)?;
     }
     Ok(())
+}
+
+const DRAFTS_GATE: &str = "drafts_rewind_bits";
+
+/// The gate of drafts (engine-abi "Drafts"): a draft changes no state and gives `max_k` drafts with confidences in
+/// [0, 1]; after a verify pass of `max_k + 1` tokens, a rewind to each kept count leaves the state of a plain feed of
+/// the kept tokens, one token a pass; a rewind outside the last pass is refused and changes nothing. With
+/// `rows_exact`, each logit row of the verify pass has the bits of the decode step at its position.
+pub fn drafts_rewind_bits<E: Engine>(make: &mut dyn FnMut() -> E) -> Outcome {
+    let mut probe = make();
+    let limits = probe.limits();
+    let Some(drafts) = limits
+        .drafts
+        .clone()
+        .filter(|_| limits.capabilities.contains(&Capability::Drafts))
+    else {
+        return Outcome::NotApplicable("the engine does not declare drafts".to_owned());
+    };
+    if !takes_tokens(&limits) {
+        return Outcome::NotApplicable("the gate makes token segments; this engine takes rows".to_owned());
+    }
+    if probe.parts().is_none() || probe.drafts().is_none() {
+        return Outcome::NotApplicable("the engine has no parts or no drafts capability".to_owned());
+    }
+    drop(probe);
+    let result = (1..=drafts.max_k as usize + 1)
+        .try_for_each(|kept| drafts_rewind_inner(make, &limits, drafts.max_k as usize, drafts.rows_exact, kept));
+    match result {
+        Ok(()) => Outcome::Pass,
+        Err(failure) => Outcome::Fail(failure),
+    }
+}
+
+fn drafts_rewind_inner<E: Engine>(
+    make: &mut dyn FnMut() -> E,
+    limits: &Limits,
+    max_k: usize,
+    rows_exact: bool,
+    kept: usize,
+) -> Result<(), Failure> {
+    let gate = DRAFTS_GATE;
+    let state = State::Slot(0);
+    // Small token ids: a drafter refuses an anchor outside its vocabulary.
+    let prefix: Vec<u32> = vec![3, 4, 5];
+    let block: Vec<u32> = (0..max_k as u32 + 1).map(|t| 7 + 2 * t).collect();
+    let n = prefix.len() as u64;
+    let context = |failure: Failure| Failure {
+        message: format!(
+            "a block of {} rows rewound to {kept} kept: {}",
+            block.len(),
+            failure.message
+        ),
+        ..failure
+    };
+    let mut drafted = make();
+    let mut plain = make();
+    run_pass(&mut drafted, &token_segment(state, 0, &prefix), gate)?;
+    run_pass(&mut plain, &token_segment(state, 0, &prefix), gate)?;
+    // A draft changes no state.
+    let before = read_state(&mut drafted, state, limits, n, gate)?;
+    match drafted
+        .drafts()
+        .expect("the gate checked the capability")
+        .draft(state, block[0])
+    {
+        Ok(out) => {
+            if out.tokens.len() != max_k
+                || out.confidence.len() != max_k
+                || out.confidence.iter().any(|c| !(0.0..=1.0).contains(c))
+            {
+                return Err(Failure::new(
+                    gate,
+                    format!(
+                        "a draft gave {} tokens and the confidences {:?}; the engine declares {max_k} of each, in [0, 1]",
+                        out.tokens.len(),
+                        out.confidence
+                    ),
+                ));
+            }
+        }
+        Err(DraftError::Refused(why) | DraftError::Failed(why)) => {
+            return Err(Failure::new(
+                gate,
+                format!("a draft after a plain feed gave no drafts: {why}"),
+            ));
+        }
+    }
+    let after = read_state(&mut drafted, state, limits, n, gate)?;
+    compare_filled(gate, limits, &before, &after).map_err(|f| Failure {
+        message: format!("a draft changed the state: {}", f.message),
+        ..f
+    })?;
+    // The verify pass, with a logit row for each token when the engine gives logits.
+    let mut verify = token_segment(state, n, &block);
+    if limits.max_logit_rows > 0 {
+        verify.outputs.logit_rows = verify.positions.clone();
+    }
+    let rows = run_pass(&mut drafted, &verify, gate)?.outputs;
+    // A rewind below the pass or above its end is refused and changes nothing.
+    let high = n + block.len() as u64;
+    let before = read_state(&mut drafted, state, limits, high, gate)?;
+    for bad in [n - 1, high + 1] {
+        let result = drafted
+            .drafts()
+            .expect("the gate checked the capability")
+            .rewind(state, bad);
+        if result != WriteResult::Refused {
+            return Err(context(Failure::new(
+                gate,
+                format!("a rewind to {bad}, outside the pass from {n} to {high}, gave {result:?}, not refused"),
+            )));
+        }
+        let after = read_state(&mut drafted, state, limits, high, gate)?;
+        compare_filled(gate, limits, &before, &after).map_err(context)?;
+    }
+    let to = n + kept as u64;
+    let result = drafted
+        .drafts()
+        .expect("the gate checked the capability")
+        .rewind(state, to);
+    if result != WriteResult::Ok {
+        return Err(context(Failure::new(gate, format!("a rewind to {to} gave {result:?}"))));
+    }
+    // The plain feed of the kept tokens, one token a pass, as decode steps.
+    let mut alone = Vec::new();
+    for (i, token) in block[..kept].iter().enumerate() {
+        let segment = with_last_logit(token_segment(state, n + i as u64, &[*token]), limits);
+        alone.extend(run_pass(&mut plain, &segment, gate)?.outputs);
+    }
+    compare_state(gate, &mut plain, &mut drafted, state, limits, to).map_err(context)?;
+    if rows_exact && limits.max_logit_rows > 0 {
+        let logits =
+            |outputs: &[Output]| -> Vec<Output> { outputs.iter().filter(|o| o.name == "logits").cloned().collect() };
+        let verified = logits(&rows);
+        compare_outputs(gate, &logits(&alone), &verified[..kept.min(verified.len())]).map_err(context)?;
+    }
+    // The slot goes on as the plain one does.
+    let next = with_last_logit(token_segment(state, to, &[2]), limits);
+    let left = run_pass(&mut drafted, &next, gate)?.outputs;
+    let right = run_pass(&mut plain, &next, gate)?.outputs;
+    compare_outputs(gate, &right, &left).map_err(context)?;
+    compare_state(gate, &mut plain, &mut drafted, state, limits, to + 1).map_err(context)
 }
 
 /// The segment for state `index`: its tokens and its length differ from the other segments.

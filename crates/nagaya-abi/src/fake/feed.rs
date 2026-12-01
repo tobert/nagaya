@@ -207,6 +207,7 @@ impl FakeFeed {
             }),
             layer_loops: None,
             cycles: None,
+            drafts: None,
         };
         if let Err(message) = limits.check() {
             panic!("the fake with a feed rule breaks a rule of its limits: {message}");

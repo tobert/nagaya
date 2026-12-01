@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
-use std::sync::Arc;
 use std::sync::mpsc::{Sender, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use gogi_proto::Invalid;
@@ -12,7 +12,7 @@ use gogi_proto::generation::{
     Finish, GenerationDone, GenerationRequest, Phase, ReplyStats, ReplyToolCall, TokenEvent, TokenStats,
 };
 use gogi_proto::message::Message;
-use nagaya_abi::Kind;
+use nagaya_abi::{DraftError, DraftLimits, DraftOut, Kind};
 use nagaya_council::build::{BoundaryRecipe, decoded_recipe, range_recipe, recipes_with_cuts};
 use nagaya_council::family::{
     Boundary, Family, FamilyError, ParsedReply, Rendering, ReplyCall, ReplyParser, ReplyStart,
@@ -25,6 +25,7 @@ use nagaya_store::{ContentId, Reason, RecipeId};
 
 use super::MediaRead;
 use super::build::{ContextBody, Cut, Extension, Finished, Got, JobControl, Shared, Then, Want};
+use super::drafts::{Class, DraftStats, Unscored};
 use super::error::ServiceError;
 use super::records::{HeadNote, SealNote};
 use super::{Schedule, Service, snapshot_id};
@@ -139,6 +140,66 @@ struct SoftRun {
     share: f64,
 }
 
+/// The drafts of a generation (engine-abi "Drafts"; DFlash2 design 1.1). Each block drafts after the last sampled
+/// token, checks the first `K` drafts in one verify pass, draws each row with the plain draw, keeps a draft only when it
+/// equals the token drawn before it, and rewinds the slot past the rows of the refused drafts. The tokens equal those
+/// of a reply with no drafts.
+pub(crate) struct Drafting {
+    /// The calibration and the rate of the served model, which its jobs share.
+    stats: Arc<Mutex<DraftStats>>,
+    limits: DraftLimits,
+    class: Class,
+    /// The most rows of a verify pass: the engine's logit rows and pass inputs, and the chunk of the job.
+    max_rows: usize,
+    /// The drafts that wait for the reply's tokens after their anchors.
+    unscored: Unscored,
+    /// The block that runs.
+    block: Option<Block>,
+}
+
+impl Drafting {
+    pub(crate) fn new(stats: Arc<Mutex<DraftStats>>, limits: DraftLimits, class: Class, max_rows: usize) -> Self {
+        Self {
+            stats,
+            limits,
+            class,
+            max_rows,
+            unscored: Unscored::default(),
+            block: None,
+        }
+    }
+}
+
+/// A block of drafts that runs.
+struct Block {
+    /// The tokens of the slot before the block. The anchor is at this position.
+    n: usize,
+    /// The drafts that the verify pass checks.
+    drafts: Vec<u32>,
+    /// What the reply does after the truncate of the block.
+    then: Option<AfterBlock>,
+}
+
+/// What a reply does after a block, once the slot holds only kept tokens.
+enum AfterBlock {
+    /// Draft after this token, the last one drawn.
+    Draft(u32),
+    /// The reply ended at a token of the block.
+    Finish(Option<Finish>, ParsedReply),
+    /// The client went away at a token of the block.
+    Cancel,
+}
+
+/// What the reply did with a drawn token.
+enum Taken {
+    /// It goes on.
+    Next,
+    /// It ended at the token, for the reason `cut` (spec 11.2).
+    Ended(Option<Finish>, ParsedReply),
+    /// The client went away (gogi "Streams").
+    Cancel,
+}
+
 /// Where a generation is.
 enum Stage {
     /// The build is running.
@@ -239,6 +300,11 @@ pub(crate) struct GenerateThen {
     forced: Option<Vec<u32>>,
     /// The draw that a row thread made from the next logit row, with its position (spec 3.2, "The row threads").
     drawn: Option<(usize, Result<Drawn, ServiceError>)>,
+    /// The drafts of the reply, when it drafts.
+    drafting: Option<Drafting>,
+    /// True when a verify pass of the reply checked a draft. Then the reply holds no decoded head (spec 6.14, "No head
+    /// from a draft"); stage (d2) of the DFlash2 design amends the rule for engines that declare `rows_exact`.
+    drafted: bool,
 }
 
 /// The draw of one logit row: the token with its statistics, and the mix of a soft input.
@@ -477,6 +543,17 @@ impl GenerateThen {
                 .record(chosen.token, row, &residual, lens.as_deref())
                 .map_err(|error| ServiceError::internal(format!("the trace at position {position}: {error}")))?;
         }
+        let token = chosen.token;
+        match self.take(chosen)? {
+            Taken::Cancel => Ok(Want::Cancel),
+            Taken::Ended(cut, parsed) => self.finish(cut, parsed),
+            Taken::Next if self.drafting.is_some() && mix.is_none() => Ok(self.start_block(token)),
+            Taken::Next => self.soft_feed(token, mix),
+        }
+    }
+
+    /// Give a drawn token to the parser, the stats and the stream, and say whether the reply goes on.
+    fn take(&mut self, chosen: nagaya_council::sampler::Pick) -> Result<Taken, ServiceError> {
         let parser = self
             .parser
             .as_mut()
@@ -504,6 +581,12 @@ impl GenerateThen {
         } else {
             None
         };
+        if let Some(drafting) = &mut self.drafting {
+            let mut stats = drafting.stats.lock().expect("the lock of the draft stats is poisoned");
+            drafting
+                .unscored
+                .score(&mut stats, drafting.class, &self.sampled, end.is_some());
+        }
         let mut piece = step.piece;
         let parsed = match end {
             Some(cut) => {
@@ -529,12 +612,12 @@ impl GenerateThen {
             };
             // A closed stream cancels the reply (gogi "Streams").
             if events.send(event).is_err() {
-                return Ok(Want::Cancel);
+                return Ok(Taken::Cancel);
             }
         }
         match (end, parsed) {
-            (Some(cut), Some(parsed)) => self.finish(cut, parsed),
-            _ => self.soft_feed(chosen.token, mix),
+            (Some(cut), Some(parsed)) => Ok(Taken::Ended(cut, parsed)),
+            _ => Ok(Taken::Next),
         }
     }
 
@@ -576,6 +659,183 @@ impl GenerateThen {
             tap: false,
             kind: Kind::Decode,
         })
+    }
+
+    /// The most drafts that the next block can check: the drafts of a call, the rows of a verify pass, and the tokens
+    /// that `max_tokens` and `context_tokens` still allow after the anchor (DFlash2 design 1.3).
+    fn draft_bound(&self) -> usize {
+        let Some(drafting) = &self.drafting else { return 0 };
+        let sampled = self.sampled.len();
+        let position = self.prompt.len() + self.latent_steps() + sampled;
+        let by_max_tokens = self.max_tokens.saturating_sub(sampled + 1);
+        let by_context = self.context_tokens.saturating_sub(position + 1);
+        (drafting.limits.max_k as usize)
+            .min(drafting.max_rows.saturating_sub(1))
+            .min(by_max_tokens)
+            .min(by_context)
+    }
+
+    /// Start a block after `anchor`, the last sampled token. A block that can check no draft skips the drafter and
+    /// verifies the anchor alone: a verify never joins a batch, so a drafting job never does (decided 2026-11-30, Q2).
+    fn start_block(&mut self, anchor: u32) -> Want {
+        let bound = self.draft_bound();
+        let n = self.prompt.len() + self.latent_steps() + self.sampled.len() - 1;
+        let drafting = self.drafting.as_mut().expect("a block belongs to a reply that drafts");
+        drafting.block = Some(Block {
+            n,
+            drafts: Vec::new(),
+            then: None,
+        });
+        if bound == 0 {
+            return Want::Verify { tokens: vec![anchor] };
+        }
+        Want::Draft { anchor }
+    }
+
+    /// Choose the `K` of the block from the drafts' confidences, and ask for the verify pass of the anchor and the
+    /// first `K` drafts. A draft call that gave no drafts makes a block of `K` 0, a plain step.
+    fn verify(&mut self, drafted: Result<DraftOut, DraftError>) -> Result<Want, ServiceError> {
+        let bound = self.draft_bound();
+        let anchor = *self.sampled.last().expect("a block starts after a sampled token");
+        let first = self.sampled.len();
+        let drafting = self.drafting.as_mut().expect("a block belongs to a reply that drafts");
+        let max_k = drafting.limits.max_k as usize;
+        let k = match drafted {
+            // A confidence outside [0, 1] breaks the ABI; it would land in a bin that it does not mean. The drafts
+            // choose no token, so the block runs with no draft, and the line names the engine's defect.
+            Ok(out)
+                if out.tokens.len() == max_k
+                    && out.confidence.len() == max_k
+                    && out.confidence.iter().any(|c| !(0.0..=1.0).contains(c)) =>
+            {
+                tracing::warn!(
+                    confidence = ?out.confidence,
+                    "a block of drafts runs as a plain step: the engine gave a confidence outside [0, 1]"
+                );
+                0
+            }
+            Ok(out) if out.tokens.len() == max_k && out.confidence.len() == max_k => {
+                let k = drafting
+                    .stats
+                    .lock()
+                    .expect("the lock of the draft stats is poisoned")
+                    .choose(drafting.class, &out.confidence, &drafting.limits)
+                    .min(bound);
+                let block = drafting
+                    .block
+                    .as_mut()
+                    .expect("a verify follows the draft of its block");
+                block.drafts = out.tokens[..k].to_vec();
+                drafting.unscored.push(first, out);
+                k
+            }
+            Ok(out) => {
+                return Err(ServiceError::internal(format!(
+                    "the engine gave {} drafts and {} confidences; it declares {max_k} of each",
+                    out.tokens.len(),
+                    out.confidence.len()
+                )));
+            }
+            Err(DraftError::Refused(why) | DraftError::Failed(why)) => {
+                tracing::warn!("a block of drafts runs as a plain step: the engine gave no drafts: {why}");
+                0
+            }
+        };
+        let block = drafting
+            .block
+            .as_ref()
+            .expect("a verify follows the draft of its block");
+        self.drafted |= k > 0;
+        let mut tokens = Vec::with_capacity(k + 1);
+        tokens.push(anchor);
+        tokens.extend(&block.drafts);
+        Ok(Want::Verify { tokens })
+    }
+
+    /// Draw each row of the verify pass with the plain draw at its position, and give each token to the reply in
+    /// order, while the token before a draft equals it. The block ends at the first refused draft, at its last row,
+    /// or at the end of the reply; the slot then drops the rows after the last kept token's input.
+    fn check_block(&mut self, rows: Vec<Vec<f32>>) -> Result<Want, ServiceError> {
+        let drafts = self
+            .drafting
+            .as_ref()
+            .and_then(|drafting| drafting.block.as_ref())
+            .map(|block| block.drafts.clone())
+            .ok_or_else(|| ServiceError::internal("a generation got the rows of a verify pass outside a block"))?;
+        let k = drafts.len();
+        if rows.len() != k + 1 {
+            return Err(ServiceError::internal(format!(
+                "a verify pass of {} tokens gave {} rows",
+                k + 1,
+                rows.len()
+            )));
+        }
+        if self.drawn.is_some() {
+            return Err(ServiceError::internal(
+                "a row thread drew a row that a verify pass gives",
+            ));
+        }
+        for (i, row) in rows.iter().enumerate() {
+            // The plain draw: the row, the settings, the seed and the position of the token (spec 11.2, purpose 0).
+            let (chosen, _) = self.draw(row)?;
+            let token = chosen.token;
+            match self.take(chosen)? {
+                Taken::Cancel => return self.end_block(i, AfterBlock::Cancel),
+                Taken::Ended(cut, parsed) => return self.end_block(i, AfterBlock::Finish(cut, parsed)),
+                Taken::Next => {}
+            }
+            // The row after this one had the draft as its input. It is the true token's row only when they are equal.
+            if i < k && drafts[i] == token {
+                continue;
+            }
+            return self.end_block(i, AfterBlock::Draft(token));
+        }
+        unreachable!("the last row of a block ends it")
+    }
+
+    /// End a block at its row `j`: count it, and rewind the slot to the anchor and the kept drafts when the block
+    /// checked a draft after row `j`. Every exit from a block passes through here.
+    fn end_block(&mut self, j: usize, then: AfterBlock) -> Result<Want, ServiceError> {
+        let drafting = self.drafting.as_mut().expect("a block belongs to a reply that drafts");
+        let mut block = drafting.block.take().expect("a block ends once");
+        let k = block.drafts.len();
+        drafting
+            .stats
+            .lock()
+            .expect("the lock of the draft stats is poisoned")
+            .block(drafting.class, k, j, &drafting.limits);
+        if j < k {
+            let to = block.n + j + 1;
+            block.then = Some(then);
+            drafting.block = Some(block);
+            return Ok(Want::Truncate { to });
+        }
+        self.after_block(then)
+    }
+
+    /// The want after a block, once the slot holds only kept tokens.
+    fn after_block(&mut self, then: AfterBlock) -> Result<Want, ServiceError> {
+        match then {
+            AfterBlock::Draft(token) => Ok(self.start_block(token)),
+            AfterBlock::Finish(cut, parsed) => self.finish(cut, parsed),
+            AfterBlock::Cancel => Ok(Want::Cancel),
+        }
+    }
+
+    /// The truncate of a block is complete.
+    fn truncated(&mut self) -> Result<Want, ServiceError> {
+        let then = self
+            .drafting
+            .as_mut()
+            .and_then(|drafting| drafting.block.take())
+            .and_then(|block| block.then)
+            .ok_or_else(|| ServiceError::internal("a generation got a truncate outside a block"))?;
+        self.after_block(then)
+    }
+
+    /// Draft the reply with `drafting` (engine-abi "Drafts"). The job gives the same tokens with and without it.
+    pub(crate) fn draft(&mut self, drafting: Drafting) {
+        self.drafting = Some(drafting);
     }
 
     /// The feed of tokens whose last logit row the generation samples. A trace names the taps on its last pass. The
@@ -628,7 +888,8 @@ impl GenerateThen {
         };
         self.parsed = Some(parsed);
         let fed_soft_row = self.soft.as_ref().is_some_and(|run| run.mixed > 0);
-        if self.heads == Heads::None || fed_soft_row || (self.heads == Heads::Decoded && self.shared) {
+        if self.heads == Heads::None || fed_soft_row || (self.heads == Heads::Decoded && (self.shared || self.drafted))
+        {
             return Ok(self.done());
         }
         let Some(reply) = reply else {
@@ -971,6 +1232,9 @@ impl Then for GenerateThen {
                 self.sample(&row)
             }
             (Stage::Sampling, Got::Fed(Some(row))) if self.tracing.is_none() => self.sample(&row),
+            (Stage::Sampling, Got::Drafted(drafted)) if self.drafting.is_some() => self.verify(drafted),
+            (Stage::Sampling, Got::Rows(rows)) if self.drafting.is_some() => self.check_block(rows),
+            (Stage::Sampling, Got::Copied) if self.drafting.is_some() => self.truncated(),
             (Stage::Sampling, Got::Tapped { row, residual, lens }) if self.tracing.is_some() => {
                 let tracing = self.tracing.as_mut().expect("the arm holds a trace");
                 tracing.residual = Some(f32s(&residual));
@@ -1040,7 +1304,12 @@ impl Service {
         events: Option<SyncSender<TokenEvent>>,
         tracing: Option<Tracing>,
     ) -> Result<(GenerationDone, Option<Trace>), ServiceError> {
-        let Prepared { then, parts, facts } = self.prepare(request, events, tracing, None)?;
+        let traced = tracing.is_some();
+        let Prepared { mut then, parts, facts } = self.prepare(request, events, tracing, None)?;
+        // A trace reads the taps of each pass, and a verify pass names none: a traced reply does not draft.
+        if !traced && let Some(drafting) = self.drafting_for(&facts.settings, &parts) {
+            then.draft(drafting);
+        }
         // The checks passed, so the record of the context is held, also when the job fails (spec 11.13).
         self.hold_record(&request.context)?;
         let schedule = Schedule::of(request.class, request.priority);
@@ -1052,6 +1321,41 @@ impl Service {
         let note = note.filter(|_| done.head.is_some());
         self.name_reply_with_head(&request.context, &mut done, note)?;
         Ok((done, trace))
+    }
+
+    /// The drafts of a generation, when it drafts (engine-abi "Drafts"; DFlash2 design 1.7): the engine declares
+    /// `drafts`, the served model's `drafts` setting is on, the job runs a count of cycles that the drafter reads, and
+    /// the request is greedy or sampled at or below `drafts_max_temperature`. The caller excludes the requests whose
+    /// steps are not plain token steps: a trace, latent steps, soft inputs and a forced text.
+    ///
+    /// **Proposed**: an engine with a feed rule drafts only when it declares `rows_exact`. Its other verify rows would
+    /// give other logit bits than its decode steps (spec 6.14, "Drafts"), so a drafted reply could have other tokens.
+    fn drafting_for(&self, settings: &Settings, parts: &JobParts) -> Option<Drafting> {
+        let stats = self.drafts.as_ref()?;
+        let limits = &self.shared.limits;
+        let draft_limits = limits.drafts.clone()?;
+        if !self.config.drafts || !parts.mounts.is_empty() {
+            return None;
+        }
+        if limits.feed.is_some() && !draft_limits.rows_exact {
+            return None;
+        }
+        if !draft_limits.cycles.is_empty() {
+            let count = limits.cycles.map(|cycles| cycles.resolve(parts.cycles))?;
+            if !draft_limits.cycles.contains(&count) {
+                tracing::debug!(
+                    count,
+                    "the reply does not draft: the drafter reads other counts of cycles"
+                );
+                return None;
+            }
+        }
+        let class = Class::of(settings);
+        if class == Class::Sampled && settings.temperature > self.config.drafts_max_temperature {
+            return None;
+        }
+        let max_rows = (limits.max_logit_rows.min(limits.max_pass_inputs) as usize).min(self.shared.chunk);
+        Some(Drafting::new(Arc::clone(stats), draft_limits, class, max_rows))
     }
 
     /// Check the latent steps of a request against the model (docs/lab.md, "Latent steps in a request"). A model with
@@ -1292,6 +1596,8 @@ impl Service {
             soft: None,
             forced: None,
             drawn: None,
+            drafting: None,
+            drafted: false,
         };
         let parts = JobParts {
             mounts,
