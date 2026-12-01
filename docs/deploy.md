@@ -414,8 +414,9 @@ reads the model folder from `INKLING2_MODEL_DIR`, and it skips when the variable
 ### Drafts on the DGX Spark
 
 The engine drafts with the DFlash2 drafter (`docs/engine-abi.md`, the GB10 binding, "The drafts"). The drafts change
-no token and no bit of a kept row. The example profile does not turn them on yet: stage f of the drafter measures
-their speed first. To turn them on:
+no token and no bit of a kept row. The example profile does not turn them on. Stage f measured their speed (`docs/gb10-research.md` D1b,
+2026-12-01): 1.58 times the `bf16` reply with no drafts and 1.39 times the `mxfp8` reply of the profile, greedy at 4K;
+1.07 times the `mxfp8` reply at 128K. To turn them on:
 
 1. Download `incoai/Inkling-2-Mini-DFlash2` at rev 4f9088ea (Apache-2.0) into the Hugging Face cache of the host.
 2. In `[engines.config]`, add `drafter = "<the folder of the snapshot>"`, and delete `dense = "mxfp8"`: the
@@ -423,7 +424,8 @@ their speed first. To turn them on:
    be 8 or more (the default is 512).
 3. Optional, in `[engines.family]`: `drafts = false` keeps the drafter loaded and drafts nothing, for an A/B with the
    same engine config (each change of the key reloads the engine). `drafts_max_temperature = <t>` lets a sampled request at a temperature up to `t` draft. The
-   default is 0: only greedy requests (temperature 0 or `top_k` 1) draft, until stage f measures the threshold.
+   default is 0: only greedy requests (temperature 0 or `top_k` 1) draft. The example profile sets 1.0, the value
+   that stage f measured (the highest temperature measured with drafts at or above the speed of no drafts).
    A text engine on demand has no family table, so it keeps the defaults.
 4. Change the profile (below). A change of `[engines.config]` or `[engines.family]` reloads the engine.
 
