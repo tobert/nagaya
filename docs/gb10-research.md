@@ -600,6 +600,64 @@ the GPU report `cuda_block_cost` of the engine crate.
   nib DFlash2 sources vendored there (Chromadera/nib, Apache-2.0); the layer math follows vLLM's DFlash2 (Apache-2.0)
   and the model's own config and sglang patch. No code or constant table was copied.
 
+- Measured 2026-12-01, stage f (the speed gates, `DESIGN-DFLASH2.md` section 7), through the real job: the release
+  `nagaya` on the card, `/council/v2/generations` streamed, one request at a time, the `e4m3` cache, one slot of
+  131,072 positions, 3 cycles. Rate = reply tokens after the first / the client's time from the first to the last
+  token (the prefill is left out), summed over the texts. Three configs: **A** the deployed profile (`dense = mxfp8`,
+  no drafter), **B** `bf16` dense with no drafter, **C** `bf16` dense with the drafter, drafts on (the drafter
+  refuses `mxfp8`, so A against C is the lift a deploy sees). C's binary holds the measured cost table below. Texts:
+  the 38 of D1 at 4K (their own prompts, the reference lengths, 20,158 tokens); at 32K and 128K, 10 of them (two of
+  each kind) after a PG-19 system message of 32,000 or 127,000 tokens marked `snap`, replies of 256 tokens. Sampled:
+  seed 7, `top_p` 1, replies of 256 tokens, `drafts_max_temperature` 1.0 for the measure. Every C reply equals its B
+  reply token for token and in its finish (38/38 at 4K greedy, 0.7 and 1.0; 10/10 for each depth run). A's replies
+  differ from B's, since `mxfp8` moves bits. Tokens a second:
+
+  | run | A | B | C | C/B | C/A | C/B by kind: chat, code, prose, summary, think |
+  |---|---:|---:|---:|---:|---:|---|
+  | 4K greedy | 39.95 | 35.01 | 55.47 | **1.584** | **1.389** | 1.451, 1.890, 1.428, 1.646, 1.553 |
+  | 4K, 0.7 | - | 31.26 | 43.06 | 1.377 | - | 1.304, 1.635, 1.287, 1.410, 1.285 |
+  | 4K, 1.0 | - | 31.30 | 37.71 | 1.205 | - | 1.251, 1.411, 1.121, 1.077, 1.231 |
+  | 32K greedy | 34.39 | 30.33 | 42.48 | 1.401 | 1.235 | 1.300, 1.403, 1.319, 1.470, 1.539 |
+  | 32K, 0.7 | - | 27.14 | 35.12 | 1.294 | - | 1.260, 1.296, 1.184, 1.390, 1.362 |
+  | 128K greedy | 26.89 | 24.32 | 28.78 | 1.183 | 1.070 | 1.151, 1.336, 1.148, 1.192, 1.114 |
+  | 128K, 0.7 | - | 22.33 | 24.71 | 1.107 | - | 1.107, 1.293, 1.051, 1.144, **0.985** |
+
+  C/A by kind, 4K greedy: chat 1.273, code 1.647, prose 1.250, summary 1.450, think 1.363; at 128K the lowest is think
+  at 1.011. The depth rows have two texts a kind, so a kind's ratio there is a sample, not a gate.
+- The drafts in the job (the line that each drafted reply logs): kept drafts a block, mean `K`, blocks with `K` 0,
+  tokens a block; 4K greedy 2.13, 3.36, 13.7%, 3.14 (with the Proposed table before it: 2.28, 3.92, 3.4%, 3.29, and
+  the same speed within 0.2%); 4K at 0.7 1.77, 2.92, 14.9%, 2.78; at 1.0 1.28, 2.56, 17.5%, 2.29; 32K greedy 1.89,
+  3.08, 14.4%; 32K at 0.7 1.65, 2.73, 16.2%; 128K greedy 1.87, 3.11, 13.4%; 128K at 0.7 1.57, 2.78, 16.7%. The
+  blocks with `K` 0 include the last block of each reply that ends at `max_tokens`, which checks no draft and calls
+  no drafter (one a reply, 0.6% of the 4K blocks). The sim's 1.99 of 7 at `K` 7 compares with the 2.28 that the job kept at a mean `K` of 3.9. At depth the drafter starts
+  each reply with only the reply's own prompt as context (the PG-19 prefix came back from a snapshot, and a restore
+  sets `draft_from`), and still keeps 1.9 drafts a block.
+- The cost of a verify pass in decode order, every logit row read (`tests/cuda_verify_cost.rs`, through
+  `Engine::pass`, the same engine, PG-19 text, medians of 9), in steps of the engine's pass of 1 row (taps on):
+
+  | depth | step | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 rows | draft (h) |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+  | 4K | 28.85 ms | 1.000 | 1.294 | 1.464 | 1.640 | 1.820 | 1.929 | 2.027 | 2.159 | 10.20 ms (0.353) |
+  | 32K | 32.56 ms | 1.000 | 1.247 | 1.482 | 1.680 | 1.911 | 2.061 | 2.243 | 2.463 | 10.22 ms (0.314) |
+  | 128K | 40.75 ms | 1.000 | 1.410 | 1.798 | 2.157 | 2.562 | 2.896 | 3.238 | 3.565 | 10.26 ms (0.252) |
+
+  A block in decode order costs more than the block order of D1 (1.77 at 8 rows), since each row reads the keys
+  again: at 128K a row past the first costs 0.37 steps. `DraftLimits.block_cost` takes the 4K row and `draft_cost`
+  0.353 (Measured, `sm121/src/spec.rs`); the job has one table, so its `K` is long at depth. The rewind is host work
+  (under 1 us). Host costs: the job's 4K greedy block takes 56.4 ms (6,431 blocks, 362.7 s), against about 59 ms for
+  the engine calls alone at the mean `K` of 3.36 (cost(4.36) + h = 2.06 steps), so the job adds no time that this
+  measure can see. A job-level decode step is 25.0 ms for A and 28.6 ms for B at 4K (22.75 and 26 in D2 for the pass
+  alone). A sampled step of B is 3.7 ms slower than a greedy one (31.3 against 35.0 tokens a second): the host draw.
+- The bar (decided 2026-11-30): greedy at 4K 1.58 times (at least 1.25: **pass**); no kind below 1.0 at 4K (lowest
+  prose 1.43) and no depth below 1.0 (128K 1.18; lowest kind think 1.11): **pass**. Against the deployed `mxfp8`
+  profile the lift is 1.39, 1.24 and 1.07 times at 4K, 32K and 128K. Sampled threshold by the rule of 1.7 (the highest
+  measured temperature whose ratio stays at or above 1.0): **1.0** (1.21 at 4K, every kind at least 1.08), set in
+  `deploy/dgx-spark/profile.toml`. Not measured: 1.0 at depth; at 128K and 0.7 one kind (think, two texts) reads
+  0.985.
+- Not measured in stage f: the commit-only launch alone, a profile table of the drafter's ops (stage c3 printed one),
+  the time of each of the three quanta of a block apart, and drafts off on an engine with the drafter loaded
+  (`drafts = false`; it still writes taps and commits). B is a `bf16` engine with no drafter.
+
 ### D2. Fewer bytes in the dense weights
 
 - Fact: the dense weights are 2.79 GB of the 5.49 GB of a step, in `bf16`. The head is 0.92 GB.
@@ -1004,6 +1062,8 @@ cycle dial on Inkling separately. A future engine with trained cross-loop memory
   build, with `nagaya.service` stopped.
 - `cuda_latency` gives the times by position and format. `cuda_retrieval` gives the retrieval and the snapshots.
 - `cuda_probe_prefill` holds the probes of the block form.
+- `cuda_verify_cost` prints the cost of a verify pass in decode order (1 to 8 rows, every logit row) and of a draft,
+  through the engine with the drafter, at 4K, 32K and 128K (`--ignored`; D1b, stage f).
 - `cuda_block_cost` prints the time of a block of 17 to 512 rows on PG-19 text (`--ignored`,
   `the_time_of_a_block_of_many_rows`). `NAGAYA_TEST_NO_BLOCK_CUBIN=1` runs each block in the first cubin.
 - To time the parts of an op, add clocks behind a define of the profile build: worker 0 adds `%globaltimer` to

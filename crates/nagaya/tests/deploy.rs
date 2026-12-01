@@ -707,6 +707,11 @@ fn the_dgx_spark_profile_names_one_resident_engine_of_four_slots_of_128k() {
         engine.family.contains_key("model_dir"),
         "a resident engine has a family table"
     );
+    // The threshold of sampled drafts that stage f measured (docs/gb10-research.md D1b), while drafts stay off: no
+    // drafter folder, and `dense` stays mxfp8 (a drafter refuses it).
+    let (_, settings) = nagaya::serving::ServedSettings::split(&engine.family).unwrap();
+    assert_eq!(settings.drafts_max_temperature, Some(1.0));
+    assert!(config.drafter.is_none(), "the example profile does not draft yet");
     let store = profile.store.expect("an engine needs a [store] table (spec 4.1a)");
     assert!(store.nvme > 0);
     assert_eq!(store.objects, Some(200 << 30));

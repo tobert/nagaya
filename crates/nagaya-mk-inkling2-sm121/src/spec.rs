@@ -330,19 +330,20 @@ pub struct Config {
 /// 4.1). A verify pass of `DRAFT_MAX_K + 1` rows is the largest block in decode order (`Pass::run_verify`).
 pub const DRAFT_MAX_K: u32 = 7;
 
-/// The cost of a verify pass of 1 to 8 rows, every logit row read, in decode steps. **Proposed** until stage (f)
-/// measures it: the block costs of `docs/gb10-research.md` (blocks of 1, 2, 3, 4, 5 and 8 rows, 3 cycles, short
-/// context, measured 2026-11-27), 6 and 7 rows on the line from 5 to 8 rows, as the simulation of D1b and the job's
-/// fixture (`council/drafts.rs`) take them. Those were blocks in block order; a verify pass in decode order reads the
-/// keys once for each row, which costs more at depth (`DESIGN-B2.md` section 5), so (f) measures it by depth.
-pub const DRAFT_BLOCK_COST: [f32; 8] = [1.0, 1.17, 1.29, 1.40, 1.51, 1.51 + 0.26 / 3.0, 1.51 + 0.52 / 3.0, 1.77];
+/// The cost of a verify pass of 1 to 8 rows in decode order (`Segment::decode_rows`), every logit row read, in steps of
+/// 1 row of the same engine (taps on). **Measured** 2026-12-01 (stage f, `tests/cuda_verify_cost.rs`, the `e4m3` cache,
+/// `bf16` dense weights, 3 cycles, PG-19 text, medians of 9 calls through `Engine::pass` with the readback) at 4K
+/// positions, the depth class of the gate's 4K runs (whose texts reach under 1,400 positions; `docs/gb10-research.md`
+/// D1b). At depth a row costs more, since each row of a
+/// decode-order pass reads the keys again: 2.46 at 8 rows at 32K and 3.57 at 128K. The job takes one table, so `K` is
+/// a little too long at depth.
+pub const DRAFT_BLOCK_COST: [f32; 8] = [1.0, 1.294, 1.464, 1.640, 1.820, 1.929, 2.027, 2.159];
 
-/// The cost of one call of `draft`, in decode steps. Measured 2026-12-01 (stage c3, `cuda_drafter_block`,
-/// `the_drafters_cost_by_depth`): 0.315 steps with no rows to commit and 0.330 with a fused commit of 8 rows, flat from
-/// 4K to 128K positions. In the loop of the job each draft but the first of a reply commits the rows of the last verify
-/// pass (1 to 8), so the table takes the upper value. The first draft commits the last block of the prompt (up to
-/// `max_block` rows, about 2 ms for 512 rows by DFlash2 design 4.5), once a reply.
-pub const DRAFT_COST: f32 = 0.330;
+/// The cost of one call of `draft`, in steps of 1 row of the same engine. **Measured** 2026-12-01 (stage f,
+/// `tests/cuda_verify_cost.rs`, as `DRAFT_BLOCK_COST`): 10.2 ms with a fused commit of the rows of the last verify pass
+/// (1 to 8), 0.353 steps of 28.85 ms at 4K. The drafter's time is flat with depth (10.2 to 10.3 ms to 128K), so it
+/// falls to 0.31 steps at 32K and 0.25 at 128K. Stage c3 read 0.330 against the step of a `Pass` with no engine around it.
+pub const DRAFT_COST: f32 = 0.353;
 
 /// The drafts of the engine with a drafter (engine-abi "Drafts"; DFlash2 design 6.1): 7 a call, at 3 cycles (the taps
 /// are visits 5, 23 and 41 of a 3-pass model), and each row of a verify pass with the bits of its decode step
@@ -1197,16 +1198,16 @@ mod tests {
         let d = b.drafts.clone().unwrap();
         assert_eq!((d.max_k, d.cycles.clone(), d.rows_exact), (7, vec![3], true));
         assert_eq!(d.block_cost.len(), 8);
-        assert_eq!(
-            (d.cost(1), d.cost(2), d.cost(5), d.cost(8)),
-            (1.0, 1.17f32 as f64, 1.51f32 as f64, 1.77f32 as f64)
-        );
-        assert!((d.cost(6) - (1.51 + 0.26 / 3.0)).abs() < 1e-6);
+        // Measured 2026-12-01 (stage f, `tests/cuda_verify_cost.rs`, at 4K positions).
+        let measured: [f32; 8] = [1.0, 1.294, 1.464, 1.640, 1.820, 1.929, 2.027, 2.159];
+        for (rows, cost) in (1..=8).zip(measured) {
+            assert_eq!(d.cost(rows), f64::from(cost), "the cost of {rows} rows");
+        }
         assert!(
             d.block_cost.windows(2).all(|w| w[0] < w[1]),
             "a block of more rows costs more"
         );
-        assert_eq!(d.draft_cost, 0.330);
+        assert_eq!(d.draft_cost, 0.353);
         // The drafter reads the taps: the work holds their region. The drafter's own bytes are the term `drafter`,
         // and its ring's descriptors join `pinned`. Nothing else of the limits moves.
         let work = |l: &Limits| l.memory.mandatory[2].bytes;
