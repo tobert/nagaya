@@ -302,8 +302,9 @@ pub(crate) struct GenerateThen {
     drawn: Option<(usize, Result<Drawn, ServiceError>)>,
     /// The drafts of the reply, when it drafts.
     drafting: Option<Drafting>,
-    /// True when a verify pass of the reply checked a draft. Then the reply holds no decoded head (spec 6.14, "No head
-    /// from a draft"); stage (d2) of the DFlash2 design amends the rule for engines that declare `rows_exact`.
+    /// True when a verify pass of the reply checked a draft on an engine whose drafts do not declare `rows_exact`.
+    /// Then the reply holds no decoded head (spec 6.14, "No head from a draft"). With `rows_exact` each kept row has
+    /// the bits of its decode step, so the reply keeps its head (spec 6.14, "The exception for drafts").
     drafted: bool,
 }
 
@@ -745,7 +746,7 @@ impl GenerateThen {
             .block
             .as_ref()
             .expect("a verify follows the draft of its block");
-        self.drafted |= k > 0;
+        self.drafted |= k > 0 && !drafting.limits.rows_exact;
         let mut tokens = Vec::with_capacity(k + 1);
         tokens.push(anchor);
         tokens.extend(&block.drafts);
