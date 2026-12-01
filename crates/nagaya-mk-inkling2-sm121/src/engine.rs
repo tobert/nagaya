@@ -20,8 +20,8 @@ use std::ptr;
 use std::time::Instant;
 
 use nagaya_abi::{
-    Coverage, CoverageSpan, Dtype, Engine, Identity, Limits, Output, PartError, PartId, Parts, PassError,
-    PassErrorKind, PassOut, PassStatus, Segment, SlotId, Slots, State, Tap, Tier, WriteResult,
+    Coverage, CoverageSpan, DraftError, DraftOut, Dtype, Engine, Identity, Limits, Output, PartError, PartId, Parts,
+    PassError, PassErrorKind, PassOut, PassStatus, Segment, SlotId, Slots, State, Tap, Tier, WriteResult,
 };
 use nagaya_mk_cuda::NVCC_VERSION;
 use nagaya_mk_cuda::driver::CudaDevice;
@@ -34,7 +34,6 @@ use crate::identity::{self, TextFacts};
 use crate::pass::step::{Pass, PassConfig};
 use crate::pass::weights::DeviceWeights;
 use crate::spec::{self, Config, FAMILY, LOGITS, Model, WEIGHTS_FILE};
-use nagaya_mk_cuda::protocol::DraftResult;
 
 /// The owner of the device, the weights and the pass.
 ///
@@ -904,33 +903,40 @@ impl Inkling2Sm121Engine {
 
     /// One drafter launch for the slot of `state` (DFlash2 design 1.1, 4.3): the commit of the rows that wait, then the
     /// draft of the block after `anchor` (the last sampled token, not fed) at the slot's count. The result holds 7
-    /// drafts and their confidences. A draft writes only the drafter's buffers, so no trunk byte changes and no slot is
-    /// poisoned by a failed draft: the slot's drafter context restarts at its count (and so does that of the rows that
-    /// waited, when the launch failed), and the error says why.
+    /// drafts and their confidences (`DraftOut`, the shape of `nagaya_abi::Drafts::draft`).
     ///
-    /// Proposed: an engine method, not yet the `Drafts` capability of `nagaya-abi`, which stage d2 adds around it.
-    pub fn draft(&mut self, state: State, anchor: u32) -> Result<DraftResult, String> {
+    /// `Refused` (nothing changed, the rows that wait still wait): no such state, no drafter, a poisoned slot, an open
+    /// restore, an anchor out of the vocabulary. `Failed`: the launch failed or met a value that was not finite; the
+    /// slot's drafter context restarts at its count (and that of the rows that waited, when they were part of the
+    /// launch). A draft writes only the drafter's buffers, so no trunk byte changes and no slot is poisoned.
+    ///
+    /// Proposed: an engine method; stage d2 calls it from `Drafts::draft` (another name, so the trait method and this
+    /// one never shadow each other).
+    pub fn draft_block(&mut self, state: State, anchor: u32) -> Result<DraftOut, DraftError> {
         self.guard();
         let slot = self
             .held
             .slot(state)
-            .ok_or_else(|| format!("the engine has no {state:?}"))?;
+            .ok_or_else(|| DraftError::Refused(format!("the engine has no {state:?}")))?;
         if self.held.drafts.is_none() {
-            return Err("the engine has no drafter. Open it with a drafter folder to draft".to_owned());
+            return Err(DraftError::Refused(
+                "the engine has no drafter. Open it with a drafter folder to draft".to_owned(),
+            ));
         }
         if self.poisoned(slot) {
-            return Err(Self::poisoned_message(slot));
+            return Err(DraftError::Refused(Self::poisoned_message(slot)));
         }
         if self.held.restoring(slot) {
-            return Err(format!(
+            return Err(DraftError::Refused(format!(
                 "slot {slot} has an open restore: parts got bytes and no set_n. Finish the restore with set_n first"
-            ));
+            )));
         }
         let n = self.held.n[slot];
         let context = self.held.drafts.as_mut().expect("checked above");
         let lo = context.lo(slot, n);
         // The checks of the params come before the pending rows are taken, so a refused call changes nothing.
-        crate::drafter::draft::draft_params(&mut Default::default(), self.held.n.len(), slot, anchor, n, lo)?;
+        crate::drafter::draft::draft_params(&mut Default::default(), self.held.n.len(), slot, anchor, n, lo)
+            .map_err(DraftError::Refused)?;
         let pending = context.take_flush();
         let pending_n = pending.map(|p| self.held.n[p.slot]);
         let drafter = self
@@ -938,7 +944,10 @@ impl Inkling2Sm121Engine {
             .drafter_mut()
             .expect("an engine whose held state has a drafter context holds a drafter");
         match drafter.draft(slot, pending.map(|p| (p.slot, p.pos0, p.rows)), anchor, n, lo) {
-            Ok(result) => Ok(result),
+            Ok(result) => Ok(DraftOut {
+                tokens: result.tokens.to_vec(),
+                confidence: result.confidence.to_vec(),
+            }),
             Err(message) => {
                 self.note_failure(&message);
                 let context = self.held.drafts.as_mut().expect("checked above");
@@ -947,7 +956,7 @@ impl Inkling2Sm121Engine {
                 }
                 context.draft_failed(slot, n);
                 self.last_error = Some(message.clone());
-                Err(message)
+                Err(DraftError::Failed(message))
             }
         }
     }

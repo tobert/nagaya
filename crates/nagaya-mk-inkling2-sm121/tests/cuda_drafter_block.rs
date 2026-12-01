@@ -6,7 +6,7 @@
 //!   of every layer and the top 16 of each step are bit equal at the grid widths 48, 24, 7 and 1 of the drafter; a draft
 //!   whose launch commits the pending rows first gives the bits of a commit, then a draft; and a draft that misses those
 //!   rows gives other drafts (the fused commit runs before the block reads the ring).
-//! - `the_engine_drafts_after_committing_the_pending_rows`: `Inkling2Sm121Engine::draft` commits the rows that wait in
+//! - `the_engine_drafts_after_committing_the_pending_rows`: `Inkling2Sm121Engine::draft_block` commits the rows that wait in
 //!   the same launch, refuses an anchor out of the vocabulary with nothing taken, and refuses a poisoned slot.
 //! - `export_drafts_for_the_oracle` (`DRAFTER_BLOCK_OUT`, `MTP_TEXTS`, `MTP_NAMES`; skips when unset): each text runs in
 //!   passes of 512 rows with a commit after each, then the drafter drafts at every anchor of the text (`start` to the
@@ -30,7 +30,7 @@ mod engine_support;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use nagaya_abi::{Engine, Slots, State};
+use nagaya_abi::{DraftError, Engine, Slots, State};
 use nagaya_mk_cuda::driver::CudaDevice;
 use nagaya_mk_cuda::protocol::{DRAFT_HEAD_DIM, DRAFT_KV_HEADS, DRAFT_LAYERS, DRAFT_RING_ROWS, DraftResult};
 use nagaya_mk_cuda::{INKLING2_DRAFTER_CUBIN, INKLING2_DRAFTER_PROFILE_CUBIN};
@@ -235,11 +235,15 @@ fn the_engine_drafts_after_committing_the_pending_rows() {
         .unwrap_or_else(|e| panic!("{}", e.message));
     assert!(engine.drafter_context().unwrap().pending().is_some());
     // A refused call takes nothing: the rows still wait.
-    let refused = engine.draft(State::Slot(0), spec::LOGITS as u32).unwrap_err();
+    let Err(DraftError::Refused(refused)) = engine.draft_block(State::Slot(0), spec::LOGITS as u32) else {
+        panic!("an anchor out of the vocabulary is refused");
+    };
     assert!(refused.contains("anchor"), "{refused}");
     assert!(engine.drafter_context().unwrap().pending().is_some());
     assert_eq!(engine.drafter_commits(), Some(0));
-    let r = engine.draft(State::Slot(0), ids[99]).unwrap_or_else(|e| panic!("{e}"));
+    let r = engine
+        .draft_block(State::Slot(0), ids[99])
+        .unwrap_or_else(|e| panic!("{e:?}"));
     println!("the engine's draft after 100 rows: {:?} {:?}", r.tokens, r.confidence);
     assert_eq!(
         engine.drafter_commits(),
@@ -254,13 +258,16 @@ fn the_engine_drafts_after_committing_the_pending_rows() {
             .all(|c| (0.0..=1.0).contains(c) && *c >= 1.0 / 16.0 - 1e-6)
     );
     // The same draft again, with nothing pending, gives the same bits.
-    let again = engine.draft(State::Slot(0), ids[99]).unwrap();
+    let again = engine.draft_block(State::Slot(0), ids[99]).unwrap();
+    assert_eq!((r.tokens.len(), r.confidence.len()), (7, 7));
+    let bits = |c: &[f32]| c.iter().map(|v| v.to_bits()).collect::<Vec<u32>>();
     assert_eq!(
-        (r.tokens, r.confidence.map(f32::to_bits)),
-        (again.tokens, again.confidence.map(f32::to_bits))
+        (&r.tokens, bits(&r.confidence)),
+        (&again.tokens, bits(&again.confidence)),
+        "the same draft again gives the same drafts and confidences"
     );
     engine.poison_for_test(1);
-    assert!(engine.draft(State::Slot(1), 5).unwrap_err().contains("poisoned"));
+    assert!(matches!(engine.draft_block(State::Slot(1), 5), Err(DraftError::Refused(m)) if m.contains("poisoned")));
     assert!(engine.slot_clear(1) == nagaya_abi::WriteResult::Ok);
     assert!(engine.close() == 0, "the engine left device buffers");
 }
