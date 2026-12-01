@@ -3099,6 +3099,12 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
     - **The host time:** `HostTime.build` of 8 rows at 5 cycles is 23 ms cold and 0.28 ms for a parked ring (debug
       test build). `MAX_BUILT` stays 64 (Proposed): 4 slots at one count of cycles give 15 batch shapes. Raise it to
       128 if several counts of cycles run at once.
+    - **A verify block** (decode order, decided 2026-11-30; `Pass::run_verify`, lane gb10-b2). A block of 2 to 8 rows
+      on one slot, each row with the bits of a call of 1 row at its position. The ops of a block of at most 8 rows
+      reach no row-count form that differs from 1 row. The one exception is `OP_ATTN`, so a verify block runs one
+      task of 1 row for each row: the task of a batch row, at `pos0 + r` on the block's slot, after the PROJ of the
+      block. No kernel change, so the identity stays. The gate is `tests/cuda_pass_verify.rs`. Nothing in the engine
+      calls it yet: the drafts stage d2 sets it from the segment.
     - **The engine:** a pass of one segment keeps the plain path (Proposed), so a lone decode keeps the plain form of
       the ops. A batch zeroes the conv state of each slot at position 0, and then one launch runs every row. A failure
       after a slot changed poisons every slot of the batch. A batch declares a bound (`bound::batch_bound_ms`, D8)

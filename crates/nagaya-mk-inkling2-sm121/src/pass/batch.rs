@@ -31,6 +31,20 @@ pub fn slot_order(slots: &[usize]) -> Result<Vec<usize>, String> {
     Ok(order)
 }
 
+/// The rows of a verify block (`Pass::run_verify`) on a pass of `max_rows` rows: 1 to `MAX_BATCH_ROWS`, the rows of the
+/// attention regions of the scratch. A block of 2 to 8 rows reaches no block form of an op (`step.rs`), so each op but
+/// the attention gives each row its bits of 1 row, and the attention runs one task of 1 row for each row.
+pub fn check_verify_rows(rows: usize, max_rows: usize) -> Result<(), String> {
+    let most = MAX_BATCH_ROWS.min(max_rows);
+    if !(1..=most).contains(&rows) {
+        return Err(format!(
+            "a verify block has 1 to {most} rows, and this one has {rows}. Verify at most {} drafts in one block",
+            most - 1
+        ));
+    }
+    Ok(())
+}
+
 /// The table of rows of one run: the address of the positions, then the entry of each row.
 pub fn row_table(positions: u64, entries: &[RowEntry]) -> Result<RowTable, String> {
     if entries.is_empty() || entries.len() > MAX_BATCH_ROWS {
@@ -103,6 +117,20 @@ mod tests {
     use crate::pass::layout::ScratchLayout;
     use crate::spec::{MAX_SLOT_TOKENS, RING_ALLOC, WINDOW};
     use nagaya_mk_cuda::protocol::ATTN_CHUNK_KEYS;
+
+    #[test]
+    fn a_verify_block_has_1_to_8_rows_within_the_rows_of_the_pass() {
+        for rows in 1..=8 {
+            check_verify_rows(rows, 512).unwrap();
+        }
+        check_verify_rows(4, 4).unwrap();
+        for (rows, max_rows) in [(0, 512), (9, 512), (512, 512)] {
+            let e = check_verify_rows(rows, max_rows).unwrap_err();
+            assert!(e.contains("a verify block has 1 to 8 rows"), "{e}");
+        }
+        let e = check_verify_rows(5, 4).unwrap_err();
+        assert!(e.contains("a verify block has 1 to 4 rows"), "{e}");
+    }
 
     #[test]
     fn the_rows_go_by_rising_slot_and_a_repeat_slot_is_refused() {
