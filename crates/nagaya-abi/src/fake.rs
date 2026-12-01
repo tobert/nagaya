@@ -1,6 +1,7 @@
 //! The fake engines behind the feature `fake`.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 mod embedder;
 mod feed;
@@ -15,10 +16,11 @@ use std::os::unix::fs::FileExt;
 
 use crate::{
     Arena, ArenaFd, ArenaPart, CONTROL_TERM, Capability, ChainLimits, CheckStrength, Control, ControlItem,
-    ControlLimit, ControlOp, Coverage, CoverageSpan, CyclesLimit, Determinism, Dtype, ElasticTerm, Engine, Identity,
-    Inputs, Kind, LayerLoop, LayerLoopLimit, Lifetime, Limits, MandatoryTerm, MemoryLimits, Output, PartError,
-    PartKind, PartLimits, Parts, PassError, PassErrorKind, PassOut, PassStatus, Seal, SealError, Segment,
-    SegmentInputs, SlotId, SlotLimit, Slots, Stage, State, Tap, TapLimit, Tier, WriteResult,
+    ControlLimit, ControlOp, Coverage, CoverageSpan, CyclesLimit, Determinism, DraftError, DraftLimits, DraftOut,
+    Drafts, Dtype, ElasticTerm, Engine, Identity, Inputs, Kind, LayerLoop, LayerLoopLimit, Lifetime, Limits,
+    MandatoryTerm, MemoryLimits, Output, PartError, PartKind, PartLimits, Parts, PassError, PassErrorKind, PassOut,
+    PassStatus, Seal, SealError, Segment, SegmentInputs, SlotId, SlotLimit, Slots, Stage, State, Tap, TapLimit, Tier,
+    WriteResult,
 };
 
 /// The layers of a vector in the control table of the fake (engine-abi "Control vectors").
@@ -241,6 +243,21 @@ impl FakeAlways {
         self
     }
 
+    /// Give the engine a drafter (engine-abi "Drafts"). Call it after [`FakeAlways::with_vocab`]. The fake's drafts
+    /// follow a chain of true tokens, the truth of the drafter or the greedy chain of its own logits, and the pattern
+    /// of the drafter makes some of them wrong. A rewind lowers the count of a slot inside its last pass.
+    pub fn with_drafts(mut self, drafter: FakeDrafter) -> Self {
+        assert!(
+            self.0.vocab.is_some(),
+            "a fake drafter needs a vocabulary; call with_vocab first"
+        );
+        let limits = &mut self.0.limits;
+        limits.capabilities.push(Capability::Drafts);
+        limits.drafts = Some(drafter.limits.clone());
+        self.0.drafter = Some(drafter);
+        self
+    }
+
     /// Give the engine the tap `lens` (spec 13.1). Call it after [`FakeAlways::with_vocab`] and
     /// [`FakeAlways::with_control`]. The row of each layer but the last is a function of the state and the layer. The
     /// row of the last layer is the logit row, as the lens of the last layer is the head of the model.
@@ -343,6 +360,57 @@ impl Default for FakeRingBase {
     }
 }
 
+/// The token at a position of a slot, as the drafter of the fake knows it: `truth(slot, position)`. `None` leaves
+/// the position to the greedy chain.
+pub type FakeTruth = Arc<dyn Fn(u32, u64) -> Option<u32> + Send + Sync>;
+
+/// The drafter of the fake (engine-abi "Drafts"): its limits, and the pattern of its right and wrong drafts.
+///
+/// Draft `i` after an anchor at position `P` is the true token at `P + i + 1` when the pattern makes it right, and that
+/// token plus 1 (modulo the vocabulary) when it makes it wrong. The true token is the truth's, or else the top token of
+/// the fake's logit row after the anchor and the true tokens before it. The pattern and the confidences are a hash of
+/// the seed, the slot, `P`, the anchor and the depth, so a call gives the same drafts each time.
+#[derive(Clone)]
+pub struct FakeDrafter {
+    /// The limits that the engine declares.
+    pub limits: DraftLimits,
+    /// The seed of the pattern and of the confidences.
+    pub seed: u64,
+    /// The chance that a draft is right, in 256ths: 0 makes every draft wrong, 256 every draft right.
+    pub right: u32,
+    /// A depth, from 0, whose draft is always wrong.
+    pub wrong_at: Option<usize>,
+    /// The confidence of every draft, or `None` for a seeded value in [0, 1).
+    pub confidence: Option<f32>,
+    /// The true tokens, or `None` for the greedy chain of the fake's logits.
+    pub truth: Option<FakeTruth>,
+}
+
+impl FakeDrafter {
+    /// A drafter with `limits`, seed 0, every draft right, seeded confidences and the greedy chain.
+    pub fn new(limits: DraftLimits) -> Self {
+        Self {
+            limits,
+            seed: 0,
+            right: 256,
+            wrong_at: None,
+            confidence: None,
+            truth: None,
+        }
+    }
+}
+
+/// The last pass of a slot, which a rewind can cut back: the state before it, and its tokens.
+#[derive(Clone)]
+struct LastPass {
+    /// The count of the slot before the pass.
+    from: u64,
+    tokens: Vec<u32>,
+    steer: Option<[u8; 16]>,
+    state: [u8; 16],
+    ring: (VecDeque<Vec<u8>>, u64),
+}
+
 /// The state of a fake engine.
 pub(crate) struct Fake {
     model: String,
@@ -362,11 +430,15 @@ pub(crate) struct Fake {
     last_error: Option<String>,
     /// The entries of the control table, each `layers` times `width` values. It is empty with no table.
     table: Vec<Vec<f32>>,
+    /// The drafter, when the engine has one (engine-abi "Drafts").
+    drafter: Option<FakeDrafter>,
 }
 
 /// The data of one slot.
 struct SlotData {
     parts: Vec<PartData>,
+    /// The last pass of the slot since its last clear or write, which a rewind can cut back.
+    last: Option<LastPass>,
 }
 
 /// The data of one part in one slot.
@@ -465,6 +537,7 @@ impl Fake {
             control: None,
             layer_loops: None,
             cycles: None,
+            drafts: None,
         };
         let slots = (0..limits.slots.iter().map(|slot| slot.count).sum())
             .map(|_| SlotData::new(&parts))
@@ -482,6 +555,7 @@ impl Fake {
             slots,
             last_error: None,
             table: Vec::new(),
+            drafter: None,
         }
     }
 
@@ -625,6 +699,7 @@ impl Fake {
                 .collect();
             let count = tokens.len() as u64;
             let cells_from = self.cells_high(segment.state);
+            let before = (self.state_bytes(segment.state), self.ring_of(segment.state));
             if self.cells_write(segment.state, CELLS_PART, cells_from, count, &rows) != WriteResult::Ok {
                 return Err(PassError {
                     kind: if changed {
@@ -712,6 +787,16 @@ impl Fake {
                 return Err(PassError {
                     kind: PassErrorKind::Ran(PassStatus::Poison),
                     message: "the fake could not write the state".to_owned(),
+                });
+            }
+            // The writes above ended the reach of a rewind; this pass is the new reach.
+            if let Some(slot) = self.slots.get_mut(Self::slot_id(segment.state)) {
+                slot.last = Some(LastPass {
+                    from: cells_from,
+                    tokens: tokens.clone(),
+                    steer,
+                    state: before.0,
+                    ring: before.1,
                 });
             }
             // The driver splits the outputs of a joined pass by one `logits` for each row (engine-abi, "Logit
@@ -886,6 +971,128 @@ impl Fake {
         }
     }
 
+    /// The rows and the base of the ring part of a slot.
+    fn ring_of(&self, state: State) -> (VecDeque<Vec<u8>>, u64) {
+        match self
+            .slots
+            .get(Self::slot_id(state))
+            .and_then(|slot| slot.parts.get(RING_PART))
+        {
+            Some(PartData::Ring { rows, base }) => (rows.clone(), *base),
+            _ => (VecDeque::new(), 0),
+        }
+    }
+
+    /// End the reach of a rewind on a slot: a write from outside a pass, or a clear.
+    fn forget_last(&mut self, state: State) {
+        if let Some(slot) = self.slots.get_mut(Self::slot_id(state)) {
+            slot.last = None;
+        }
+    }
+
+    /// The drafts after `anchor` at the count of a slot (engine-abi "Drafts", [`FakeDrafter`]).
+    fn draft_inner(&self, state: State, anchor: u32) -> Result<DraftOut, DraftError> {
+        let drafter = self
+            .drafter
+            .as_ref()
+            .ok_or_else(|| DraftError::Refused("the fake has no drafter".to_owned()))?;
+        let vocab = self.vocab.expect("a fake drafter has a vocabulary");
+        let slot = Self::slot_id(state);
+        if slot >= self.slots.len() {
+            return Err(DraftError::Refused(format!(
+                "the fake has {} slots, not slot {slot}",
+                self.slots.len()
+            )));
+        }
+        if anchor as usize >= vocab {
+            return Err(DraftError::Refused(format!(
+                "the anchor {anchor} is not in the vocabulary of {vocab} tokens"
+            )));
+        }
+        let position = self.cells_high(state);
+        let mut folded = self.state_bytes(state);
+        let mut input = anchor;
+        let mut out = DraftOut {
+            tokens: Vec::new(),
+            confidence: Vec::new(),
+        };
+        for depth in 0..drafter.limits.max_k as usize {
+            let at = position + depth as u64;
+            fold_token(&mut folded, input, at);
+            let truth = match drafter.truth.as_ref().and_then(|truth| truth(slot as u32, at + 1)) {
+                Some(token) => token,
+                None => top_token(&logit_row(&folded, vocab, self.logit_bias.as_deref())),
+            };
+            let hash =
+                mix(drafter.seed ^ mix((slot as u64) << 48 ^ position << 8 ^ depth as u64) ^ mix(u64::from(anchor)));
+            let right = drafter.wrong_at != Some(depth) && ((hash & 0xff) as u32) < drafter.right;
+            out.tokens.push(if right { truth } else { (truth + 1) % vocab as u32 });
+            out.confidence.push(
+                drafter
+                    .confidence
+                    .unwrap_or_else(|| (mix(hash) >> 40) as f32 / (1u32 << 24) as f32),
+            );
+            input = truth;
+        }
+        Ok(out)
+    }
+
+    /// Lower the count of a slot to `n` inside its last pass: put the state before the pass back, then feed the first
+    /// `n - from` tokens of the pass again.
+    fn rewind_inner(&mut self, state: State, n: u64) -> Result<(), String> {
+        let slot = Self::slot_id(state);
+        let last = self
+            .slots
+            .get(slot)
+            .ok_or_else(|| format!("the fake has no slot {slot}"))?
+            .last
+            .clone()
+            .ok_or("the slot had no pass since its last clear or write")?;
+        let high = last.from + last.tokens.len() as u64;
+        if n < last.from || n > high {
+            return Err(format!(
+                "a rewind to {n} is outside the last pass, which took the count from {} to {high}",
+                last.from
+            ));
+        }
+        let kept = (n - last.from) as usize;
+        let row_bytes = self.row_bytes(CELLS_PART).expect("the fake has a cells part");
+        let mut folded = last.state;
+        let data = &mut self.slots[slot];
+        if let Some(PartData::Cells { rows, n: logical }) = data.parts.get_mut(CELLS_PART) {
+            rows.truncate(n as usize);
+            *logical = n;
+        }
+        if let Some(PartData::Ring { rows, base }) = data.parts.get_mut(RING_PART) {
+            (*rows, *base) = last.ring.clone();
+            // The pass placed its first row at the end of the ring, as `cells_write` does.
+            if rows.is_empty() && kept > 0 && !self.ignore_ring_from {
+                *base = last.ring.1;
+            }
+            for token in &last.tokens[..kept] {
+                let bytes = token.to_le_bytes();
+                let row = [bytes, bytes].concat();
+                debug_assert_eq!(row.len(), row_bytes);
+                rows.push_back(row);
+            }
+            while rows.len() > RING_WINDOW {
+                rows.pop_front();
+                *base += 1;
+            }
+        }
+        for (index, token) in last.tokens[..kept].iter().enumerate() {
+            fold_steered(&mut folded, *token, last.from + index as u64, last.steer.as_ref());
+        }
+        if let Some(PartData::Fixed(bytes)) = data.parts.get_mut(STATE_PART) {
+            bytes.copy_from_slice(&folded);
+        }
+        data.last = Some(LastPass {
+            tokens: last.tokens[..kept].to_vec(),
+            ..last
+        });
+        Ok(())
+    }
+
     fn refuse(&mut self, message: &str) -> WriteResult {
         self.last_error = Some(message.to_owned());
         WriteResult::Refused
@@ -1036,6 +1243,12 @@ pub(crate) fn logit_row(state: &[u8; 16], vocab: usize, bias: Option<&[f32]>) ->
     bytes
 }
 
+/// The first token with the highest value of a logit row of little-endian F32 values.
+fn top_token(row: &[u8]) -> u32 {
+    let values: Vec<f32> = row.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+    (0..values.len()).fold(0, |best, t| if values[t] > values[best] { t } else { best }) as u32
+}
+
 /// A 64-bit mixing function (splitmix64).
 pub(crate) fn mix(value: u64) -> u64 {
     let mut z = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -1058,7 +1271,7 @@ impl SlotData {
                 PartKind::Derived => PartData::Derived,
             })
             .collect();
-        SlotData { parts }
+        SlotData { parts, last: None }
     }
 }
 
@@ -1112,8 +1325,33 @@ macro_rules! engine_impl {
                     None
                 }
             }
+
+            fn drafts(&mut self) -> Option<&mut dyn Drafts> {
+                if self.0.drafter.is_some() {
+                    Some(&mut self.0)
+                } else {
+                    None
+                }
+            }
         }
     };
+}
+
+impl Drafts for Fake {
+    fn rewind(&mut self, state: State, n: u64) -> WriteResult {
+        match self.rewind_inner(state, n) {
+            Ok(()) => WriteResult::Ok,
+            Err(message) => self.refuse(&format!("nothing changed: {message}")),
+        }
+    }
+
+    fn draft(&mut self, state: State, anchor: u32) -> Result<DraftOut, DraftError> {
+        let result = self.draft_inner(state, anchor);
+        if let Err(DraftError::Refused(message) | DraftError::Failed(message)) = &result {
+            self.last_error = Some(message.clone());
+        }
+        result
+    }
 }
 
 impl Control for Fake {
@@ -1182,6 +1420,7 @@ impl Parts for Fake {
     }
 
     fn part_write(&mut self, state: State, part: usize, bytes: &[u8]) -> WriteResult {
+        self.forget_last(state);
         let slot_id = Self::slot_id(state);
         let expected = match self.limits.parts.get(part) {
             Some(part) if part.kind == PartKind::Fixed => part.shape.iter().product::<u64>() as usize,
@@ -1211,6 +1450,7 @@ impl Parts for Fake {
     }
 
     fn cells_write(&mut self, state: State, part: usize, from: u64, n: u64, bytes: &[u8]) -> WriteResult {
+        self.forget_last(state);
         let slot_id = Self::slot_id(state);
         let row_bytes = match self.row_bytes(part) {
             Some(row_bytes) => row_bytes,
@@ -1291,6 +1531,7 @@ impl Parts for Fake {
     }
 
     fn set_n(&mut self, state: State, n: u64) -> WriteResult {
+        self.forget_last(state);
         let slot_id = Self::slot_id(state);
         let rows = match self.slots.get(slot_id).and_then(|slot| slot.parts.get(CELLS_PART)) {
             Some(PartData::Cells { rows, .. }) => rows.len() as u64,
@@ -1330,6 +1571,7 @@ impl Slots for Fake {
         let Some(slot) = self.slots.get_mut(slot as usize) else {
             return self.refuse("unknown slot");
         };
+        slot.last = None;
         for part in &mut slot.parts {
             match part {
                 PartData::Fixed(bytes) => bytes.fill(0),
@@ -1377,6 +1619,8 @@ impl Coverage for Fake {
 
 impl Seal for Fake {
     fn seal(&mut self, state: State) -> Result<(), SealError> {
+        // A seal changes the state in place, so it ends the reach of a rewind as a write does.
+        self.forget_last(state);
         let slot_id = Self::slot_id(state);
         let Some(slot) = self.slots.get_mut(slot_id) else {
             return Err(SealError::Refused);

@@ -375,6 +375,8 @@ pub enum Capability {
     LayerLoops,
     /// Cycles: `segment.cycles`, the count of cycles of a model built to cycle (engine-abi "Inkling 2").
     Cycles,
+    /// Drafts: `draft` and `rewind` of the drafts of a model's own drafter (engine-abi "Drafts").
+    Drafts,
 }
 
 /// The largest ceiling of a long pass that an engine can declare, in milliseconds (engine-abi D8).
@@ -432,6 +434,34 @@ pub struct Limits {
     pub layer_loops: Option<LayerLoopLimit>,
     /// The counts of cycles that the engine runs, when it declares `cycles` (engine-abi "Inkling 2").
     pub cycles: Option<CyclesLimit>,
+    /// The drafts of the engine's drafter, when it declares `drafts` (engine-abi "Drafts").
+    pub drafts: Option<DraftLimits>,
+}
+
+/// The drafts that an engine's drafter makes, and what a block of them costs (engine-abi "Drafts"). A block is one
+/// verify pass of `1 + K` rows: the last sampled token and `K` drafts, `K` from 0 to `max_k`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DraftLimits {
+    /// The most drafts of one call of `draft`. A call gives exactly this many.
+    pub max_k: u32,
+    /// The counts of cycles at which the drafter drafts, when the engine declares `cycles`. Empty: any count, for an
+    /// engine with no cycles. The drafter of the GB10 Inkling 2 engine reads the taps of a 3-cycle pass, so it lists
+    /// `[3]`.
+    pub cycles: Vec<u8>,
+    /// The cost of a verify pass of `rows` rows, every logit row read, in decode steps: entry `rows - 1`, for rows 1
+    /// to `max_k + 1`. A pass of 1 row is a decode step.
+    pub block_cost: Vec<f32>,
+    /// The cost of one call of `draft`, in decode steps.
+    pub draft_cost: f32,
+    /// True when each row of a verify pass has the bits of the decode step at its position (spec 6.14, "Drafts").
+    pub rows_exact: bool,
+}
+
+impl DraftLimits {
+    /// The cost of a block of `rows` rows in decode steps, from the table. `rows` is 1 to `max_k + 1`.
+    pub fn cost(&self, rows: usize) -> f64 {
+        f64::from(self.block_cost[rows - 1])
+    }
 }
 
 /// The counts of cycles that an engine runs: layers `start` to `end - 1` run once in each cycle (engine-abi "Inkling
@@ -615,6 +645,7 @@ impl Limits {
         self.check_control()?;
         self.check_layer_loops()?;
         self.check_cycles()?;
+        self.check_drafts()?;
         if let Some(feed) = self.feed {
             if feed.block == 0 || feed.block > u64::from(self.max_pass_inputs) {
                 return Err(format!(
@@ -832,6 +863,59 @@ impl Limits {
             return Err(format!(
                 "the cycles are {l:?}; the limit holds 1 <= min <= default <= max, and start < end"
             ));
+        }
+        Ok(())
+    }
+
+    /// Check the rule of drafts: the capability `drafts` and the limit come together, a block of `max_k + 1` rows is
+    /// one pass, the cost table has a finite positive cost for each block size, each count of cycles fits the limit
+    /// of cycles, and the engine has no stages (engine-abi "Drafts").
+    fn check_drafts(&self) -> Result<(), String> {
+        let declared = self.capabilities.contains(&Capability::Drafts);
+        let Some(l) = &self.drafts else {
+            if declared {
+                return Err("an engine that declares `drafts` gives limits().drafts".to_owned());
+            }
+            return Ok(());
+        };
+        if !declared {
+            return Err("an engine with limits().drafts declares the capability `drafts`".to_owned());
+        }
+        if self.capabilities.contains(&Capability::Stages) {
+            return Err("an engine with stages declares no drafts in v0: a verify pass runs whole".to_owned());
+        }
+        let rows = u64::from(l.max_k) + 1;
+        if l.max_k == 0 || rows > u64::from(self.max_logit_rows) || rows > u64::from(self.max_pass_inputs) {
+            return Err(format!(
+                "the drafts are at most {} a call; a block of max_k + 1 rows is 2 or more rows, at most max_logit_rows \
+                 ({}) and max_pass_inputs ({})",
+                l.max_k, self.max_logit_rows, self.max_pass_inputs
+            ));
+        }
+        if l.block_cost.len() as u64 != rows || l.block_cost.iter().any(|c| !(c.is_finite() && *c > 0.0)) {
+            return Err(format!(
+                "the cost table of the drafts is {:?}; it holds a finite cost above 0 for each block of 1 to {rows} rows",
+                l.block_cost
+            ));
+        }
+        if !(l.draft_cost.is_finite() && l.draft_cost >= 0.0) {
+            return Err(format!(
+                "the cost of a draft is {}; it is a finite count of decode steps, 0 or more",
+                l.draft_cost
+            ));
+        }
+        if !l.cycles.is_empty() {
+            let Some(limit) = &self.cycles else {
+                return Err(format!(
+                    "the drafts name the counts of cycles {:?}; the engine does not declare `cycles`",
+                    l.cycles
+                ));
+            };
+            for count in &l.cycles {
+                limit
+                    .check(*count)
+                    .map_err(|message| format!("the drafts name {count} cycles: {message}"))?;
+            }
         }
         Ok(())
     }
@@ -1613,6 +1697,37 @@ pub trait Image {
     }
 }
 
+/// The drafts of one call of [`Drafts::draft`]: `max_k` tokens and the confidence of each, in order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DraftOut {
+    /// The drafts: the token at each of the next `max_k` positions after the anchor.
+    pub tokens: Vec<u32>,
+    /// The confidence of each draft, from 0 to 1. The nagaya calibrates it; it is not a probability.
+    pub confidence: Vec<f32>,
+}
+
+/// A call of [`Drafts::draft`] that gave no drafts. Neither changes a byte of the slot's state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DraftError {
+    /// The engine refused the call and changed nothing. The message says why.
+    Refused(String),
+    /// The drafter failed. The engine reset the drafter's context of the slot; the next call drafts again.
+    Failed(String),
+}
+
+/// The drafts capability (engine-abi "Drafts"): an engine's own drafter, and the rewind of the rows of refused drafts.
+pub trait Drafts {
+    /// Lower the token count of the slot to `n` after a verify pass whose last drafts the job refused. `n` is at
+    /// least the count before that pass, at most the count after it, and the slot had no write, clear or restore
+    /// since. After it, every part read gives what a plain feed of the kept tokens gives. A refused call changes
+    /// nothing.
+    fn rewind(&mut self, state: State, n: u64) -> WriteResult;
+
+    /// Draft the `max_k` tokens after `anchor`, the token at the slot's count that the slot does not hold yet. It
+    /// changes no byte of the slot's state.
+    fn draft(&mut self, state: State, anchor: u32) -> Result<DraftOut, DraftError>;
+}
+
 /// The control capability (engine-abi "Control vectors").
 pub trait Control {
     /// Write one vector into table entry `index`: `layers` times `width` `f32` values, little-endian, in layer order.
@@ -1724,6 +1839,11 @@ pub trait Engine {
 
     /// The beats capability, when the engine has it (engine-abi "Beats").
     fn beats(&mut self) -> Option<&mut dyn Beats> {
+        None
+    }
+
+    /// The drafts capability, when the engine has it (engine-abi "Drafts").
+    fn drafts(&mut self) -> Option<&mut dyn Drafts> {
         None
     }
 }

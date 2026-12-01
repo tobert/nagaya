@@ -298,9 +298,16 @@ impl<'d> Rig<'d> {
 
     /// The two tasks of the split form: the block-form matmul of `wo` into the raw sums, then the rest.
     fn tasks_split(&self, rows: usize) -> [Task; 2] {
+        self.tasks_split_at(rows, self.pos0.get())
+    }
+
+    /// `tasks_split` at the position `pos0` of its first row, which picks the rows of the conv ring, as in `task_at`.
+    fn tasks_split_at(&self, rows: usize, pos0: usize) -> [Task; 2] {
+        self.end.set(pos0 + rows);
         let shape = OutMixShape::new(rows, self.case.planes + 1, self.case.accumulate, true)
             .unwrap()
-            .with_split(true);
+            .with_split(true)
+            .with_pos0(pos0);
         let buffers = OutMixBuffers {
             attn: self.attn,
             packed: self.packed,
@@ -809,7 +816,8 @@ fn the_split_form_of_a_task_that_follows_another_reuses_the_counters_and_keeps_t
     let mut rig = Rig::new(&dev, &layer, case, &inputs, first, false);
     // The second task of the split form reads `attn` and `x` from the row `row0`.
     let second_tasks = |rig: &Rig| -> [Task; 2] {
-        let mut tasks = rig.tasks_split(second);
+        // It runs where the first task ended, so it reads the conv rows that the first wrote.
+        let mut tasks = rig.tasks_split_at(second, inputs.pos0 + first);
         let shift = |t: &mut Task, bytes_attn: u64, bytes_x: u64, matmul: bool| {
             if matmul {
                 t.desc.a += bytes_attn;

@@ -147,6 +147,9 @@ struct ShapeKey {
     slots: [usize; MAX_BATCH_ROWS],
     /// A batch of decode rows: the rows form of the ops that hold the state of a slot, and one ATTN task for each row.
     batch: bool,
+    /// A verify block of 2 to `MAX_BATCH_ROWS` rows on one slot (`Pass::run_verify`): the ops of a block, and one ATTN task
+    /// of 1 row for each row. A verify block of 1 row is a plain call, with this false.
+    decode_order: bool,
     rows: usize,
     cycles: usize,
     /// The first row that gives logits, and the count of rows from there (0 for no logits).
@@ -506,6 +509,37 @@ impl<'d> Pass<'d> {
         ids: &[u32],
         logit_rows: &[usize],
     ) -> Result<Vec<f32>, String> {
+        self.run_slot_in(slot, cycles, ids, logit_rows, false)
+    }
+
+    /// Run a verify block (decode order, decided 2026-11-30): the rows `ids` at the next positions of slot `slot`, each
+    /// row with the bits of a call of 1 row (a decode step) at its position, given the same state before the block. The
+    /// slot after the block holds the bytes of those calls. The rows are 1 to `MAX_BATCH_ROWS`, at most the rows of the
+    /// pass; a block of 1 row is a plain decode step. `logit_rows` and the result are those of [`Pass::run_slot`], and
+    /// the taps of a call at 3 cycles hold the rows of the steps.
+    ///
+    /// The attention runs one task of 1 row for each row, as a batch does (`run_tasks`), and every other op runs as in a
+    /// block: at most 8 rows give each row its bits of 1 row (`DESIGN-B2.md`, `tests/cuda_pass_verify.rs`). A plain call
+    /// of 2 or more rows keeps the bits of a block.
+    pub fn run_verify(
+        &mut self,
+        slot: usize,
+        cycles: usize,
+        ids: &[u32],
+        logit_rows: &[usize],
+    ) -> Result<Vec<f32>, String> {
+        super::batch::check_verify_rows(ids.len(), self.max_rows)?;
+        self.run_slot_in(slot, cycles, ids, logit_rows, ids.len() > 1)
+    }
+
+    fn run_slot_in(
+        &mut self,
+        slot: usize,
+        cycles: usize,
+        ids: &[u32],
+        logit_rows: &[usize],
+        decode_order: bool,
+    ) -> Result<Vec<f32>, String> {
         let call = Instant::now();
         let rows = ids.len();
         let Some(state) = self.slots.get(slot) else {
@@ -549,7 +583,13 @@ impl<'d> Pass<'d> {
         }
         self.launches.clear();
         self.host = HostTime::default();
-        let result = self.run_with(slot, cycles, ids, logit_first, logit_span, pos0);
+        // A verify block names the position of each row, for its ATTN tasks; a block names its first row.
+        let positions: Vec<usize> = if decode_order {
+            (pos0..pos0 + rows).collect()
+        } else {
+            vec![pos0]
+        };
+        let result = self.run_with(slot, cycles, ids, logit_first, logit_span, &positions);
         if result.is_ok() {
             self.slots[slot].ran(rows);
         }
@@ -630,6 +670,7 @@ impl<'d> Pass<'d> {
         let key = ShapeKey {
             slots,
             batch: true,
+            decode_order: false,
             rows: n,
             cycles,
             logit_first: 0,
@@ -672,9 +713,11 @@ impl<'d> Pass<'d> {
         ids: &[u32],
         logit_first: usize,
         logit_span: usize,
-        pos0: usize,
+        positions: &[usize],
     ) -> Result<Vec<f32>, String> {
         let rows = ids.len();
+        // A verify block names each row (`run_slot_in`).
+        let decode_order = positions.len() > 1;
         // A read of the taps after this call is refused unless the call runs to its end (`check_tap_read`).
         self.last_call = None;
         self.arena
@@ -685,6 +728,7 @@ impl<'d> Pass<'d> {
         let key = ShapeKey {
             slots,
             batch: false,
+            decode_order,
             rows,
             cycles,
             logit_first,
@@ -692,7 +736,7 @@ impl<'d> Pass<'d> {
             block: rows > BLOCK_FORM_ROWS_ABOVE,
             taps: self.taps_on && cycles == TAP_CYCLES,
         };
-        let logits = self.launch_key(key, &[pos0], &[slot])?;
+        let logits = self.launch_key(key, positions, &[slot])?;
         // Only a call that returns its result counts for `tap_rows`.
         self.last_call = Some(TapCall {
             rows,
@@ -780,7 +824,8 @@ impl<'d> Pass<'d> {
                 (TaskKind::Proj | TaskKind::OutMix, None) => task.desc.pos0 = pos0 as u32,
                 (TaskKind::Down, None) => task.desc.layer = pos0 as u32,
                 (TaskKind::Attn, Some(r)) => {
-                    let slot = &self.slots[key.slots[r]];
+                    // A row of a batch is on its own slot; every row of a verify block is on the slot of the call.
+                    let slot = &self.slots[key.slots[if key.batch { r } else { 0 }]];
                     let run = &slot.runs[state];
                     let region = self.scratch_layout.attn_row(r).1;
                     let shape = row_attn_shape(positions[r], run.window, run.plane_rows, slot.format, region)?;
@@ -793,7 +838,7 @@ impl<'d> Pass<'d> {
                     let slot = &self.slots[key.slots[0]];
                     let run = &slot.runs[state];
                     let shape = AttnShape::new(rows, pos0, run.window, run.plane_rows, slot.format)?;
-                    let region = self.scratch_layout.bytes(ScratchKind::Attn);
+                    let region = self.scratch_layout.attn_block().1;
                     if shape.scratch_floats() * 4 > region {
                         return Err(format!(
                             "the attention of {rows} rows at position {pos0} needs {} bytes of scratch, and its region has {region}. \
@@ -855,7 +900,11 @@ impl<'d> Pass<'d> {
                 weight_bytes: HIDDEN * 2,
             });
         }
-        let shape = StepShape { rows, pos0 };
+        let shape = StepShape {
+            rows,
+            pos0,
+            decode_order: key.decode_order,
+        };
         for (plan_index, plan) in plans.iter().enumerate() {
             // A batch: the state of the run on the slot of each row, in a table of rows that PROJ, OUT_MIX and DOWN read.
             let batch = if key.batch {
@@ -902,7 +951,7 @@ impl<'d> Pass<'d> {
             // The order of the list orders the tasks (a task waits on the tasks before it), so a list that differs from the
             // plan's, in the place of the matmul task of OUT_MIX too, is an error and not a wrong result.
             let kinds = tasks.iter().map(|(k, _)| *k).collect::<Vec<TaskKind>>();
-            let expected_kinds = if key.batch {
+            let expected_kinds = if key.batch || key.decode_order {
                 plan.task_kinds_for_batch(rows)
             } else if w.dense == nagaya_mk_cuda::repack::DenseFormat::Mxfp8 {
                 plan.task_kinds()
@@ -924,7 +973,7 @@ impl<'d> Pass<'d> {
                 // PROJ, OUT_MIX and DOWN of a batch read the positions from the device; each ATTN task of a batch serves
                 // one row.
                 let row = match kind {
-                    TaskKind::Attn if key.batch => {
+                    TaskKind::Attn if key.batch || key.decode_order => {
                         attn_row += 1;
                         Some(attn_row - 1)
                     }

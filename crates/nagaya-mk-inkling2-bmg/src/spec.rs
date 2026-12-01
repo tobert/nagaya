@@ -901,6 +901,7 @@ pub fn limits(config: &Config, weights: u64) -> Limits {
         // The engine runs cycles, not layer loops (engine-abi "Inkling 2").
         layer_loops: None,
         cycles: Some(cycles_limit(config.extra_runs)),
+        drafts: None,
     }
 }
 

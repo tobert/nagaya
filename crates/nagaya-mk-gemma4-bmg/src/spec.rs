@@ -255,6 +255,7 @@ pub fn limits(config: &Config, weights: [u64; 2]) -> Limits {
         }),
         layer_loops: None,
         cycles: None,
+        drafts: None,
     };
     let residual = limits.residual_bytes();
     limits.memory.mandatory.push(term(RESIDUAL_TERM, Tier::Host, residual));

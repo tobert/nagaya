@@ -3,8 +3,10 @@
 //!
 //! - `taps_move_no_bit_and_do_not_depend_on_the_split`: a pass with taps gives the logits and the slot of a pass without
 //!   them, bit for bit, with a logit row and with none, and the tap rows and the slot after a position are the same bits
-//!   in a block of 17, 16 + 1, 9 + 8 and row by row (design rule 4). A read that does not match the last call is
-//!   refused. The chat prompt of the golden file is the input.
+//!   in a block of 17, 9 + 8 and 5 + 5 + 4 + 3 (design rule 4). In 16 + 1 and row by row, a call of 1 row runs the
+//!   1-row path of OP_ATTN (Decided 2026-11-29): the rows before it keep the bits of the block, and the taps move no
+//!   bit of that split's logits and slot. A read that does not match the last call is refused. The chat prompt of the
+//!   golden file is the input.
 //! - `taps_are_the_visits_of_the_golden_tape` (needs `INKLING2_GOLDEN_DIR`): each visit tap is nearest, among the 48 run
 //!   outputs of the tape of the quantized reference, to the output of the run before its visit (4, 22, 40), by a margin
 //!   of 2 times; and the fourth tap is near the tape's final-norm output. A full pass is not bit-close to the tape (the
@@ -122,6 +124,23 @@ fn features(pass: &mut Pass<'_>, norm: &[f32], ids: &[u32], split: &[usize]) -> 
     (feat, logits)
 }
 
+/// The logit row of the last call of `split` over `ids` from a zeroed slot, with the taps as they are set; it reads no
+/// taps.
+fn split_logits(pass: &mut Pass<'_>, ids: &[u32], split: &[usize]) -> Vec<u32> {
+    pass.slots[0].zero().unwrap();
+    let mut at = 0;
+    let mut logits = Vec::new();
+    for &n in split {
+        let wanted: Vec<usize> = if at + n == ids.len() { vec![n - 1] } else { vec![] };
+        let out = pass
+            .run_slot(0, 3, &ids[at..at + n], &wanted)
+            .unwrap_or_else(|e| panic!("{e}"));
+        logits = out.iter().map(|v| v.to_bits()).collect();
+        at += n;
+    }
+    logits
+}
+
 #[test]
 fn taps_move_no_bit_and_do_not_depend_on_the_split() {
     let Some(dir) = model_dir() else { return };
@@ -183,19 +202,48 @@ fn taps_move_no_bit_and_do_not_depend_on_the_split() {
         eprintln!("tap {tap}: rms {:.3}", rms.sqrt());
         assert!(rms > 1e-6, "tap {tap} is zero: the copy did not run");
     }
+    // A call of 1 row runs the 1-row path of OP_ATTN, whose sums differ from a block's (Decided 2026-11-29, spec 6.14
+    // "Decode"), so a split with such a call has its own bits from that row on. There the taps must still move no bit
+    // (the same split with the taps off gives its logits and slot), and the rows before the first call of 1 row keep
+    // the bits of the block of 17. A split with no call of 1 row has the bits of the block of 17 throughout.
+    let row_floats = 4 * HIDDEN;
     for split in [vec![16, 1], vec![9, 8], vec![1; 17], vec![5, 5, 4, 3]] {
         let (feat, logits) = features(&mut pass, &norm, &ids, &split);
+        let taps_slot = slot_hashes(&pass);
+        let decode_from = split
+            .iter()
+            .scan(0, |at, n| {
+                let start = *at;
+                *at += n;
+                Some((start, *n))
+            })
+            .find(|(_, n)| *n == 1)
+            .map(|(start, _)| start);
+        let (want_logits, want_slot) = match decode_from {
+            None => (plain.clone(), plain_slot.clone()),
+            Some(_) => {
+                pass.use_taps(false).unwrap();
+                let logits = split_logits(&mut pass, &ids, &split);
+                let slot = slot_hashes(&pass);
+                pass.use_taps(true).unwrap();
+                (logits, slot)
+            }
+        };
+        let same_rows = decode_from.unwrap_or(ids.len());
         assert_eq!(
-            feat, reference,
-            "the taps of the split {split:?} differ from the block of 17 rows"
+            feat[..same_rows * row_floats],
+            reference[..same_rows * row_floats],
+            "the taps of the rows 0..{same_rows} of the split {split:?} differ from the block of 17 rows"
         );
-        assert_eq!(logits, plain, "the logits of the split {split:?} differ");
         assert_eq!(
-            slot_hashes(&pass),
-            plain_slot,
+            logits, want_logits,
+            "the logits of the split {split:?} with taps differ"
+        );
+        assert_eq!(
+            taps_slot, want_slot,
             "the slot after the split {split:?} with taps differs"
         );
-        eprintln!("split {split:?}: taps, logits and slot equal");
+        eprintln!("split {split:?}: taps of rows 0..{same_rows}, logits and slot equal");
     }
 }
 

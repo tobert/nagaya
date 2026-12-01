@@ -507,6 +507,7 @@ impl Engine for TestEngine {
             control: None,
             layer_loops: None,
             cycles: None,
+            drafts: None,
         }
     }
 

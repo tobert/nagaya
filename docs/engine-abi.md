@@ -197,6 +197,7 @@ train        train_pass(segments) -> status, ms, loss     a forward, a backward 
 close        close()                     frees the engine in the process
 control      control_write(index, bytes) / segment.control   control vectors in a table on the device (below)
 layer_loops  segment.layer_loop                a span of layers that runs more than once (below)
+drafts       draft(state, anchor) / rewind(state, n)   the engine's own drafter (below)
 ```
 
 An engine without `close` stays open until the process exits. The nagaya changes such an engine only through a
@@ -1529,6 +1530,35 @@ taps: lens                                   the final norm and the head of each
 
 Reason: a table that `open` sizes keeps the rule that `pass` never allocates. A vector of 24 layers at 2,048 values
 is 196,608 bytes. Thus a table of 8 entries is 1.5 MiB on a card of 32 GiB.
+
+## Drafts
+
+This section holds the engine's part of the drafts of an engine's own drafter (`docs/milestones.md` milestone 37,
+stage d). **Proposed** 2026-11-30, with the ABI of stage (d1); stage (e) adds the GB10 binding.
+
+```
+limits().drafts: {max_k, cycles, block_cost, draft_cost, rows_exact}?   with the capability `drafts`
+draft(state, anchor) -> {tokens, confidence} | refused | failed         max_k drafts after the anchor
+rewind(state, n) -> ok | refused | failed                               lower the count past refused drafts
+```
+
+- **A block.** The job feeds the last sampled token (the anchor, at the slot's count `n`) and `K` drafts, `K` from 0
+  to `max_k`, in one pass with a logit row for each of the `K + 1` rows. It draws each row with the plain draw (spec
+  11.2, purpose 0) and keeps a draft only when it equals the token drawn before it. Then it rewinds the slot to
+  `n + a + 1`, past the rows of the refused drafts, `a` the count of kept drafts.
+- **`draft`.** It gives `max_k` drafts and a confidence in [0, 1] for each, and changes no byte of the slot's state.
+  A refusal names why (a bad anchor or slot, a count of cycles that the drafter does not read). A failure resets the
+  drafter's context of the slot; the job runs the block with `K` 0. The drafts change no token: they only choose what
+  the pass checks.
+- **`rewind`.** `n` is at least the count before the last pass of the slot and at most the count after it, and the
+  slot had no write, clear or restore since that pass. After it, every part read gives what a plain feed of the
+  kept tokens gives. A refused call changes nothing; a failed one poisons the state (D6).
+- **The limits.** `max_k + 1` rows fit `max_logit_rows` and `max_pass_inputs`. `block_cost[rows - 1]` is the cost of
+  a verify pass of `rows` rows in decode steps, every logit row read; `draft_cost` is the cost of a `draft` call.
+  `cycles` lists the counts of cycles whose passes the drafter reads (empty for an engine with no cycles). An engine
+  with stages declares no drafts in v0, because a verify pass runs whole.
+- **`rows_exact`.** True when each row of a verify pass has the bits of the decode step at its position (design rule 4
+  of milestone 37). Spec 6.14 names what it changes for a decoded head (stage d2).
 
 ## Layer loops
 
@@ -3054,16 +3084,27 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
       binding"). On GB10 that form needs `op_attn_decode_row` to take its fields as arguments: a copy of the
       descriptor makes a stack frame, which the build refuses, and one instance of the dispatch spilled 12 to 28
       bytes. Revisit it if the JOINs show in the profile or if more than 8 rows are wanted.
-    - **The scratch of a row:** the region of `ScratchKind::Attn` holds one region of a row for each row, each
-      256-byte aligned. A row is sized for the most chunks at any position of the longest slot. The widened chunk of
-      a full decode row makes the count of chunks a sawtooth: 48 at 12,288 * j - 1. `spec::attn_region_bytes` gives
-      the region, and both the scratch layout and the `work` of the limits take it.
+    - **The scratch of a row:** the region of `ScratchKind::Attn` holds the scratch of a block, then one region of a
+      row for each row, each 256-byte aligned. A row is sized for the most chunks at any position of the longest slot.
+      The widened chunk of a full decode row makes the count of chunks a sawtooth: 48 at 12,288 * j - 1.
+      `spec::attn_region_bytes` gives the region, and both the scratch layout and the `work` of the limits take it.
+      - The two parts do not overlap (found 2026-11-30, lane gb10-b2). A block of 2 to 16 rows writes its partials
+        from the start of the region, and the task of a row keeps its merge counters at the start of its own region.
+        A counter starts at 0 and only its merger sets it back. When the two parts shared bytes, a block at depth (a
+        block of 16 rows past about 4,096 positions in slots of 8,192) left partials in the counters of rows 1 to 7,
+        and the attention of those rows in a later batch never merged. The rows cost 8 * 3,244,288 bytes at most.
     - **The ring:** the pass runs the rows in the order of their slots (Proposed), so one ring serves each set of
       slots. `TABLES` is 2,048: 8 rows at 5 cycles hold 1,418 task tables. A batch of 8 rows has 1,106 tasks at 3
       cycles and 1,706 at 5, under the ring of 2,048.
     - **The host time:** `HostTime.build` of 8 rows at 5 cycles is 23 ms cold and 0.28 ms for a parked ring (debug
       test build). `MAX_BUILT` stays 64 (Proposed): 4 slots at one count of cycles give 15 batch shapes. Raise it to
       128 if several counts of cycles run at once.
+    - **A verify block** (decode order, decided 2026-11-30; `Pass::run_verify`, lane gb10-b2). A block of 2 to 8 rows
+      on one slot, each row with the bits of a call of 1 row at its position. The ops of a block of at most 8 rows
+      reach no row-count form that differs from 1 row. The one exception is `OP_ATTN`, so a verify block runs one
+      task of 1 row for each row: the task of a batch row, at `pos0 + r` on the block's slot, after the PROJ of the
+      block. No kernel change, so the identity stays. The gate is `tests/cuda_pass_verify.rs`. Nothing in the engine
+      calls it yet: the drafts stage d2 sets it from the segment.
     - **The engine:** a pass of one segment keeps the plain path (Proposed), so a lone decode keeps the plain form of
       the ops. A batch zeroes the conv state of each slot at position 0, and then one launch runs every row. A failure
       after a slot changed poisons every slot of the batch. A batch declares a bound (`bound::batch_bound_ms`, D8)

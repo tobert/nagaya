@@ -156,13 +156,18 @@ pub fn attn_scratch_bytes(max_seq: usize, max_block: usize) -> u64 {
 }
 
 /// The bytes of the region of the attention in the scratch of a pass of up to `max_rows` rows in slots of up to
-/// `max_seq` positions: the scratch of a block, or one region of a decode row for each row of a batch (at most
-/// `MAX_BATCH_ROWS`), each 256-byte aligned, whichever is larger. `pass::layout::ScratchLayout` and the `work` of the
+/// `max_seq` positions: the scratch of a block, then one region of a task of 1 row for each row of a batch or of a
+/// verify block (at most `MAX_BATCH_ROWS`), each 256-byte aligned. `pass::layout::ScratchLayout` and the `work` of the
 /// limits both take it, so the memory that the limits declare is the memory that the pass takes.
+///
+/// The parts do not overlap. A block of 2 to 16 rows writes partials from the start of the region, and a task of 1 row
+/// keeps its merge counters at the start of its own region. The counters start at 0, and only their merger sets them
+/// back, so a partial that a block left in them would stop the merge of the row (found 2026-11-30, gb10-b2).
 pub fn attn_region_bytes(max_seq: usize, max_rows: usize) -> u64 {
+    let align = crate::pass::layout::ALIGN as u64;
     let batch_rows = max_rows.min(crate::pass::batch::MAX_BATCH_ROWS) as u64;
-    let row = attn_scratch_bytes(max_seq, 1).next_multiple_of(crate::pass::layout::ALIGN as u64);
-    attn_scratch_bytes(max_seq, max_rows).max(batch_rows * row)
+    let row = attn_scratch_bytes(max_seq, 1).next_multiple_of(align);
+    attn_scratch_bytes(max_seq, max_rows).next_multiple_of(align) + batch_rows * row
 }
 
 /// Supported Inkling 2 model variants.
@@ -613,6 +618,7 @@ pub fn limits(config: &Config, llm_weights: u64) -> Limits {
         }),
         layer_loops: None,
         cycles: Some(cycles_limit(config.extra_runs)),
+        drafts: None,
     }
 }
 
@@ -895,22 +901,15 @@ mod tests {
     }
 
     #[test]
-    fn the_attention_region_holds_a_block_or_a_batch_of_decode_rows() {
+    fn the_attention_region_holds_a_block_then_a_batch_of_decode_rows() {
+        // The scratch of a block, then the regions of the rows: the two do not overlap.
         let row = (attn_scratch_bytes(131_072, 1)).next_multiple_of(256);
-        assert_eq!(attn_region_bytes(131_072, 1), row);
-        assert_eq!(
-            attn_region_bytes(131_072, 4),
-            attn_scratch_bytes(131_072, 4).max(4 * row)
-        );
-        assert_eq!(
-            attn_region_bytes(131_072, 8),
-            attn_scratch_bytes(131_072, 8).max(8 * row)
-        );
+        let block = |rows: usize| attn_scratch_bytes(131_072, rows).next_multiple_of(256);
+        assert_eq!(attn_region_bytes(131_072, 1), block(1) + row);
+        assert_eq!(attn_region_bytes(131_072, 4), block(4) + 4 * row);
+        assert_eq!(attn_region_bytes(131_072, 8), block(8) + 8 * row);
         // More rows than a batch: the batch term stays at 8 rows.
-        assert_eq!(
-            attn_region_bytes(131_072, 512),
-            attn_scratch_bytes(131_072, 512).max(8 * row)
-        );
+        assert_eq!(attn_region_bytes(131_072, 512), block(512) + 8 * row);
         assert_eq!(attn_region_bytes(0, 4), 0);
     }
 
@@ -1010,8 +1009,12 @@ mod tests {
         let bytes = |name: &str| lim.memory.mandatory.iter().find(|t| t.name == name).unwrap().bytes;
         assert_eq!(bytes("weights"), 18_889_360_896);
         assert_eq!(bytes("kv"), 34_967_388_160);
-        // The work: 512 rows of 65,536 `f32` values, the scratch, and the ring. The tower of images has no reserve.
-        assert_eq!(bytes("work"), 134_217_728 + 415_236_192 + (2_049 * 4 + 262_144));
+        // The work: 512 rows of 65,536 `f32` values, the scratch of the attention (a block of 16 rows at the end of the
+        // slot, aligned, then 8 regions of a decode row of 48 chunks), and the ring. The tower of images has no reserve.
+        assert_eq!(
+            bytes("work"),
+            134_217_728 + (415_236_352 + 8 * 3_244_288) + (2_049 * 4 + 262_144)
+        );
         assert_eq!(bytes("pinned"), 262_144 + 6_144 + 67_108_864);
         assert_eq!(lim.slots.len(), 1);
         assert_eq!(
@@ -1048,10 +1051,10 @@ mod tests {
         );
         let names: Vec<&str> = lim.memory.mandatory.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, vec!["weights", "kv", "work", "pinned"]);
-        // The work holds the block rows, the scratch of the attention and the ring, and no reserve for a tower.
+        // The work holds the block rows, the region of the attention and the ring, and no reserve for a tower.
         let work = lim.memory.mandatory[2].bytes;
         let ring = (NUM_SCOREBOARD_EVENTS * 4 + RING_DEV_BYTES) as u64;
-        assert_eq!(work, 256 * 65_536 * 4 + attn_scratch_bytes(409_600, 256) + ring);
+        assert_eq!(work, 256 * 65_536 * 4 + attn_region_bytes(409_600, 256) + ring);
     }
 
     #[test]
