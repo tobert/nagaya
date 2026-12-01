@@ -25,7 +25,7 @@ use nagaya_store::{ContentId, Reason, RecipeId};
 
 use super::MediaRead;
 use super::build::{ContextBody, Cut, Extension, Finished, Got, JobControl, Shared, Then, Want};
-use super::drafts::{Class, DraftStats, Unscored};
+use super::drafts::{Class, DraftStats, ReplyDrafts, Unscored};
 use super::error::ServiceError;
 use super::records::{HeadNote, SealNote};
 use super::{Schedule, Service, snapshot_id};
@@ -155,6 +155,8 @@ pub(crate) struct Drafting {
     unscored: Unscored,
     /// The block that runs.
     block: Option<Block>,
+    /// The blocks of this reply, for the line logged at its end.
+    reply: ReplyDrafts,
 }
 
 impl Drafting {
@@ -166,6 +168,7 @@ impl Drafting {
             max_rows,
             unscored: Unscored::default(),
             block: None,
+            reply: ReplyDrafts::default(),
         }
     }
 }
@@ -805,6 +808,7 @@ impl GenerateThen {
             .lock()
             .expect("the lock of the draft stats is poisoned")
             .block(drafting.class, k, j, &drafting.limits);
+        drafting.reply.add(k, j);
         if j < k {
             let to = block.n + j + 1;
             block.then = Some(then);
@@ -874,6 +878,18 @@ impl GenerateThen {
             None => Finish::ToolUse,
         };
         self.finish = Some(finish);
+        if let Some(drafting) = &self.drafting {
+            let r = drafting.reply;
+            tracing::info!(
+                class = ?drafting.class,
+                tokens = self.sampled.len(),
+                blocks = r.blocks,
+                checked = r.checked,
+                kept = r.kept,
+                empty = r.empty,
+                "the drafts of a reply"
+            );
+        }
         if let Some(open) = &self.open {
             parsed.reasoning.insert_str(0, open.reasoning.as_deref().unwrap_or(""));
             parsed.content.insert_str(0, open.text().unwrap_or(""));

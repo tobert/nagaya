@@ -249,6 +249,26 @@ impl DraftStats {
     }
 }
 
+/// The blocks of one reply, for the line that the job logs at its end (the speed gates of stage f read it): the
+/// blocks, the drafts that they checked and kept, and the blocks that checked no draft (`K` 0).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplyDrafts {
+    pub blocks: u64,
+    pub checked: u64,
+    pub kept: u64,
+    pub empty: u64,
+}
+
+impl ReplyDrafts {
+    /// Count a block that checked `k` drafts and kept `kept` of them.
+    pub fn add(&mut self, k: usize, kept: usize) {
+        self.blocks += 1;
+        self.checked += k as u64;
+        self.kept += kept as u64;
+        self.empty += u64::from(k == 0);
+    }
+}
+
 /// The drafts of a reply's blocks that wait for the reply's tokens after their anchors. A block is scored on all its
 /// drafts, also those beyond its `K`, against the reply's text, so the cut does not censor the calibration.
 #[derive(Clone, Debug, Default)]
@@ -478,5 +498,23 @@ mod tests {
         assert_eq!(stats.class(Class::Greedy).rate, 1.6, "the classes keep their own rates");
         let s = stats.class(Class::Sampled);
         assert_eq!((s.blocks, s.checked, s.kept), (1, 3, 3));
+    }
+
+    #[test]
+    fn a_replys_counts_keep_its_blocks_and_the_blocks_that_checked_no_draft() {
+        let mut reply = ReplyDrafts::default();
+        // A block of K 0, a block whose first draft was refused, one that kept 2 of 3, and one that kept all 7.
+        for (k, kept) in [(0, 0), (2, 0), (3, 2), (7, 7)] {
+            reply.add(k, kept);
+        }
+        assert_eq!(
+            reply,
+            ReplyDrafts {
+                blocks: 4,
+                checked: 12,
+                kept: 9,
+                empty: 1
+            }
+        );
     }
 }
