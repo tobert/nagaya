@@ -932,7 +932,7 @@ mod tests {
             assert_eq!(region as u64, crate::spec::attn_region_bytes(seq, max_rows));
             for r in 0..rows {
                 let (at, bytes) = s.attn_row(r);
-                assert_eq!(at % 16, 0);
+                assert_eq!(at % ALIGN, 0);
                 assert!(at >= base && at + bytes <= base + region, "{max_rows} rows, row {r}");
                 if r > 0 {
                     let (prev, prev_bytes) = s.attn_row(r - 1);
