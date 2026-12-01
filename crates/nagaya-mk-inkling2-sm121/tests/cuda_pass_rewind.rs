@@ -3,7 +3,8 @@
 //! Two slots of one pass hold the same prefix: slot 0 runs the plain tokens, slot 1 the drafts and the rewind. The plain
 //! run has the same shape of calls: a block of `1 + K` plain tokens and the same rewind, because a call of 1 row takes
 //! the 1-row path of OP_ATTN, whose sums differ from a block's (Decided 2026-11-29, spec 6.14 "Decode"). Its rows above
-//! the count hold the plain tokens that the next rows write again, so only slot 1 holds refused rows. After each
+//! the count hold plain tokens, so only slot 1 holds refused (wrong) tokens there. The gate proves that the rewound slot
+//! equals a plain run of the same shape of calls; `cuda_pass_decode` and `cuda_pass_coherence` cover the shapes. After each
 //! case the test compares the logits of the 4 rows (and of the accepted rows of the block), the conv part of each of
 //! the 48 states, and the exported key and value rows around the rows that a refused draft can reach: the oldest 16
 //! rows of the exported range (`RING_ROWS` before the count) and the rows of the block. At the end of each group it
@@ -157,7 +158,7 @@ fn case(pass: &mut Pass<'_>, cycles: usize, k: usize, a: usize, label: &str) {
     pass.rewind(1, m).unwrap_or_else(|e| panic!("{label}: {e}"));
     // Slot 0 runs the same block shape with every draft right, then the same rewind: a call of 1 row would take the
     // 1-row path of OP_ATTN, whose sums differ from a block's (Decided 2026-11-29, spec 6.14 "Decode"), so the plain
-    // run keeps the shape of the calls. Its rows above `m` hold the plain tokens that the tail writes there again.
+    // run keeps the shape of the calls. Its rows above `m` hold plain tokens, where slot 1 holds refused ones.
     let plain_ids: Vec<u32> = (pos0..=pos0 + k).map(plain).collect();
     let want_rows = pass
         .run_slot(0, cycles, &plain_ids, &accepted)
