@@ -196,3 +196,29 @@ fn the_text_facts_equal_the_facts_of_the_b70_engine() {
             .contains("cannot build the Inkling 2 family")
     );
 }
+
+/// The digest of the DFlash2 drafter of rev 4f9088ea (`DFLASH2_DIR`), which the identity's `build` names
+/// (`spec::identity_build`): the digest of its config and its tensors, the same through the cache and with no cache.
+/// Skips when the folder is not set, unless `NAGAYA_REQUIRE_MODELS` is set.
+#[test]
+fn the_drafter_digest_of_the_pinned_rev_is_pinned() {
+    let Some(dir) = std::env::var_os("DFLASH2_DIR") else {
+        assert!(
+            std::env::var_os("NAGAYA_REQUIRE_MODELS").is_none(),
+            "DFLASH2_DIR is not set and NAGAYA_REQUIRE_MODELS is set"
+        );
+        eprintln!("the_drafter_digest_of_the_pinned_rev_is_pinned: skipped, DFLASH2_DIR is not set");
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let digest = nagaya_mk_inkling2_sm121::identity::drafter_digest(&dir).unwrap();
+    let text = std::fs::read_to_string(dir.join("config.json")).unwrap();
+    assert_eq!(
+        digest,
+        checkpoint_digest(&text, &dir.join("model.safetensors")).unwrap()
+    );
+    assert_eq!(
+        digest,
+        "blake3:896e98e6c0b93623f97f49f348ff9406d474f2768baf442db2e7f7176c92a846"
+    );
+}

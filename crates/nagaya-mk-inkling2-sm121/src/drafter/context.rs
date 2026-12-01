@@ -2,8 +2,8 @@
 //! 5.2, 5.3). Host state only: the engine keeps it in `Held` and applies each event of the held record to it.
 //!
 //! The rules:
-//! - Each trunk pass at 3 cycles with the taps on leaves its rows *pending*: the tap region holds them until the next
-//!   trunk pass writes over it. The engine commits them before any trunk launch (`take_flush`), or in the next drafter
+//! - Each trunk pass at 3 cycles leaves its rows *pending* (an engine with a drafter always exports the taps of a block
+//!   at 3 cycles; a batch exports none): the tap region holds them until the next trunk pass writes over it. The engine commits them before any trunk launch (`take_flush`), or in the next drafter
 //!   launch. Refused rows are committed too; the spare rows of the ring make that exact (design 5.2).
 //! - A draft at position `P` reads the ring rows of `[lo, P)`, `lo = max(draft_from, P - 2047)`. The positions from
 //!   `draft_from` on are rows that a commit wrote from the true taps of their position. A position below it may hold
@@ -94,7 +94,7 @@ impl DraftContext {
         self.drop_pending_of(slot);
     }
 
-    /// A pass of `rows` rows from `pos0` ran on `slot`. A tapped pass (3 cycles, taps on) leaves its rows pending; any
+    /// A pass of `rows` rows from `pos0` ran on `slot`. A tapped pass (a block at 3 cycles) leaves its rows pending; any
     /// other pass wrote no taps, so its positions have no ring row and a draft reads only after them.
     ///
     /// # Panics

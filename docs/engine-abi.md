@@ -1534,7 +1534,8 @@ is 196,608 bytes. Thus a table of 8 entries is 1.5 MiB on a card of 32 GiB.
 ## Drafts
 
 This section holds the engine's part of the drafts of an engine's own drafter (`docs/milestones.md` milestone 37,
-stage d). **Proposed** 2026-11-30, with the ABI of stage (d1); stage (e) adds the GB10 binding.
+stage d). **Proposed** 2026-11-30, with the ABI of stage (d1). The GB10 binding gives the engine's side ("The GB10
+Inkling 2 binding", "The drafts").
 
 ```
 limits().drafts: {max_k, cycles, block_cost, draft_cost, rows_exact}?   with the capability `drafts`
@@ -3111,8 +3112,8 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
       on one slot, each row with the bits of a call of 1 row at its position. The ops of a block of at most 8 rows
       reach no row-count form that differs from 1 row. The one exception is `OP_ATTN`, so a verify block runs one
       task of 1 row for each row: the task of a batch row, at `pos0 + r` on the block's slot, after the PROJ of the
-      block. No kernel change, so the identity stays. The gate is `tests/cuda_pass_verify.rs`. Nothing in the engine
-      calls it yet: the drafts stage d2 sets it from the segment.
+      block. No kernel change, so the identity stays. The gate is `tests/cuda_pass_verify.rs`. The engine runs it for a
+      segment with `decode_rows` (stage d2, "The drafts" below).
     - **The engine:** a pass of one segment keeps the plain path (Proposed), so a lone decode keeps the plain form of
       the ops. A batch zeroes the conv state of each slot at position 0, and then one launch runs every row. A failure
       after a slot changed poisons every slot of the batch. A batch declares a bound (`bound::batch_bound_ms`, D8)
@@ -3643,6 +3644,48 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
     reads the keys again. A profile can still set `max_block` lower.
   - Each bound of the model is below the timeout of 30 s. Thus the bound changes only the warning of a slow pass.
 
+- **The drafts** (milestone 37, the DFlash2 drafter, stages c to e; **Proposed** where no decision is dated).
+  - The config key `drafter = "<folder>"` names the folder of `incoai/Inkling-2-Mini-DFlash2` at rev 4f9088ea
+    (Apache-2.0). With it the engine loads the drafter in its own cubin and ring, on the stream of the trunk, turns
+    the taps on, and declares `drafts`: `max_k` 7, `cycles` [3] (the taps are visits 5, 23 and 41 of a model of 3
+    passes), `rows_exact`, `block_cost` of 1 to 8 rows (Proposed until stage f measures it) and `draft_cost` 0.330
+    steps (measured 2026-12-01). With no key every limit is as before.
+  - The refusals (DFlash2 design 6.4). The plan refuses before the GPU opens and reads no weight byte: a folder with
+    no `config.json` or `model.safetensors`, a switch or size of `config.json` that differs from the rev, a tensor
+    that is missing, of another dtype or shape, or not of the rev (`drafter::config::check_folder`), `dense = mxfp8`
+    (the drafter's cubin reads `bf16` items), and `max_block` below 8. The load refuses weights whose SHA-256 is not
+    the rev's.
+  - The context ring. Each slot has a ring of 2,304 rows of the keys and values of the drafter's 5 layers (`bf16`,
+    47,185,920 bytes). A draft at position `P` reads the positions `[lo, P)`, `lo = max(draft_from, P - 2047)`. The
+    rows of each pass at 3 cycles wait in the tap region; the engine commits them into the slot's ring before the
+    next trunk launch, or in the next draft's launch. It commits the rows of refused drafts too, and the spare rows
+    of the ring keep that exact. A pass at another count of cycles, or a row of a batch, writes no taps, so
+    `draft_from` moves past its rows; a restore sets it to the restored count; a failed commit or draft sets it to
+    the slot's count (`drafter/context.rs` has the table). A failed drafter launch touches no trunk byte.
+  - The ring is not a part (decided 2026-11-30): a snapshot holds no drafter state, so after a restore the drafts see
+    less context until the next prefill fills the ring. The tokens stay exact.
+  - The memory. The plan has one more mandatory term, `drafter`, on `device(0)`, for the engine's lifetime: the
+    weights (989,967,360 bytes: the 81 `bf16` tensors, repacked with no added byte, and RoPE's 64 `f64`), a context
+    ring for each slot (47,185,920 bytes each), and the work (217,671,940 bytes at `max_block` 512, 56,132,100 at
+    8). Most of the work is the scratch of the drafter's ring (159,708,672 bytes at 512 rows): the partials of the
+    commit's matmuls of 512 rows and of the draft's. The ring's descriptors add 262,144
+    bytes to `pinned`, and the tap region (18,876,416 bytes at 512 rows) joins `work`. With 4 slots and blocks of
+    512 rows the term is 1,396,382,980 bytes. `drafter::memory` computes it, and its tests pin the numbers. The open
+    counts the term with the other device terms, so a machine that cannot hold it refuses before the load, and the
+    message names the bytes that are short and the drafter's part of the plan. After the load the open refuses a
+    drafter that took more bytes than its term (`health::drafter_problem`).
+  - The identity. The drafter changes no bit of a row (`rows_exact`), so the identity numbers and the bit settings
+    are the same with and without it, and a change of the drafter keeps the store (spec 6.14). The identity's
+    `build` names what runs: `drafter_digest`, the digest of the checkpoint (spec 12.2) over the drafter's
+    `config.json` and `model.safetensors`, through the digest cache (`blake3:896e98e6...a846` for rev 4f9088ea),
+    `drafter_k_slices` (the K slice of each K of its matmuls: `2304`, `4096` and `6912`), `drafter_attn_chunk` (256
+    keys) and `drafter_cubin_blake3`. `describe` gives the same `build`.
+  - The served model's settings `drafts` and `drafts_max_temperature` live in `[engines.family]` (`docs/deploy.md`,
+    "Drafts on the DGX Spark").
+  - The gates: `cuda_drafter_commit`, `cuda_drafter_block` (stages c1 to c3), `cuda_pass_verify` and
+    `cuda_engine_drafts` (d2: drafted replies equal undrafted ones in tokens, parts and head), and
+    `cuda_engine_drafter_plan` (e: the term equals the drafter's allocations, part by part; the build names the
+    drafter).
 - **Identity and oracle.** Because expert activations are quantized to NVFP4 and MXFP8, this engine has its own
   quantized host oracle and engine identity. Its `numbers` hold `quant` (`nvfp4_fouroversix_mae+mxfp8_ue8m0`),
   `max_block`, `extra_runs`, `cache`, and `state` (`3`, `STATE_LAYOUT` in `spec.rs:28`). They also hold the `nvcc`

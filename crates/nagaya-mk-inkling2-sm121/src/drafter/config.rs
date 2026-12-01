@@ -142,6 +142,106 @@ pub fn check_weights_digest(bytes: &[u8], path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Every tensor of the drafter's `model.safetensors` at rev 4f9088ea and its shape, all `bf16`: 81 tensors, all of which
+/// the open uploads (`weights::DrafterWeights::load`). The plan reads the header against this list (`check_folder`) and
+/// sums the drafter's weight bytes from it (`memory::weight_bytes`).
+pub fn tensors() -> Vec<(String, Vec<usize>)> {
+    let conv = 2 * 2 * (HIDDEN / CONV_GROUP);
+    let mut out: Vec<(String, Vec<usize>)> = vec![
+        ("fc.weight".to_owned(), vec![HIDDEN, TAPS * HIDDEN]),
+        ("hidden_norm.weight".to_owned(), vec![HIDDEN]),
+        ("norm.weight".to_owned(), vec![HIDDEN]),
+        (
+            "candidate_selector.hidden_projection.weight".to_owned(),
+            vec![SELECTOR_RANK, HIDDEN],
+        ),
+        (
+            "candidate_selector.predecessor_codebook".to_owned(),
+            vec![VOCAB, SELECTOR_RANK],
+        ),
+        (
+            "candidate_selector.successor_codebook".to_owned(),
+            vec![VOCAB, SELECTOR_RANK],
+        ),
+    ];
+    for l in 0..LAYERS {
+        let layer: [(&str, Vec<usize>); 15] = [
+            ("self_attn.q_proj.weight", vec![HEADS * HEAD_DIM, HIDDEN]),
+            ("self_attn.k_proj.weight", vec![KV_HEADS * HEAD_DIM, HIDDEN]),
+            ("self_attn.v_proj.weight", vec![KV_HEADS * HEAD_DIM, HIDDEN]),
+            ("self_attn.o_proj.weight", vec![HIDDEN, HEADS * HEAD_DIM]),
+            ("self_attn.q_norm.weight", vec![HEAD_DIM]),
+            ("self_attn.k_norm.weight", vec![HEAD_DIM]),
+            ("mlp.gate_proj.weight", vec![INTERMEDIATE, HIDDEN]),
+            ("mlp.up_proj.weight", vec![INTERMEDIATE, HIDDEN]),
+            ("mlp.down_proj.weight", vec![HIDDEN, INTERMEDIATE]),
+            ("attention_conv.kernel_projection.weight", vec![conv, HIDDEN]),
+            ("mlp_conv.kernel_projection.weight", vec![conv, HIDDEN]),
+            ("attention_conv.base_kernel", vec![2, 2, HIDDEN]),
+            ("mlp_conv.base_kernel", vec![2, 2, HIDDEN]),
+            ("input_layernorm.weight", vec![HIDDEN]),
+            ("post_attention_layernorm.weight", vec![HIDDEN]),
+        ];
+        out.extend(
+            layer
+                .into_iter()
+                .map(|(name, shape)| (format!("layers.{l}.{name}"), shape)),
+        );
+    }
+    out
+}
+
+/// Check the drafter's folder `dir` with no read of weight bytes (spec 2.4): `config.json` against the modelled
+/// switches (`check_config`), and the header of `model.safetensors` against every tensor of [`tensors`] (name, `BF16`,
+/// shape), with no other tensor. The open checks the SHA-256 of the whole file later, as it uploads it. Each message
+/// names the file and what differs (DFlash2 design 6.4).
+pub fn check_folder(dir: &Path) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Err(format!(
+            "the drafter folder `{}` is not a directory; name the folder of incoai/Inkling-2-Mini-DFlash2 at rev \
+             4f9088ea, or remove `drafter`",
+            dir.display()
+        ));
+    }
+    let config_path = dir.join("config.json");
+    let text = std::fs::read_to_string(&config_path).map_err(|e| {
+        format!(
+            "cannot read the drafter's `{}`: {e}. The folder must hold the config.json of incoai/Inkling-2-Mini-DFlash2 \
+             at rev 4f9088ea",
+            config_path.display()
+        )
+    })?;
+    check_config(&text)?;
+    let path = dir.join(DRAFTER_WEIGHTS_FILE);
+    let header = nagaya_mk_cuda::safetensors::SafeTensorsHeader::read(&path).map_err(|e| {
+        format!("cannot read the header of the drafter's weights: {e}. The folder must hold the {DRAFTER_WEIGHTS_FILE} of rev 4f9088ea")
+    })?;
+    let want = tensors();
+    for (name, shape) in &want {
+        let Some(meta) = header.tensors.get(name) else {
+            return Err(format!(
+                "`{}` holds no tensor {name}. The folder is not the DFlash2 drafter of rev 4f9088ea",
+                path.display()
+            ));
+        };
+        if meta.dtype != "BF16" || meta.shape != *shape {
+            return Err(format!(
+                "the tensor {name} of `{}` is {} {:?}, and the engine needs BF16 {shape:?} (DFlash2 rev 4f9088ea)",
+                path.display(),
+                meta.dtype,
+                meta.shape
+            ));
+        }
+    }
+    if let Some(extra) = header.tensors.keys().find(|name| !want.iter().any(|(w, _)| w == *name)) {
+        return Err(format!(
+            "`{}` holds the tensor {extra}, which the DFlash2 drafter of rev 4f9088ea does not have. Use that drafter",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// The inverse frequencies of RoPE in `f64`: `theta^(-2i / 128)` for `i` in 0 to 63, as the oracle computes them
 /// (`tools/inkling2_dflash2.py`, `rope`).
 pub fn inv_freq() -> Vec<f64> {
@@ -217,11 +317,107 @@ mod tests {
     #[test]
     fn the_config_of_the_pinned_rev_passes() {
         let Some(dir) = std::env::var_os("DFLASH2_DIR") else {
+            assert!(
+                std::env::var_os("NAGAYA_REQUIRE_MODELS").is_none(),
+                "DFLASH2_DIR is not set and NAGAYA_REQUIRE_MODELS is set"
+            );
             eprintln!("the_config_of_the_pinned_rev_passes: skipped, DFLASH2_DIR is not set");
             return;
         };
         let text = std::fs::read_to_string(Path::new(&dir).join("config.json")).unwrap();
         check_config(&text).unwrap();
+    }
+
+    /// The 81 tensors of rev 4f9088ea: 989,966,848 bytes of `bf16` (the sum of the real header; the file is 989,975,616
+    /// bytes with its header).
+    #[test]
+    fn the_drafter_has_81_bf16_tensors_of_989_966_848_bytes() {
+        let t = tensors();
+        assert_eq!(t.len(), 81);
+        let bytes: usize = t.iter().map(|(_, shape)| shape.iter().product::<usize>() * 2).sum();
+        assert_eq!(bytes, 989_966_848);
+        let mut names: Vec<&String> = t.iter().map(|(n, _)| n).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), 81, "each tensor once");
+    }
+
+    /// A folder with `config.json` and a `model.safetensors` whose header lists `tensors` (the data is a hole of the
+    /// file, so no byte of weights is written).
+    fn folder(name: &str, config: Option<&str>, tensors: &[(String, Vec<usize>)]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("nagaya-sm121-drafter-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        if let Some(config) = config {
+            std::fs::write(dir.join("config.json"), config).unwrap();
+        }
+        let mut header = serde_json::Map::new();
+        let mut offset = 0u64;
+        for (tensor, shape) in tensors {
+            let bytes = shape.iter().product::<usize>() as u64 * 2;
+            header.insert(
+                tensor.clone(),
+                serde_json::json!({"dtype": "BF16", "shape": shape, "data_offsets": [offset, offset + bytes]}),
+            );
+            offset += bytes;
+        }
+        let header = Value::Object(header).to_string();
+        let mut head = (header.len() as u64).to_le_bytes().to_vec();
+        head.extend_from_slice(header.as_bytes());
+        let file = std::fs::File::create(dir.join(DRAFTER_WEIGHTS_FILE)).unwrap();
+        std::io::Write::write_all(&mut &file, &head).unwrap();
+        file.set_len(head.len() as u64 + offset).unwrap();
+        dir
+    }
+
+    /// The refusals of the open (DFlash2 design 6.4) that need no weight byte: no folder, no `config.json`, no
+    /// `model.safetensors`, a switch of the config, a tensor missing, of another shape, or one more.
+    #[test]
+    fn a_drafter_folder_is_refused_with_what_differs() {
+        let config = good().to_string();
+        let ok = folder("ok", Some(&config), &tensors());
+        check_folder(&ok).unwrap();
+        let err = |dir: &Path| check_folder(dir).unwrap_err();
+        assert!(err(&ok.join("nothing")).contains("not a directory"));
+        let e = err(&folder("no-config", None, &tensors()));
+        assert!(e.contains("config.json"), "{e}");
+        let no_weights = folder("no-weights", Some(&config), &tensors());
+        std::fs::remove_file(no_weights.join(DRAFTER_WEIGHTS_FILE)).unwrap();
+        let e = err(&no_weights);
+        assert!(e.contains(DRAFTER_WEIGHTS_FILE), "{e}");
+        let e = err(&folder("switch", Some(&with("hidden_size", 4096.into())), &tensors()));
+        assert!(e.contains("hidden_size"), "{e}");
+        let mut missing = tensors();
+        missing.retain(|(n, _)| n != "layers.3.mlp.down_proj.weight");
+        let e = err(&folder("missing", Some(&config), &missing));
+        assert!(e.contains("holds no tensor layers.3.mlp.down_proj.weight"), "{e}");
+        let mut shape = tensors();
+        shape[0].1 = vec![HIDDEN, 3 * HIDDEN];
+        let e = err(&folder("shape", Some(&config), &shape));
+        assert!(e.contains("fc.weight") && e.contains("[2304, 6912]"), "{e}");
+        let mut extra = tensors();
+        extra.push(("layers.5.self_attn.q_norm.weight".to_owned(), vec![HEAD_DIM]));
+        let e = err(&folder("extra", Some(&config), &extra));
+        assert!(e.contains("layers.5.self_attn.q_norm.weight"), "{e}");
+        for name in ["ok", "no-config", "no-weights", "switch", "missing", "shape", "extra"] {
+            let _ = std::fs::remove_dir_all(
+                std::env::temp_dir().join(format!("nagaya-sm121-drafter-{}-{name}", std::process::id())),
+            );
+        }
+    }
+
+    /// The real folder of rev 4f9088ea passes, when it is on the host (`DFLASH2_DIR`).
+    #[test]
+    fn the_folder_of_the_pinned_rev_passes() {
+        let Some(dir) = std::env::var_os("DFLASH2_DIR") else {
+            assert!(
+                std::env::var_os("NAGAYA_REQUIRE_MODELS").is_none(),
+                "DFLASH2_DIR is not set and NAGAYA_REQUIRE_MODELS is set"
+            );
+            eprintln!("the_folder_of_the_pinned_rev_passes: skipped, DFLASH2_DIR is not set");
+            return;
+        };
+        check_folder(Path::new(&dir)).unwrap();
     }
 
     #[test]

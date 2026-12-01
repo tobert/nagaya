@@ -54,6 +54,75 @@ pub struct Plan {
     pub config: ServiceConfig,
 }
 
+/// The settings of a served model that `[engines.family]` names; `None` keeps the default of `ServiceConfig::new`.
+/// They are the keys `drafts` and `drafts_max_temperature` (spec 6.14, "Drafts are a setting of the served model";
+/// DFlash2 design 6.4), not files of the family library, so the registry takes them out before the opener reads the
+/// table. Proposed: they live in the family table, the one table of the profile from which the served model is
+/// planned, so that no new table changes every placement of the profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ServedSettings {
+    /// `drafts = true | false`: whether a generation drafts on an engine that declares `drafts` (default true).
+    pub drafts: Option<bool>,
+    /// `drafts_max_temperature`: the highest temperature at which a sampled generation drafts (default 0, greedy
+    /// only, until the speed gates of the GB10 engine measure it; DFlash2 design 1.7).
+    pub drafts_max_temperature: Option<f64>,
+}
+
+impl ServedSettings {
+    /// Read the settings of `table` (the table `[engines.family]`), and give the table without them for the opener of
+    /// the family. A value of the wrong kind is an error that names the key and what to write.
+    pub fn split(table: &toml::Table) -> Result<(toml::Table, Self), String> {
+        let what = "the table `[engines.family]`";
+        let mut rest = table.clone();
+        let drafts = match rest.remove("drafts") {
+            None => None,
+            Some(toml::Value::Boolean(on)) => Some(on),
+            Some(value) => {
+                return Err(format!(
+                    "`drafts` in {what} is {value}; write `true` to draft on an engine that declares drafts, or \
+                     `false`"
+                ));
+            }
+        };
+        let drafts_max_temperature = match rest.remove("drafts_max_temperature") {
+            None => None,
+            Some(value) => {
+                let t = match value {
+                    toml::Value::Float(t) => Some(t),
+                    toml::Value::Integer(t) => Some(t as f64),
+                    _ => None,
+                };
+                match t {
+                    Some(t) if t.is_finite() && t >= 0.0 => Some(t),
+                    _ => {
+                        return Err(format!(
+                            "`drafts_max_temperature` in {what} is {value}; write a temperature of 0 or more, such as \
+                             0.7 (at 0, only greedy requests draft)"
+                        ));
+                    }
+                }
+            }
+        };
+        Ok((
+            rest,
+            Self {
+                drafts,
+                drafts_max_temperature,
+            },
+        ))
+    }
+
+    /// Set the named settings in `config`.
+    pub fn apply(&self, config: &mut ServiceConfig) {
+        if let Some(drafts) = self.drafts {
+            config.drafts = drafts;
+        }
+        if let Some(t) = self.drafts_max_temperature {
+            config.drafts_max_temperature = t;
+        }
+    }
+}
+
 /// The openers of the family libraries, by family name (spec 11.3).
 #[derive(Default)]
 pub struct FamilyRegistry {
@@ -117,7 +186,8 @@ impl FamilyRegistry {
     /// The library and the config for an engine, or `None` when its family has no library.
     ///
     /// `table` is the `[engines.family]` table of the engine's entry in the profile. The context limit is the
-    /// largest slot of the engine, in tokens.
+    /// largest slot of the engine, in tokens. The keys `drafts` and `drafts_max_temperature` of the table set the served
+    /// model's settings (`ServedSettings`), and the opener reads the table without them.
     pub fn plan(&self, engine: &OpenedEngine, table: &toml::Table) -> Result<Option<Plan>, String> {
         self.plan_with(engine, table, None)
     }
@@ -133,7 +203,9 @@ impl FamilyRegistry {
         let Some(opener) = self.openers.get(&identity.family) else {
             return Ok(None);
         };
-        let opened = opener(identity, table, objects).map_err(|error| {
+        let (table, settings) =
+            ServedSettings::split(table).map_err(|error| format!("cannot serve engine `{}`: {error}", engine.name))?;
+        let opened = opener(identity, &table, objects).map_err(|error| {
             format!(
                 "cannot open the family `{}` for engine `{}`: {error}",
                 identity.family, engine.name
@@ -169,6 +241,7 @@ impl FamilyRegistry {
         // A decision reads its context in the same slots (spec 11.3c).
         config.decision_context_tokens = config.context_tokens;
         config.speech = opened.speech;
+        settings.apply(&mut config);
         Ok(Some(Plan {
             family: opened.family,
             config,
@@ -434,4 +507,58 @@ pub fn council_with(
         None => council,
         Some(objects) => council.with_object_store(objects),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table(text: &str) -> toml::Table {
+        text.parse().unwrap()
+    }
+
+    /// The settings of the drafts come out of the family table: the opener sees the other keys only, and a table with
+    /// none keeps the defaults of the service (drafts on, greedy only).
+    #[test]
+    fn the_drafts_settings_leave_the_family_table_and_set_the_service() {
+        let (rest, settings) = ServedSettings::split(&table(
+            "model_dir = \"/m\"\ndrafts = false\ndrafts_max_temperature = 0.7",
+        ))
+        .unwrap();
+        assert_eq!(rest, table("model_dir = \"/m\""));
+        assert_eq!(
+            settings,
+            ServedSettings {
+                drafts: Some(false),
+                drafts_max_temperature: Some(0.7)
+            }
+        );
+        let mut config = ServiceConfig::new("m", "e");
+        settings.apply(&mut config);
+        assert!(!config.drafts);
+        assert_eq!(config.drafts_max_temperature, 0.7);
+        let (rest, none) = ServedSettings::split(&table("model_dir = \"/m\"")).unwrap();
+        assert_eq!((rest, none), (table("model_dir = \"/m\""), ServedSettings::default()));
+        let mut config = ServiceConfig::new("m", "e");
+        none.apply(&mut config);
+        assert!(config.drafts);
+        assert_eq!(config.drafts_max_temperature, 0.0);
+        let (_, whole) = ServedSettings::split(&table("drafts_max_temperature = 1")).unwrap();
+        assert_eq!(whole.drafts_max_temperature, Some(1.0));
+    }
+
+    #[test]
+    fn a_drafts_setting_of_the_wrong_kind_is_refused_by_name() {
+        for (text, key) in [
+            ("drafts = 1", "`drafts`"),
+            ("drafts = \"on\"", "`drafts`"),
+            ("drafts_max_temperature = -0.1", "`drafts_max_temperature`"),
+            ("drafts_max_temperature = nan", "`drafts_max_temperature`"),
+            ("drafts_max_temperature = inf", "`drafts_max_temperature`"),
+            ("drafts_max_temperature = \"0.7\"", "`drafts_max_temperature`"),
+        ] {
+            let error = ServedSettings::split(&table(text)).unwrap_err();
+            assert!(error.contains(key) && error.contains("write"), "{text}: {error}");
+        }
+    }
 }

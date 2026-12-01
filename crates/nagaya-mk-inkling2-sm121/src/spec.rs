@@ -320,8 +320,9 @@ pub struct Config {
     /// docs/engine-abi.md, "The features of a drafter are not taps"), because the engine reads them itself per block row.
     pub taps: bool,
     /// The folder of the DFlash2 drafter (`incoai/Inkling-2-Mini-DFlash2`, the engine key `drafter`; DFlash2 design
-    /// 6.4). With it the engine loads the drafter, turns the taps on, and declares `drafts` (`draft_limits`). It moves
-    /// no bit of a row, so it is not in the identity (design 6.2).
+    /// 6.4). With it the engine loads the drafter, turns the taps on, declares `drafts` (`draft_limits`), and the plan
+    /// gains the term `drafter` (`drafter_bytes`). It moves no bit of a row, so it is not in the identity numbers; the
+    /// identity's `build` names it (`identity_build`; design 6.2).
     pub drafter: Option<PathBuf>,
 }
 
@@ -615,6 +616,15 @@ pub fn cycles_limit(extra_runs: usize) -> CyclesLimit {
     }
 }
 
+/// The device bytes of the drafter of `config` (the plan's `drafter` term), or `None` with no drafter: its weights,
+/// a context ring for each slot, and its work for blocks of `max_block` rows (`drafter::memory`).
+pub fn drafter_bytes(config: &Config) -> Option<crate::drafter::memory::DrafterBytes> {
+    config
+        .drafter
+        .as_ref()
+        .map(|_| crate::drafter::memory::DrafterBytes::of(config.slots.len(), config.max_block))
+}
+
 /// Build `Limits` from `config` and measured weight byte sizes.
 pub fn limits(config: &Config, llm_weights: u64) -> Limits {
     let ring_bytes = (NUM_SCOREBOARD_EVENTS * 4 + RING_DEV_BYTES) as u64;
@@ -625,7 +635,10 @@ pub fn limits(config: &Config, llm_weights: u64) -> Limits {
         0
     };
     let work = block_work + attn_region_bytes(config.max_seq(), config.max_block) + ring_bytes + taps;
-    let pinned = (RING_DEV_BYTES + 256 * 24 + STAGING_BYTES) as u64;
+    let drafter = drafter_bytes(config);
+    // The drafter's ring keeps a pinned host copy of its descriptors, as the trunk's ring does.
+    let pinned = (RING_DEV_BYTES + 256 * 24 + STAGING_BYTES) as u64
+        + drafter.map_or(0, |_| crate::drafter::memory::PINNED_BYTES);
     let mut capabilities = vec![
         Capability::Parts,
         Capability::Slots,
@@ -633,7 +646,6 @@ pub fn limits(config: &Config, llm_weights: u64) -> Limits {
         Capability::Close,
         Capability::Cycles,
     ];
-    // Proposed: the plan does not count the drafter's bytes until stage (e) adds its term (DFlash2 design 6.3).
     let drafts = config.drafter.is_some().then(draft_limits);
     if drafts.is_some() {
         capabilities.push(Capability::Drafts);
@@ -654,12 +666,16 @@ pub fn limits(config: &Config, llm_weights: u64) -> Limits {
             std::num::NonZeroU32::new(crate::bound::MAX_LONG_QUANTUM_MS).expect("the ceiling is not 0"),
         ),
         memory: MemoryLimits {
-            mandatory: vec![
+            mandatory: [
                 term("weights", Tier::Device(0), llm_weights),
                 term("kv", Tier::Device(0), config.slots_bytes()),
                 term("work", Tier::Device(0), work),
                 term("pinned", Tier::Host, pinned),
-            ],
+            ]
+            .into_iter()
+            // The drafter's weights, its context rings and its work (DFlash2 design 6.3), in one term.
+            .chain(drafter.map(|d| term("drafter", Tier::Device(0), d.total())))
+            .collect(),
             elastic: Vec::new(),
         },
         chain: ChainLimits {
@@ -712,6 +728,10 @@ pub fn bit_settings(config: &Config) -> Vec<BitSetting> {
 /// Plan `Limits` from `config.model_dir` without reading weight bytes (spec 2.4).
 pub fn plan(config: &Config) -> Result<Limits, String> {
     config.check()?;
+    // The drafter's config.json and the header of its weights (DFlash2 design 6.4), before the trunk's files.
+    if let Some(dir) = &config.drafter {
+        crate::drafter::config::check_folder(dir)?;
+    }
     let _model = Model::read(&config.model_dir)?;
     let gen_path = config.model_dir.join("generation_config.json");
     let gen_text =
@@ -730,6 +750,40 @@ pub fn plan(config: &Config) -> Result<Limits, String> {
     let lim = limits(config, llm_weights);
     lim.check().map_err(|e| format!("planned limits are invalid: {e}"))?;
     Ok(lim)
+}
+
+/// The `build` facts of the identity (spec 12.1): what runs that moves no bit of an output. With a drafter they name it:
+/// `drafter_digest`, the digest of its folder (`identity::drafter_digest`), `drafter_k_slices`, the K slice of each K
+/// of the drafter's matmuls (`K:slice`, a part of the order of their sums), `drafter_attn_chunk`, the keys of a chunk
+/// of its attention, and with the feature `cuda` `drafter_cubin_blake3`, the BLAKE3 of the drafter cubin (design 6.2). A drafter changes no bit of a row (`rows_exact`; DFlash2
+/// design 6.2), so it stays out of `numbers` and of the identity digest, and a change of the drafter keeps the store.
+/// With no drafter the map is empty.
+pub fn identity_build(drafter_digest: Option<&str>) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    if let Some(digest) = drafter_digest {
+        map.insert("drafter_digest".to_owned(), digest.to_owned());
+        let slices: Vec<String> = [
+            HIDDEN,
+            crate::drafter::config::HEADS * HEAD_DIM,
+            crate::drafter::config::INTERMEDIATE,
+        ]
+        .iter()
+        .map(|&k| {
+            let kt = nagaya_mk_cuda::repack::k_slice(k).expect("each K of the drafter has a slice (drafter c1)");
+            format!("{k}:{kt}")
+        })
+        .collect();
+        map.insert("drafter_k_slices".to_owned(), slices.join(","));
+        map.insert("drafter_attn_chunk".to_owned(), ATTN_CHUNK_KEYS.to_string());
+        #[cfg(feature = "cuda")]
+        map.insert(
+            "drafter_cubin_blake3".to_owned(),
+            blake3::hash(nagaya_mk_cuda::INKLING2_DRAFTER_CUBIN)
+                .to_hex()
+                .to_string(),
+        );
+    }
+    map
 }
 
 /// Identity `numbers` map for `mk-inkling2-sm121` (spec 12.1).
@@ -1153,9 +1207,20 @@ mod tests {
             "a block of more rows costs more"
         );
         assert_eq!(d.draft_cost, 0.330);
-        // The drafter reads the taps: the work holds their region. Nothing else of the limits moves.
+        // The drafter reads the taps: the work holds their region. The drafter's own bytes are the term `drafter`,
+        // and its ring's descriptors join `pinned`. Nothing else of the limits moves.
         let work = |l: &Limits| l.memory.mandatory[2].bytes;
         assert_eq!(work(&b) - work(&a), tap_bytes(plain.max_block) as u64);
+        let bytes = |l: &Limits, name: &str| l.memory.mandatory.iter().find(|t| t.name == name).map(|t| t.bytes);
+        assert_eq!(bytes(&a, "drafter"), None);
+        assert_eq!(
+            bytes(&b, "drafter"),
+            Some(crate::drafter::memory::DrafterBytes::of(plain.slots.len(), plain.max_block).total())
+        );
+        assert_eq!(
+            bytes(&b, "pinned").unwrap() - bytes(&a, "pinned").unwrap(),
+            crate::drafter::memory::PINNED_BYTES
+        );
         let same = Limits {
             capabilities: a.capabilities.clone(),
             drafts: None,
@@ -1165,6 +1230,53 @@ mod tests {
         assert_eq!(same, a);
         assert_eq!(identity_numbers(&plain), identity_numbers(&drafted));
         assert_eq!(bit_settings(&plain), bit_settings(&drafted));
+    }
+
+    /// The term `drafter` of the plan (DFlash2 design 6.3): on `device(0)`, for the engine's lifetime, the weights, a
+    /// context ring for each slot and the work of blocks of `max_block` rows. The open counts it with the other device
+    /// terms (`engine::device_bytes`), so a machine that cannot hold the drafter refuses the open.
+    #[test]
+    fn the_drafter_term_holds_its_weights_a_ring_a_slot_and_its_work() {
+        let drafted = |slots: usize, max_block: usize| Config {
+            drafter: Some(PathBuf::from("drafter")),
+            slots: vec![131_072; slots],
+            max_block,
+            ..config_of(CacheFormat::E4m3)
+        };
+        let term = |config: &Config| {
+            let lim = limits(config, 1_000);
+            let t = lim
+                .memory
+                .mandatory
+                .iter()
+                .find(|t| t.name == "drafter")
+                .cloned()
+                .unwrap();
+            assert_eq!((t.tier, t.lifetime), (Tier::Device(0), Lifetime::Engine));
+            t.bytes
+        };
+        assert_eq!(term(&drafted(4, 512)), 1_396_382_980);
+        assert_eq!(term(&drafted(1, 512)), 1_396_382_980 - 3 * 47_185_920);
+        assert_eq!(term(&drafted(4, 8)), 989_967_360 + 4 * 47_185_920 + 56_132_100);
+        assert_eq!(drafter_bytes(&drafted(4, 512)).unwrap().total(), 1_396_382_980);
+        assert_eq!(drafter_bytes(&config_of(CacheFormat::E4m3)), None);
+    }
+
+    /// The identity's `build` names the drafter (its digest, and with `cuda` the hash of its cubin), and stays empty
+    /// with no drafter. The numbers and the bit settings do not name it (`a_drafter_declares_drafts_...`).
+    #[test]
+    fn the_build_of_the_identity_names_the_drafter() {
+        assert!(identity_build(None).is_empty());
+        let build = identity_build(Some("blake3:ab"));
+        assert_eq!(build.get("drafter_digest").map(String::as_str), Some("blake3:ab"));
+        let keys: Vec<&str> = build.keys().map(String::as_str).collect();
+        let mut want = vec!["drafter_attn_chunk", "drafter_digest", "drafter_k_slices"];
+        if cfg!(feature = "cuda") {
+            want.insert(1, "drafter_cubin_blake3");
+        }
+        assert_eq!(keys, want);
+        assert_eq!(build["drafter_attn_chunk"], "256");
+        assert!(build["drafter_k_slices"].starts_with("2304:"), "{build:?}");
     }
 
     /// A drafter needs blocks of 8 rows (a verify pass of the anchor and 7 drafts) and `bf16` dense weights (its cubin
