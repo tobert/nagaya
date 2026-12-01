@@ -864,6 +864,7 @@ impl Held {
 /// The segment of a probe: `ids` from position 0 of `slot`, with no logit row.
 pub fn probe_segment(slot: usize, ids: &[u32]) -> Segment {
     Segment {
+        decode_rows: false,
         control: Vec::new(),
         state: State::Slot(slot as u32),
         inputs: SegmentInputs::Tokens(ids.to_vec()),

@@ -110,6 +110,7 @@ fn the_fake_has_no_control_and_refuses_a_segment_with_items() {
     assert!(engine.control().is_none());
     assert!(!engine.limits().capabilities.contains(&Capability::Control));
     let segment = Segment {
+        decode_rows: false,
         state: State::Slot(0),
         inputs: SegmentInputs::Tokens(vec![1, 2]),
         positions: vec![0, 1],
@@ -140,6 +141,7 @@ fn run(engine: &mut FakeAlways, tokens: &[u32], items: &[ControlItem], taps: &[T
     engine.slots().unwrap().slot_clear(0);
     let n = tokens.len() as u64;
     let segment = Segment {
+        decode_rows: false,
         state: State::Slot(0),
         inputs: SegmentInputs::Tokens(tokens.to_vec()),
         positions: (0..n).collect(),
@@ -256,6 +258,7 @@ fn the_fake_residual_tap_gives_each_layer_of_each_logit_row() {
     let error = engine
         .pass(
             &[Segment {
+                decode_rows: false,
                 state: State::Slot(0),
                 inputs: SegmentInputs::Tokens(vec![1]),
                 positions: vec![0],
@@ -319,6 +322,7 @@ fn the_fake_lens_gives_a_logit_row_for_each_layer_and_the_last_is_the_head() {
     // The lens reads one logit row: a pass with two is refused.
     engine.slots().unwrap().slot_clear(0);
     let two = Segment {
+        decode_rows: false,
         state: State::Slot(0),
         inputs: SegmentInputs::Tokens(vec![1, 2]),
         positions: vec![0, 1],

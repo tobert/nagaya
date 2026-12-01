@@ -109,6 +109,7 @@ fn the_counts_of_cycles_of_the_drafts_need_cycles_and_fit_them() {
 fn segment(slot: u32, tokens: &[u32], from: u64, logits: bool) -> Segment {
     let positions: Vec<u64> = (from..from + tokens.len() as u64).collect();
     Segment {
+        decode_rows: false,
         state: State::Slot(slot),
         inputs: SegmentInputs::Tokens(tokens.to_vec()),
         outputs: OutputsWanted {
@@ -300,4 +301,74 @@ fn a_rewind_out_of_its_bound_is_refused_and_changes_nothing() {
     let before = parts(&mut e, 1);
     assert_eq!(e.drafts().unwrap().rewind(slot, 2), WriteResult::Ok);
     assert_eq!(parts(&mut e, 1), before);
+}
+
+fn decode_order(slot: u32, tokens: &[u32], from: u64) -> Segment {
+    Segment {
+        decode_rows: true,
+        ..segment(slot, tokens, from, true)
+    }
+}
+
+/// `Segment::decode_rows` (engine-abi "Drafts"): only an engine whose drafts declare `rows_exact` honors it, for a
+/// verify pass of 1 to `max_k + 1` rows; another engine refuses it and changes nothing.
+#[test]
+fn decode_rows_need_rows_exact_and_a_verify_pass_of_at_most_max_k_plus_1_rows() {
+    let rows: Vec<u32> = (1..=8).collect();
+    let exact = drafted_limits();
+    exact.check_segment_decode_rows(&[decode_order(0, &rows, 0)]).unwrap();
+    exact
+        .check_segment_decode_rows(&[decode_order(0, &rows[..1], 0)])
+        .unwrap();
+    // A plain segment needs nothing.
+    let plain = FakeAlways::new().limits();
+    plain.check_segment_decode_rows(&[segment(0, &rows, 0, true)]).unwrap();
+    let too_many: Vec<u32> = (1..=9).collect();
+    let message = exact
+        .check_segment_decode_rows(&[decode_order(0, &too_many, 0)])
+        .unwrap_err();
+    assert!(message.contains("9 rows") && message.contains("1 to 8"), "{message}");
+    let message = plain
+        .check_segment_decode_rows(&[segment(0, &[1], 0, true), decode_order(1, &rows, 0)])
+        .unwrap_err();
+    assert!(
+        message.contains("segment 1") && message.contains("rows_exact"),
+        "{message}"
+    );
+    let mut inexact = drafted_limits();
+    inexact.drafts.as_mut().unwrap().rows_exact = false;
+    let message = inexact
+        .check_segment_decode_rows(&[decode_order(0, &rows, 0)])
+        .unwrap_err();
+    assert!(message.contains("rows_exact"), "{message}");
+}
+
+/// The fake honors decode rows when its drafts declare `rows_exact` (its rows are those of a decode step already), and
+/// refuses them otherwise, with no change of the slot.
+#[test]
+fn the_fake_honors_decode_rows_only_with_rows_exact() {
+    let mut e = engine(drafter(1, 128));
+    feed(&mut e, 1, &[3, 4]);
+    let flagged = e.pass(&[decode_order(1, &[5, 6, 7], 2)], &[]).unwrap();
+    let mut twin = engine(drafter(1, 128));
+    feed(&mut twin, 1, &[3, 4]);
+    let plain = twin.pass(&[segment(1, &[5, 6, 7], 2, true)], &[]).unwrap();
+    assert_eq!(flagged.outputs, plain.outputs);
+    assert_eq!(parts(&mut e, 1), parts(&mut twin, 1));
+
+    let mut limits = draft_limits();
+    limits.rows_exact = false;
+    let mut inexact = FakeAlways::new().with_vocab(VOCAB).with_drafts(FakeDrafter {
+        seed: 1,
+        right: 128,
+        ..FakeDrafter::new(limits)
+    });
+    feed(&mut inexact, 1, &[3, 4]);
+    let before = parts(&mut inexact, 1);
+    let error = inexact.pass(&[decode_order(1, &[5, 6, 7], 2)], &[]).unwrap_err();
+    assert!(error.message.contains("rows_exact"), "{}", error.message);
+    assert_eq!(parts(&mut inexact, 1), before);
+    let mut none = FakeAlways::new().with_vocab(VOCAB);
+    let error = none.pass(&[decode_order(1, &[5], 0)], &[]).unwrap_err();
+    assert!(error.message.contains("rows_exact"), "{}", error.message);
 }

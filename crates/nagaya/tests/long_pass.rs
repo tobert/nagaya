@@ -175,6 +175,7 @@ fn started(plan: Plan) -> (Process, Arc<AtomicUsize>) {
 
 fn segment() -> Segment {
     Segment {
+        decode_rows: false,
         state: State::Slot(0),
         inputs: SegmentInputs::Tokens(vec![5, 6, 7]),
         positions: vec![0, 1, 2],
@@ -189,6 +190,7 @@ fn segment() -> Segment {
 /// One decode token on `slot`: a row of a batch.
 fn decode(slot: u32) -> Segment {
     Segment {
+        decode_rows: false,
         state: State::Slot(slot),
         inputs: SegmentInputs::Tokens(vec![5]),
         positions: vec![3],

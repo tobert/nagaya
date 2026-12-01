@@ -140,6 +140,7 @@ struct Decoder {
 impl Decoder {
     fn segment(&self) -> Segment {
         Segment {
+            decode_rows: false,
             control: Vec::new(),
             state: State::Slot(self.slot),
             inputs: SegmentInputs::Tokens(vec![7]),

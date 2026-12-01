@@ -8,7 +8,7 @@ use std::fmt;
 
 use nagaya_abi::{
     Capability, CoverageSpan, DraftError, Dtype, Engine, Inputs, Limits, Output, OutputsWanted, PartId, PartKind,
-    PartLimits, PassOut, PassStatus, Segment, SegmentInputs, State, WriteResult,
+    PartLimits, PassErrorKind, PassOut, PassStatus, Segment, SegmentInputs, State, WriteResult,
 };
 use nagaya_ledger::{Admission, Ledger, LedgerError, Profile};
 use nagaya_store::{EngineFacts, Put, Reason, Restored, Snapshot, Store, StoreError, Tensor, Tier, recipe_root};
@@ -1191,11 +1191,49 @@ fn drafts_rewind_inner<E: Engine>(
         message: format!("a draft changed the state: {}", f.message),
         ..f
     })?;
-    // The verify pass, with a logit row for each token when the engine gives logits.
+    // The verify pass, with a logit row for each token when the engine gives logits, in decode order when the engine
+    // declares `rows_exact` (`Segment::decode_rows`). An engine without it refuses decode rows and changes nothing.
     let mut verify = token_segment(state, n, &block);
     if limits.max_logit_rows > 0 {
         verify.outputs.logit_rows = verify.positions.clone();
     }
+    if !rows_exact {
+        let flagged = Segment {
+            decode_rows: true,
+            ..verify.clone()
+        };
+        match drafted.pass(std::slice::from_ref(&flagged), &[]) {
+            Err(error) if matches!(error.kind, PassErrorKind::Refused) => {}
+            Err(error) => {
+                return Err(context(Failure::new(
+                    gate,
+                    format!(
+                        "a verify pass with decode rows on an engine whose drafts do not declare rows_exact gave {:?}, \
+                         not a refusal: {}",
+                        error.kind, error.message
+                    ),
+                )));
+            }
+            Ok(_) => {
+                return Err(context(Failure::new(
+                    gate,
+                    "a verify pass with decode rows ran on an engine whose drafts do not declare rows_exact; it must \
+                     be refused"
+                        .to_owned(),
+                )));
+            }
+        }
+        same_count(&mut drafted, state, n, "a refused verify pass with decode rows").map_err(context)?;
+        let after = read_state(&mut drafted, state, limits, n, gate)?;
+        compare_filled(gate, limits, &before, &after).map_err(|f| Failure {
+            message: format!(
+                "a refused verify pass with decode rows changed the state: {}",
+                f.message
+            ),
+            ..f
+        })?;
+    }
+    verify.decode_rows = rows_exact;
     let rows = run_pass(&mut drafted, &verify, gate)?.outputs;
     // A rewind below the pass or above its end is refused and changes nothing.
     let high = n + block.len() as u64;
@@ -1211,6 +1249,7 @@ fn drafts_rewind_inner<E: Engine>(
                 format!("a rewind to {bad}, outside the pass from {n} to {high}, gave {result:?}, not refused"),
             )));
         }
+        same_count(&mut drafted, state, high, &format!("a refused rewind to {bad}")).map_err(context)?;
         let after = read_state(&mut drafted, state, limits, high, gate)?;
         compare_filled(gate, limits, &before, &after).map_err(context)?;
     }
@@ -1241,6 +1280,23 @@ fn drafts_rewind_inner<E: Engine>(
     let right = run_pass(&mut plain, &next, gate)?.outputs;
     compare_outputs(gate, &right, &left).map_err(context)?;
     compare_state(gate, &mut plain, &mut drafted, state, limits, to + 1).map_err(context)
+}
+
+/// The token count of the slot of `state` is `n` after `what`, a call that must change nothing (the parts below a
+/// count cannot show a moved count).
+fn same_count<E: Engine>(engine: &mut E, state: State, n: u64, what: &str) -> Result<(), Failure> {
+    let State::Slot(slot) = state;
+    let Some(slots) = engine.slots() else {
+        return Ok(());
+    };
+    let high = slots.slot_high(slot);
+    if high != n {
+        return Err(Failure::new(
+            DRAFTS_GATE,
+            format!("{what} moved the token count of slot {slot} from {n} to {high}"),
+        ));
+    }
+    Ok(())
 }
 
 /// The segment for state `index`: its tokens and its length differ from the other segments.
@@ -1330,6 +1386,7 @@ fn split_pass<E: Engine>(make: &mut dyn FnMut() -> E, limits: &Limits) -> Result
 
 fn token_segment(state: State, start: u64, tokens: &[u32]) -> Segment {
     Segment {
+        decode_rows: false,
         control: Vec::new(),
         state,
         inputs: SegmentInputs::Tokens(tokens.to_vec()),

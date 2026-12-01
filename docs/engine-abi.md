@@ -1540,6 +1540,7 @@ stage d). **Proposed** 2026-11-30, with the ABI of stage (d1); stage (e) adds th
 limits().drafts: {max_k, cycles, block_cost, draft_cost, rows_exact}?   with the capability `drafts`
 draft(state, anchor) -> {tokens, confidence} | refused | failed         max_k drafts after the anchor
 rewind(state, n) -> ok | refused | failed                               lower the count past refused drafts
+segment.decode_rows: bool                                               each row with the bits of its decode step
 ```
 
 - **A block.** The job feeds the last sampled token (the anchor, at the slot's count `n`) and `K` drafts, `K` from 0
@@ -1559,6 +1560,13 @@ rewind(state, n) -> ok | refused | failed                               lower th
   with stages declares no drafts in v0, because a verify pass runs whole.
 - **`rows_exact`.** True when each row of a verify pass has the bits of the decode step at its position (design rule 4
   of milestone 37). Spec 6.14 names what it changes for a decoded head (stage d2).
+- **`segment.decode_rows`.** The job sets it on each verify pass to an engine with `rows_exact`, also on a block of one
+  row (K 0). The engine then runs the 1 to `max_k + 1` rows so that each row has the bits of the decode step at its
+  position; with it false, the engine runs the rows in its plain form (a block of a prefill, whose rows can differ from
+  decode steps). An engine without `rows_exact` refuses a segment with it, and changes nothing
+  (`Limits::check_segment_decode_rows`, `refuse_decode_rows`). Reason (**Proposed** 2026-12-01, with stage d2): the
+  engine cannot tell a verify pass from a block of the same tokens, and a block of a prefill must keep its bits; a
+  rule inferred from the outputs (every row a logit row) would make the bits depend on what the caller reads.
 
 ## Layer loops
 

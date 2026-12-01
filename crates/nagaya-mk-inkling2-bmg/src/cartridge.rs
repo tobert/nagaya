@@ -233,6 +233,7 @@ pub fn compile_with_format(
         {
             let last = at + ids.len() as u64;
             let segment = Segment {
+                decode_rows: false,
                 state,
                 inputs: SegmentInputs::Tokens(ids.to_vec()),
                 positions: (at..last).collect(),

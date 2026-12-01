@@ -867,6 +867,31 @@ impl Limits {
         Ok(())
     }
 
+    /// Check the decode rows of the segments of a pass (`Segment::decode_rows`, engine-abi "Drafts"): a segment with
+    /// them needs drafts that declare `rows_exact`, and 1 to `max_k + 1` tokens, a verify pass of the anchor and its
+    /// drafts. The message names the segment and the rule. An engine calls it before it changes anything.
+    pub fn check_segment_decode_rows(&self, segments: &[Segment]) -> Result<(), String> {
+        for (i, segment) in segments.iter().enumerate().filter(|(_, s)| s.decode_rows) {
+            let Some(drafts) = self.drafts.as_ref().filter(|d| d.rows_exact) else {
+                return Err(no_decode_rows(i));
+            };
+            let rows = match &segment.inputs {
+                SegmentInputs::Tokens(tokens) => tokens.len(),
+                SegmentInputs::TokensAndRows { tokens, .. } => tokens.len(),
+                SegmentInputs::Rows(_) => 0,
+            };
+            let most = drafts.max_k as usize + 1;
+            if !(1..=most).contains(&rows) {
+                return Err(format!(
+                    "segment {i} asks for decode rows over {rows} rows; a verify pass has 1 to {most} rows, the anchor \
+                     and at most {} drafts",
+                    drafts.max_k
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Check the rule of drafts: the capability `drafts` and the limit come together, a block of `max_k + 1` rows is
     /// one pass, the cost table has a finite positive cost for each block size, each count of cycles fits the limit
     /// of cycles, and the engine has no stages (engine-abi "Drafts").
@@ -1005,6 +1030,23 @@ pub enum PassStatus {
     Timeout,
 }
 
+/// The check of an engine that declares no drafts with `rows_exact`: a segment that asks for decode rows
+/// (`Segment::decode_rows`) is refused, and the message names it. It is [`Limits::check_segment_decode_rows`] for such
+/// an engine.
+pub fn refuse_decode_rows(segments: &[Segment]) -> Result<(), String> {
+    match segments.iter().position(|segment| segment.decode_rows) {
+        None => Ok(()),
+        Some(i) => Err(no_decode_rows(i)),
+    }
+}
+
+fn no_decode_rows(segment: usize) -> String {
+    format!(
+        "segment {segment} asks for decode rows (each row with the bits of a decode step); the engine does not declare \
+         `drafts` with `rows_exact`. Send the verify pass as a plain segment, or do not draft"
+    )
+}
+
 /// One segment in a pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Segment {
@@ -1027,6 +1069,11 @@ pub struct Segment {
     /// The count of cycles (engine-abi "Inkling 2"). With none, the engine runs its default. An engine without
     /// `cycles` refuses a segment with a count.
     pub cycles: Option<u8>,
+    /// True when each row of the segment must have the bits of the decode step at its position: a verify pass of
+    /// drafts (spec 6.14, "Drafts"; engine-abi "Drafts"). The rows are 1 to `max_k + 1`. Only an engine whose drafts
+    /// declare `rows_exact` honors it; another engine refuses the segment (`Limits::check_segment_decode_rows`).
+    /// False: the engine runs the rows in its plain form, as a block of a prefill.
+    pub decode_rows: bool,
 }
 
 /// The operation of a control item (engine-abi "Control vectors"). Let `v` be the vector of a layer, `u` its unit

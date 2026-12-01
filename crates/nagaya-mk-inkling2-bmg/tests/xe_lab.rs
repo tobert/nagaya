@@ -71,6 +71,7 @@ fn golden() -> Option<HashMap<String, Tensor>> {
 fn run(engine: &mut Inkling2Engine, ids: &[u32], rows: &[u64], control: &[ControlItem], taps: &[&str]) -> Vec<Output> {
     card::clear(engine, 0);
     let segment = Segment {
+        decode_rows: false,
         control: control.to_vec(),
         ..card::segment(0, 0, ids, rows)
     };
@@ -289,6 +290,7 @@ fn each_tap_gives_the_rows_of_the_probe_and_of_the_oracle_and_changes_no_logit()
 
     // One cycle: 24 runs, 4 block outputs, and no messages.
     let segment = Segment {
+        decode_rows: false,
         cycles: Some(1),
         ..card::segment(0, 0, &ids, &[last as u64])
     };
@@ -425,6 +427,7 @@ fn control_items_of_strength_0_keep_the_bits_and_each_op_follows_the_host_form()
         ..item(ControlOp::Add, 1.0)
     };
     let segment = Segment {
+        decode_rows: false,
         control: vec![outside],
         ..card::segment(0, 0, &ids, &rows)
     };
@@ -438,6 +441,7 @@ fn decode_ms(engine: &mut Inkling2Engine, control: &[ControlItem], taps: &[&str]
     card::clear(engine, 0);
     let prompt: Vec<u32> = (0..300).map(|i| 1000 + (i * 37) % 5000).collect();
     let feed = Segment {
+        decode_rows: false,
         control: control.to_vec(),
         ..card::segment(0, 0, &prompt, &[299])
     };
@@ -447,6 +451,7 @@ fn decode_ms(engine: &mut Inkling2Engine, control: &[ControlItem], taps: &[&str]
     for s in 0..steps {
         let pos = 300 + s as u64;
         let step = Segment {
+            decode_rows: false,
             control: control.to_vec(),
             ..card::segment(0, pos, &[1234], &[pos])
         };

@@ -194,6 +194,7 @@ impl SpeechFrames for Speaking {
         let n = self.inner.slots().unwrap().slot_high(slot);
         // A frame takes no control list (spec 11.12, "Omni").
         let segment = Segment {
+            decode_rows: false,
             control: Vec::new(),
             state: State::Slot(slot),
             inputs: SegmentInputs::Tokens(vec![AUDIO_OUT]),

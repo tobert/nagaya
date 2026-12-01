@@ -478,6 +478,8 @@ impl StageShard {
     }
 
     fn check(&self, segments: &[Segment]) -> Result<Block, PassError> {
+        // The engine has stages and declares no drafts, so it runs no verify pass in decode order.
+        nagaya_abi::refuse_decode_rows(segments).map_err(|message| refused(format!("nothing ran: {message}")))?;
         let highs = self.highs();
         let view = SlotView {
             seqs: &self.shard.slot_seq,

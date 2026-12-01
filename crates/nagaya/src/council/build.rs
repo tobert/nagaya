@@ -1600,6 +1600,7 @@ impl<T: Then> ContextBody<T> {
             None => self.inputs(pending.tokens.clone(), pending.from, to),
         };
         let segment = Segment {
+            decode_rows: false,
             control: self.items.clone(),
             state: self.state(),
             inputs,
@@ -1964,6 +1965,7 @@ impl<T: Then> ContextBody<T> {
         let (inputs, meta) = self.inputs(tokens.clone(), from, to);
         let positions: Vec<u64> = (from as u64..to as u64).collect();
         let segment = Segment {
+            decode_rows: false,
             control: self.items.clone(),
             state: self.state(),
             inputs,

@@ -650,6 +650,7 @@ impl Direct {
             .engine
             .pass(
                 &[Segment {
+                    decode_rows: false,
                     control: Vec::new(),
                     state: State::Slot(0),
                     inputs: SegmentInputs::Tokens(tokens.to_vec()),

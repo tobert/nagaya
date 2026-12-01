@@ -7,6 +7,7 @@ const F32: CacheFormat = CacheFormat::F32;
 
 fn segment(slot: u32, from: u64, tokens: &[u32], logits: &[u64]) -> Segment {
     Segment {
+        decode_rows: false,
         control: Vec::new(),
         state: State::Slot(slot),
         inputs: SegmentInputs::Tokens(tokens.to_vec()),
@@ -109,6 +110,7 @@ fn a_pass_runs_on_from_the_token_count_and_never_goes_back() {
     let mut meta = segment(0, 3, &[1], &[]);
     meta.meta = vec![0; 16];
     let rows = Segment {
+        decode_rows: false,
         inputs: SegmentInputs::TokensAndRows {
             tokens: vec![1],
             rows: vec![0; 16],
@@ -116,6 +118,7 @@ fn a_pass_runs_on_from_the_token_count_and_never_goes_back() {
         ..segment(0, 3, &[1], &[])
     };
     let only_rows = Segment {
+        decode_rows: false,
         inputs: SegmentInputs::Rows(vec![0; 16]),
         ..segment(0, 3, &[1], &[])
     };
@@ -369,6 +372,7 @@ fn a_cache_holds_only_finite_values_in_its_format() {
 fn a_slot_runs_the_count_of_cycles_that_fed_it() {
     let mut held = Held::new(&[1024, 4096], MAX_EXTRA_RUNS, F32);
     let counted = |slot, from, n: usize, cycles| Segment {
+        decode_rows: false,
         cycles,
         ..segment(slot, from, &vec![1; n], &[])
     };
@@ -410,6 +414,7 @@ fn feed(held: &mut Held, slot: u32, n: usize, cycles: u8) {
     while at < n {
         let take = (n - at).min(512);
         let s = Segment {
+            decode_rows: false,
             cycles: Some(cycles),
             ..segment(slot, at as u64, &vec![1; take], &[])
         };
@@ -672,6 +677,7 @@ fn a_batch_is_one_decode_token_on_each_of_2_to_8_slots_at_one_count_of_cycles() 
     let mut one_cycle = row(3, 0);
     one_cycle.cycles = Some(1);
     let rows = Segment {
+        decode_rows: false,
         inputs: SegmentInputs::TokensAndRows {
             tokens: vec![7],
             rows: vec![0; 16],
