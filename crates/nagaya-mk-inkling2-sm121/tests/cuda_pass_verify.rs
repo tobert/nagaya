@@ -4,7 +4,7 @@
 //! row of a block (`cuda_pass_decode`). A verify block runs one task of `OP_ATTN` of 1 row for each row; the other ops
 //! of a block of at most 8 rows already give each row its bits of 1 row (`cuda_pass_batch`, `DESIGN-B2.md`).
 //!
-//! Two twin slots of 8,192 positions take the same prefix in the same blocks. At each site, slot 0 runs verify blocks of
+//! Two twin slots of 16,384 positions take the same prefix in the same blocks. At each site, slot 0 runs verify blocks of
 //! 2, 3, .. 8 rows one after the other, and slot 1 (the twin) runs the same tokens as calls of 1 row at the width of the
 //! GPU. For each block, at each grid (`pass.rewind` takes slot 0 back to the start of the block between grids):
 //! - each row's logits have the bits of the twin's step at that position;
@@ -13,9 +13,9 @@
 //! - at 3 cycles each tap row (the three visits, the output row and its row factor) has the bits of the twin's step.
 //!
 //! After each matrix entry the two slots are equal in every byte. The sites put the blocks at the start of the slot
-//! (positions 0 to 34), across the window (1,024), across 1,536, across the wrap of the sliding ring (`RING_ALLOC`),
-//! and across 4,096 after a block of 16 rows at depth (the split mode of the attention, whose scratch lies before the
-//! regions of the rows).
+//! (positions 0 to 34), at the window (1,024), across 1,536, across the wrap of the sliding ring (`RING_ALLOC`), across
+//! 4,096 after a block of 16 rows at depth (the split mode of the attention, whose scratch lies before the regions of
+//! the rows), and across 12,288, where the chunk of a full decode row widens.
 //!
 //! The run of a lane takes the reduced form: the `e4m3` cache with the `bf16` dense cubins at 1 and 3 cycles and the
 //! grids 48 and 7, and the `e4m3` cache with the MXFP8 dense cubins at 3 cycles and the grid 48. `NAGAYA_FULL_MATRIX=1`
@@ -39,7 +39,7 @@ use nagaya_mk_inkling2_sm121::pass::step::{Pass, PassConfig, TAP_CYCLES};
 use nagaya_mk_inkling2_sm121::pass::weights::DeviceWeights;
 use nagaya_mk_inkling2_sm121::spec::{self, HIDDEN, LOGITS, RING_ALLOC};
 
-const SEQ: usize = 8_192;
+const SEQ: usize = 16_384;
 /// The verify slot and its twin.
 const VERIFY: usize = 0;
 const TWIN: usize = 1;
@@ -47,10 +47,14 @@ const TWIN: usize = 1;
 const MAX_K: usize = 7;
 /// The positions that the blocks of 2 to 8 rows cover from a site: 2 + 3 + ... + 8.
 const SPAN: usize = (MAX_K + 1) * (MAX_K + 2) / 2 - 1;
+// Between grids the gate takes the verify slot back by a whole block of up to 8 rows, which a rewind allows.
+const _: () = assert!(MAX_K as u64 + 1 <= nagaya_mk_inkling2_sm121::rewind::MAX_REWIND);
 
 /// The first position of each site. Its blocks cover `SPAN` positions from there.
-fn sites() -> [usize; 5] {
-    [0, 1_010, 1_520, RING_ALLOC - 15, 4_080]
+fn sites() -> [usize; 6] {
+    // The block of 6 rows of each site covers its boundary: 1,024 at the start of a block, then 1,536, the wrap of the
+    // ring (1,792), 4,096, and 12,288, where the chunk of a full decode row widens to 512 keys.
+    [0, 1_010, 1_520, RING_ALLOC - 15, 4_080, 12_270]
 }
 
 fn model_dir(who: &str) -> Option<PathBuf> {
@@ -153,9 +157,14 @@ fn tap_bits(taps: &nagaya_mk_inkling2_sm121::pass::step::TapRows, r: usize) -> V
 /// Feed both slots from their position to `to` with the same blocks of no logits: blocks of up to 512 rows, the last
 /// one 16 rows when the gap allows (a block of the split mode of the attention just before the site).
 fn fill(pass: &mut Pass<'_>, chat: &[u32], cycles: usize, to: usize) {
+    let from = pass.slots[VERIFY].position;
+    assert_eq!(
+        pass.slots[TWIN].position, from,
+        "the twins differ in position before a fill"
+    );
+    assert!(from <= to);
     for slot in [VERIFY, TWIN] {
-        let mut at = pass.slots[slot].position;
-        assert!(at <= to);
+        let mut at = from;
         while at < to {
             let left = to - at;
             let rows = if left > 16 { (left - 16).min(512) } else { left };
@@ -197,6 +206,7 @@ fn site(pass: &mut Pass<'_>, chat: &[u32], cycles: usize, grids: &[u32], what: &
                 .unwrap_or_else(|e| panic!("{at}: {e}"));
             pass.grid = 48;
             assert_eq!(got.len(), rows * LOGITS, "{at}");
+            assert_eq!(pass.launches.len(), 1, "{at}: a verify block is one launch");
             for r in 0..rows {
                 assert!(
                     bits(&got[r * LOGITS..(r + 1) * LOGITS]) == want_logits[r],
@@ -215,6 +225,7 @@ fn site(pass: &mut Pass<'_>, chat: &[u32], cycles: usize, grids: &[u32], what: &
                 }
             }
             let got_state = written(pass, VERIFY, p, rows);
+            assert_eq!(got_state.len(), want_state.len(), "{at}");
             for (i, (a, b)) in got_state.iter().zip(&want_state).enumerate() {
                 let state = i / 3;
                 let part = ["keys", "values", "conv ring"][i % 3];
