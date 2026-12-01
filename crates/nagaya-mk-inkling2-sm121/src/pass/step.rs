@@ -1123,6 +1123,12 @@ impl<'d> Pass<'d> {
         )
     }
 
+    /// The device address of the region of the taps and the rows of each of its planes, or `None` without
+    /// `open_with_taps`. The drafter's commit reads the region in place (DFlash2 design 3).
+    pub fn tap_region(&self) -> Option<(u64, usize)> {
+        self.taps.as_ref().map(|region| (region.ptr(), self.max_rows))
+    }
+
     /// The taps of the last call, which must have run to its end at 3 cycles with the taps on, and had `rows` rows
     /// (`check_tap_read`); any other read is refused, as the region would hold stale or unwritten rows.
     pub fn tap_rows(&self, rows: usize) -> Result<TapRows, String> {
