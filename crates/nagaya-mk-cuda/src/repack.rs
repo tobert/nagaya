@@ -47,7 +47,16 @@ pub const STEP_BYTES: usize = 512;
 
 /// The K slice for each K that the Inkling 2 matmuls use. A K that is not in the table is an error: add its slice
 /// here and to the engine identity, because the slice is part of the order of a sum.
-pub const KT_TABLE: [(usize, usize); 4] = [(2304, 768), (3072, 768), (1152, 1152), (4608, 768)];
+/// (4096, 512) and (6912, 768) are the `o_proj` and `down` of the DFlash2 drafter, which is not in the identity numbers
+/// (its slices go in `Identity.build`, DFlash2 design 6.2); no trunk matmul uses them.
+pub const KT_TABLE: [(usize, usize); 6] = [
+    (2304, 768),
+    (3072, 768),
+    (1152, 1152),
+    (4608, 768),
+    (4096, 512),
+    (6912, 768),
+];
 
 /// The K slice of a matmul with `k` values in a row of `W`.
 pub fn k_slice(k: usize) -> Result<usize, String> {
@@ -455,6 +464,26 @@ mod tests {
         for (k, kt) in KT_TABLE {
             assert!(k % kt == 0 && kt % (K_WARPS * K_STEP) == 0, "K {k} slice {kt}");
         }
+    }
+
+    /// The two K values of the DFlash2 drafter (DFlash2 design 4.2): `o_proj` reads 32 heads of 128 (K 4096) and `down`
+    /// the MLP width (K 6912). A slice of 512 gives each warp 4 k16 steps, and 768 gives 6: both keep the A fragments
+    /// resident (`MM_BATCH` 6 in `kernels/matmul_bf16.cuh`).
+    #[test]
+    fn the_drafter_k_values_have_their_slices() {
+        assert_eq!(KT_TABLE.len(), 6);
+        assert_eq!(k_slice(4096).unwrap(), 512);
+        assert_eq!(k_slice(6912).unwrap(), 768);
+        let o = MatmulShape::new(2304, 4096).unwrap();
+        assert_eq!(
+            (o.tiles(), o.slices(), o.items(), o.steps() / K_WARPS),
+            (144, 8, 1152, 4)
+        );
+        let down = MatmulShape::new(2304, 6912).unwrap();
+        assert_eq!(
+            (down.tiles(), down.slices(), down.items(), down.steps() / K_WARPS),
+            (144, 9, 1296, 6)
+        );
     }
 
     #[test]
