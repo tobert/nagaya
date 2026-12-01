@@ -3648,8 +3648,9 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
   - The config key `drafter = "<folder>"` names the folder of `incoai/Inkling-2-Mini-DFlash2` at rev 4f9088ea
     (Apache-2.0). With it the engine loads the drafter in its own cubin and ring, on the stream of the trunk, turns
     the taps on, and declares `drafts`: `max_k` 7, `cycles` [3] (the taps are visits 5, 23 and 41 of a model of 3
-    passes), `rows_exact`, `block_cost` of 1 to 8 rows (Proposed until stage f measures it) and `draft_cost` 0.330
-    steps (measured 2026-12-01). With no key every limit is as before.
+    passes), `rows_exact`, `block_cost` of 1 to 8 rows (verify passes in decode order at 4K positions: 1.0, 1.294,
+    1.464, 1.640, 1.820, 1.929, 2.027, 2.159) and `draft_cost` 0.353 steps, both measured 2026-12-01 by stage f
+    (`tests/cuda_verify_cost.rs`; `docs/gb10-research.md` D1b). With no key every limit is as before.
   - The refusals (DFlash2 design 6.4). The plan refuses before the GPU opens and reads no weight byte: a folder with
     no `config.json` or `model.safetensors`, a switch or size of `config.json` that differs from the rev, a tensor
     that is missing, of another dtype or shape, or not of the rev (`drafter::config::check_folder`), `dense = mxfp8`
