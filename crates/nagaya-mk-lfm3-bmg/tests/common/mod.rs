@@ -250,6 +250,7 @@ pub fn open_sized(which: Which, slots: Vec<usize>, max_block: usize) -> nagaya_m
 /// A segment of `tokens` from position `from` of `slot`, with the logits of the positions `logits`.
 pub fn segment(slot: u32, from: u64, tokens: &[u32], logits: &[u64]) -> nagaya_abi::Segment {
     nagaya_abi::Segment {
+        decode_rows: false,
         control: Vec::new(),
         state: nagaya_abi::State::Slot(slot),
         inputs: nagaya_abi::SegmentInputs::Tokens(tokens.to_vec()),

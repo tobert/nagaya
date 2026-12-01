@@ -173,6 +173,7 @@ pub struct Timed {
 pub fn timed(engine: &mut Inkling2Sm121Engine, at: usize, rows: usize, logit_rows: usize, cycles: u8) -> Timed {
     let wanted = ((at + rows - logit_rows) as u64..(at + rows) as u64).collect();
     let segment = nagaya_abi::Segment {
+        decode_rows: false,
         control: Vec::new(),
         state: State::Slot(0),
         inputs: nagaya_abi::SegmentInputs::Tokens(ids(5, at, rows)),

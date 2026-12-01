@@ -102,6 +102,7 @@ impl Prompt {
         };
         let last = (to == self.ids.len()).then_some(to as u64 - 1);
         Segment {
+            decode_rows: false,
             control: Vec::new(),
             state: State::Slot(0),
             inputs,

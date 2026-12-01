@@ -5,7 +5,8 @@
 //! refused call changes nothing of the trunk. One exception touches the drafter only: a pass commits the rows that wait
 //! in the tap region (`flush_drafts`) before the steps of the pass that can still refuse it (the build of a list).
 //! The commit writes only the drafter's context ring, with the rows that the held record already claims, so a refused
-//! pass leaves every part and every output as it was. The engine adds no numeric step: a pass gives the bits of `Pass::run_slot`.
+//! pass leaves every part and every output as it was. The engine adds no numeric step: a pass gives the bits of
+//! `Pass::run_slot`, or of `Pass::run_verify` for a segment with decode rows (a verify pass of drafts, `drafts`).
 //!
 //! Errors:
 //! - A refused check changes nothing, and the call says `Refused`.
@@ -20,8 +21,8 @@ use std::ptr;
 use std::time::Instant;
 
 use nagaya_abi::{
-    Coverage, CoverageSpan, DraftError, DraftOut, Dtype, Engine, Identity, Limits, Output, PartError, PartId, Parts,
-    PassError, PassErrorKind, PassOut, PassStatus, Segment, SlotId, Slots, State, Tap, Tier, WriteResult,
+    Coverage, CoverageSpan, DraftError, DraftOut, Drafts, Dtype, Engine, Identity, Limits, Output, PartError, PartId,
+    Parts, PassError, PassErrorKind, PassOut, PassStatus, Segment, SlotId, Slots, State, Tap, Tier, WriteResult,
 };
 use nagaya_mk_cuda::NVCC_VERSION;
 use nagaya_mk_cuda::driver::CudaDevice;
@@ -34,6 +35,8 @@ use crate::identity::{self, TextFacts};
 use crate::pass::step::{Pass, PassConfig};
 use crate::pass::weights::DeviceWeights;
 use crate::spec::{self, Config, FAMILY, LOGITS, Model, WEIGHTS_FILE};
+
+mod drafts;
 
 /// The owner of the device, the weights and the pass.
 ///
@@ -260,27 +263,32 @@ impl Inkling2Sm121Engine {
     /// The open checks the config and the plan first, then the available memory of the GPU against the planned bytes, and
     /// only then it reads the whole checkpoint. After its allocations it checks that the GPU still holds a floor of
     /// available memory. The open refuses with a message that names the bytes, and it frees what it took.
-    pub fn open(config: Config, pci: &str) -> Result<Self, String> {
-        Self::open_with(config, pci, None)
-    }
-
-    /// Like [`Inkling2Sm121Engine::open`], with the DFlash2 drafter of the folder `drafter` (DFlash2 design, stage c1):
-    /// the pass exports its taps, the device loads the drafter cubin, and the engine commits the rows of each pass at 3
-    /// cycles into the drafter's context ring of the slot, before the next trunk launch. No output bit changes: the
-    /// drafter writes only its own buffers.
     ///
-    /// Proposed: an engine method until stage e adds the `drafter` config key, the plan's `drafter` term and the
-    /// refusals of design 6.4. Until then the plan does not count the drafter's bytes (about 1.1 GB and 47.2 MB a
-    /// slot); the after-open floor of available memory still holds.
-    pub fn open_with_drafter(config: Config, pci: &str, drafter: &Path) -> Result<Self, String> {
-        Self::open_with(config, pci, Some(drafter))
+    /// With `config.drafter` (the engine key `drafter`), the engine loads the DFlash2 drafter of that folder (DFlash2
+    /// design, stages c1 and d2): the pass exports its taps, the device loads the drafter cubin, the engine commits the
+    /// rows of each pass at 3 cycles into the drafter's context ring of the slot before the next trunk launch, and it
+    /// declares `drafts` (`spec::draft_limits`). No output bit changes: the drafter writes only its own buffers.
+    ///
+    /// Proposed: until stage e adds the plan's `drafter` term and the refusals of design 6.4, the plan does not count
+    /// the drafter's bytes (about 1.1 GB and 47.2 MB a slot); the after-open floor of available memory still holds.
+    pub fn open(config: Config, pci: &str) -> Result<Self, String> {
+        Self::open_with(config, pci)
     }
 
-    fn open_with(mut config: Config, pci: &str, drafter: Option<&Path>) -> Result<Self, String> {
-        if drafter.is_some() {
-            // The drafter reads the taps of each pass at 3 cycles.
-            config.taps = true;
-        }
+    /// [`Inkling2Sm121Engine::open`] with `config.drafter` set to `drafter`.
+    pub fn open_with_drafter(config: Config, pci: &str, drafter: &Path) -> Result<Self, String> {
+        Self::open_with(
+            Config {
+                drafter: Some(drafter.to_owned()),
+                ..config
+            },
+            pci,
+        )
+    }
+
+    fn open_with(config: Config, pci: &str) -> Result<Self, String> {
+        let drafter = config.drafter.clone();
+        let drafter = drafter.as_deref();
         config.check()?;
         let dir = config.model_dir.clone();
         // The plan reads the folder, the generation config and the header of the checkpoint. It gives the limits.
@@ -290,12 +298,7 @@ impl Inkling2Sm121Engine {
         // The kernel of the blocks of a prefill. Its hash is in the identity (`block_cubin_blake3`).
         device.load_block_cubin(config.cache.block_cubin_for(config.dense))?;
         if drafter.is_some() {
-            if config.dense != nagaya_mk_cuda::repack::DenseFormat::Bf16 {
-                return Err(
-                    "the drafter runs with bf16 dense weights only (its cubin reads bf16 items); set `dense` to bf16"
-                        .to_owned(),
-                );
-            }
+            // `Config::check` refused a drafter with dense weights other than bf16.
             device.load_drafter_cubin(nagaya_mk_cuda::INKLING2_DRAFTER_CUBIN)?;
         }
         let planned = device_bytes(&limits);
@@ -331,7 +334,7 @@ impl Inkling2Sm121Engine {
             profile: false,
             format: config.cache,
         };
-        if config.taps {
+        if config.taps_on() {
             owner.open_pass_with_taps(&pass_config)?;
         } else {
             owner.open_pass(&pass_config)?;
@@ -542,10 +545,14 @@ impl Inkling2Sm121Engine {
         );
         // The pass keeps the launches of the last call. Clear them, so that a launch in the list is a launch of this call.
         self.owner.pass_mut().launches.clear();
-        let result = self
-            .owner
-            .pass_mut()
-            .run_slot(slot, block.cycles, &block.tokens, &block.logit_rows);
+        // A segment with decode rows (a verify pass of drafts, at most 8 rows) runs in decode order: each row has the
+        // bits of its decode step. Any other block runs in its plain form.
+        let pass = self.owner.pass_mut();
+        let result = if block.decode_rows {
+            pass.run_verify(slot, block.cycles, &block.tokens, &block.logit_rows)
+        } else {
+            pass.run_slot(slot, block.cycles, &block.tokens, &block.logit_rows)
+        };
         match result {
             Ok(logits) => Ok(logits),
             Err(message) => {
@@ -731,6 +738,11 @@ impl Engine for Inkling2Sm121Engine {
     fn coverage(&mut self) -> Option<&mut dyn Coverage> {
         Some(self)
     }
+
+    /// The drafts of the DFlash2 drafter, when the engine was opened with one (`config.drafter`).
+    fn drafts(&mut self) -> Option<&mut dyn Drafts> {
+        if self.held.drafts.is_some() { Some(self) } else { None }
+    }
 }
 
 impl Parts for Inkling2Sm121Engine {
@@ -876,10 +888,7 @@ impl Inkling2Sm121Engine {
     /// refused. Every state a row writes is keyed by its position, so nothing is saved or run again: the next pass
     /// writes over the refused rows before it reads them, and no read or snapshot reaches a row above the count. The
     /// count goes back by at most one block (8 rows) from the end of the farthest pass since the last clear or restore,
-    /// and never below a restored count (`crate::rewind`). A refused call changes nothing.
-    ///
-    /// Proposed: an engine method, not yet the `Drafts` capability of `nagaya-abi`, which belongs to the stage of the
-    /// decode loop.
+    /// and never below a restored count (`crate::rewind`). A refused call changes nothing. `Drafts::rewind` calls it.
     pub fn rewind(&mut self, state: State, n: u64) -> WriteResult {
         self.guard();
         self.last_error = None;
@@ -910,8 +919,8 @@ impl Inkling2Sm121Engine {
     /// slot's drafter context restarts at its count (and that of the rows that waited, when they were part of the
     /// launch). A draft writes only the drafter's buffers, so no trunk byte changes and no slot is poisoned.
     ///
-    /// Proposed: an engine method; stage d2 calls it from `Drafts::draft` (another name, so the trait method and this
-    /// one never shadow each other).
+    /// `Drafts::draft` calls it (`engine/drafts.rs`); another name, so the trait method and this one never shadow each
+    /// other.
     pub fn draft_block(&mut self, state: State, anchor: u32) -> Result<DraftOut, DraftError> {
         self.guard();
         self.last_error = None;

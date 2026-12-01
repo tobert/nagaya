@@ -147,6 +147,7 @@ fn real_inkling_queries_rank_bf16_pages() {
             engine
                 .pass(
                     &[Segment {
+                        decode_rows: false,
                         state: State::Slot(0),
                         positions: (at..at + block.len() as u64).collect(),
                         inputs: SegmentInputs::Tokens(block.to_vec()),

@@ -100,6 +100,7 @@ impl JobBody for BadPass {
 
     fn run(&mut self, _kind: Kind, engines: &mut [Box<dyn Engine>]) -> Ran {
         let segment = Segment {
+            decode_rows: false,
             control: Vec::new(),
             state: State::Slot(0),
             inputs: SegmentInputs::Tokens(vec![1]),

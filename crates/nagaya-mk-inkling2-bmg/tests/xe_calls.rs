@@ -40,6 +40,7 @@ fn feed(engine: &mut Inkling2Engine, slot: u32, from: u64, ids: &[u32], cycles: 
         let pos = from + (i * 512) as u64;
         let end = pos + chunk.len() as u64;
         let segment = Segment {
+            decode_rows: false,
             cycles,
             ..card::segment(slot, pos, chunk, &[end - 1])
         };

@@ -629,6 +629,7 @@ mod split_tests {
 
     fn segment(slot: u32) -> Segment {
         Segment {
+            decode_rows: false,
             control: Vec::new(),
             state: State::Slot(slot),
             inputs: SegmentInputs::Tokens(vec![1]),
@@ -667,6 +668,7 @@ mod inkling2_join_tests {
 
     fn row(slot: u32, cycles: Option<u8>) -> Segment {
         Segment {
+            decode_rows: false,
             control: Vec::new(),
             state: State::Slot(slot),
             inputs: SegmentInputs::Tokens(vec![1]),

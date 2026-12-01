@@ -36,6 +36,7 @@ fn span(start: u32, end: u32, count: u32) -> LayerLoop {
 
 fn segment(slot: u32, layer_loop: Option<LayerLoop>) -> Segment {
     Segment {
+        decode_rows: false,
         state: State::Slot(slot),
         inputs: SegmentInputs::Tokens(vec![5, 6, 7]),
         positions: vec![0, 1, 2],

@@ -151,6 +151,7 @@ fn direct_row(context: &Value) -> Vec<f32> {
             false => Vec::new(),
         };
         let segment = Segment {
+            decode_rows: false,
             state: State::Slot(0),
             inputs: SegmentInputs::Tokens(tokens[from as usize..to as usize].to_vec()),
             positions: (from..to).collect(),

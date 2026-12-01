@@ -1600,6 +1600,7 @@ impl<T: Then> ContextBody<T> {
             None => self.inputs(pending.tokens.clone(), pending.from, to),
         };
         let segment = Segment {
+            decode_rows: false,
             control: self.items.clone(),
             state: self.state(),
             inputs,
@@ -1963,7 +1964,14 @@ impl<T: Then> ContextBody<T> {
         self.verified_from = Some(from);
         let (inputs, meta) = self.inputs(tokens.clone(), from, to);
         let positions: Vec<u64> = (from as u64..to as u64).collect();
+        // On an engine whose drafts declare `rows_exact`, each row of the verify pass has the bits of the decode step at
+        // its position (spec 6.14, "Drafts"; engine-abi "Drafts"), also a block of one row (K = 0). The job drafts on
+        // another engine only when it has no feed rule (`drafting_for`): then the token count of a pass moves no bit
+        // (spec 6.14, engine-abi D11), so a plain verify pass has the bits of decode steps. Such an engine refuses
+        // decode rows.
+        let decode_rows = self.shared.limits.drafts.as_ref().is_some_and(|d| d.rows_exact);
         let segment = Segment {
+            decode_rows,
             control: self.items.clone(),
             state: self.state(),
             inputs,

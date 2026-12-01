@@ -480,6 +480,7 @@ impl Direct {
             .engine
             .pass(
                 &[nagaya_abi::Segment {
+                    decode_rows: false,
                     control: Vec::new(),
                     state: State::Slot(0),
                     inputs: SegmentInputs::Tokens(tokens.to_vec()),

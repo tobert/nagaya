@@ -12,6 +12,7 @@ use serde_json::Value;
 
 fn segment(slot: u32, tokens: &[u32]) -> Segment {
     Segment {
+        decode_rows: false,
         control: Vec::new(),
         state: State::Slot(slot),
         inputs: SegmentInputs::Tokens(tokens.to_vec()),
@@ -623,6 +624,7 @@ fn feed_at(engine: &mut FakeAlways, slot: u32, from: u64, tokens: &[u32]) -> Vec
     let out = engine
         .pass(
             &[Segment {
+                decode_rows: false,
                 control: Vec::new(),
                 state: State::Slot(slot),
                 inputs: SegmentInputs::Tokens(tokens.to_vec()),

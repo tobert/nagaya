@@ -281,7 +281,29 @@ fn same_replies(pattern: Pattern, setup: &Setup, requests: &[(Value, u32, Value)
     for (_, before, after) in &calls.rewinds {
         assert!(after < before, "a rewind lowers the count: {before} to {after}");
     }
-    let multi = on.seen.take().iter().filter(|s| s.outputs.logit_rows.len() > 1).count();
+    let seen = on.seen.take();
+    let multi = seen.iter().filter(|s| s.outputs.logit_rows.len() > 1).count();
+    // On an engine with `rows_exact`, a verify pass asks for decode rows (`Segment::decode_rows`), with a logit row for
+    // each token; no other pass does. On another engine no pass asks for them.
+    for segment in &seen {
+        if segment.outputs.logit_rows.len() > 1 {
+            assert_eq!(
+                segment.decode_rows, setup.rows_exact,
+                "a verify pass of {:?} asks for decode rows when the drafts declare rows_exact",
+                segment.positions
+            );
+        }
+        if segment.decode_rows {
+            assert_eq!(
+                segment.outputs.logit_rows, segment.positions,
+                "a verify pass reads every row"
+            );
+        }
+    }
+    assert!(
+        off.seen.take().iter().all(|s| !s.decode_rows),
+        "a served model with drafts off asks for no decode rows"
+    );
     assert!(!calls.drafts.is_empty(), "the replies drafted under {pattern:?}");
     multi
 }
@@ -515,8 +537,27 @@ fn interval_copies_follow_a_drafted_reply_at_its_kept_counts() {
     assert!(same_replies(PATTERNS[1], &setup, &requests) > 0);
 }
 
+/// An engine whose drafts do not declare `rows_exact` and that has no feed rule drafts too: its block rows are its
+/// decode rows. Its verify passes are plain segments, since it refuses decode rows.
 #[test]
-fn on_an_engine_with_a_feed_rule_a_drafted_reply_holds_no_decoded_head() {
+fn without_rows_exact_and_with_no_feed_rule_the_verify_pass_is_a_plain_segment() {
+    let setup = Setup {
+        rows_exact: false,
+        ..Setup::default()
+    };
+    let requests: Vec<_> = requests().into_iter().take(9).collect();
+    for pattern in [PATTERNS[0], PATTERNS[1], PATTERNS[5]] {
+        assert!(
+            same_replies(pattern, &setup, &requests) > 0,
+            "{pattern:?} checks drafts"
+        );
+    }
+}
+
+/// Spec 6.14, "The exception for drafts": on an engine whose drafts declare `rows_exact`, a drafted reply keeps its
+/// decoded head, the head of the reply with drafts off.
+#[test]
+fn on_an_engine_with_a_feed_rule_and_rows_exact_a_drafted_reply_holds_its_decoded_head() {
     let feed = Some(FeedRule {
         block: 64,
         decode_rows_alone: false,
@@ -540,11 +581,20 @@ fn on_an_engine_with_a_feed_rule_a_drafted_reply_holds_no_decoded_head() {
         let (events, drafted) = run(&on, &value, 64, &json!({"temperature": 0})).unwrap();
         assert_eq!(events, plain_events);
         assert!(plain.head.is_some(), "the reply with drafts off holds its decoded head");
-        // Spec 6.14, "No head from a draft", until stage (d2) amends it for `rows_exact`.
-        assert_eq!(drafted.head.is_some(), !drafts_a_draft, "{pattern:?}");
-        if !drafts_a_draft {
-            assert_eq!(drafted.head, plain.head);
-        }
+        assert_eq!(drafted.head, plain.head, "{pattern:?}");
+        let ids = |done: &GenerationDone| done.snapshots.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&drafted), ids(&plain), "{pattern:?}");
+        let verified = on
+            .seen
+            .take()
+            .iter()
+            .filter(|s| s.positions.len() > 1 && s.decode_rows)
+            .count();
+        assert_eq!(
+            verified > 0,
+            drafts_a_draft,
+            "{pattern:?}: a verify pass checked a draft"
+        );
     }
     // An engine with a feed rule that does not declare `rows_exact` does not draft.
     let script = Script::default();

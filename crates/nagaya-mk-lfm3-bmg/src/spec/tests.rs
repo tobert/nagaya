@@ -274,6 +274,7 @@ fn mixed_slots_charge_each_slot_and_size_the_work_for_the_longest() {
 
 fn segment(slot: u32, from: u64, tokens: &[u32], logits: &[u64]) -> Segment {
     Segment {
+        decode_rows: false,
         control: Vec::new(),
         state: State::Slot(slot),
         inputs: SegmentInputs::Tokens(tokens.to_vec()),
@@ -462,6 +463,7 @@ fn omni_held(seqs: &[usize]) -> Held {
 fn media_segment(from: u64, tokens: &[u32], spans: &[crate::media::Span]) -> Segment {
     let bytes = spans.iter().map(|s| s.bytes()).sum();
     Segment {
+        decode_rows: false,
         control: Vec::new(),
         inputs: SegmentInputs::TokensAndRows {
             tokens: tokens.to_vec(),
@@ -506,6 +508,7 @@ fn omni_takes_the_rows_of_an_image_and_names_them_in_its_block() {
     let e = held.check_pass(&[no_rows], 512, VOCAB).unwrap_err();
     assert!(e.contains("meta and no rows"), "{e}");
     let rows_only = Segment {
+        decode_rows: false,
         inputs: SegmentInputs::Rows(vec![0; 64]),
         ..segment(0, 0, &tokens, &[])
     };
@@ -733,6 +736,7 @@ fn a_reserve_holds_whole_groups() {
 
 fn looped_segment(layer_loop: Option<nagaya_abi::LayerLoop>) -> Segment {
     Segment {
+        decode_rows: false,
         layer_loop,
         ..segment(0, 0, &[1, 2, 3], &[2])
     }

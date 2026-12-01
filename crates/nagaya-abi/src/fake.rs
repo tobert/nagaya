@@ -624,6 +624,14 @@ impl Fake {
                 kind: PassErrorKind::Refused,
                 message: format!("nothing ran: {message}"),
             })?;
+        // Each row of the fake is a function of its token and the state before it, so a block's rows already have the
+        // bits of decode steps: the fake honors decode rows as they are, when its drafts declare `rows_exact`.
+        self.limits
+            .check_segment_decode_rows(segments)
+            .map_err(|message| PassError {
+                kind: PassErrorKind::Refused,
+                message: format!("nothing ran: {message}"),
+            })?;
         let rows: usize = segments
             .iter()
             .map(|segment| match &segment.inputs {

@@ -817,6 +817,7 @@ impl Lfm3Engine {
     /// with `norm`: `[n][hidden]`. The probe of the oracle (8.3) uses it. It empties the slot.
     pub fn hidden(&mut self, slot: usize, ids: &[u32], layers: usize, norm: bool) -> Result<Vec<f32>, String> {
         let segment = Segment {
+            decode_rows: false,
             control: Vec::new(),
             state: State::Slot(slot as u32),
             inputs: nagaya_abi::SegmentInputs::Tokens(ids.to_vec()),
@@ -990,6 +991,10 @@ impl Engine for Lfm3Engine {
     }
 
     fn pass(&mut self, segments: &[Segment], taps: &[Tap]) -> Result<PassOut, PassError> {
+        // The engine declares no drafts, so it runs no verify pass in decode order.
+        if let Err(message) = nagaya_abi::refuse_decode_rows(segments) {
+            return Err(self.fail(refused(format!("nothing ran: {message}"))));
+        }
         if segments.len() > 1 {
             return self.pass_batch(segments, taps);
         }

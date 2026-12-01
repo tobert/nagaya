@@ -426,6 +426,7 @@ fn the_slab_bytes_are_the_bytes_of_the_repack() {
 
 fn segment(slot: u32, from: u64, tokens: &[u32], logits: &[u64]) -> Segment {
     Segment {
+        decode_rows: false,
         control: Vec::new(),
         state: State::Slot(slot),
         inputs: SegmentInputs::Tokens(tokens.to_vec()),
@@ -492,6 +493,7 @@ fn a_pass_runs_on_from_the_token_count_and_never_goes_back() {
     let mut meta = segment(0, 3, &[1], &[]);
     meta.meta = vec![0; 16];
     let rows = Segment {
+        decode_rows: false,
         inputs: SegmentInputs::TokensAndRows {
             tokens: vec![1],
             rows: vec![0; 16],
@@ -686,6 +688,7 @@ fn a_read_stays_inside_the_rows_that_a_part_holds() {
 fn a_slot_runs_the_count_of_cycles_that_fed_it() {
     let mut held = Held::new(&[1024, 4096], MAX_EXTRA_RUNS);
     let counted = |slot, from, n: usize, cycles| Segment {
+        decode_rows: false,
         cycles,
         ..segment(slot, from, &vec![1; n], &[])
     };
@@ -737,6 +740,7 @@ fn image_segment(from: u64, tokens: &[u32], spans: &[crate::media::Span]) -> Seg
         rows += span.bytes();
     }
     Segment {
+        decode_rows: false,
         inputs: SegmentInputs::TokensAndRows {
             tokens: tokens.to_vec(),
             rows: vec![0; rows],
@@ -775,6 +779,7 @@ fn a_pass_takes_the_rows_and_the_records_of_its_images() {
         (vec![image_segment(10, &[7, P], &[])], "has rows and no meta"),
         (
             vec![Segment {
+                decode_rows: false,
                 inputs: SegmentInputs::Rows(vec![0; 4]),
                 ..segment(0, 10, &[7], &[])
             }],
@@ -948,6 +953,7 @@ fn feed(held: &mut Held, slot: u32, n: usize, cycles: u8) {
     while at < n {
         let take = (n - at).min(512);
         let s = Segment {
+            decode_rows: false,
             cycles: Some(cycles),
             ..segment(slot, at as u64, &vec![1; take], &[])
         };
@@ -1180,6 +1186,7 @@ fn a_batch_is_decode_rows_of_their_own_slots_with_one_count_and_one_list() {
         layers: None,
     }];
     let rows = Segment {
+        decode_rows: false,
         inputs: SegmentInputs::TokensAndRows {
             tokens: vec![7],
             rows: vec![0; 16],

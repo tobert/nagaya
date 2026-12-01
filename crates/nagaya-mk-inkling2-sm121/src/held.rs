@@ -16,8 +16,8 @@ use crate::drafter::context::DraftContext;
 use crate::pass::batch::MAX_BATCH_ROWS;
 use crate::rewind::Reach;
 use crate::spec::{
-    CONV_ROW, CONV_ROWS, CYCLE_LAYERS, KV_HEADS, LAYERS, LOGITS, MAX_LOGIT_ROWS, MAX_SEGMENTS, RING_ROWS, TAP_CYCLES,
-    WINDOW, cycles_limit, is_full, state_layer,
+    CONV_ROW, CONV_ROWS, CYCLE_LAYERS, DRAFT_MAX_K, KV_HEADS, LAYERS, LOGITS, MAX_LOGIT_ROWS, MAX_SEGMENTS, RING_ROWS,
+    TAP_CYCLES, WINDOW, cycles_limit, is_full, state_layer,
 };
 
 /// One part of the held state (engine-abi "Inkling 2", "The parts").
@@ -124,6 +124,9 @@ pub struct Block {
     pub logit_rows: Vec<usize>,
     /// The count of cycles of the pass: the count of the segment, or the default.
     pub cycles: usize,
+    /// Each row has the bits of the decode step at its position (`Segment::decode_rows`): the engine runs the block in
+    /// decode order (`Pass::run_verify`). 1 to `MAX_BATCH_ROWS` rows, on an engine with a drafter.
+    pub decode_rows: bool,
 }
 
 impl Block {
@@ -321,6 +324,24 @@ impl Held {
         if n == 0 || n > max_block {
             return Err(format!("the segment has {n} tokens; a block holds 1 to {max_block}"));
         }
+        if segment.decode_rows {
+            // Decided 2026-11-30: a verify block of at most 8 rows gives each row the bits of its decode step
+            // (`Pass::run_verify`). The engine declares it (`rows_exact`) only with a drafter.
+            if self.drafts.is_none() {
+                return Err(
+                    "the segment asks for decode rows; the engine declares drafts with rows_exact only when it is \
+                     opened with a drafter (the engine key `drafter`)"
+                        .to_owned(),
+                );
+            }
+            let most = DRAFT_MAX_K as usize + 1;
+            if n > most {
+                return Err(format!(
+                    "the segment asks for decode rows over {n} rows; a verify pass in decode order has 1 to {most} \
+                     rows, the anchor and at most {DRAFT_MAX_K} drafts"
+                ));
+            }
+        }
         if let Some(bad) = tokens.iter().find(|token| **token as usize >= LOGITS) {
             return Err(format!(
                 "token id {bad} is outside the vocabulary of {LOGITS} ids; the rows past it are padding"
@@ -380,6 +401,7 @@ impl Held {
             tokens: tokens.clone(),
             logit_rows,
             cycles,
+            decode_rows: segment.decode_rows,
         })
     }
 
@@ -409,6 +431,13 @@ impl Held {
                 return Err(format!(
                     "segment {i} has {} tokens; each segment of a batch is one decode token",
                     block.tokens.len()
+                ));
+            }
+            if block.decode_rows {
+                // A verify pass runs alone (a drafting job never joins a batch, decided 2026-11-30): a batch row writes
+                // no taps, so its slot would lose its drafter's context.
+                return Err(format!(
+                    "segment {i} asks for decode rows; a verify pass of drafts runs alone, not in a batch"
                 ));
             }
             if block.logit_rows != [0] {
@@ -869,6 +898,7 @@ impl Held {
 /// The segment of a probe: `ids` from position 0 of `slot`, with no logit row.
 pub fn probe_segment(slot: usize, ids: &[u32]) -> Segment {
     Segment {
+        decode_rows: false,
         control: Vec::new(),
         state: State::Slot(slot as u32),
         inputs: SegmentInputs::Tokens(ids.to_vec()),

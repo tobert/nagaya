@@ -428,6 +428,7 @@ impl JobBody for Fill {
 
     fn run(&mut self, _kind: Kind, engines: &mut [Box<dyn Engine>]) -> Ran {
         let segment = Segment {
+            decode_rows: false,
             control: Vec::new(),
             state: State::Slot(0),
             inputs: SegmentInputs::Tokens(vec![1, 2, 3, 4]),

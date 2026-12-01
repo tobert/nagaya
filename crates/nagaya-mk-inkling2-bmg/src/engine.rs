@@ -835,6 +835,7 @@ impl Inkling2Engine {
         }
         let pos = self.slot_high(slot);
         let segment = Segment {
+            decode_rows: false,
             state: State::Slot(slot),
             inputs: nagaya_abi::SegmentInputs::Tokens(vec![token]),
             positions: vec![pos],
@@ -1290,6 +1291,10 @@ impl Engine for Inkling2Engine {
 
     fn pass(&mut self, segments: &[Segment], taps: &[Tap]) -> Result<PassOut, PassError> {
         self.last_error = None;
+        // The engine declares no drafts, so it runs no verify pass in decode order.
+        if let Err(message) = nagaya_abi::refuse_decode_rows(segments) {
+            return Err(self.fail(refused(format!("nothing ran: {message}"))));
+        }
         if segments.len() > 1 {
             #[cfg(feature = "oracle-pages")]
             if segments.iter().any(|segment| {

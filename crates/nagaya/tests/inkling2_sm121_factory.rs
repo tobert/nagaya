@@ -89,6 +89,48 @@ fn config_reads_the_cache_format_and_refuses_a_bad_one() {
     assert!(dense(&table).unwrap_err().message.contains("`dense`"));
 }
 
+/// The key `drafter` names the folder of the DFlash2 drafter (DFlash2 design 6.4): it is a directory, and the config
+/// turns the taps on with it.
+#[test]
+fn config_reads_the_drafter_folder_and_refuses_a_bad_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let drafter = tempfile::tempdir().unwrap();
+    let mut table = toml::Table::new();
+    table.insert(
+        "model_dir".to_owned(),
+        toml::Value::String(dir.path().display().to_string()),
+    );
+    table.insert("slots".to_owned(), toml::Value::Integer(1));
+    let config = inkling2_sm121::config(&table).unwrap();
+    assert!(config.drafter.is_none() && !config.taps_on());
+    table.insert(
+        "drafter".to_owned(),
+        toml::Value::String(drafter.path().display().to_string()),
+    );
+    let config = inkling2_sm121::config(&table).unwrap();
+    assert_eq!(config.drafter.as_deref(), Some(drafter.path()));
+    assert!(config.taps_on() && !config.taps);
+    table.insert(
+        "drafter".to_owned(),
+        toml::Value::String(drafter.path().join("missing").display().to_string()),
+    );
+    let error = inkling2_sm121::config(&table).unwrap_err().message;
+    assert!(
+        error.contains("drafter") && error.contains("not a directory"),
+        "{error}"
+    );
+    table.insert("drafter".to_owned(), toml::Value::Integer(1));
+    let error = inkling2_sm121::config(&table).unwrap_err().message;
+    assert!(error.contains("`drafter`"), "{error}");
+    table.insert(
+        "drafter".to_owned(),
+        toml::Value::String(drafter.path().display().to_string()),
+    );
+    table.insert("dense".to_owned(), toml::Value::String("mxfp8".to_owned()));
+    let error = inkling2_sm121::config(&table).unwrap_err().message;
+    assert!(error.contains("bf16"), "{error}");
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 fn open_refuses_a_folder_that_holds_no_model_before_it_touches_the_gpu() {

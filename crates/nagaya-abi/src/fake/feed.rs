@@ -348,6 +348,8 @@ impl FakeStage {
                 segments.len()
             )));
         }
+        // The fake with a feed rule has stages, so it declares no drafts and no decode rows.
+        crate::refuse_decode_rows(segments).map_err(refused)?;
         let mut total = 0u64;
         let mut seen = Vec::new();
         for segment in segments {

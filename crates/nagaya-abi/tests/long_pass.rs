@@ -30,6 +30,7 @@ fn refused(limits: &Limits, words: &str) {
 
 fn segment(slot: u32) -> Segment {
     Segment {
+        decode_rows: false,
         state: State::Slot(slot),
         inputs: SegmentInputs::Tokens(vec![5, 6, 7]),
         positions: vec![0, 1, 2],
@@ -98,6 +99,7 @@ fn a_bound_with_no_ceiling_is_refused() {
 /// One decode token on `slot`: a row of a batch.
 fn decode(slot: u32) -> Segment {
     Segment {
+        decode_rows: false,
         inputs: SegmentInputs::Tokens(vec![5]),
         positions: vec![9],
         outputs: OutputsWanted { logit_rows: vec![9] },
@@ -119,6 +121,7 @@ fn a_batch_of_decode_rows_may_declare_a_bound() {
         .unwrap_err();
     assert!(message.contains("segment 1 has 3 inputs"), "{message}");
     let rows = Segment {
+        decode_rows: false,
         inputs: SegmentInputs::TokensAndRows {
             tokens: vec![5],
             rows: vec![0; 16],

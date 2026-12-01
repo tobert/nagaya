@@ -441,6 +441,7 @@ fn direct_ids(value: &Value) -> Vec<String> {
             engine
                 .pass(
                     &[Segment {
+                        decode_rows: false,
                         control: Vec::new(),
                         state,
                         inputs: SegmentInputs::Tokens(rendering.tokens[from..to].to_vec()),
