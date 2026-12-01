@@ -628,7 +628,8 @@ the GPU report `cuda_block_cost` of the engine crate.
   tokens a block; 4K greedy 2.13, 3.36, 13.7%, 3.14 (with the Proposed table before it: 2.28, 3.92, 3.4%, 3.29, and
   the same speed within 0.2%); 4K at 0.7 1.77, 2.92, 14.9%, 2.78; at 1.0 1.28, 2.56, 17.5%, 2.29; 32K greedy 1.89,
   3.08, 14.4%; 32K at 0.7 1.65, 2.73, 16.2%; 128K greedy 1.87, 3.11, 13.4%; 128K at 0.7 1.57, 2.78, 16.7%. The
-  sim's 1.99 of 7 at `K` 7 compares with the 2.28 that the job kept at a mean `K` of 3.9. At depth the drafter starts
+  blocks with `K` 0 include the last block of each reply that ends at `max_tokens`, which checks no draft and calls
+  no drafter (one a reply, 0.6% of the 4K blocks). The sim's 1.99 of 7 at `K` 7 compares with the 2.28 that the job kept at a mean `K` of 3.9. At depth the drafter starts
   each reply with only the reply's own prompt as context (the PG-19 prefix came back from a snapshot, and a restore
   sets `draft_from`), and still keeps 1.9 drafts a block.
 - The cost of a verify pass in decode order, every logit row read (`tests/cuda_verify_cost.rs`, through
@@ -1061,6 +1062,8 @@ cycle dial on Inkling separately. A future engine with trained cross-loop memory
   build, with `nagaya.service` stopped.
 - `cuda_latency` gives the times by position and format. `cuda_retrieval` gives the retrieval and the snapshots.
 - `cuda_probe_prefill` holds the probes of the block form.
+- `cuda_verify_cost` prints the cost of a verify pass in decode order (1 to 8 rows, every logit row) and of a draft,
+  through the engine with the drafter, at 4K, 32K and 128K (`--ignored`; D1b, stage f).
 - `cuda_block_cost` prints the time of a block of 17 to 512 rows on PG-19 text (`--ignored`,
   `the_time_of_a_block_of_many_rows`). `NAGAYA_TEST_NO_BLOCK_CUBIN=1` runs each block in the first cubin.
 - To time the parts of an op, add clocks behind a define of the profile build: worker 0 adds `%globaltimer` to

@@ -7,7 +7,10 @@
 //! (the drafter refuses `mxfp8`), 3 cycles. The slot is filled with PG-19 text (`NAGAYA_HAYSTACK_DIR`) in blocks of 512
 //! rows to each depth of `DEPTHS`. At each depth, `REPS` times for each count of rows 1 to 8: a draft after the anchor
 //! (it commits the rows of the last pass, as in the job), then a verify pass of the anchor and `rows - 1` tokens with
-//! `Segment::decode_rows` and a logit row for each, then `Drafts::rewind` back to the depth. The unit is the pass of 1
+//! `Segment::decode_rows` and a logit row for each, then `Drafts::rewind` back to the depth. Unlike the job, the rewind
+//! drops the anchor's row too (the lower end of the ABI's bound; at 8 rows exactly the engine's limit of 8), so that
+//! each call feeds the same rows; the next draft then commits rows that all lie above the count, which the ring takes
+//! (DFlash2 design 5.2: refused rows are committed too). The unit is the pass of 1
 //! row (a plain decode step of this engine: taps on, nothing to commit). The report takes the medians.
 //!
 //! `INKLING2_MODEL_DIR=<folder> DFLASH2_DIR=<folder> NAGAYA_HAYSTACK_DIR=<folder> NAGAYA_TEST_CARDS=<pci> cargo test

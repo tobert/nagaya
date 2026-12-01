@@ -333,7 +333,8 @@ pub const DRAFT_MAX_K: u32 = 7;
 /// The cost of a verify pass of 1 to 8 rows in decode order (`Segment::decode_rows`), every logit row read, in steps of
 /// 1 row of the same engine (taps on). **Measured** 2026-12-01 (stage f, `tests/cuda_verify_cost.rs`, the `e4m3` cache,
 /// `bf16` dense weights, 3 cycles, PG-19 text, medians of 9 calls through `Engine::pass` with the readback) at 4K
-/// positions, the depth of the gate (`docs/gb10-research.md` D1b). At depth a row costs more, since each row of a
+/// positions, the depth class of the gate's 4K runs (whose texts reach under 1,400 positions; `docs/gb10-research.md`
+/// D1b). At depth a row costs more, since each row of a
 /// decode-order pass reads the keys again: 2.46 at 8 rows at 32K and 3.57 at 128K. The job takes one table, so `K` is
 /// a little too long at depth.
 pub const DRAFT_BLOCK_COST: [f32; 8] = [1.0, 1.294, 1.464, 1.640, 1.820, 1.929, 2.027, 2.159];
@@ -1198,10 +1199,10 @@ mod tests {
         assert_eq!((d.max_k, d.cycles.clone(), d.rows_exact), (7, vec![3], true));
         assert_eq!(d.block_cost.len(), 8);
         // Measured 2026-12-01 (stage f, `tests/cuda_verify_cost.rs`, at 4K positions).
-        assert_eq!(
-            (d.cost(1), d.cost(2), d.cost(5), d.cost(6), d.cost(8)),
-            (1.0, 1.294f32 as f64, 1.820f32 as f64, 1.929f32 as f64, 2.159f32 as f64)
-        );
+        let measured: [f32; 8] = [1.0, 1.294, 1.464, 1.640, 1.820, 1.929, 2.027, 2.159];
+        for (rows, cost) in (1..=8).zip(measured) {
+            assert_eq!(d.cost(rows), f64::from(cost), "the cost of {rows} rows");
+        }
         assert!(
             d.block_cost.windows(2).all(|w| w[0] < w[1]),
             "a block of more rows costs more"
