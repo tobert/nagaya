@@ -108,6 +108,12 @@ pub fn pass_bound_of(
         return batch_bound_ms(&positions, blocks[0].cycles);
     }
     let block = held.check_pass(segments, max_block).ok()?;
+    if block.decode_rows {
+        // A verify block in decode order runs one attention task of 1 row for each row (`Pass::run_verify`), as a batch
+        // does: each row reads the cache up to its own position, so the depth adds up row by row.
+        let positions: Vec<usize> = (block.pos0..block.pos0 + block.tokens.len()).collect();
+        return batch_bound_ms(&positions, block.cycles);
+    }
     pass_bound_ms(block.pos0, block.tokens.len(), block.cycles)
 }
 

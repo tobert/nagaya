@@ -41,6 +41,7 @@ fn real_checkpoint_plans_512k_slot_without_reading_weights() {
         max_block: DEFAULT_MAX_BLOCK,
         extra_runs: DEFAULT_EXTRA_RUNS,
         taps: false,
+        drafter: None,
         cache: DEFAULT_CACHE,
         dense: nagaya_mk_cuda::repack::DenseFormat::Bf16,
     };

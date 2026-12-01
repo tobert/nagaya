@@ -35,6 +35,7 @@ pub fn config(dir: &Path, slots: &[usize], cache: CacheFormat) -> Config {
         max_block: spec::DEFAULT_MAX_BLOCK,
         extra_runs: spec::DEFAULT_EXTRA_RUNS,
         taps: false,
+        drafter: None,
         cache,
         dense: nagaya_mk_cuda::repack::DenseFormat::Bf16,
     }

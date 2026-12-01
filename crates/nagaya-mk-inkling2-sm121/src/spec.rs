@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use nagaya_abi::{
-    BitClass, BitSetting, Capability, ChainLimits, CyclesLimit, Determinism, Dtype, FeedRule, Inputs, Kind, Lifetime,
-    Limits, MandatoryTerm, MemoryLimits, PartKind, PartLimits, SlotLimit, Tier,
+    BitClass, BitSetting, Capability, ChainLimits, CyclesLimit, Determinism, DraftLimits, Dtype, FeedRule, Inputs,
+    Kind, Lifetime, Limits, MandatoryTerm, MemoryLimits, PartKind, PartLimits, SlotLimit, Tier,
 };
 use nagaya_mk_cuda::attn::{AttnShape, CacheFormat, DECODE_MAX_CHUNKS, plane_bytes, sliding_ring_rows};
 use nagaya_mk_cuda::protocol::{ATTN_CHUNK_KEYS, ATTN_SPLIT_ROWS, NUM_EXPERTS, NUM_SCOREBOARD_EVENTS, RING_DEV_BYTES};
@@ -319,6 +319,41 @@ pub struct Config {
     /// Decided 2026-11-30: these rows are internal to the engine, not ABI lab taps (`Limits.taps` stays empty;
     /// docs/engine-abi.md, "The features of a drafter are not taps"), because the engine reads them itself per block row.
     pub taps: bool,
+    /// The folder of the DFlash2 drafter (`incoai/Inkling-2-Mini-DFlash2`, the engine key `drafter`; DFlash2 design
+    /// 6.4). With it the engine loads the drafter, turns the taps on, and declares `drafts` (`draft_limits`). It moves
+    /// no bit of a row, so it is not in the identity (design 6.2).
+    pub drafter: Option<PathBuf>,
+}
+
+/// The most drafts of one call of `draft`: the drafter's block of 8 rows is the anchor and 7 masks (DFlash2 design
+/// 4.1). A verify pass of `DRAFT_MAX_K + 1` rows is the largest block in decode order (`Pass::run_verify`).
+pub const DRAFT_MAX_K: u32 = 7;
+
+/// The cost of a verify pass of 1 to 8 rows, every logit row read, in decode steps. **Proposed** until stage (f)
+/// measures it: the block costs of `docs/gb10-research.md` (blocks of 1, 2, 3, 4, 5 and 8 rows, 3 cycles, short
+/// context, measured 2026-11-27), 6 and 7 rows on the line from 5 to 8 rows, as the simulation of D1b and the job's
+/// fixture (`council/drafts.rs`) take them. Those were blocks in block order; a verify pass in decode order reads the
+/// keys once for each row, which costs more at depth (`DESIGN-B2.md` section 5), so (f) measures it by depth.
+pub const DRAFT_BLOCK_COST: [f32; 8] = [1.0, 1.17, 1.29, 1.40, 1.51, 1.51 + 0.26 / 3.0, 1.51 + 0.52 / 3.0, 1.77];
+
+/// The cost of one call of `draft`, in decode steps. Measured 2026-12-01 (stage c3, `cuda_drafter_block`,
+/// `the_drafters_cost_by_depth`): 0.315 steps with no rows to commit and 0.330 with a fused commit of 8 rows, flat from
+/// 4K to 128K positions. In the loop of the job each draft but the first of a reply commits the rows of the last verify
+/// pass (1 to 8), so the table takes the upper value. The first draft commits the last block of the prompt (up to
+/// `max_block` rows, about 2 ms for 512 rows by DFlash2 design 4.5), once a reply.
+pub const DRAFT_COST: f32 = 0.330;
+
+/// The drafts of the engine with a drafter (engine-abi "Drafts"; DFlash2 design 6.1): 7 a call, at 3 cycles (the taps
+/// are visits 5, 23 and 41 of a 3-pass model), and each row of a verify pass with the bits of its decode step
+/// (`rows_exact`; decided 2026-11-30, gates `tests/cuda_pass_verify.rs` and `tests/cuda_engine_drafts.rs`).
+pub fn draft_limits() -> DraftLimits {
+    DraftLimits {
+        max_k: DRAFT_MAX_K,
+        cycles: vec![TAP_CYCLES as u8],
+        block_cost: DRAFT_BLOCK_COST.to_vec(),
+        draft_cost: DRAFT_COST,
+        rows_exact: true,
+    }
 }
 
 /// The bytes of the region of the taps for blocks of `max_rows` rows: 4 planes of rows of `f32`, then the row factors of
@@ -387,6 +422,11 @@ pub fn check_tap_read(last: Option<TapCall>, rows: usize) -> Result<(), String> 
 }
 
 impl Config {
+    /// True when the pass exports its taps: the key `taps`, or a drafter, which reads them.
+    pub fn taps_on(&self) -> bool {
+        self.taps || self.drafter.is_some()
+    }
+
     /// Validate all config values.
     pub fn check(&self) -> Result<(), String> {
         if self.max_block == 0 || self.max_block > MAX_BLOCK {
@@ -408,6 +448,23 @@ impl Config {
                 "extra_runs is {}; it must be 24, 36 or 48 (for 3, 4 or 5 cycles)",
                 self.extra_runs
             ));
+        }
+        if self.drafter.is_some() {
+            let rows = DRAFT_MAX_K as usize + 1;
+            if self.max_block < rows {
+                return Err(format!(
+                    "max_block is {}; with a drafter it must be at least {rows}, a verify pass of the anchor and \
+                     {DRAFT_MAX_K} drafts",
+                    self.max_block
+                ));
+            }
+            if self.dense != nagaya_mk_cuda::repack::DenseFormat::Bf16 {
+                return Err(
+                    "the drafter runs with bf16 dense weights only (its cubin reads bf16 items); set `dense` to bf16, \
+                     or remove `drafter`"
+                        .to_owned(),
+                );
+            }
         }
         Ok(())
     }
@@ -562,21 +619,27 @@ pub fn cycles_limit(extra_runs: usize) -> CyclesLimit {
 pub fn limits(config: &Config, llm_weights: u64) -> Limits {
     let ring_bytes = (NUM_SCOREBOARD_EVENTS * 4 + RING_DEV_BYTES) as u64;
     let block_work = (config.max_block * BLOCK_WORK_FLOATS_PER_TOKEN * 4) as u64;
-    let taps = if config.taps {
+    let taps = if config.taps_on() {
         tap_bytes(config.max_block) as u64
     } else {
         0
     };
     let work = block_work + attn_region_bytes(config.max_seq(), config.max_block) + ring_bytes + taps;
     let pinned = (RING_DEV_BYTES + 256 * 24 + STAGING_BYTES) as u64;
+    let mut capabilities = vec![
+        Capability::Parts,
+        Capability::Slots,
+        Capability::Coverage,
+        Capability::Close,
+        Capability::Cycles,
+    ];
+    // Proposed: the plan does not count the drafter's bytes until stage (e) adds its term (DFlash2 design 6.3).
+    let drafts = config.drafter.is_some().then(draft_limits);
+    if drafts.is_some() {
+        capabilities.push(Capability::Drafts);
+    }
     Limits {
-        capabilities: vec![
-            Capability::Parts,
-            Capability::Slots,
-            Capability::Coverage,
-            Capability::Close,
-            Capability::Cycles,
-        ],
+        capabilities,
         parts: parts(config.extra_runs, config.cache),
         inputs: Inputs::Tokens,
         devices: vec![0],
@@ -618,7 +681,7 @@ pub fn limits(config: &Config, llm_weights: u64) -> Limits {
         }),
         layer_loops: None,
         cycles: Some(cycles_limit(config.extra_runs)),
-        drafts: None,
+        drafts,
     }
 }
 
@@ -719,6 +782,7 @@ mod tests {
             max_block: DEFAULT_MAX_BLOCK,
             extra_runs: DEFAULT_EXTRA_RUNS,
             taps: false,
+            drafter: None,
             cache: DEFAULT_CACHE,
             dense: nagaya_mk_cuda::repack::DenseFormat::Bf16,
         };
@@ -767,6 +831,7 @@ mod tests {
             Config {
                 extra_runs: 12,
                 taps: false,
+                drafter: None,
                 ..base.clone()
             }
             .check()
@@ -776,6 +841,7 @@ mod tests {
             Config {
                 extra_runs: 36,
                 taps: false,
+                drafter: None,
                 ..base.clone()
             }
             .check()
@@ -1000,6 +1066,7 @@ mod tests {
             max_block: 512,
             extra_runs: 24,
             taps: false,
+            drafter: None,
             cache: DEFAULT_CACHE,
             dense: nagaya_mk_cuda::repack::DenseFormat::Bf16,
         };
@@ -1057,6 +1124,79 @@ mod tests {
         assert_eq!(work, 256 * 65_536 * 4 + attn_region_bytes(409_600, 256) + ring);
     }
 
+    /// A drafter (the engine key `drafter`) turns the taps on and declares `drafts`: 7 a call at 3 cycles, the cost
+    /// table of 1 to 8 rows, and `rows_exact` (DFlash2 design 6.1). The limits pass the rule of drafts, and nothing
+    /// else moves: the identity is the same with and without a drafter (design 6.2).
+    #[test]
+    fn a_drafter_declares_drafts_with_rows_exact_and_moves_no_identity_number() {
+        let plain = config_of(CacheFormat::E4m3);
+        let drafted = Config {
+            drafter: Some(PathBuf::from("drafter")),
+            ..plain.clone()
+        };
+        drafted.check().unwrap();
+        assert!(drafted.taps_on() && !plain.taps_on());
+        let (a, b) = (limits(&plain, 1_000), limits(&drafted, 1_000));
+        b.check().unwrap();
+        assert!(!a.capabilities.contains(&Capability::Drafts) && a.drafts.is_none());
+        assert_eq!(b.capabilities.last(), Some(&Capability::Drafts));
+        let d = b.drafts.clone().unwrap();
+        assert_eq!((d.max_k, d.cycles.clone(), d.rows_exact), (7, vec![3], true));
+        assert_eq!(d.block_cost.len(), 8);
+        assert_eq!(
+            (d.cost(1), d.cost(2), d.cost(5), d.cost(8)),
+            (1.0, 1.17f32 as f64, 1.51f32 as f64, 1.77f32 as f64)
+        );
+        assert!((d.cost(6) - (1.51 + 0.26 / 3.0)).abs() < 1e-6);
+        assert!(
+            d.block_cost.windows(2).all(|w| w[0] < w[1]),
+            "a block of more rows costs more"
+        );
+        assert_eq!(d.draft_cost, 0.330);
+        // The drafter reads the taps: the work holds their region. Nothing else of the limits moves.
+        let work = |l: &Limits| l.memory.mandatory[2].bytes;
+        assert_eq!(work(&b) - work(&a), tap_bytes(plain.max_block) as u64);
+        let same = Limits {
+            capabilities: a.capabilities.clone(),
+            drafts: None,
+            memory: a.memory.clone(),
+            ..b.clone()
+        };
+        assert_eq!(same, a);
+        assert_eq!(identity_numbers(&plain), identity_numbers(&drafted));
+        assert_eq!(bit_settings(&plain), bit_settings(&drafted));
+    }
+
+    /// A drafter needs blocks of 8 rows (a verify pass of the anchor and 7 drafts) and `bf16` dense weights (its cubin
+    /// reads `bf16` items).
+    #[test]
+    fn a_drafter_needs_a_block_of_8_rows_and_bf16_dense_weights() {
+        let drafted = Config {
+            drafter: Some(PathBuf::from("drafter")),
+            ..config_of(CacheFormat::E4m3)
+        };
+        Config {
+            max_block: 8,
+            ..drafted.clone()
+        }
+        .check()
+        .unwrap();
+        let e = Config {
+            max_block: 7,
+            ..drafted.clone()
+        }
+        .check()
+        .unwrap_err();
+        assert!(e.contains("at least 8"), "{e}");
+        let e = Config {
+            dense: nagaya_mk_cuda::repack::DenseFormat::Mxfp8,
+            ..drafted
+        }
+        .check()
+        .unwrap_err();
+        assert!(e.contains("bf16"), "{e}");
+    }
+
     #[test]
     fn the_identity_holds_each_number_that_moves_the_bits() {
         let cfg = Config {
@@ -1065,6 +1205,7 @@ mod tests {
             max_block: 256,
             extra_runs: 36,
             taps: false,
+            drafter: None,
             cache: DEFAULT_CACHE,
             dense: nagaya_mk_cuda::repack::DenseFormat::Bf16,
         };
@@ -1102,6 +1243,7 @@ mod tests {
             max_block: 256,
             extra_runs: 24,
             taps: false,
+            drafter: None,
             cache,
             dense: nagaya_mk_cuda::repack::DenseFormat::Bf16,
         }

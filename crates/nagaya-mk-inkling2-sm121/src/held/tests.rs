@@ -766,6 +766,21 @@ fn the_bound_of_a_pass_is_the_bound_of_its_block_or_of_its_batch() {
         crate::bound::pass_bound_of(&block, &[seg], 512),
         crate::bound::pass_bound_ms(deep - 512, 512, 3)
     );
+    // A verify block of 8 rows in decode order at depth: each row reads its own depth, as the rows of a batch do. The
+    // block form would call it short.
+    let mut verify = Held::with_drafts(&[deep], DEFAULT_EXTRA_RUNS, F32);
+    let at = deep - 8;
+    verify.n[0] = at as u64;
+    verify.cycles[0] = Some(3);
+    let ids: Vec<u32> = (1..=8).collect();
+    let flagged = Segment {
+        decode_rows: true,
+        ..segment(0, at as u64, &ids, &(at as u64..deep as u64).collect::<Vec<_>>())
+    };
+    let rows: Vec<usize> = (at..deep).collect();
+    let want = crate::bound::batch_bound_ms(&rows, 3);
+    assert!(want.is_some() && crate::bound::pass_bound_ms(at, 8, 3).is_none());
+    assert_eq!(crate::bound::pass_bound_of(&verify, &[flagged], 512), want);
 }
 
 /// A rewind lowers the count of a slot after a block of drafts: by at most one block (8 rows) from the end of the
@@ -889,4 +904,38 @@ fn a_restore_drops_the_pending_rows_of_its_slot() {
     assert!(held.drafts.as_ref().unwrap().pending().is_some());
     restore(&mut held, 64, 3);
     assert_eq!(held.drafts.as_ref().unwrap().pending(), None);
+}
+
+fn decode_order(slot: u32, from: u64, tokens: &[u32]) -> Segment {
+    let positions: Vec<u64> = (from..from + tokens.len() as u64).collect();
+    Segment {
+        decode_rows: true,
+        ..segment(slot, from, tokens, &positions)
+    }
+}
+
+/// `Segment::decode_rows` (a verify pass of drafts): the engine honors it only with a drafter, for 1 to 8 rows, and the
+/// block carries it to the pass (`Pass::run_verify`). A refused segment changes nothing.
+#[test]
+fn decode_rows_need_a_drafter_and_1_to_8_rows_and_reach_the_block() {
+    let plain = Held::new(&[64, 64], DEFAULT_EXTRA_RUNS, F32);
+    let e = plain.check_pass(&[decode_order(0, 0, &[1, 2])], 512).unwrap_err();
+    assert!(e.contains("decode rows") && e.contains("drafter"), "{e}");
+    let held = Held::with_drafts(&[64, 64], DEFAULT_EXTRA_RUNS, F32);
+    for rows in 1..=8u32 {
+        let tokens: Vec<u32> = (1..=rows).collect();
+        let block = held.check_pass(&[decode_order(0, 0, &tokens)], 512).unwrap();
+        assert!(block.decode_rows, "{rows} rows");
+        assert_eq!(block.logit_rows, (0..rows as usize).collect::<Vec<_>>());
+    }
+    let nine: Vec<u32> = (1..=9).collect();
+    let e = held.check_pass(&[decode_order(0, 0, &nine)], 512).unwrap_err();
+    assert!(e.contains("9 rows") && e.contains("1 to 8"), "{e}");
+    let block = held.check_pass(&[segment(0, 0, &nine, &[8])], 512).unwrap();
+    assert!(!block.decode_rows, "a plain segment runs in its plain form");
+    // A verify pass runs alone: a batch refuses a row with decode rows.
+    let e = held
+        .check_batch(&[decode_order(0, 0, &[1]), segment(1, 0, &[2], &[0])], 512)
+        .unwrap_err();
+    assert!(e.contains("segment 0") && e.contains("alone"), "{e}");
 }
