@@ -413,19 +413,20 @@ reads the model folder from `INKLING2_MODEL_DIR`, and it skips when the variable
 
 ### Drafts on the DGX Spark
 
-The engine drafts with the DFlash2 drafter (`docs/engine-abi.md`, the GB10 binding, "The drafts"). The drafts change
-no token and no bit of a kept row. The example profile does not turn them on. Stage f measured their speed (`docs/gb10-research.md` D1b,
-2026-12-01): 1.58 times the `bf16` reply with no drafts and 1.39 times the `mxfp8` reply of the profile, greedy at 4K;
-1.07 times the `mxfp8` reply at 128K. To turn them on:
+The engine drafts with the DFlash2 drafter (`docs/engine-abi.md`, the GB10 binding, "The drafts"). The drafts change no
+token and no bit of a kept row. The example profile turns them on (decided 2026-12-01). Stage f measured their speed
+(`docs/gb10-research.md` D1b, 2026-12-01): 1.58 times the `bf16` reply with no drafts and 1.39 times the `mxfp8` reply
+of the profile, greedy at 4K; 1.07 times the `mxfp8` reply at 128K. To turn them on in another profile:
 
 1. Download `incoai/Inkling-2-Mini-DFlash2` at rev 4f9088ea (Apache-2.0) into the Hugging Face cache of the host.
 2. In `[engines.config]`, add `drafter = "<the folder of the snapshot>"`, and delete `dense = "mxfp8"`: the
    drafter's cubin reads `bf16` items, so the engine refuses a drafter with `mxfp8` dense weights. `max_block` must
    be 8 or more (the default is 512).
 3. Optional, in `[engines.family]`: `drafts = false` keeps the drafter loaded and drafts nothing, for an A/B with the
-   same engine config (each change of the key reloads the engine). `drafts_max_temperature = <t>` lets a sampled request at a temperature up to `t` draft. The
-   default is 0: only greedy requests (temperature 0 or `top_k` 1) draft. The example profile sets 1.0, the value
-   that stage f measured (the highest temperature measured with drafts at or above the speed of no drafts).
+   same engine config (each change of the key reloads the engine). `drafts_max_temperature = <t>` lets a sampled request
+   at a temperature up to `t` draft. The default is 0: only greedy requests (temperature 0 or `top_k` 1) draft. The
+   example profile sets 1.0, the value that stage f measured (the highest temperature measured with drafts at or above
+   the speed of no drafts).
    A text engine on demand has no family table, so it keeps the defaults.
 4. Change the profile (below). A change of `[engines.config]` or `[engines.family]` reloads the engine.
 
@@ -437,10 +438,11 @@ What changes:
 - The plan grows by 1,415,521,540 bytes with 4 slots and blocks of 512 rows: the term `drafter` of 1,396,382,980
   bytes on `device(0)` (989,967,360 of weights, 47,185,920 a slot of context rings, 217,671,940 of work), the tap
   region of 18,876,416 bytes in `work`, and 262,144 bytes of `pinned`. The pool of the example holds it.
-- The plan refuses a folder whose `config.json` or tensors differ from rev 4f9088ea, with the key or the tensor
-  named. The plan runs at the start and at a profile change, so a missing or wrong drafter folder stops the start (or
-  refuses the new profile), not only the open of the engine. The open refuses weights with another SHA-256, and a machine that cannot hold the plan, with the bytes that
-  are short and the drafter's part of them; remove `drafter` to serve with no drafts.
+- The plan refuses a folder whose `config.json` or tensors differ from rev 4f9088ea, with the key or the tensor named.
+  The plan runs at the start and at a profile change, so a missing or wrong drafter folder stops the start (or refuses
+  the new profile), not only the open of the engine. The open refuses weights with another SHA-256, and a machine that
+  cannot hold the plan, with the bytes that are short and the drafter's part of them; remove `drafter` to serve with no
+  drafts.
 
 ## A card test beside the service
 

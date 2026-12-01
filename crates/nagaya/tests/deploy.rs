@@ -700,6 +700,18 @@ fn the_dgx_spark_profile_names_one_resident_engine_of_four_slots_of_128k() {
         "model_dir".to_owned(),
         toml::Value::String(folder.path().display().to_string()),
     );
+    // The drafter folder is of this machine's layout too: check its name, then point it at an empty folder.
+    let drafter = table
+        .get("drafter")
+        .and_then(toml::Value::as_str)
+        .expect("the example profile names a drafter");
+    assert!(
+        drafter.ends_with("models--incoai--Inkling-2-Mini-DFlash2/snapshots/4f9088ea66c21f2b99ed657d1941c306b03e84d2")
+    );
+    table.insert(
+        "drafter".to_owned(),
+        toml::Value::String(folder.path().display().to_string()),
+    );
     let config = nagaya::inkling2_sm121::config(&table).unwrap();
     assert_eq!(config.slots, vec![131_072; 4]);
     assert_eq!(nagaya_mk_inkling2_sm121::spec::cache_name(config.cache), "e4m3");
@@ -707,11 +719,13 @@ fn the_dgx_spark_profile_names_one_resident_engine_of_four_slots_of_128k() {
         engine.family.contains_key("model_dir"),
         "a resident engine has a family table"
     );
-    // The threshold of sampled drafts that stage f measured (docs/gb10-research.md D1b), while drafts stay off: no
-    // drafter folder, and `dense` stays mxfp8 (a drafter refuses it).
+    // The profile drafts (decided 2026-12-01, docs/gb10-research.md D1b): the DFlash2 drafter with `bf16` dense
+    // weights (a drafter refuses `mxfp8`), and the threshold of sampled drafts that stage f measured.
     let (_, settings) = nagaya::serving::ServedSettings::split(&engine.family).unwrap();
     assert_eq!(settings.drafts_max_temperature, Some(1.0));
-    assert!(config.drafter.is_none(), "the example profile does not draft yet");
+    assert_ne!(settings.drafts, Some(false), "the example profile drafts");
+    assert!(config.drafter.is_some(), "the example profile drafts");
+    assert_eq!(nagaya_mk_inkling2_sm121::spec::dense_name(config.dense), "bf16");
     let store = profile.store.expect("an engine needs a [store] table (spec 4.1a)");
     assert!(store.nvme > 0);
     assert_eq!(store.objects, Some(200 << 30));
@@ -750,6 +764,22 @@ fn the_dgx_spark_profile_admits_on_the_probed_gb10_machine() {
     let engine = &mut profile.engines[0];
     engine.config.insert("model_dir".to_owned(), model.clone());
     engine.family.insert("model_dir".to_owned(), model);
+    // The plan reads the drafter's folder too (its `config.json` and the header of its weights).
+    let Some(drafter) = std::env::var_os("DFLASH2_DIR") else {
+        if std::env::var("NAGAYA_REQUIRE_MODELS").is_ok_and(|v| v == "1") {
+            panic!("DFLASH2_DIR is not set and NAGAYA_REQUIRE_MODELS is set; name the DFlash2 drafter folder");
+        }
+        eprintln!("skipped: DFLASH2_DIR is not set; set it to the folder of the DFlash2 drafter");
+        return;
+    };
+    assert!(
+        engine.config.contains_key("drafter"),
+        "the example profile names a drafter"
+    );
+    engine.config.insert(
+        "drafter".to_owned(),
+        toml::Value::String(drafter.to_string_lossy().into_owned()),
+    );
     let inventory = FileProbe::new(repo().join("crates/nagaya/tests/fixtures/probe").join(SPARK))
         .probe()
         .unwrap();

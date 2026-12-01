@@ -12,25 +12,23 @@
 #   cache and half of the `bf16` cache. The binding ("The GB10 Inkling 2 binding", `OP_ATTN`) gives the bytes of a
 #   slot and the gap of each format to the `f32` cache. The test `cuda_kv_quality` of the engine crate measures that
 #   gap up to 128K positions. The smaller cache also cuts the bytes that a decode step reads.
-# - The dense weights are `mxfp8` (`J`, `wo` and the head: `e4m3` with a `ue8m0` scale for each 32 values; item D2
-#   of `docs/gb10-research.md`). Decided 2026-11-29: a decode step reads 1.06 GB less, and it takes 22.75 ms at short
-#   context against about 26. Against the `f32` cache and `bf16` weights (`cuda_kv_quality`, 4K/32K/128K) the KL mean
-#   is 5.0e-2, 2.6e-2 and 9.8e-3 (`e4m3` alone: 1.6e-2, 1.9e-2, 6.9e-3), and the accuracy against the text of the
-#   books is the same as `e4m3` alone. Delete the key for the `bf16` weights. The plan still counts the bytes of
-#   the `bf16` checkpoint for the weights, so it holds about 1 GB more than the engine takes.
+# - The dense weights are `bf16` (no `dense` key), because the drafter reads the trunk's head and embedding in `bf16`
+#   and the engine refuses a drafter with `dense = "mxfp8"`. Decided 2026-12-01: drafts on `bf16` beat the `mxfp8`
+#   weights with no drafts (below). Without a drafter, `dense = "mxfp8"` (item D2 of `docs/gb10-research.md`) is the
+#   faster choice: a decode step of about 22.75 ms against 26 at short context.
 # - One family table names the model folder, because a resident engine has no other source for it. The same folder
 #   goes in `model_dir` of the engine.
-# - No drafts yet. To turn on the DFlash2 drafter (docs/deploy.md, "Drafts on the DGX Spark"): add
-#   `drafter = "<folder of incoai/Inkling-2-Mini-DFlash2 at rev 4f9088ea>"` to `[engines.config]` and delete `dense`
-#   (the drafter reads `bf16` dense weights). The plan then grows by 1,415,521,540 bytes. The served model's settings
-#   `drafts` (default true) and `drafts_max_temperature` go in `[engines.family]`. The threshold is set to 1.0, the
-#   highest temperature that stage f measured with drafts at or above the speed of no drafts (1.21 times at 1.0, 1.38
-#   at 0.7, at 4K; 1.0 is not measured at depth, and 0.7 reads 1.11 at 128K; docs/gb10-research.md D1b, 2026-12-01).
-#   With no drafter it changes nothing.
-# - The plan is 28,303,621,732 bytes: 18,889,360,896 for the weights, 9,108,586,496 for the four slots, 238,297,188
-#   for the work of a pass (all on `device(0)`), and 67,377,152 of pinned host memory. The slots of the `f32` cache
-#   would take about four times the slot bytes (about 36 GB). That fits the pool too, but each decode step at depth
-#   would read four times the bytes.
+# - Drafts with the DFlash2 drafter (`incoai/Inkling-2-Mini-DFlash2` at rev 4f9088ea, Apache-2.0; docs/deploy.md,
+#   "Drafts on the DGX Spark"). They change no token and no bit of a kept row. Measured 2026-12-01 through the job
+#   (docs/gb10-research.md D1b), greedy: 1.39, 1.24 and 1.07 times the `mxfp8` reply with no drafts at 4K, 32K and
+#   128K (1.58, 1.40 and 1.18 times the `bf16` reply with no drafts). `drafts_max_temperature` 1.0 is the highest
+#   temperature that stage f measured with drafts at or above the speed of no drafts (1.21 times at 1.0, 1.38 at 0.7,
+#   at 4K; 1.0 is not measured at depth, and 0.7 reads 1.11 at 128K). `drafts = false` in `[engines.family]` keeps
+#   the drafter loaded and drafts nothing.
+# - The plan is 29,895,437,320 bytes (`crates/nagaya/tests/deploy.rs` prints it), of which the drafter's term is
+#   1,396,382,980 (989,967,360 of weights, 47,185,920 a slot of context rings, 217,671,940 of work). The slots of the
+#   `f32` cache would take about four times the slot bytes (about 36 GB). That fits the pool too, but each decode step
+#   at depth would read four times the bytes.
 [[engines]]
 name = "inkling2-mini-gb10"
 kind = "mk-inkling2-sm121"
@@ -41,7 +39,7 @@ share = 1
 model_dir = "/srv/models/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots/ed40e7da625f594fc9c4990f5f66be24873c22d7"
 slots = [131072, 131072, 131072, 131072]
 cache = "e4m3"
-dense = "mxfp8"
+drafter = "/srv/models/huggingface/hub/models--incoai--Inkling-2-Mini-DFlash2/snapshots/4f9088ea66c21f2b99ed657d1941c306b03e84d2"
 
 [engines.family]
 model_dir = "/srv/models/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots/ed40e7da625f594fc9c4990f5f66be24873c22d7"
