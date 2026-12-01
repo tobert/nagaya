@@ -14,6 +14,8 @@
 //!   and more rows than the pass holds.
 //! - A row at the top of a band of the widened chunk of a full run (12,287 and 24,575: 48 chunks, more than at the last
 //!   position of its slot) has the bits of its step alone.
+//! - A batch after a block of 16 rows at depth (the split mode of the attention) has the bits of its steps alone: the
+//!   regions of the rows do not share a byte with the scratch of a block.
 //! - Cycles 1, 3 and 5; cache formats f32, bf16 and e4m3; the MXFP8 dense cubins with e4m3 and f32.
 //! - The ring of a batch has the count of tasks of `layout::batch_task_count`; 8 rows at 5 cycles fit the ring.
 //!
@@ -399,6 +401,66 @@ fn a_row_at_the_top_of_a_band_of_the_widened_chunk_has_the_bits_of_its_step_alon
         );
     }
     eprintln!("rows at 12,287 and 24,575 and the next positions have the bits of their steps alone");
+}
+
+#[test]
+fn a_batch_after_a_block_of_16_rows_at_depth_has_the_bits_of_its_steps_alone() {
+    let Some(dir) = model_dir("cuda_pass_batch") else {
+        return;
+    };
+    let chat = chat_ids();
+    let dev = common::gpu::open_cache(CacheFormat::E4m3);
+    let weights = DeviceWeights::load(&dev, &dir, |_| {}).unwrap_or_else(|e| panic!("{e}"));
+    // Slots 0 and 1 take the batch, and slots 2 and 3 are their twins. Slot 0 ends its prefix with a block of 16 rows
+    // at 4,080 (the split mode of the attention, 17 chunks). In slots of 8,192 its partials pass the 2,162,784 bytes of
+    // the scratch of a decode row, so they reached the counters of the regions of rows 1 to 7 while the regions shared
+    // bytes with the scratch of a block. Row 1 of the next batch then never merged its attention (found 2026-11-30).
+    let seqs = [8_192; 4];
+    let mut pass = Pass::open(
+        &dev,
+        &weights,
+        &PassConfig {
+            seqs: seqs.to_vec(),
+            max_rows: 512,
+            max_cycles: 1,
+            profile: false,
+            format: CacheFormat::E4m3,
+        },
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    for s in [0, 2] {
+        let mut at = 0;
+        for rows in [512, 512, 512, 512, 512, 512, 512, 496, 16] {
+            let ids: Vec<u32> = (at..at + rows).map(|p| token(&chat, 0, p)).collect();
+            pass.run_slot(s, 1, &ids, &[]).unwrap_or_else(|e| panic!("{e}"));
+            at += rows;
+        }
+        assert_eq!(pass.slots[s].position, 4_096);
+    }
+    for s in [1, 3] {
+        let ids: Vec<u32> = (0..40).map(|p| token(&chat, 1, p)).collect();
+        pass.run_slot(s, 1, &ids, &[]).unwrap_or_else(|e| panic!("{e}"));
+    }
+    for i in 0..2 {
+        let batch: Vec<(usize, u32)> = (0..2).map(|s| (s, token(&chat, s, pass.slots[s].position))).collect();
+        let got = pass.run_batch(1, &batch).unwrap_or_else(|e| panic!("step {i}: {e}"));
+        for (r, (s, id)) in batch.iter().enumerate() {
+            let want = pass.run_slot(s + 2, 1, &[*id], &[0]).unwrap();
+            assert_eq!(
+                bits(&got[r * LOGITS..(r + 1) * LOGITS]),
+                bits(&want),
+                "step {i}: row {r} (slot {s} at {}) differs from its step alone",
+                pass.slots[*s].position - 1
+            );
+        }
+    }
+    for s in 0..2 {
+        assert!(
+            snapshot(&pass, s) == snapshot(&pass, s + 2),
+            "slot {s} differs from its twin"
+        );
+    }
+    eprintln!("a batch after a block of 16 rows at 4,080 has the bits of its steps alone");
 }
 
 #[test]
