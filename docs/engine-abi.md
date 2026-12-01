@@ -3677,8 +3677,9 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
   - The identity. The drafter changes no bit of a row (`rows_exact`), so the identity numbers and the bit settings
     are the same with and without it, and a change of the drafter keeps the store (spec 6.14). The identity's
     `build` names what runs: `drafter_digest`, the digest of the checkpoint (spec 12.2) over the drafter's
-    `config.json` and `model.safetensors`, through the digest cache (`blake3:896e98e6...a846` for rev 4f9088ea), and
-    `drafter_cubin_blake3`. `describe` gives the same `build`.
+    `config.json` and `model.safetensors`, through the digest cache (`blake3:896e98e6...a846` for rev 4f9088ea),
+    `drafter_k_slices` (the K slice of each K of its matmuls: `2304`, `4096` and `6912`), `drafter_attn_chunk` (256
+    keys) and `drafter_cubin_blake3`. `describe` gives the same `build`.
   - The served model's settings `drafts` and `drafts_max_temperature` live in `[engines.family]` (`docs/deploy.md`,
     "Drafts on the DGX Spark").
   - The gates: `cuda_drafter_commit`, `cuda_drafter_block` (stages c1 to c3), `cuda_pass_verify` and
