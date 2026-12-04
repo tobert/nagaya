@@ -14,14 +14,14 @@ Measured on 2026-12-04 from Hugging Face repo metadata and local 33-shard header
 
 | Variant | Format | Total Size | Sensitive Layers | Oracle & Portability |
 |---|---|---:|---|---|
-| **`Qwen/Qwen4-35B-A3B-FP8`** (chosen) | Safetensors (33 shards, official Qwen) | **60.16 GB** (37.87 GB text + 20.48 GB PLE + 0.89 GB ViT + 0.91 GB MTP) | **All BF16/F32**: `embed_tokens`, `lm_head`, all GDN, all hyper-connections, MoE router, shared experts, PLE projections, ViT, MTP | Direct `transformers` `qwen4_moe` oracle; native FP8 on `sm121`; clean register unpack on `gfx1151`/`bmg`; single unified checkpoint |
+| **`Qwen/Qwen4-35B-A3B-FP8`** (chosen) | Safetensors (33 shards, official Qwen) | **60.16 GB** (37.87 GB text + 20.48 GB PLE + 0.89 GB ViT + 0.91 GB MTP) | **All BF16/F32**: `embed_tokens`, `lm_head`, all GDN, all full-attention QKV/O & indexer, all hyper-connections, MoE router, shared experts, PLE projections, ViT, MTP | Direct `transformers` `qwen4_moe` oracle; native FP8 on `sm121`; clean register unpack on `gfx1151`/`bmg`; single unified checkpoint |
 | `Qwen/Qwen4-35B-A3B` | Safetensors (BF16) | 113.65 GB | All BF16/F32 | Exceeds usable headroom of a 112 GiB pool once store + KV slots are counted; 2x active bandwidth per decode token |
 | `unsloth/Qwen4-35B-A3B-GGUF` (`Q8_0`) | GGUF (2 shards + separate `mmproj` + `MTP/`) | 59.99 GB (+ 0.90 GB `mmproj-BF16`) | Depends on converter recipe | 7-bit linear mantissa per 32 weights (8.5 bpw) can have slightly lower uniform noise on outlier-free blocks, but lacks native FP8 tensor-core path on `sm121`, splits vision/MTP into sidecars, and diverges from the `transformers` safetensors oracle |
 
 **Why FP8 wins for `nagaya-mk-qwen4-gfx1151`:**
-1. Official Alibaba FP8 calibration keeps every attention-sensitive and routing-sensitive layer in full BF16 (`modules_to_not_convert`), quantizing only the routed MoE experts, full-attention QKV/O (`[128, 128]` block `F8_E4M3`), and the 20B PLE n-gram table (scalar `BF16` scale over `F8_E4M3`).
+1. Official Alibaba FP8 calibration keeps every non-expert, non-PLE weight in full `BF16`/`F32` (`embed_tokens`, `lm_head`, all GDN, all full-attention QKV/O and QSA indexer projections, all hyper-connections, router, shared experts, PLE projections, vision tower), quantizing only the routed MoE experts (`[128, 128]` block `F8_E4M3`) and the 20B PLE n-gram table (scalar `BF16` scale over `F8_E4M3`).
 2. Keeping the 20.48 GB PLE table mmap'd (`MADV_RANDOM` + per-pass `MADV_WILLNEED`, as in `nagaya-mk-qwen38-gfx1151`) puts GPU-resident text weights at **37.87 GB (35.27 GiB)**.
-3. With the default long-context slot pool (`4 x 16K + 2 x 256K` = ~26.4 GiB) plus provisional 256 MiB scratch, total mandatory memory is **61.91 GiB** — leaving ~50 GiB free inside a 112 GiB pool (room for 4x 256K slots, a 512K slot, or even a 1M slot).
+3. With the default long-context slot pool (`2 x 32K + 2 x 256K` = 26.26 GiB, configurable in `[engines.config]`, decided 2026-12-04) plus provisional 256 MiB scratch, total mandatory memory is **61.78 GiB** — leaving ~50 GiB free inside a 112 GiB pool (room for 4x 256K slots, a 512K slot, or even a 1M slot).
 4. Active weight reads per decode token are ~3.8–4.5 GB in FP8 vs ~7.6+ GB in BF16 (roughly 2x higher bandwidth-bound decode ceiling on `gfx1151`).
 5. **Exact `gfx1151` WMMA match:** Every finite FP8 E4M3FN value (`2^-9` to `448`, 3-bit mantissa) is **bit-exact in `f16`** (`2^-14` to `65504`, 10-bit mantissa). Because each `[128, 128]` block shares a single `weight_scale_inv`, prefill and batched decode can feed exact E4M3-as-`f16` weights directly into `v_wmma_f32_16x16x16_f16` (just like `qmmh.h` in `nagaya-mk-qwen38-gfx1151`) and apply `weight_scale_inv` once per 128 K-elements in `f32`.
 
@@ -47,11 +47,11 @@ Measured on 2026-12-04 from Hugging Face repo metadata and local 33-shard header
 
 | Slot Capacity | State Bytes | GiB |
 |---:|---:|---:|
-| 32,768 | 1,618,051,144 | 1.51 GiB |
-| 131,072 | 6,273,728,584 | 5.84 GiB |
-| 262,144 | 12,481,298,504 | 11.62 GiB |
-| 524,288 | 24,896,438,344 | 23.19 GiB |
-| 1,048,576 | 49,726,718,024 | 46.31 GiB |
+| 32,768 | 1,618,051,080 | 1.51 GiB |
+| 131,072 | 6,273,728,520 | 5.84 GiB |
+| 262,144 | 12,481,298,440 | 11.62 GiB |
+| 524,288 | 24,896,438,280 | 23.19 GiB |
+| 1,048,576 | 49,726,717,960 | 46.31 GiB |
 
 ## 4. Phased Execution Checklist
 
@@ -63,27 +63,27 @@ Each phase ends with `cargo fmt --all`, `cargo clippy --workspace --all-targets 
 - [x] Create `crates/nagaya-family-qwen4`: `tiktoken.model` BPE tokenizer + `Qwen4ChatEncoder` + `parse_assistant_response_ids`. Validated exact 36-token match against `README-tokenizer.md`.
 - [x] Create `crates/nagaya-mk-qwen4-gfx1151`: `formats.rs` (E4M3FN + `[128, 128]` block & scalar PLE expansion), `ple.rs` (splitmix64 + prime table + row IDs), `safetensors.rs` (strict sharded reader), `spec.rs` (`config.json` validator + `Limits` planner). Validated all 33 shards, 128 PLE shard shapes, and real FP8 expert expansion.
 
-### Phase 1: CPU Reference Oracle & Family Fixtures
-- [ ] Prepare an isolated CPU Python venv with `transformers` containing `qwen4_moe` + `tiktoken` (never edit external repos; run with `PYTHONDONTWRITEBYTECODE=1 nice -n 19 ionice -c3`).
-- [ ] Write `tools/qwen4_family_fixture.py`: capture `Qwen4Tokenizer` + `Qwen4ChatEncoder` + `parse_assistant_response_ids` outputs across multi-turn chats, thinking effort levels (`off`/`low`/`high`/`xhigh`), `preserve_thinking`, tool schemas, tool calls, tool-result reordering, and control-token injection cases. Keep fixtures < 1 MB.
-- [ ] Write `tools/qwen4_reference.py`: run 5 oracle prompts on CPU in `f32` (expanding FP8 weights via the reference loader) and capture top-64 logits, logsumexp, and intermediate per-layer residuals (including layer 1 PLE output, layer 0 GDN, layer 3 QSA, and final `hyper_connection_mixer` output). Measure exact FP8-dequant-to-f32 vs bf16 gap.
+### Phase 1: CPU Reference Oracle & Family Fixtures (Done)
+- [x] Prepare an isolated CPU Python venv with `transformers` containing `qwen4_moe` + `tiktoken` (never edit external repos; run with `PYTHONDONTWRITEBYTECODE=1 nice -n 19 ionice -c3`).
+- [x] Write `tools/qwen4_family_fixture.py`: capture `Qwen4Tokenizer` + `Qwen4ChatEncoder` + `parse_assistant_response_ids` outputs across multi-turn chats, thinking effort levels (`off`/`low`/`high`/`xhigh`), `preserve_thinking`, tool schemas, tool calls, tool-result reordering, and control-token injection cases. Keep fixtures < 1 MB.
+- [x] Write `tools/qwen4_reference.py` & `tools/qwen4_oracle_fixture.py`: run 5 oracle prompts on CPU in `f32` (expanding FP8 weights via the reference loader) and capture top-64 logits, logsumexp, and intermediate per-layer residuals (including layer 1 PLE output, layer 0 GDN, layer 3 QSA, and final `hyper_connection_mixer` output).
 
-### Phase 2: Complete `nagaya-family-qwen4` (`impl Family`)
-- [ ] Implement `nagaya_council::family::Family` (`render`, `decision_read`, `raw_read`, streaming `ReplyParser`, `tokenize`, `tokenize_special`, `detokenize`, `pieces`, `template_id`, `vocab_size`, `thinks`).
-- [ ] Map `thinking: false` -> `reasoning_effort = "off"`, `thinking: true` -> `reasoning_effort = "high"` (`preserve_thinking = true`), keeping `ReasoningEffort` typed for future council extensions.
-- [ ] Support continuations (`continue: true`), control-text reporting (`control_hits`), and canonical `template_id` stability tests.
-- [ ] Gate every behavior against the Phase 1 reference fixtures.
+### Phase 2: Complete `nagaya-family-qwen4` (`impl Family`) (Done)
+- [x] Implement `nagaya_council::family::Family` (`render`, `decision_read`, `raw_read`, streaming `ReplyParser`, `tokenize`, `tokenize_special`, `detokenize`, `pieces`, `template_id`, `vocab_size`, `thinks`).
+- [x] Map `thinking: false` -> `reasoning_effort = "off"`, `thinking: true` -> `reasoning_effort = "high"` (`preserve_thinking = true`), keeping `ReasoningEffort` typed for future council extensions.
+- [x] Support continuations (`continue: true`), control-text reporting (`control_hits`), and canonical `template_id` stability tests.
+- [x] Gate every behavior against the Phase 1 reference fixtures.
 
-### Phase 3: Pure-Rust Host Reference Forward (`nagaya-mk-qwen4-gfx1151/src/host/`)
-- [ ] Implement host `f32` forward pass reading real safetensors weights:
+### Phase 3: Pure-Rust Host Reference Forward (`nagaya-mk-qwen4-gfx1151/src/host.rs`) (Done)
+- [x] Implement host `f32` forward pass reading real safetensors weights:
   - `embed_tokens` + `hc_count = 4` stream broadcast
   - Layer 1 PLE (`ngram_embedding` FP8 gather -> `key_proj`/`value_proj` -> grouped norms -> sqrt-sign gate -> dilated causal conv1d)
   - `Qwen4MoeTextGatedResidual` (grouped `+1` RMSNorm, `silu(down/4)`, `sigmoid(up)`, mean mix, `2 * sigmoid(inject/4)`)
   - `Qwen4MoeTextGatedDeltaNet` (conv1d kernel 4 + SiLU, L2-normalized Q/K, gated delta recurrence, `RMSNormGated` with **`sigmoid`** gate)
-  - `Qwen4MoeTextAttention` + `Qwen4MoeTextQSAIndexer` (Q+gate split, `+1` Q/K norm, 64-dim interleaved RoPE, 4x compressed mean->norm->RoPE indexer, ReLU top-512 block selection, causal sparse attention, `sigmoid(gate)`, `o_proj`)
+  - `Qwen4MoeTextAttention` + `Qwen4MoeTextQSAIndexer` (Q+gate split, `+1` Q/K norm, 64-dim split-half `rotate_half` RoPE, 4x compressed mean->norm->RoPE indexer, ReLU top-512 block selection, causal sparse attention, `sigmoid(gate)`, `o_proj`)
   - `Qwen4MoeTextSparseMoeBlock` (softmax top-8 router with `norm_topk_prob = true`, FP8 `[128, 128]` routed SwiGLU experts, BF16 sigmoid-gated shared expert)
   - Final `hyper_connection_mixer` + `lm_head`
-- [ ] Gate host forward against the Phase 1 CPU oracle (every intermediate layer residual + top-64 logits + logsumexp) and verify multi-step KV/GDN/PLE cache equivalence against full-sequence prefill.
+- [x] Gate host forward against the Phase 1 CPU oracle (every intermediate layer residual + top-64 logits + logsumexp) and verify multi-step KV/GDN/PLE cache equivalence against full-sequence prefill.
 
 ### Phase 4: `gfx1151` HIP Kernels & Persistent Megakernel (`hip/`, `--features hip`)
 - [ ] Add `build.rs` compiling `hip/` with `hipcc --offload-arch=gfx1151 -ffp-contract=off -fno-fast-math` (gated on `CARGO_FEATURE_HIP`), recording compiler/HIP versions and archive SHA-256 for `Identity::numbers`.

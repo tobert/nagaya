@@ -7,9 +7,31 @@ edition = "2024"
 # Build the Qwen4 HIP kernels for gfx1151 and link ROCm. Without this feature, host spec/formats/PLE/safetensors build and test with no GPU.
 hip = []
 
+[[test]]
+name = "hip_oracle"
+required-features = ["hip"]
+
+[[test]]
+name = "hip_conformance"
+required-features = ["hip"]
+
+[[test]]
+name = "hip_canary"
+required-features = ["hip"]
+
 [dependencies]
+libc = "0.2.191"
 nagaya-abi = { version = "0.1.0", path = "../nagaya-abi" }
+rayon = "1.12.0"
 serde_json = { version = "1.0.154", features = ["float_roundtrip", "preserve_order"] }
+sha2 = "0.10"
+
+[build-dependencies]
+sha2 = "0.10"
 
 [dev-dependencies]
+nagaya-conformance = { version = "0.1.0", path = "../nagaya-conformance" }
+nagaya-sched = { version = "0.1.0", path = "../nagaya-sched" }
+nagaya-store = { version = "0.1.0", path = "../nagaya-store" }
+safetensors = "0.8.0"
 tempfile = "3"

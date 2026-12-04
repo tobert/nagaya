@@ -36,6 +36,16 @@ fn real_checkpoint_headers_config_ple_and_fp8_slices_validate() {
     let summary = st.summarize_bytes();
     assert!(summary.ple_table > 20_000_000_000, "PLE table should be ~20.48 GB");
     assert!(summary.text_resident > 30_000_000_000, "text weights should be >30 GB");
+    assert_eq!(summary.fp8_tensors, 31_616, "FP8 tensors: 40*256*3 + 256*3 + 128 PLE");
+    assert_eq!(summary.bf16_tensors, 1_254, "BF16 dense tensors");
+    let q_info = st
+        .get("model.language_model.layers.3.self_attn.q_proj.weight")
+        .expect("missing layer 3 QSA q_proj.weight");
+    assert_eq!(
+        q_info.dtype,
+        TensorDtype::Bf16,
+        "full-attention QSA projections are BF16"
+    );
 
     // 3. Verify all 128 PLE shard shapes match PleLayout::qwen4_35b_a3b().
     let ple = PleLayout::qwen4_35b_a3b();

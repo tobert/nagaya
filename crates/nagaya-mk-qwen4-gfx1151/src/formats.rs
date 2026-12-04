@@ -1,7 +1,7 @@
 //! FP8 (`F8_E4M3`) and `BF16` weight expansion for `Qwen/Qwen4-35B-A3B-FP8`.
 //!
 //! Two FP8 layouts appear in the checkpoint:
-//! 1. `[128, 128]` block-scaled `F8_E4M3` linear matrices (routed experts and full-attention projections), paired with
+//! 1. `[128, 128]` block-scaled `F8_E4M3` linear matrices (routed MoE experts), paired with
 //!    an `F32` `weight_scale_inv` tensor of shape `[ceil(rows/128), ceil(cols/128)]`.
 //! 2. Scalar-scaled `F8_E4M3` PLE n-gram embedding shards (`[1_250_028, 128]`), paired with a single `BF16`
 //!    `weight_scale` tensor.
@@ -20,6 +20,8 @@ pub enum FormatError {
     E4m3Nan(u8),
     /// Scale or expanded output is NaN or infinite.
     NonFiniteScale,
+    /// Matrix dimensions overflow `usize`.
+    DimensionOverflow,
     /// Slice length does not match matrix/block dimensions.
     Length {
         what: &'static str,
@@ -37,8 +39,9 @@ impl fmt::Display for FormatError {
             ),
             Self::NonFiniteScale => write!(
                 f,
-                "FP8 scale is NaN or infinite; cannot expand weights deterministically."
+                "FP8 scale or expanded value is NaN or infinite; cannot expand weights deterministically."
             ),
+            Self::DimensionOverflow => write!(f, "FP8 matrix dimensions overflow usize; cannot compute element count."),
             Self::Length { what, got, want } => write!(f, "length of {what} is {got}, expected {want}."),
         }
     }
@@ -86,11 +89,7 @@ pub fn expand_fp8_block_f32(
     cols: usize,
     out: &mut [f32],
 ) -> Result<(), FormatError> {
-    let elems = rows.checked_mul(cols).ok_or(FormatError::Length {
-        what: "weight elements",
-        got: weights.len(),
-        want: usize::MAX,
-    })?;
+    let elems = rows.checked_mul(cols).ok_or(FormatError::DimensionOverflow)?;
     check_len("FP8 weights", weights.len(), elems)?;
     check_len("output buffer", out.len(), elems)?;
     let scale_rows = rows.div_ceil(FP8_BLOCK);

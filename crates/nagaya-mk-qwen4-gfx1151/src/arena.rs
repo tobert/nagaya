@@ -1,0 +1,1035 @@
+//! Sealed memfd weight arena and mmap'd 128-shard PLE table for `Qwen/Qwen4-35B-A3B-FP8`.
+//!
+//! All GPU-resident text weights (BF16 dense projections, pre-baked F32 norms/convs/ssm_a, and
+//! contiguous [256]-packed FP8 E4M3 routed MoE experts + F32 scales) live in one 2 MiB-aligned
+//! anonymous memfd locked with `mlock2(MLOCK_ONFAULT)`, sealed with `F_SEAL_FUTURE_WRITE` against
+//! resizes or new writable mappings, and registered coarse-grained with HIP.
+//! The 20.48 GB PLE n-gram table stays mmap'd read-only from the safetensors shards with
+//! `MADV_RANDOM` + per-pass `MADV_WILLNEED`.
+
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::fs::File;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+
+use rayon::prelude::*;
+use sha2::{Digest, Sha256};
+
+use crate::binding::{Binding, RtHostUnregister};
+use crate::formats::{bf16_to_f32, expand_ple_fp8_row_f32};
+use crate::pass::{Tensor, Weights};
+use crate::ple::{PLE_HEAD_DIM, PLE_HEADS, PLE_SHARDS, PleLayout};
+use crate::safetensors::{ShardedSafetensors, TensorDtype};
+use crate::spec::{
+    EMBD, EXPERTS, GDN_CONV_DIM, GDN_CONV_KERNEL, GDN_HEAD_DIM, GDN_V_HEADS, GDN_VAL_DIM, HC_DIM, HC_LOWRANK,
+    IDX_HEAD_DIM, IDX_HEADS, LAYERS, MOE_INTERMEDIATE, ModelConfig, PLE_LAYER_INDEX_0, QSA_HEAD_DIM, QSA_HEADS,
+    QSA_KV_HEADS, SHARED_INTERMEDIATE, VOCAB,
+};
+use crate::stage::{WTYPE_BF16, WTYPE_F32, WTYPE_FP8_BLOCK128};
+
+const PREFIX: &str = "model.language_model.";
+const ALIGN: u64 = 4096;
+const DATA_ALIGN: u64 = 2 << 20;
+const SEALS: libc::c_int = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_FUTURE_WRITE;
+
+fn round_up(x: u64, a: u64) -> u64 {
+    x.div_ceil(a) * a
+}
+
+/// Fast deterministic `spot-sha256:` checkpoint digest over `config.json`, `model.safetensors.index.json`,
+/// and head/middle/tail 64 KiB windows of every shard (plus file lengths).
+pub fn spot_digest(dir: &Path) -> Result<String, String> {
+    let mut sha = Sha256::new();
+    sha.update(b"nagaya-qwen4-spot-v1\0");
+    for name in ["config.json", "model.safetensors.index.json"] {
+        let p = dir.join(name);
+        let bytes = std::fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
+        sha.update(name.as_bytes());
+        sha.update((bytes.len() as u64).to_le_bytes());
+        sha.update(&bytes);
+    }
+    let st = ShardedSafetensors::open_dir(dir).map_err(|e| e.to_string())?;
+    let win = 65_536u64;
+    let mut buf = vec![0u8; win as usize];
+    for path in st.shard_paths() {
+        let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let size = file
+            .metadata()
+            .map_err(|e| format!("stat {}: {e}", path.display()))?
+            .len();
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| format!("non-UTF-8 shard filename: {}", path.display()))?;
+        sha.update(fname.as_bytes());
+        sha.update(size.to_le_bytes());
+        let offsets = [0u64, size / 2, size.saturating_sub(win)];
+        for off in offsets {
+            let take = (size.saturating_sub(off)).min(win) as usize;
+            if take > 0 {
+                file.read_exact_at(&mut buf[..take], off)
+                    .map_err(|e| format!("read {}@{off}: {e}", path.display()))?;
+                sha.update(&buf[..take]);
+            }
+        }
+    }
+    let digest = sha.finalize();
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!("spot-sha256:{hex}"))
+}
+
+#[derive(Clone)]
+enum LoadSource {
+    /// Raw copy of a whole BF16 tensor.
+    Bf16Raw(String),
+    /// Slice of rows `[row_start..row_start+rows]` from a BF16 `[total_rows, cols]` tensor.
+    Bf16Rows {
+        name: String,
+        row_start: usize,
+        rows: usize,
+        cols: usize,
+    },
+    /// BF16 tensor converted to F32 with `+1.0` baked in (norms).
+    Bf16PlusOneF32(String),
+    /// BF16 tensor converted to F32 verbatim (conv1d, dt_bias, linear_attn.norm).
+    Bf16ToF32(String),
+    /// BF16/F32 A_log transformed to `-exp(a_log)` (ssm_a).
+    NegExpF32(String),
+    /// 256 routed experts packed contiguously (`F8_E4M3`), validated free of NaN codes.
+    PackedFp8Experts {
+        layer: u32,
+        proj: &'static str,
+        rows: usize,
+        cols: usize,
+    },
+    /// 256 routed expert scales packed contiguously (`F32`), validated finite.
+    PackedFp8Scales {
+        layer: u32,
+        proj: &'static str,
+        s_rows: usize,
+        s_cols: usize,
+    },
+}
+
+struct EntryPlan {
+    name: String,
+    kind: u32,
+    ne: [u64; 3],
+    row_bytes: u64,
+    bytes: u64,
+    offset: u64,
+    src: LoadSource,
+}
+
+fn build_plan() -> (Vec<EntryPlan>, u64) {
+    let mut entries = Vec::with_capacity(1024);
+    let mut push = |name: String, kind: u32, ne: [u64; 3], row_bytes: u64, bytes: u64, src: LoadSource| {
+        entries.push(EntryPlan {
+            name,
+            kind,
+            ne,
+            row_bytes,
+            bytes,
+            offset: 0,
+            src,
+        });
+    };
+
+    let bf16 = |rows: u64, cols: u64| (WTYPE_BF16, [cols, rows, 1], cols * 2, rows * cols * 2);
+    let f32v = |len: u64| (WTYPE_F32, [len, 1, 1], len * 4, len * 4);
+
+    // Global tensors.
+    let (k, ne, rb, b) = bf16(u64::from(VOCAB), u64::from(EMBD));
+    push(
+        "tok_embd".to_owned(),
+        k,
+        ne,
+        rb,
+        b,
+        LoadSource::Bf16Raw(format!("{PREFIX}embed_tokens.weight")),
+    );
+    let (k, ne, rb, b) = f32v(u64::from(HC_DIM));
+    push(
+        "out_hc_norm".to_owned(),
+        k,
+        ne,
+        rb,
+        b,
+        LoadSource::Bf16PlusOneF32(format!("{PREFIX}hyper_connection_mixer.hc_norm.weight")),
+    );
+    let (k, ne, rb, b) = bf16(u64::from(HC_LOWRANK), u64::from(HC_DIM));
+    push(
+        "out_hc_down".to_owned(),
+        k,
+        ne,
+        rb,
+        b,
+        LoadSource::Bf16Raw(format!("{PREFIX}hyper_connection_mixer.input_mix_weight_down.weight")),
+    );
+    let (k, ne, rb, b) = bf16(u64::from(HC_DIM), u64::from(HC_LOWRANK));
+    push(
+        "out_hc_up".to_owned(),
+        k,
+        ne,
+        rb,
+        b,
+        LoadSource::Bf16Raw(format!("{PREFIX}hyper_connection_mixer.input_mix_weight_up.weight")),
+    );
+    let (k, ne, rb, b) = bf16(u64::from(VOCAB), u64::from(EMBD));
+    push(
+        "output".to_owned(),
+        k,
+        ne,
+        rb,
+        b,
+        LoadSource::Bf16Raw("lm_head.weight".to_owned()),
+    );
+
+    for il in 0..LAYERS {
+        let lp = format!("{PREFIX}layers.{il}.");
+        let bk = format!("blk.{il}.");
+
+        // Hyper-connections (attn = 0, mlp = 1).
+        for (idx, side) in ["attn_hyper_connection", "mlp_hyper_connection"].iter().enumerate() {
+            let (k, ne, rb, b) = f32v(u64::from(HC_DIM));
+            push(
+                format!("{bk}hc_norm{idx}"),
+                k,
+                ne,
+                rb,
+                b,
+                LoadSource::Bf16PlusOneF32(format!("{lp}{side}.hc_norm.weight")),
+            );
+            let (k, ne, rb, b) = bf16(u64::from(HC_LOWRANK), u64::from(HC_DIM));
+            push(
+                format!("{bk}hc_down{idx}"),
+                k,
+                ne,
+                rb,
+                b,
+                LoadSource::Bf16Raw(format!("{lp}{side}.input_mix_weight_down.weight")),
+            );
+            let (k, ne, rb, b) = bf16(u64::from(HC_DIM), u64::from(HC_LOWRANK));
+            push(
+                format!("{bk}hc_up{idx}"),
+                k,
+                ne,
+                rb,
+                b,
+                LoadSource::Bf16Raw(format!("{lp}{side}.input_mix_weight_up.weight")),
+            );
+            let (k, ne, rb, b) = bf16(4, u64::from(HC_DIM));
+            push(
+                format!("{bk}hc_inject{idx}"),
+                k,
+                ne,
+                rb,
+                b,
+                LoadSource::Bf16Raw(format!("{lp}{side}.block_inject_weight.weight")),
+            );
+        }
+
+        // PLE (layer 1 only).
+        if il == PLE_LAYER_INDEX_0 {
+            let (k, ne, rb, b) = bf16(u64::from(HC_DIM), u64::from(EMBD));
+            push(
+                format!("{bk}ple_key"),
+                k,
+                ne,
+                rb,
+                b,
+                LoadSource::Bf16Raw(format!("{lp}ple.key_proj.weight")),
+            );
+            let (k, ne, rb, b) = bf16(u64::from(EMBD), u64::from(EMBD));
+            push(
+                format!("{bk}ple_value"),
+                k,
+                ne,
+                rb,
+                b,
+                LoadSource::Bf16Raw(format!("{lp}ple.value_proj.weight")),
+            );
+            for (role, src) in [
+                ("ple_norm_key", "ple.norm_key.weight"),
+                ("ple_norm_query", "ple.norm_query.weight"),
+                ("ple_norm_conv", "ple.norm_conv.weight"),
+            ] {
+                let (k, ne, rb, b) = f32v(u64::from(HC_DIM));
+                push(
+                    format!("{bk}{role}"),
+                    k,
+                    ne,
+                    rb,
+                    b,
+                    LoadSource::Bf16PlusOneF32(format!("{lp}{src}")),
+                );
+            }
+            let (k, ne, rb, b) = f32v(u64::from(HC_DIM) * 4);
+            push(
+                format!("{bk}ple_conv1d"),
+                k,
+                ne,
+                rb,
+                b,
+                LoadSource::Bf16ToF32(format!("{lp}ple.conv1d.weight")),
+            );
+        }
+
+        // Attention or GDN.
+        if il % 4 == 3 {
+            let q_rows = u64::from(QSA_HEADS) * 2 * u64::from(QSA_HEAD_DIM);
+            let kv_rows = u64::from(QSA_KV_HEADS) * u64::from(QSA_HEAD_DIM);
+            let o_cols = u64::from(QSA_HEADS) * u64::from(QSA_HEAD_DIM);
+            let (k, ne, rb, b) = bf16(q_rows, u64::from(EMBD));
+            push(
+                format!("{bk}q"),
+                k,
+                ne,
+                rb,
+                b,
+                LoadSource::Bf16Raw(format!("{lp}self_attn.q_proj.weight")),
+            );
+            let (k, ne, rb, b) = bf16(kv_rows, u64::from(EMBD));
+            push(
+                format!("{bk}k"),
+                k,
+                ne,
+                rb,
+                b,
+                LoadSource::Bf16Raw(format!("{lp}self_attn.k_proj.weight")),
+            );
+            let (k, ne, rb, b) = bf16(kv_rows, u64::from(EMBD));
+            push(
+                format!("{bk}v"),
+                k,
+                ne,
+                rb,
+                b,
+                LoadSource::Bf16Raw(format!("{lp}self_attn.v_proj.weight")),
+            );
+            let (k, ne, rb, b) = bf16(u64::from(EMBD), o_cols);
+            push(
+                format!("{bk}o"),
+                k,
+                ne,
+                rb,
+                b,
+                LoadSource::Bf16Raw(format!("{lp}self_attn.o_proj.weight")),
+            );
+            let (k, ne, rb, b) = f32v(u64::from(QSA_HEAD_DIM));
+            push(
+                format!("{bk}q_norm"),
+                k,
+                ne,
+                rb,
+                b,
+                LoadSource::Bf16PlusOneF32(format!("{lp}self_attn.q_norm.weight")),
+            );
+            let (k, ne, rb, b) = f32v(u64::from(QSA_HEAD_DIM));
+            push(
+                format!("{bk}k_norm"),
+                k,
+                ne,
+                rb,
+                b,
+                LoadSource::Bf16PlusOneF32(format!("{lp}self_attn.k_norm.weight")),
+            );
+            // index_qk_proj is [640, 2048] BF16: rows 0..512 = idx_q, rows 512..640 = idx_k.
+            let iq_rows = u64::from(IDX_HEADS) * u64::from(IDX_HEAD_DIM);
+            let ik_rows = u64::from(IDX_HEAD_DIM);
+            let qk_name = format!("{lp}self_attn.indexer.index_qk_proj.weight");
+            let (k, ne, rb, b) = bf16(iq_rows, u64::from(EMBD));
+            push(
+                format!("{bk}idx_q"),
+                k,
+                ne,
+                rb,
+                b,
+                LoadSource::Bf16Rows {
+                    name: qk_name.clone(),
+                    row_start: 0,
+                    rows: iq_rows as usize,
+                    cols: EMBD as usize,
+                },
+            );
+            let (k, ne, rb, b) = bf16(ik_rows, u64::from(EMBD));
+            push(
+                format!("{bk}idx_k"),
+                k,
+                ne,
+                rb,
+                b,
+                LoadSource::Bf16Rows {
+                    name: qk_name,
+                    row_start: iq_rows as usize,
+                    rows: ik_rows as usize,
+                    cols: EMBD as usize,
+                },
+            );
+            let (k, ne, rb, b) = f32v(u64::from(IDX_HEAD_DIM));
+            push(
+                format!("{bk}idx_q_norm"),
+                k,
+                ne,
+                rb,
+                b,
+                LoadSource::Bf16PlusOneF32(format!("{lp}self_attn.indexer.q_layernorm.weight")),
+            );
+            let (k, ne, rb, b) = f32v(u64::from(IDX_HEAD_DIM));
+            push(
+                format!("{bk}idx_k_norm"),
+                k,
+                ne,
+                rb,
+                b,
+                LoadSource::Bf16PlusOneF32(format!("{lp}self_attn.indexer.k_layernorm.weight")),
+            );
+        } else {
+            let (k, ne, rb, b) = bf16(u64::from(GDN_CONV_DIM), u64::from(EMBD));
+            push(
+                format!("{bk}qkv"),
+                k,
+                ne,
+                rb,
+                b,
+                LoadSource::Bf16Raw(format!("{lp}linear_attn.in_proj_qkv.weight")),
+            );
+            let (k, ne, rb, b) = bf16(u64::from(GDN_VAL_DIM), u64::from(EMBD));
+            push(
+                format!("{bk}zgate"),
+                k,
+                ne,
+                rb,
+                b,
+                LoadSource::Bf16Raw(format!("{lp}linear_attn.in_proj_z.weight")),
+            );
+            let (k, ne, rb, b) = bf16(u64::from(GDN_V_HEADS), u64::from(EMBD));
+            push(
+                format!("{bk}alpha"),
+                k,
+                ne,
+                rb,
+                b,
+                LoadSource::Bf16Raw(format!("{lp}linear_attn.in_proj_a.weight")),
+            );
+            let (k, ne, rb, b) = bf16(u64::from(GDN_V_HEADS), u64::from(EMBD));
+            push(
+                format!("{bk}beta"),
+                k,
+                ne,
+                rb,
+                b,
+                LoadSource::Bf16Raw(format!("{lp}linear_attn.in_proj_b.weight")),
+            );
+            let (k, ne, rb, b) = f32v(u64::from(GDN_V_HEADS));
+            push(
+                format!("{bk}ssm_a"),
+                k,
+                ne,
+                rb,
+                b,
+                LoadSource::NegExpF32(format!("{lp}linear_attn.A_log")),
+            );
+            let (k, ne, rb, b) = f32v(u64::from(GDN_V_HEADS));
+            push(
+                format!("{bk}dt_bias"),
+                k,
+                ne,
+                rb,
+                b,
+                LoadSource::Bf16ToF32(format!("{lp}linear_attn.dt_bias")),
+            );
+            let (k, ne, rb, b) = f32v(u64::from(GDN_CONV_DIM) * u64::from(GDN_CONV_KERNEL));
+            push(
+                format!("{bk}conv1d"),
+                k,
+                ne,
+                rb,
+                b,
+                LoadSource::Bf16ToF32(format!("{lp}linear_attn.conv1d.weight")),
+            );
+            // linear_attn.norm.weight is plain BF16 (NO +1!).
+            let (k, ne, rb, b) = f32v(u64::from(GDN_HEAD_DIM));
+            push(
+                format!("{bk}ssm_norm"),
+                k,
+                ne,
+                rb,
+                b,
+                LoadSource::Bf16ToF32(format!("{lp}linear_attn.norm.weight")),
+            );
+            let (k, ne, rb, b) = bf16(u64::from(EMBD), u64::from(GDN_VAL_DIM));
+            push(
+                format!("{bk}ssm_out"),
+                k,
+                ne,
+                rb,
+                b,
+                LoadSource::Bf16Raw(format!("{lp}linear_attn.out_proj.weight")),
+            );
+        }
+
+        // MoE router + shared expert + packed FP8 routed experts.
+        let (k, ne, rb, b) = bf16(u64::from(EXPERTS), u64::from(EMBD));
+        push(
+            format!("{bk}gate_inp"),
+            k,
+            ne,
+            rb,
+            b,
+            LoadSource::Bf16Raw(format!("{lp}mlp.gate.weight")),
+        );
+        let (k, ne, rb, b) = bf16(1, u64::from(EMBD));
+        push(
+            format!("{bk}gate_inp_shexp"),
+            k,
+            ne,
+            rb,
+            b,
+            LoadSource::Bf16Raw(format!("{lp}mlp.shared_expert_gate.weight")),
+        );
+        let (k, ne, rb, b) = bf16(u64::from(SHARED_INTERMEDIATE), u64::from(EMBD));
+        push(
+            format!("{bk}gate_shexp"),
+            k,
+            ne,
+            rb,
+            b,
+            LoadSource::Bf16Raw(format!("{lp}mlp.shared_expert.gate_proj.weight")),
+        );
+        let (k, ne, rb, b) = bf16(u64::from(SHARED_INTERMEDIATE), u64::from(EMBD));
+        push(
+            format!("{bk}up_shexp"),
+            k,
+            ne,
+            rb,
+            b,
+            LoadSource::Bf16Raw(format!("{lp}mlp.shared_expert.up_proj.weight")),
+        );
+        let (k, ne, rb, b) = bf16(u64::from(EMBD), u64::from(SHARED_INTERMEDIATE));
+        push(
+            format!("{bk}down_shexp"),
+            k,
+            ne,
+            rb,
+            b,
+            LoadSource::Bf16Raw(format!("{lp}mlp.shared_expert.down_proj.weight")),
+        );
+
+        let exp = u64::from(EXPERTS);
+        let ff = u64::from(MOE_INTERMEDIATE);
+        let embd = u64::from(EMBD);
+        for (role, proj, rows, cols) in [
+            ("gate_exps", "gate_proj", ff, embd),
+            ("up_exps", "up_proj", ff, embd),
+            ("down_exps", "down_proj", embd, ff),
+        ] {
+            push(
+                format!("{bk}{role}"),
+                WTYPE_FP8_BLOCK128,
+                [cols, rows, exp],
+                cols,
+                exp * rows * cols,
+                LoadSource::PackedFp8Experts {
+                    layer: il,
+                    proj,
+                    rows: rows as usize,
+                    cols: cols as usize,
+                },
+            );
+            let sr = rows / 128;
+            let sc = cols / 128;
+            push(
+                format!("{bk}{role}_s"),
+                WTYPE_F32,
+                [sc, sr, exp],
+                sc * 4,
+                exp * sr * sc * 4,
+                LoadSource::PackedFp8Scales {
+                    layer: il,
+                    proj,
+                    s_rows: sr as usize,
+                    s_cols: sc as usize,
+                },
+            );
+        }
+    }
+
+    let mut offset = DATA_ALIGN;
+    for e in &mut entries {
+        e.offset = offset;
+        offset = round_up(offset + e.bytes, ALIGN);
+    }
+    (entries, offset)
+}
+
+/// Deterministic byte size of the sealed Qwen4 weight arena (no I/O or GPU required).
+pub fn planned_arena_bytes() -> u64 {
+    build_plan().1
+}
+
+/// Sealed anonymous memfd holding all GPU-resident weights, registered coarse-grained with HIP.
+pub(crate) struct Arena {
+    pub ptr: *mut u8,
+    pub bytes: u64,
+    fd: libc::c_int,
+    unregister: Option<RtHostUnregister>,
+}
+
+impl Drop for Arena {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            if let Some(unregister) = self.unregister {
+                unsafe { unregister(self.ptr.cast()) };
+            }
+            let code = unsafe { libc::munmap(self.ptr.cast(), self.bytes as usize) };
+            if code != 0 {
+                eprintln!(
+                    "qwen4 arena: munmap({} B) failed during drop: {}",
+                    self.bytes,
+                    std::io::Error::last_os_error()
+                );
+            }
+        }
+        if self.fd >= 0 {
+            unsafe { libc::close(self.fd) };
+        }
+    }
+}
+
+struct ShardMap {
+    ptr: *const u8,
+    len: usize,
+    _file: File,
+}
+
+unsafe impl Send for ShardMap {}
+unsafe impl Sync for ShardMap {}
+
+impl Drop for ShardMap {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe { libc::munmap(self.ptr as *mut c_void, self.len) };
+        }
+    }
+}
+
+/// Read-only mmap of the safetensors shards holding the 128 FP8 PLE n-gram shards (20.48 GB).
+pub(crate) struct PleMmap {
+    maps: Vec<ShardMap>,
+    /// For each of the 128 PLE shards: `(map_idx, byte_offset_in_map)`.
+    shards: Vec<(usize, usize)>,
+    layout: PleLayout,
+    scale_bf16: u16,
+}
+
+impl PleMmap {
+    pub(crate) fn open(st: &ShardedSafetensors) -> Result<Self, String> {
+        let layout = PleLayout::qwen4_35b_a3b();
+        let scale_name = format!("{PREFIX}layers.{PLE_LAYER_INDEX_0}.ple.ple_embedding.ngram_embedding.weight_scale");
+        let scale_info = st.get(&scale_name).ok_or_else(|| format!("missing {scale_name}"))?;
+        if scale_info.dtype != TensorDtype::Bf16 || scale_info.n_bytes() != 2 {
+            return Err(format!(
+                "{scale_name}: expected scalar BF16, got {:?} {:?}",
+                scale_info.dtype, scale_info.shape
+            ));
+        }
+        let mut scale_raw = [0u8; 2];
+        st.read_tensor_into(&scale_name, &mut scale_raw)
+            .map_err(|e| e.to_string())?;
+        let scale_bf16 = u16::from_le_bytes(scale_raw);
+
+        let mut shard_to_map: HashMap<usize, usize> = HashMap::new();
+        let mut maps: Vec<ShardMap> = Vec::new();
+        let mut shards: Vec<(usize, usize)> = Vec::with_capacity(PLE_SHARDS);
+
+        for s in 0..PLE_SHARDS {
+            let name = format!("{PREFIX}layers.{PLE_LAYER_INDEX_0}.ple.ple_embedding.ngram_embedding.shard_{s}.weight");
+            let info = st.get(&name).ok_or_else(|| format!("missing PLE shard {name}"))?;
+            if info.dtype != TensorDtype::F8E4M3 || info.shape != [layout.shard_rows as usize, PLE_HEAD_DIM] {
+                return Err(format!(
+                    "{name}: expected F8E4M3 [{}, {PLE_HEAD_DIM}], got {:?} {:?}",
+                    layout.shard_rows, info.dtype, info.shape
+                ));
+            }
+            let map_idx = if let Some(&idx) = shard_to_map.get(&info.shard) {
+                idx
+            } else {
+                let path = &st.shard_paths()[info.shard];
+                let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+                let len = file
+                    .metadata()
+                    .map_err(|e| format!("stat {}: {e}", path.display()))?
+                    .len() as usize;
+                let ptr = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        len,
+                        libc::PROT_READ,
+                        libc::MAP_SHARED,
+                        file.as_raw_fd(),
+                        0,
+                    )
+                };
+                if ptr == libc::MAP_FAILED {
+                    return Err(format!("mmap {}: {}", path.display(), std::io::Error::last_os_error()));
+                }
+                unsafe {
+                    libc::madvise(ptr, len, libc::MADV_RANDOM);
+                }
+                let idx = maps.len();
+                maps.push(ShardMap {
+                    ptr: ptr as *const u8,
+                    len,
+                    _file: file,
+                });
+                shard_to_map.insert(info.shard, idx);
+                idx
+            };
+            shards.push((map_idx, info.start as usize));
+        }
+
+        Ok(Self {
+            maps,
+            shards,
+            layout,
+            scale_bf16,
+        })
+    }
+
+    /// Gather and dequantize `[tokens.len(), 2048]` PLE n-gram rows into `out`.
+    pub(crate) fn gather(&self, hist: [i32; 2], tokens: &[i32], out: &mut [f32]) -> Result<(), String> {
+        let embd = PLE_HEADS * PLE_HEAD_DIM;
+        assert_eq!(out.len(), tokens.len() * embd);
+        let hist_u32 = [hist[0] as u32, hist[1] as u32];
+        let toks_u32: Vec<u32> = tokens.iter().map(|&id| id as u32).collect();
+        let row_ids = self.layout.row_ids(hist_u32, &toks_u32);
+
+        // Issue MADV_WILLNEED hints for the touched pages before copying.
+        let page = 4096usize;
+        for &rid in &row_ids {
+            let (s, row) = self
+                .layout
+                .shard_location(rid)
+                .ok_or_else(|| format!("PLE row id {rid} out of range"))?;
+            let (map_idx, base) = self.shards[s];
+            let byte_off = base + (row as usize) * PLE_HEAD_DIM;
+            let page_off = byte_off & !(page - 1);
+            let adv_len = ((byte_off - page_off) + PLE_HEAD_DIM).min(self.maps[map_idx].len - page_off);
+            unsafe {
+                libc::madvise(
+                    self.maps[map_idx].ptr.add(page_off) as *mut c_void,
+                    adv_len,
+                    libc::MADV_WILLNEED,
+                );
+            }
+        }
+
+        for (t, chunk) in out.chunks_exact_mut(embd).enumerate() {
+            for h in 0..PLE_HEADS {
+                let rid = row_ids[t * PLE_HEADS + h];
+                let (s, row) = self
+                    .layout
+                    .shard_location(rid)
+                    .ok_or_else(|| format!("PLE row id {rid} out of range"))?;
+                let (map_idx, base) = self.shards[s];
+                let byte_off = base + (row as usize) * PLE_HEAD_DIM;
+                let codes = unsafe { std::slice::from_raw_parts(self.maps[map_idx].ptr.add(byte_off), PLE_HEAD_DIM) };
+                expand_ple_fp8_row_f32(
+                    codes,
+                    self.scale_bf16,
+                    &mut chunk[h * PLE_HEAD_DIM..(h + 1) * PLE_HEAD_DIM],
+                )
+                .map_err(|e| format!("PLE gather tok {t} head {h}: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Validate `config.json` + shard headers, fill the sealed memfd arena in parallel, register it
+/// coarse-grained with HIP, and open the mmap'd PLE table.
+pub(crate) fn load(dir: &Path, binding: &Binding) -> Result<(Arena, PleMmap, Weights, u64), String> {
+    let cfg_bytes = std::fs::read(dir.join("config.json")).map_err(|e| format!("read config.json: {e}"))?;
+    let cfg = ModelConfig::from_json(&cfg_bytes)?;
+    if cfg.fp8_block_size != Some([128, 128]) {
+        return Err(format!(
+            "expected FP8 [128, 128] checkpoint, got {:?}",
+            cfg.fp8_block_size
+        ));
+    }
+    let st = ShardedSafetensors::open_dir(dir).map_err(|e| e.to_string())?;
+    let ple = PleMmap::open(&st)?;
+    let (entries, total_bytes) = build_plan();
+
+    let started = std::time::Instant::now();
+    // Create sealable anonymous memfd sized to `total_bytes`.
+    let name = std::ffi::CString::new("qwen4-weights").unwrap();
+    let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_ALLOW_SEALING | libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(format!("memfd_create failed: {}", std::io::Error::last_os_error()));
+    }
+    if unsafe { libc::ftruncate(fd, total_bytes as libc::off_t) } != 0 {
+        let err = std::io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(format!("ftruncate({total_bytes}) failed: {err}"));
+    }
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            total_bytes as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        let err = std::io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(format!("mmap arena ({total_bytes} B) failed: {err}"));
+    }
+    unsafe {
+        libc::madvise(ptr, total_bytes as usize, libc::MADV_HUGEPAGE);
+    }
+    // Lock the arena before GPU registration: swap moving a page under a running persistent megakernel
+    // causes spin-timeouts and GPU page faults (spec 3.1).
+    if unsafe { libc::mlock2(ptr, total_bytes as usize, libc::MLOCK_ONFAULT) } != 0 {
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            libc::munmap(ptr, total_bytes as usize);
+            libc::close(fd);
+        }
+        return Err(format!(
+            "mlock2({total_bytes} B) failed: {err} (ensure LimitMEMLOCK=infinity / ulimit -l unlimited)"
+        ));
+    }
+    unsafe { (binding.rt_host_register)(ptr, total_bytes) };
+    let base_addr = ptr as usize;
+
+    // Fill every planned entry into its disjoint slice of the memfd in parallel.
+    let fill_res: Result<(), String> = entries.par_iter().try_for_each(|e| {
+        let dst =
+            unsafe { std::slice::from_raw_parts_mut((base_addr + e.offset as usize) as *mut u8, e.bytes as usize) };
+        fill_entry(&st, &e.src, e.ne, dst)
+    });
+    if let Err(err) = fill_res {
+        unsafe {
+            (binding.rt_host_unregister)(ptr);
+            libc::munmap(ptr, total_bytes as usize);
+            libc::close(fd);
+        }
+        return Err(err);
+    }
+
+    // Seal memfd against future mappings/resizes (matching `qwen38` arena).
+    if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, SEALS) } != 0 {
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            (binding.rt_host_unregister)(ptr);
+            libc::munmap(ptr, total_bytes as usize);
+            libc::close(fd);
+        }
+        return Err(format!("fcntl(F_ADD_SEALS) failed: {err}"));
+    }
+    let got_seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
+    if got_seals != SEALS {
+        unsafe {
+            (binding.rt_host_unregister)(ptr);
+            libc::munmap(ptr, total_bytes as usize);
+            libc::close(fd);
+        }
+        return Err(format!("arena seals are {got_seals:#x}, expected {SEALS:#x}"));
+    }
+    eprintln!(
+        "qwen4 engine: loaded {:.2} GiB of weights into sealed arena in {:.1} s",
+        total_bytes as f64 / f64::from(1u32 << 30),
+        started.elapsed().as_secs_f64()
+    );
+
+    // Build `Arena` BEFORE fallible `Weights::new` so `Drop` always unregisters, unmaps, and closes `fd` on error.
+    let arena = Arena {
+        ptr: ptr as *mut u8,
+        bytes: total_bytes,
+        fd,
+        unregister: Some(binding.rt_host_unregister),
+    };
+    let mut map = HashMap::with_capacity(entries.len());
+    for e in &entries {
+        map.insert(
+            e.name.clone(),
+            Tensor {
+                kind: e.kind,
+                ne: e.ne,
+                row_bytes: e.row_bytes,
+                d: (base_addr + e.offset as usize) as *const u8,
+            },
+        );
+    }
+    let weights = Weights::new(&map)?;
+    Ok((arena, ple, weights, total_bytes))
+}
+
+fn fill_entry(st: &ShardedSafetensors, src: &LoadSource, ne: [u64; 3], dst: &mut [u8]) -> Result<(), String> {
+    match src {
+        LoadSource::Bf16Raw(name) => {
+            let info = st.get(name).ok_or_else(|| format!("missing tensor {name}"))?;
+            let want_shape: Vec<usize> = if ne[1] > 1 {
+                vec![ne[1] as usize, ne[0] as usize]
+            } else {
+                vec![ne[0] as usize]
+            };
+            if info.dtype != TensorDtype::Bf16 || info.shape != want_shape || info.n_bytes() as usize != dst.len() {
+                return Err(format!(
+                    "{name}: expected BF16 {want_shape:?} ({} B), got {:?} {:?} ({} B)",
+                    dst.len(),
+                    info.dtype,
+                    info.shape,
+                    info.n_bytes()
+                ));
+            }
+            st.read_tensor_into(name, dst).map_err(|e| e.to_string())
+        }
+        LoadSource::Bf16Rows {
+            name,
+            row_start,
+            rows,
+            cols,
+        } => {
+            let info = st.get(name).ok_or_else(|| format!("missing tensor {name}"))?;
+            if info.dtype != TensorDtype::Bf16 {
+                return Err(format!("{name}: expected BF16, got {:?}", info.dtype));
+            }
+            let row_bytes = cols * 2;
+            let want = rows * row_bytes;
+            if dst.len() != want {
+                return Err(format!("{name}: slice dst {} != {want}", dst.len()));
+            }
+            let byte_off = info.start + (*row_start as u64) * (row_bytes as u64);
+            if byte_off + (want as u64) > info.end {
+                return Err(format!("{name}: row slice past tensor end"));
+            }
+            let f = File::open(&st.shard_paths()[info.shard]).map_err(|e| format!("open shard for {name}: {e}"))?;
+            f.read_exact_at(dst, byte_off).map_err(|e| format!("read {name}: {e}"))
+        }
+        LoadSource::Bf16PlusOneF32(name) => {
+            let info = st.get(name).ok_or_else(|| format!("missing tensor {name}"))?;
+            if info.dtype != TensorDtype::Bf16 || (info.n_bytes() as usize) * 2 != dst.len() {
+                return Err(format!(
+                    "{name}: expected BF16 ({} elems), got {:?} ({} B)",
+                    dst.len() / 4,
+                    info.dtype,
+                    info.n_bytes()
+                ));
+            }
+            let mut raw = vec![0u8; info.n_bytes() as usize];
+            st.read_tensor_into(name, &mut raw).map_err(|e| e.to_string())?;
+            for (i, c) in raw.as_chunks::<2>().0.iter().enumerate() {
+                let v = 1.0f32 + bf16_to_f32(u16::from_le_bytes(*c));
+                dst[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            Ok(())
+        }
+        LoadSource::Bf16ToF32(name) => {
+            let info = st.get(name).ok_or_else(|| format!("missing tensor {name}"))?;
+            if info.dtype != TensorDtype::Bf16 || (info.n_bytes() as usize) * 2 != dst.len() {
+                return Err(format!(
+                    "{name}: expected BF16 ({} elems), got {:?} ({} B)",
+                    dst.len() / 4,
+                    info.dtype,
+                    info.n_bytes()
+                ));
+            }
+            let mut raw = vec![0u8; info.n_bytes() as usize];
+            st.read_tensor_into(name, &mut raw).map_err(|e| e.to_string())?;
+            for (i, c) in raw.as_chunks::<2>().0.iter().enumerate() {
+                let v = bf16_to_f32(u16::from_le_bytes(*c));
+                dst[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            Ok(())
+        }
+        LoadSource::NegExpF32(name) => {
+            let info = st.get(name).ok_or_else(|| format!("missing tensor {name}"))?;
+            match info.dtype {
+                TensorDtype::Bf16 if (info.n_bytes() as usize) * 2 == dst.len() => {
+                    let mut raw = vec![0u8; info.n_bytes() as usize];
+                    st.read_tensor_into(name, &mut raw).map_err(|e| e.to_string())?;
+                    for (i, c) in raw.as_chunks::<2>().0.iter().enumerate() {
+                        let v = -bf16_to_f32(u16::from_le_bytes(*c)).exp();
+                        dst[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                    }
+                    Ok(())
+                }
+                TensorDtype::F32 if info.n_bytes() as usize == dst.len() => {
+                    let mut raw = vec![0u8; dst.len()];
+                    st.read_tensor_into(name, &mut raw).map_err(|e| e.to_string())?;
+                    for (i, c) in raw.as_chunks::<4>().0.iter().enumerate() {
+                        let v = -f32::from_le_bytes(*c).exp();
+                        dst[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                    }
+                    Ok(())
+                }
+                other => Err(format!(
+                    "{name}: expected BF16 or F32 ({} elems), got {other:?} ({} B)",
+                    dst.len() / 4,
+                    info.n_bytes()
+                )),
+            }
+        }
+        LoadSource::PackedFp8Experts {
+            layer,
+            proj,
+            rows,
+            cols,
+        } => {
+            let per = rows * cols;
+            for e in 0..EXPERTS as usize {
+                let name = format!("{PREFIX}layers.{layer}.mlp.experts.{e}.{proj}.weight");
+                let info = st.get(&name).ok_or_else(|| format!("missing tensor {name}"))?;
+                if info.dtype != TensorDtype::F8E4M3 || info.shape != [*rows, *cols] {
+                    return Err(format!(
+                        "{name}: expected F8E4M3 [{rows}, {cols}], got {:?} {:?}",
+                        info.dtype, info.shape
+                    ));
+                }
+                let slice = &mut dst[e * per..(e + 1) * per];
+                st.read_tensor_into(&name, slice).map_err(|err| err.to_string())?;
+                // Spec 8.5 fail-fast: reject any E4M3FN NaN byte (0x7F or 0xFF) at load time.
+                if let Some((pos, &code)) = slice.iter().enumerate().find(|(_, b)| (**b & 0x7F) == 0x7F) {
+                    return Err(format!("{name}: E4M3 NaN code 0x{code:02x} at byte {pos}"));
+                }
+            }
+            Ok(())
+        }
+        LoadSource::PackedFp8Scales {
+            layer,
+            proj,
+            s_rows,
+            s_cols,
+        } => {
+            let per = s_rows * s_cols * 4;
+            for e in 0..EXPERTS as usize {
+                let name = format!("{PREFIX}layers.{layer}.mlp.experts.{e}.{proj}.weight_scale_inv");
+                let info = st.get(&name).ok_or_else(|| format!("missing tensor {name}"))?;
+                if info.dtype != TensorDtype::F32 || info.shape != [*s_rows, *s_cols] {
+                    return Err(format!(
+                        "{name}: expected F32 [{s_rows}, {s_cols}], got {:?} {:?}",
+                        info.dtype, info.shape
+                    ));
+                }
+                let slice = &mut dst[e * per..(e + 1) * per];
+                st.read_tensor_into(&name, slice).map_err(|err| err.to_string())?;
+                for (pos, c) in slice.as_chunks::<4>().0.iter().enumerate() {
+                    if !f32::from_le_bytes(*c).is_finite() {
+                        return Err(format!("{name}: non-finite scale at index {pos}"));
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}

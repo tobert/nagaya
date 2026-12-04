@@ -1,0 +1,512 @@
+//! Device scratch pool, stage upload, launch execution (fused/cut), and context advance for Qwen4.
+
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::ffi::{CStr, c_void};
+use std::ops::Range;
+use std::time::Instant;
+
+use crate::binding::{Binding, PassStop, Qwen4Launch, Qwen4Segment};
+use crate::context::{Copy, Qwen4Context};
+use crate::cuts::{ControlTable, CutDevice, Cuts};
+use crate::pass::{self, Builder, Knobs, PassBuffers, Scratch, Seg, Weights};
+use crate::ple::{PLE_HEAD_DIM, PLE_HEADS};
+use crate::stage::Stage;
+
+const SPIN_TIMEOUT: u32 = 2;
+const MAX_FUSED_GRID: i32 = 80;
+
+#[derive(Default)]
+pub(crate) struct Pool {
+    bufs: HashMap<String, (*mut f32, usize)>,
+}
+
+struct PoolScratch<'a> {
+    binding: &'a Binding,
+    pool: &'a mut Pool,
+}
+
+impl Scratch for PoolScratch<'_> {
+    fn get(&mut self, name: &str, floats: usize) -> *mut f32 {
+        if let Some(&(p, n)) = self.pool.bufs.get(name) {
+            assert!(
+                floats <= n,
+                "scratch {name}: asked for {floats} floats, buffer holds {n}"
+            );
+            return p;
+        }
+        let bytes = 4 * floats as u64;
+        let p = unsafe { (self.binding.rt_malloc)(bytes) } as *mut f32;
+        assert!(
+            !p.is_null(),
+            "qwen4_rt_malloc({bytes}) gave no buffer for scratch {name}"
+        );
+        unsafe { (self.binding.rt_memset)(p.cast(), 0, bytes) };
+        self.pool.bufs.insert(name.to_owned(), (p, floats));
+        p
+    }
+}
+
+pub(crate) struct Host {
+    pool: Pool,
+    tokens: *mut i32,
+    head_rows: *mut u32,
+    inv_freq: *mut f32,
+    stages: *mut Stage,
+    stage_cap: usize,
+    pub(crate) max_slot_tokens: u32,
+    pub(crate) control: Option<ControlTable>,
+}
+
+impl Host {
+    pub(crate) unsafe fn new(binding: &Binding, max_slot_tokens: u32) -> Host {
+        let tokens = unsafe { (binding.rt_malloc)(4 * u64::from(pass::MAX_PASS_TOKENS)) } as *mut i32;
+        let head_rows = unsafe { (binding.rt_malloc)(4 * u64::from(pass::MAX_SEGMENTS)) } as *mut u32;
+        assert!(
+            !tokens.is_null() && !head_rows.is_null(),
+            "qwen4_rt_malloc gave no pass buffer"
+        );
+        Host {
+            pool: Pool::default(),
+            tokens,
+            head_rows,
+            inv_freq: std::ptr::null_mut(),
+            stages: std::ptr::null_mut(),
+            stage_cap: 0,
+            max_slot_tokens,
+            control: None,
+        }
+    }
+
+    pub(crate) fn scratch_bytes(&self) -> u64 {
+        let pool_bytes: u64 = self.pool.bufs.values().map(|&(_, n)| 4 * n as u64).sum();
+        let fixed = 4 * u64::from(pass::MAX_PASS_TOKENS)
+            + 4 * u64::from(pass::MAX_SEGMENTS)
+            + if self.inv_freq.is_null() { 0 } else { 128 };
+        let control = if self.control.is_some() {
+            crate::control::LIMIT.table_bytes()
+        } else {
+            0
+        };
+        pool_bytes + fixed + control
+    }
+
+    fn inv_freq(&mut self, binding: &Binding) -> *const f32 {
+        if self.inv_freq.is_null() {
+            let table = pass::inv_freq();
+            let bytes = std::mem::size_of_val(&table) as u64;
+            let p = unsafe { (binding.rt_malloc)(bytes) } as *mut f32;
+            assert!(!p.is_null(), "qwen4_rt_malloc gave no rope table");
+            unsafe { (binding.rt_memcpy)(p.cast(), table.as_ptr().cast(), bytes, Copy::HostToDevice as u32) };
+            self.inv_freq = p;
+        }
+        self.inv_freq
+    }
+
+    fn upload(&mut self, binding: &Binding, stages: &[Stage]) -> *const Stage {
+        if stages.len() > self.stage_cap {
+            if !self.stages.is_null() {
+                unsafe { (binding.rt_host_free)(self.stages.cast()) };
+            }
+            self.stage_cap = stages.len();
+            let bytes = (std::mem::size_of::<Stage>() * self.stage_cap) as u64;
+            self.stages = unsafe { (binding.rt_host_malloc)(bytes) } as *mut Stage;
+            assert!(!self.stages.is_null(), "qwen4_rt_host_malloc gave no stage list");
+        }
+        let bytes = std::mem::size_of_val(stages) as u64;
+        unsafe {
+            (binding.rt_memcpy)(
+                self.stages.cast(),
+                stages.as_ptr().cast(),
+                bytes,
+                Copy::HostToDevice as u32,
+            )
+        };
+        self.stages
+    }
+
+    pub(crate) fn scratch(&mut self, binding: &Binding, name: &str, floats: usize) -> *mut f32 {
+        PoolScratch {
+            binding,
+            pool: &mut self.pool,
+        }
+        .get(name, floats)
+    }
+}
+
+pub(crate) fn segments_problem(segments: &[Qwen4Segment]) -> Option<String> {
+    let n = segments.len();
+    if n == 0 || n > pass::MAX_SEGMENTS as usize {
+        return Some(format!(
+            "{n} segments: a pass takes 1..={} segments",
+            pass::MAX_SEGMENTS
+        ));
+    }
+    let mut total = 0u64;
+    for (i, s) in segments.iter().enumerate() {
+        if s.context.is_null() || s.tokens.is_null() {
+            return Some(format!("segment {i}: no context or no tokens pointer"));
+        }
+        if s.t == 0 {
+            return Some(format!("segment {i} has no tokens"));
+        }
+        total += u64::from(s.t);
+    }
+    if total > u64::from(pass::MAX_PASS_TOKENS) {
+        return Some(format!(
+            "segments of {total} tokens in all: a pass takes 1..={}",
+            pass::MAX_PASS_TOKENS
+        ));
+    }
+    for (i, s) in segments.iter().enumerate() {
+        let c = unsafe { &*(s.context as *const Qwen4Context) };
+        if u64::from(c.n) + u64::from(s.t) > u64::from(c.max) {
+            return Some(format!(
+                "segment {i}: context full: {} + {} tokens past its capacity {}",
+                c.n, s.t, c.max
+            ));
+        }
+    }
+    for i in 0..n {
+        for j in i + 1..n {
+            let (a, b) = unsafe {
+                (
+                    &*(segments[i].context as *const Qwen4Context),
+                    &*(segments[j].context as *const Qwen4Context),
+                )
+            };
+            if a.kv == b.kv || a.idx_keys == b.idx_keys {
+                return Some(format!("segments {i} and {j} share a K/V buffer (one context twice)"));
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LaunchKnobs {
+    pub skip: Option<u32>,
+    pub stall: Option<u32>,
+    pub grid: Option<i32>,
+    pub unfused: bool,
+}
+
+impl LaunchKnobs {
+    pub(crate) fn from(var: impl Fn(&str) -> Option<String>) -> Result<LaunchKnobs, String> {
+        let number = |name: &str| -> Result<Option<u32>, String> {
+            var(name)
+                .map(|value| {
+                    value
+                        .parse::<u32>()
+                        .map_err(|_| format!("{name}={value}: want a stage number"))
+                })
+                .transpose()
+        };
+        let knobs = LaunchKnobs {
+            skip: number("QWEN4_MUTATE_SKIP_BARRIER")?,
+            stall: number("QWEN4_MUTATE_STALL_BARRIER")?,
+            grid: match var("QWEN4_MEGA_GRID") {
+                None => None,
+                Some(value) => match value.parse::<i32>() {
+                    Ok(grid) if grid > 0 => Some(grid),
+                    _ => return Err(format!("QWEN4_MEGA_GRID={value}: want a workgroup count above 0")),
+                },
+            },
+            unfused: matches!(var("QWEN4_UNFUSED").as_deref(), Some("1")),
+        };
+        if knobs.skip.is_some() && knobs.stall.is_some() {
+            return Err("QWEN4_MUTATE_STALL_BARRIER: not with QWEN4_MUTATE_SKIP_BARRIER".to_owned());
+        }
+        Ok(knobs)
+    }
+
+    pub(crate) fn skip_word(&self, n: u32) -> Result<u32, String> {
+        match (self.skip, self.stall) {
+            (Some(stage), _) => Ok(stage),
+            (None, Some(stage)) if stage < n => Ok(0x8000_0000 | stage),
+            (None, Some(stage)) => Err(format!(
+                "QWEN4_MUTATE_STALL_BARRIER={stage}: want a stage in 0..{}",
+                n.saturating_sub(1)
+            )),
+            (None, None) => Ok(u32::MAX),
+        }
+    }
+}
+
+pub(crate) struct PassIn<'a> {
+    pub segments: &'a [Qwen4Segment],
+    pub ple: &'a [f32],
+    pub knobs: Knobs,
+    pub launch: LaunchKnobs,
+    pub cuts: Option<&'a mut Cuts>,
+}
+
+pub(crate) fn launch_ranges(n: usize, cuts: &[usize]) -> Result<Vec<Range<usize>>, String> {
+    let mut ranges = Vec::with_capacity(cuts.len() + 1);
+    let mut start = 0;
+    for &cut in cuts {
+        if cut <= start || cut >= n {
+            return Err(format!("cut at stage {cut} does not fit 0..{n} after {start}"));
+        }
+        ranges.push(start..cut);
+        start = cut;
+    }
+    ranges.push(start..n);
+    Ok(ranges)
+}
+
+fn status_name(binding: &Binding, status: u32) -> String {
+    let name = unsafe { (binding.status_name)(status) };
+    if name.is_null() {
+        return format!("status {status}");
+    }
+    unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned()
+}
+
+fn die(why: &str) -> ! {
+    eprintln!("qwen4 engine: {why}");
+    std::process::abort();
+}
+
+pub(crate) unsafe fn run_pass(
+    binding: &Binding,
+    engine: *mut c_void,
+    host: &mut Host,
+    weights: &Weights,
+    mut input: PassIn<'_>,
+    logits: Option<&mut [f32]>,
+) -> Result<f64, PassStop> {
+    let segments = input.segments;
+    let ns = segments.len();
+    let mut tokens: Vec<i32> = Vec::new();
+    let mut head_rows = Vec::with_capacity(ns);
+    for s in segments {
+        tokens.extend_from_slice(unsafe { std::slice::from_raw_parts(s.tokens, s.t as usize) });
+        head_rows.push(tokens.len() as u32 - 1);
+    }
+    let t = tokens.len() as u32;
+    assert_eq!(input.ple.len(), t as usize * PLE_HEADS * PLE_HEAD_DIM);
+
+    let mut knobs = input.knobs;
+    if let Some(cuts) = input.cuts.as_deref()
+        && cuts.fuse_hc_off()
+    {
+        knobs.fuse_hc = false;
+    }
+
+    let start = Instant::now();
+    unsafe {
+        (binding.rt_memcpy)(
+            host.tokens.cast(),
+            tokens.as_ptr().cast(),
+            4 * u64::from(t),
+            Copy::HostToDevice as u32,
+        );
+        if ns > 1 {
+            (binding.rt_memcpy)(
+                host.head_rows.cast(),
+                head_rows.as_ptr().cast(),
+                4 * ns as u64,
+                Copy::HostToDevice as u32,
+            );
+        }
+    }
+    let ple_emb = host.scratch(binding, "ple_emb", pass::MAX_PASS_TOKENS as usize * pass::EMBD as usize);
+    unsafe {
+        (binding.rt_memcpy)(
+            ple_emb.cast(),
+            input.ple.as_ptr().cast(),
+            std::mem::size_of_val(input.ple) as u64,
+            Copy::HostToDevice as u32,
+        );
+    }
+
+    let inv_freq = host.inv_freq(binding);
+    let max_slot_tokens = host.max_slot_tokens;
+    let segs: Vec<Seg> = segments
+        .iter()
+        .map(|s| Seg {
+            c: s.context as *mut Qwen4Context,
+            t: s.t,
+        })
+        .collect();
+    let want_logits = logits.is_some();
+    let built = {
+        let mut scratch = PoolScratch {
+            binding,
+            pool: &mut host.pool,
+        };
+        let mut builder = Builder {
+            w: weights,
+            scratch: &mut scratch,
+            buffers: PassBuffers {
+                tokens: host.tokens,
+                head_rows: host.head_rows,
+                inv_freq,
+                max_slot_tokens,
+            },
+            knobs,
+        };
+        builder.build(&segs, t, want_logits)
+    }
+    .map_err(PassStop::Refused)?;
+
+    let cut_layers = input.cuts.as_deref().map(Cuts::layers).unwrap_or_default();
+    let cut_stages: Vec<usize> = cut_layers
+        .iter()
+        .map(|&layer| built.layer_ends[layer] as usize)
+        .collect();
+    let ranges = launch_ranges(built.stages.len(), &cut_stages).map_err(PassStop::Refused)?;
+
+    if ranges.len() > 1 && (input.launch.skip.is_some() || input.launch.stall.is_some()) {
+        return Err(PassStop::Refused(format!(
+            "mutation knobs cannot be used on a cut pass ({} launches); unset the knob",
+            ranges.len()
+        )));
+    }
+    let skip_word = input
+        .launch
+        .skip_word(built.stages.len() as u32)
+        .map_err(PassStop::Refused)?;
+
+    let ds = host.upload(binding, &built.stages);
+    let max_grid = unsafe { (binding.max_coop_grid)() };
+    let grid = match input.launch.grid {
+        Some(g) => g.min(max_grid),
+        None => max_grid.min(MAX_FUSED_GRID),
+    };
+    assert!(grid > 0, "max_coop_grid returned {max_grid}");
+
+    let h_buf = host.scratch(binding, "h", pass::MAX_PASS_TOKENS as usize * pass::HC_DIM as usize);
+    let mixed_buf = host.scratch(binding, "mixed", pass::MAX_PASS_TOKENS as usize * pass::EMBD as usize);
+
+    for (idx, range) in ranges.iter().enumerate() {
+        let mut res = Qwen4Launch::default();
+        let slice_ptr = unsafe { ds.add(range.start) };
+        let count = range.len() as u32;
+        if input.launch.unfused {
+            unsafe { (binding.launch_each)(engine, slice_ptr, count, &mut res) };
+        } else {
+            let sw = if ranges.len() == 1 { skip_word } else { u32::MAX };
+            unsafe { (binding.launch_fused)(engine, slice_ptr, count, grid, sw, &mut res) };
+        }
+        if res.status != 0 {
+            if res.status == SPIN_TIMEOUT && res.watchdog_stopped == 0 {
+                let global_stage = range.start + res.site as usize;
+                for s in segments {
+                    unsafe { (*(s.context as *mut Qwen4Context)).poisoned = true };
+                }
+                return Err(PassStop::Stopped(format!(
+                    "qwen4 pass stopped on spin-timeout at stage {global_stage} (wg {}); {} context(s) are poisoned",
+                    res.wg,
+                    segments.len()
+                )));
+            }
+            let name = status_name(binding, res.status);
+            // Device traps pack `(file_id << 16) | line` into `res.site`; spin-timeout / watchdog stops carry a stage index.
+            if res.status == SPIN_TIMEOUT {
+                let global_stage = range.start + res.site as usize;
+                die(&format!(
+                    "pass failed with {name} (status {}) at stage {global_stage} (wg {}, watchdog {})",
+                    res.status, res.wg, res.watchdog_stopped
+                ));
+            } else {
+                let file_id = res.site >> 16;
+                let line = res.site & 0xffff;
+                die(&format!(
+                    "pass failed with {name} (status {}) at trap file {file_id} line {line} (launch {}, wg {}, watchdog {})",
+                    res.status, idx, res.wg, res.watchdog_stopped
+                ));
+            }
+        }
+        if idx < cut_layers.len()
+            && let Some(cuts) = input.cuts.as_deref_mut()
+        {
+            let dev = CutDevice {
+                binding,
+                h: h_buf,
+                mixed: mixed_buf,
+            };
+            if let Err(e) = unsafe { cuts.at_cut(&dev, host.control.as_ref(), cut_layers[idx]) } {
+                for s in segments {
+                    unsafe { (*(s.context as *mut Qwen4Context)).poisoned = true };
+                }
+                return Err(PassStop::Stopped(format!("cut step failed: {e}")));
+            }
+        }
+    }
+
+    if let Some(cuts) = input.cuts.as_deref_mut() {
+        let dev = CutDevice {
+            binding,
+            h: h_buf,
+            mixed: mixed_buf,
+        };
+        if let Err(e) = unsafe { cuts.finish(&dev) } {
+            for s in segments {
+                unsafe { (*(s.context as *mut Qwen4Context)).poisoned = true };
+            }
+            return Err(PassStop::Stopped(format!("cut finish failed: {e}")));
+        }
+    }
+
+    // Advance context state ONLY after all launches succeeded.
+    for s in segments {
+        let c = unsafe { &mut *(s.context as *mut Qwen4Context) };
+        let seg_toks = unsafe { std::slice::from_raw_parts(s.tokens, s.t as usize) };
+        match seg_toks.len() {
+            0 => {}
+            1 => {
+                c.ple_hist[0] = c.ple_hist[1];
+                c.ple_hist[1] = seg_toks[0];
+            }
+            n => {
+                c.ple_hist[0] = seg_toks[n - 2];
+                c.ple_hist[1] = seg_toks[n - 1];
+            }
+        }
+        c.n += s.t;
+        c.pooled_n = c.n / crate::spec::IDX_COMPRESS_RATIO;
+    }
+
+    if let Some(dst) = logits {
+        let row = pass::VOCAB as usize;
+        assert_eq!(dst.len(), ns * row);
+        let src = host.scratch(binding, "logits", pass::MAX_SEGMENTS as usize * row);
+        unsafe {
+            (binding.rt_memcpy)(
+                dst.as_mut_ptr().cast(),
+                src.cast(),
+                std::mem::size_of_val(dst) as u64,
+                Copy::DeviceToHost as u32,
+            );
+        }
+    }
+
+    Ok(start.elapsed().as_secs_f64() * 1000.0)
+}
+
+/// Populate `idx_pooled` for blocks `0..c.n/4` on a restored context.
+pub(crate) unsafe fn pool_context(
+    binding: &Binding,
+    engine: *mut c_void,
+    host: &mut Host,
+    weights: &Weights,
+    c: &Qwen4Context,
+) {
+    let inv_freq = host.inv_freq(binding);
+    let stages = pass::pool_stages(weights, c, inv_freq);
+    if stages.is_empty() {
+        return;
+    }
+    let ds = host.upload(binding, &stages);
+    let max_grid = unsafe { (binding.max_coop_grid)() };
+    let grid = max_grid.min(MAX_FUSED_GRID);
+    let mut res = Qwen4Launch::default();
+    unsafe { (binding.launch_fused)(engine, ds, stages.len() as u32, grid, u32::MAX, &mut res) };
+    if res.status != 0 {
+        let name = status_name(binding, res.status);
+        die(&format!("pool_context failed with {name} at stage {}", res.site));
+    }
+}

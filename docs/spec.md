@@ -1919,9 +1919,9 @@ The nagaya runs the canary again before the engine is ready, with no tolerance. 
 nagaya exit with code 3, "do not restart" (10.4). After start, a mismatch marks the engine fatal (8.2), and the
 process continues with its other engines.
 
-Built for the Qwen3.8 engine and the two Beat This! engines (11.19). Each runs its canary at each load and compares it
-with a table of records. Any other engine gives an empty `canary_hash` and runs no canary. The process runs no canary
-through the `Engine` trait.
+Built for the Qwen3.8 engine, the Qwen4 engine (`mk-qwen4-gfx1151`), and the two Beat This! engines (11.19). Each runs
+its canary at each load and compares it with a table of records. Any other engine gives an empty `canary_hash` and runs
+no canary. The process runs no canary through the `Engine` trait.
 
 **The canary of the Beat This! engines.** Decided 2026-11-26.
 

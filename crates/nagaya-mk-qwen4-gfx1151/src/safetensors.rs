@@ -257,7 +257,7 @@ fn open_shard_header(path: &Path, shard_idx: usize) -> Result<(File, BTreeMap<St
     file.read_exact_at(&mut len_buf, 0)
         .map_err(|e| err(format!("cannot read header length: {e}")))?;
     let header_len = u64::from_le_bytes(len_buf);
-    if header_len > 100 << 20 || 8 + header_len > size {
+    if header_len > (100 << 20) || 8 + header_len > size {
         return Err(err(format!("header length {header_len} does not fit file size {size}")));
     }
     let mut header = vec![0u8; header_len as usize];
@@ -329,8 +329,12 @@ fn open_shard_header(path: &Path, shard_idx: usize) -> Result<(File, BTreeMap<St
                 expected_bytes
             )));
         }
-        let start = data_base + rel_start;
-        let end = data_base + rel_end;
+        let start = data_base
+            .checked_add(rel_start)
+            .ok_or_else(|| err(format!("tensor {name:?} start offset overflows u64")))?;
+        let end = data_base
+            .checked_add(rel_end)
+            .ok_or_else(|| err(format!("tensor {name:?} end offset overflows u64")))?;
         if end > size {
             return Err(err(format!(
                 "tensor {name:?} range [{start}, {end}) extends past file size {size}"
@@ -418,6 +422,42 @@ mod tests {
         let st = ShardedSafetensors::open_dir(dir.path()).unwrap();
         assert_eq!(st.shard_count(), 2);
         let summary = st.summarize_bytes();
+        assert_eq!(summary.ple_table, 8);
+        assert_eq!(summary.text_resident, 8);
+
+        // Verify overlapping tensor byte ranges are rejected.
+        let bad = dir.path().join("overlap.safetensors");
+        write_shard(
+            &bad,
+            serde_json::json!({
+                "a": { "dtype": "F8_E4M3", "shape": [4], "data_offsets": [0, 4] },
+                "b": { "dtype": "F8_E4M3", "shape": [4], "data_offsets": [2, 6] }
+            }),
+            &[0u8; 8],
+        );
+        let err = open_shard_header(&bad, 0).expect_err("overlapping tensors must be rejected");
+        assert!(err.to_string().contains("overlap"), "{err}");
+
+        // Verify inverted offsets and unsupported dtypes are rejected.
+        let bad_inv = dir.path().join("inv.safetensors");
+        write_shard(
+            &bad_inv,
+            serde_json::json!({
+                "a": { "dtype": "F8_E4M3", "shape": [4], "data_offsets": [4, 2] }
+            }),
+            &[0u8; 8],
+        );
+        assert!(open_shard_header(&bad_inv, 0).is_err());
+
+        let bad_dt = dir.path().join("dt.safetensors");
+        write_shard(
+            &bad_dt,
+            serde_json::json!({
+                "a": { "dtype": "F64", "shape": [1], "data_offsets": [0, 8] }
+            }),
+            &[0u8; 8],
+        );
+        assert!(open_shard_header(&bad_dt, 0).is_err());
         assert_eq!(summary.total, 16);
         assert_eq!(summary.ple_table, 8);
         assert_eq!(summary.text_resident, 8);

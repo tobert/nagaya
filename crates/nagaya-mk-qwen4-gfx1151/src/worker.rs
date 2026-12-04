@@ -1,0 +1,1668 @@
+//! The single worker thread that owns the HIP device and makes every Qwen4 engine call (spec 3.2, 3.3).
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, mpsc};
+
+use nagaya_abi::{ControlItem, Identity, Limits};
+
+use crate::arena::{self, Arena, PleMmap};
+use crate::binding::{self, Binding, PassStop, Qwen4Segment};
+use crate::canary;
+use crate::control::{SegmentShape, TapSet};
+use crate::cuts::{ControlTable, Cuts};
+use crate::gpu_host::{self, Host, LaunchKnobs, PassIn};
+use crate::pass::{Knobs, Weights};
+use crate::safetensors::ShardedSafetensors;
+use crate::spec::{self, SlotClass};
+
+/// Failure kind of `Qwen4Error` (spec 10.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Qwen4ErrorKind {
+    /// Any failure that a restart might resolve.
+    Other,
+    /// Canary hash mismatch or missing record (spec 8.1); restart will not change it.
+    Canary,
+}
+
+/// An error from the Qwen4 engine binding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Qwen4Error {
+    message: String,
+    kind: Qwen4ErrorKind,
+}
+
+impl Qwen4Error {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            kind: Qwen4ErrorKind::Other,
+        }
+    }
+
+    pub fn canary(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            kind: Qwen4ErrorKind::Canary,
+        }
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    pub fn kind(&self) -> Qwen4ErrorKind {
+        self.kind
+    }
+}
+
+impl fmt::Display for Qwen4Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Qwen4Error {}
+
+impl From<String> for Qwen4Error {
+    fn from(message: String) -> Self {
+        Self::new(message)
+    }
+}
+
+/// Location of a sharded `Qwen/Qwen4-35B-A3B-FP8` safetensors model directory (`QWEN4_MODEL_DIR`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Qwen4Paths {
+    pub model_dir: PathBuf,
+}
+
+impl Qwen4Paths {
+    /// Read the model directory from `QWEN4_MODEL_DIR`.
+    pub fn from_env() -> Result<Self, Qwen4Error> {
+        let dir = std::env::var_os("QWEN4_MODEL_DIR").ok_or_else(|| {
+            Qwen4Error::new("QWEN4_MODEL_DIR is not set; point it at a Qwen4-35B-A3B-FP8 safetensors directory")
+        })?;
+        if dir.is_empty() {
+            return Err(Qwen4Error::new(
+                "QWEN4_MODEL_DIR is empty; point it at a Qwen4-35B-A3B-FP8 safetensors directory",
+            ));
+        }
+        Ok(Self {
+            model_dir: PathBuf::from(dir),
+        })
+    }
+
+    /// Construct from an explicit model directory path.
+    pub fn from_dir(model_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            model_dir: model_dir.into(),
+        }
+    }
+
+    /// Validate that the model directory exists, `config.json` matches Qwen4-35B-A3B-FP8,
+    /// `model.safetensors.index.json` and shard headers open cleanly, and tokenizer files exist.
+    pub fn validate(&self) -> Result<(spec::ModelConfig, usize), Qwen4Error> {
+        if !self.model_dir.is_dir() {
+            return Err(Qwen4Error::new(format!(
+                "QWEN4_MODEL_DIR {} is not a directory",
+                self.model_dir.display()
+            )));
+        }
+        let cfg_path = self.model_dir.join("config.json");
+        let cfg_bytes =
+            std::fs::read(&cfg_path).map_err(|e| Qwen4Error::new(format!("read {}: {e}", cfg_path.display())))?;
+        let cfg = spec::ModelConfig::from_json(&cfg_bytes).map_err(Qwen4Error::new)?;
+        if cfg.fp8_block_size != Some([128, 128]) {
+            return Err(Qwen4Error::new(format!(
+                "expected FP8 [128, 128] checkpoint in {}, got {:?}",
+                self.model_dir.display(),
+                cfg.fp8_block_size
+            )));
+        }
+        let st = ShardedSafetensors::open_dir(&self.model_dir).map_err(|e| Qwen4Error::new(e.to_string()))?;
+        let shard_count = st.shard_paths().len();
+        for req in ["tiktoken.model", "tokenizer_config.json"] {
+            let p = self.model_dir.join(req);
+            if !p.is_file() {
+                return Err(Qwen4Error::new(format!(
+                    "required tokenizer file {} is missing",
+                    p.display()
+                )));
+            }
+        }
+        Ok((cfg, shard_count))
+    }
+}
+
+/// Facts learned from the opened engine.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Spec {
+    pub identity: Identity,
+    pub limits: Limits,
+    pub pass_scratch: u64,
+    pub canary_key: canary::Key,
+}
+
+const POISONED: &str = "the context is poisoned; free it";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Call {
+    Ok,
+    Refused(String),
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PassProblem {
+    pub message: String,
+    pub poison: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PassRequest {
+    pub contexts: Vec<u64>,
+    pub lens: Vec<u32>,
+    pub tokens: Vec<i32>,
+    pub want_logits: bool,
+    pub wants: Vec<bool>,
+    pub control: Vec<Vec<ControlItem>>,
+    pub taps: TapSet,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PassReply {
+    pub ms: f64,
+    pub logits: Option<Vec<u8>>,
+    pub taps: Vec<(&'static str, Vec<u8>)>,
+}
+
+struct Reload {
+    paths: Qwen4Paths,
+    digest: String,
+    arena_bytes: u64,
+}
+
+struct Context {
+    ptr: *mut c_void,
+    capacity: u32,
+    restored_kv: u32,
+    restored_idx: u32,
+    restored_ple: bool,
+}
+
+/// Device and host memory readings observed while creating one slot class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClassReading {
+    pub class: SlotClass,
+    pub declared: u64,
+    pub device: u64,
+    pub available_before: Option<u64>,
+    pub available_after: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Pool {
+    pub ids: Vec<u64>,
+    pub readings: Vec<ClassReading>,
+}
+
+struct ThreadState {
+    binding: Binding,
+    engine: *mut c_void,
+    ple: Option<PleMmap>,
+    _arena: Option<Arena>,
+    weights: Option<Weights>,
+    host: Option<Host>,
+    contexts: HashMap<u64, Context>,
+    next_id: u64,
+    fast_mm: bool,
+    reload: Option<Reload>,
+    load_canary: Option<Result<canary::Report, String>>,
+}
+
+enum Command {
+    Open {
+        classes: Vec<SlotClass>,
+        reply: mpsc::Sender<Result<Pool, String>>,
+    },
+    Free {
+        ids: Vec<u64>,
+        reply: mpsc::Sender<()>,
+    },
+    N {
+        id: u64,
+        reply: mpsc::Sender<Result<u32, String>>,
+    },
+    Max {
+        id: u64,
+        reply: mpsc::Sender<Result<u32, String>>,
+    },
+    OwnsKv {
+        id: u64,
+        reply: mpsc::Sender<Result<bool, String>>,
+    },
+    Poisoned {
+        id: u64,
+        reply: mpsc::Sender<Result<bool, String>>,
+    },
+    Read {
+        id: u64,
+        part: u32,
+        len: usize,
+        reply: mpsc::Sender<Result<Vec<u8>, Call>>,
+    },
+    Write {
+        id: u64,
+        part: u32,
+        bytes: Vec<u8>,
+        reply: mpsc::Sender<Call>,
+    },
+    CellsWrite {
+        id: u64,
+        part: u32,
+        n: u32,
+        bytes: Vec<u8>,
+        reply: mpsc::Sender<Call>,
+    },
+    SetN {
+        id: u64,
+        n: u32,
+        reply: mpsc::Sender<Call>,
+    },
+    Seal {
+        id: u64,
+        reply: mpsc::Sender<Call>,
+    },
+    Clear {
+        id: u64,
+        reply: mpsc::Sender<Call>,
+    },
+    Pass {
+        request: PassRequest,
+        reply: mpsc::Sender<Result<PassReply, PassProblem>>,
+    },
+    PartBytes {
+        part: u32,
+        n: u32,
+        reply: mpsc::Sender<u64>,
+    },
+    ControlWrite {
+        index: u32,
+        bytes: Vec<u8>,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+    Load {
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+    Unload {
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+    LoadCanary {
+        reply: mpsc::Sender<Result<canary::Report, String>>,
+    },
+    Canary {
+        reply: mpsc::Sender<Result<canary::Report, String>>,
+    },
+}
+
+pub(crate) struct Worker {
+    sender: Mutex<mpsc::Sender<Command>>,
+    spec: Spec,
+    paths: Qwen4Paths,
+    classes: Vec<SlotClass>,
+    handles: Mutex<usize>,
+}
+
+impl Worker {
+    pub fn spec(&self) -> &Spec {
+        &self.spec
+    }
+
+    pub fn paths(&self) -> &Qwen4Paths {
+        &self.paths
+    }
+
+    pub fn classes(&self) -> &[SlotClass] {
+        &self.classes
+    }
+
+    fn ask<T>(&self, make: impl FnOnce(mpsc::Sender<T>) -> Command) -> Option<T> {
+        let (reply, answer) = mpsc::channel();
+        let sender = self.sender.lock().ok()?;
+        sender.send(make(reply)).ok()?;
+        drop(sender);
+        answer.recv().ok()
+    }
+
+    pub fn acquire(&self) -> Result<(), Qwen4Error> {
+        let mut handles = self.handles.lock().expect("engine handles lock poisoned");
+        if *handles == 0 {
+            self.ask(|reply| Command::Load { reply })
+                .unwrap_or_else(|| Err("the Qwen4 engine worker stopped; restart the process".to_owned()))
+                .map_err(Qwen4Error::from)?;
+        }
+        *handles += 1;
+        Ok(())
+    }
+
+    pub fn acquire_checked(&self, check: canary::CanaryCheck) -> Result<canary::Report, Qwen4Error> {
+        self.acquire()?;
+        let run = self
+            .ask(|reply| Command::LoadCanary { reply })
+            .unwrap_or_else(|| Err("the Qwen4 engine worker stopped; restart the process".to_owned()));
+        match canary::verify(check, &self.spec.canary_key, &run) {
+            Ok(()) => Ok(run.expect("a verified canary has a report")),
+            Err(error) => {
+                self.release();
+                Err(error)
+            }
+        }
+    }
+
+    pub fn release(&self) {
+        let Ok(mut handles) = self.handles.lock() else {
+            eprintln!("qwen4 engine: handles lock poisoned during release");
+            return;
+        };
+        let Some(next) = handles.checked_sub(1) else {
+            eprintln!("qwen4 engine: release called with 0 active handles");
+            return;
+        };
+        *handles = next;
+        if *handles == 0
+            && let Some(Err(error)) = self.ask(|reply| Command::Unload { reply })
+        {
+            eprintln!("qwen4 engine: could not free weights during release: {error}");
+        }
+    }
+
+    pub fn open_states(&self, classes: &[SlotClass]) -> Result<Pool, Qwen4Error> {
+        let classes = classes.to_vec();
+        self.ask(|reply| Command::Open { classes, reply })
+            .unwrap_or_else(|| Err("the Qwen4 engine worker stopped; restart the process".to_owned()))
+            .map_err(Qwen4Error::from)
+    }
+
+    pub fn free_states(&self, ids: Vec<u64>) {
+        if ids.is_empty() {
+            return;
+        }
+        let _ = self.ask(|reply| Command::Free { ids, reply });
+    }
+
+    pub fn n(&self, id: u64) -> Result<u32, Qwen4Error> {
+        self.ask(|reply| Command::N { id, reply })
+            .unwrap_or_else(|| Err("the Qwen4 engine worker stopped; restart the process".to_owned()))
+            .map_err(Qwen4Error::from)
+    }
+
+    pub fn max(&self, id: u64) -> Result<u32, Qwen4Error> {
+        self.ask(|reply| Command::Max { id, reply })
+            .unwrap_or_else(|| Err("the Qwen4 engine worker stopped; restart the process".to_owned()))
+            .map_err(Qwen4Error::from)
+    }
+
+    pub fn owns_kv(&self, id: u64) -> Result<bool, Qwen4Error> {
+        self.ask(|reply| Command::OwnsKv { id, reply })
+            .unwrap_or_else(|| Err("the Qwen4 engine worker stopped; restart the process".to_owned()))
+            .map_err(Qwen4Error::from)
+    }
+
+    pub fn poisoned(&self, id: u64) -> Result<bool, Qwen4Error> {
+        self.ask(|reply| Command::Poisoned { id, reply })
+            .unwrap_or_else(|| Err("the Qwen4 engine worker stopped; restart the process".to_owned()))
+            .map_err(Qwen4Error::from)
+    }
+
+    pub fn read(&self, id: u64, part: usize, len: usize) -> Result<Vec<u8>, Call> {
+        let part = part_id(part)?;
+        self.ask(|reply| Command::Read { id, part, len, reply })
+            .unwrap_or_else(|| {
+                Err(Call::Failed(
+                    "the Qwen4 engine worker stopped; restart the process".to_owned(),
+                ))
+            })
+    }
+
+    pub fn write(&self, id: u64, part: usize, bytes: Vec<u8>) -> Call {
+        let part = match part_id(part) {
+            Ok(part) => part,
+            Err(call) => return call,
+        };
+        self.ask(|reply| Command::Write { id, part, bytes, reply })
+            .unwrap_or_else(|| Call::Failed("the Qwen4 engine worker stopped; restart the process".to_owned()))
+    }
+
+    pub fn cells_write(&self, id: u64, part: usize, n: u32, bytes: Vec<u8>) -> Call {
+        let part = match part_id(part) {
+            Ok(part) => part,
+            Err(call) => return call,
+        };
+        self.ask(|reply| Command::CellsWrite {
+            id,
+            part,
+            n,
+            bytes,
+            reply,
+        })
+        .unwrap_or_else(|| Call::Failed("the Qwen4 engine worker stopped; restart the process".to_owned()))
+    }
+
+    pub fn set_n(&self, id: u64, n: u32) -> Call {
+        self.ask(|reply| Command::SetN { id, n, reply })
+            .unwrap_or_else(|| Call::Failed("the Qwen4 engine worker stopped; restart the process".to_owned()))
+    }
+
+    pub fn seal(&self, id: u64) -> Call {
+        self.ask(|reply| Command::Seal { id, reply })
+            .unwrap_or_else(|| Call::Failed("the Qwen4 engine worker stopped; restart the process".to_owned()))
+    }
+
+    pub fn clear(&self, id: u64) -> Call {
+        self.ask(|reply| Command::Clear { id, reply })
+            .unwrap_or_else(|| Call::Failed("the Qwen4 engine worker stopped; restart the process".to_owned()))
+    }
+
+    pub fn pass(&self, request: PassRequest) -> Result<PassReply, PassProblem> {
+        self.ask(|reply| Command::Pass { request, reply }).unwrap_or_else(|| {
+            Err(PassProblem {
+                message: "the Qwen4 engine worker stopped; restart the process".to_owned(),
+                poison: false,
+            })
+        })
+    }
+
+    pub fn canary(&self) -> Result<canary::Report, Qwen4Error> {
+        self.ask(|reply| Command::Canary { reply })
+            .unwrap_or_else(|| Err("the Qwen4 engine worker stopped; restart the process".to_owned()))
+            .map_err(Qwen4Error::from)
+    }
+
+    pub fn part_bytes(&self, part: u32, n: u32) -> Option<u64> {
+        self.ask(|reply| Command::PartBytes { part, n, reply })
+    }
+
+    pub fn control_write(&self, index: u32, bytes: Vec<u8>) -> Result<(), String> {
+        self.ask(|reply| Command::ControlWrite { index, bytes, reply })
+            .unwrap_or_else(|| Err("the Qwen4 engine worker stopped; restart the process".to_owned()))
+    }
+}
+
+fn part_id(part: usize) -> Result<u32, Call> {
+    u32::try_from(part)
+        .map_err(|_| Call::Refused(format!("the Qwen4 engine has no part {part}; use a part from 0 to 5")))
+}
+
+/// Start the singleton worker thread and load the Qwen4 engine.
+pub(crate) fn start(paths: Qwen4Paths, classes: Vec<SlotClass>) -> Result<Arc<Worker>, Qwen4Error> {
+    paths.validate()?;
+    let arena_bytes = arena::planned_arena_bytes();
+    spec::limits(arena_bytes, &classes).map_err(Qwen4Error::new)?;
+    check_memory(arena_bytes)?;
+
+    let (sender, receiver) = mpsc::channel();
+    let (ready, first) = mpsc::channel();
+    let thread_paths = paths.clone();
+    let thread_classes = classes.clone();
+    std::thread::Builder::new()
+        .name("qwen4-engine".to_owned())
+        .spawn(move || match ThreadState::open(&thread_paths, &thread_classes) {
+            Ok((state, spec)) => {
+                if ready.send(Ok(spec)).is_ok() {
+                    state.run(receiver);
+                }
+            }
+            Err(error) => {
+                let _ = ready.send(Err(error));
+            }
+        })
+        .map_err(|error| Qwen4Error::new(format!("start the Qwen4 engine worker: {error}")))?;
+
+    let spec = first
+        .recv()
+        .map_err(|error| Qwen4Error::new(format!("the Qwen4 engine worker did not answer: {error}")))??;
+    Ok(Arc::new(Worker {
+        sender: Mutex::new(sender),
+        spec,
+        paths,
+        classes,
+        handles: Mutex::new(0),
+    }))
+}
+
+/// Describe `Identity` and `Limits` without opening a GPU or loading weights (spec 11.1).
+pub(crate) fn describe(
+    paths: &Qwen4Paths,
+    classes: &[SlotClass],
+    check: canary::CanaryCheck,
+) -> Result<(Identity, Limits), Qwen4Error> {
+    let (_, shard_count) = paths.validate()?;
+    let digest = arena::spot_digest(&paths.model_dir).map_err(Qwen4Error::new)?;
+    let fast_mm = fast_mm()?;
+    let (_, build) = binding::linked().map_err(Qwen4Error::new)?;
+    let text = spec::text_facts(&paths.model_dir).map_err(Qwen4Error::new)?;
+    let arena_bytes = arena::planned_arena_bytes();
+    let key = canary::Key {
+        checkpoint: digest.clone(),
+        fast_mm,
+    };
+    let canary_hash = canary::identity_hash(check, &key)?;
+    let limits = spec::limits(arena_bytes, classes).map_err(Qwen4Error::new)?;
+    Ok((
+        spec::identity(
+            &paths.model_dir,
+            shard_count,
+            &build,
+            fast_mm,
+            &digest,
+            &text,
+            &canary_hash,
+        ),
+        limits,
+    ))
+}
+
+fn fast_mm() -> Result<bool, Qwen4Error> {
+    match std::env::var("QWEN4_FAST_MM") {
+        Ok(value) => fast_mm_from(Some(&value)),
+        Err(std::env::VarError::NotPresent) => fast_mm_from(None),
+        Err(error) => Err(Qwen4Error::new(format!("QWEN4_FAST_MM: {error}"))),
+    }
+}
+
+fn fast_mm_from(value: Option<&str>) -> Result<bool, Qwen4Error> {
+    match value {
+        Some("1") | None => Ok(true),
+        Some("0") => Ok(false),
+        Some(other) => Err(Qwen4Error::new(format!("QWEN4_FAST_MM={other}: want 0 or 1"))),
+    }
+}
+
+fn env_text(name: &str) -> Option<String> {
+    std::env::var_os(name).map(|value| value.into_string().unwrap_or_else(|_| "<not UTF-8>".to_owned()))
+}
+
+fn watchdog_deadline(value: Option<&str>) -> Result<f64, Qwen4Error> {
+    let Some(value) = value else {
+        return Ok(10.0);
+    };
+    match value.parse::<f64>() {
+        Ok(seconds) if seconds > 0.0 && seconds <= 3600.0 => Ok(seconds),
+        _ => Err(Qwen4Error::new(format!(
+            "QWEN4_WATCHDOG_DEADLINE_S={value}: want seconds in (0, 3600]"
+        ))),
+    }
+}
+
+/// Host safety floor: keep 12 GiB of MemAvailable free (spec 4.7).
+const MEMORY_FLOOR: u64 = 12 << 30;
+
+fn memory_problem(what: &str, available: u64, needed: u64) -> Result<(), String> {
+    if available < needed.saturating_add(MEMORY_FLOOR) {
+        return Err(format!(
+            "{what} takes {needed} bytes in memory, but only {available} bytes are available and the floor is \
+             {MEMORY_FLOOR}; free memory or use fewer/smaller slots"
+        ));
+    }
+    Ok(())
+}
+
+fn mem_available() -> Result<u64, Qwen4Error> {
+    let text =
+        std::fs::read_to_string("/proc/meminfo").map_err(|error| Qwen4Error::new(format!("/proc/meminfo: {error}")))?;
+    text.lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(|kilobytes| kilobytes * 1024)
+        .ok_or_else(|| Qwen4Error::new("/proc/meminfo has no MemAvailable"))
+}
+
+fn check_memory(needed: u64) -> Result<(), Qwen4Error> {
+    memory_problem("the Qwen4 weight arena", mem_available()?, needed).map_err(Qwen4Error::new)
+}
+
+fn open_memory_problem(needed: u64, available: u64, freed: u64) -> Result<(), String> {
+    if available.saturating_add(freed) >= needed.saturating_add(MEMORY_FLOOR) {
+        return Ok(());
+    }
+    Err(format!(
+        "the Qwen4 engine needs {needed} bytes in memory, but only {available} bytes are available, the unload frees \
+         at most {freed} bytes, and the floor is {MEMORY_FLOOR} bytes; unload other engines or free memory"
+    ))
+}
+
+/// Memory/checkpoint pre-check before starting an open (spec 3.3b).
+pub(crate) fn open_problem(paths: &Qwen4Paths, classes: &[SlotClass], freed: u64) -> Option<String> {
+    if let Err(error) = paths.validate() {
+        return Some(error.to_string());
+    }
+    let arena_bytes = arena::planned_arena_bytes();
+    let limits = match spec::limits(arena_bytes, classes) {
+        Ok(l) => l,
+        Err(e) => return Some(e),
+    };
+    let needed: u64 = limits.memory.mandatory.iter().map(|t| t.bytes).sum();
+    match mem_available() {
+        Ok(available) => open_memory_problem(needed, available, freed).err(),
+        Err(error) => Some(error.to_string()),
+    }
+}
+
+fn taken_bytes(before: u64, after: u64, what: &str) -> Result<u64, String> {
+    before.checked_sub(after).ok_or_else(|| {
+        format!(
+            "the free device memory grew from {before} to {after} bytes while the engine made {what}; \
+             stop any other GPU client"
+        )
+    })
+}
+
+fn remake_context(
+    old: *mut c_void,
+    capacity: u32,
+    free: impl Fn(*mut c_void),
+    new: impl FnOnce(u32) -> *mut c_void,
+    max: impl FnOnce(*mut c_void) -> u32,
+) -> Result<*mut c_void, String> {
+    free(old);
+    let ptr = new(capacity);
+    if ptr.is_null() {
+        return Err(format!(
+            "the Qwen4 engine made no context of {capacity} tokens; the slot has no context now"
+        ));
+    }
+    let made = max(ptr);
+    if made != capacity {
+        free(ptr);
+        return Err(format!(
+            "the Qwen4 engine made a context of {made} tokens, not {capacity}; the slot has no context now"
+        ));
+    }
+    Ok(ptr)
+}
+
+fn open_contexts(
+    count: u32,
+    capacity: u32,
+    mut new: impl FnMut(u32) -> *mut c_void,
+    mut max: impl FnMut(*mut c_void) -> u32,
+    mut free: impl FnMut(*mut c_void),
+) -> Result<Vec<(*mut c_void, u32)>, String> {
+    let mut made: Vec<(*mut c_void, u32)> = Vec::new();
+    for _ in 0..count {
+        let ptr = new(capacity);
+        if ptr.is_null() {
+            for (ptr, _) in made.drain(..) {
+                free(ptr);
+            }
+            return Err(format!("the Qwen4 engine made no context of {capacity} tokens"));
+        }
+        let max_tokens = max(ptr);
+        made.push((ptr, max_tokens));
+    }
+    Ok(made)
+}
+
+fn probe_shapes(capacity: u32) -> [(u32, bool); 2] {
+    let rest = capacity
+        .checked_sub(1)
+        .expect("probe context holds at least two tokens");
+    [(1, false), (rest, true)]
+}
+
+impl ThreadState {
+    fn open(paths: &Qwen4Paths, classes: &[SlotClass]) -> Result<(Self, Spec), Qwen4Error> {
+        let (_, shard_count) = paths.validate()?;
+        let digest = arena::spot_digest(&paths.model_dir).map_err(Qwen4Error::new)?;
+        let fast_mm = fast_mm()?;
+        let (binding, build) = binding::linked().map_err(Qwen4Error::new)?;
+        if let Some(problem) = spec::parts_problem(
+            |part| unsafe { (binding.state_bytes)(part) },
+            |part, n| unsafe { (binding.part_bytes)(part, n) },
+        ) {
+            return Err(Qwen4Error::new(problem));
+        }
+
+        let text = spec::text_facts(&paths.model_dir).map_err(Qwen4Error::new)?;
+        let (arena, ple, weights, arena_bytes) = arena::load(&paths.model_dir, &binding).map_err(Qwen4Error::new)?;
+        let deadline = watchdog_deadline(env_text("QWEN4_WATCHDOG_DEADLINE_S").as_deref())?;
+        let engine = unsafe { (binding.engine_open)(deadline) };
+        if engine.is_null() {
+            return Err(Qwen4Error::new("qwen4_engine_open returned no engine"));
+        }
+        let max_slot_tokens = spec::max_slot_tokens(classes);
+        let host = unsafe { Host::new(&binding, max_slot_tokens) };
+
+        let mut state = Self {
+            binding,
+            engine,
+            ple: Some(ple),
+            _arena: Some(arena),
+            weights: Some(weights),
+            host: Some(host),
+            contexts: HashMap::new(),
+            next_id: 0,
+            fast_mm,
+            reload: Some(Reload {
+                paths: paths.clone(),
+                digest: digest.clone(),
+                arena_bytes,
+            }),
+            load_canary: None,
+        };
+
+        let pass_scratch = state.measure_pass_scratch().map_err(Qwen4Error::new)?;
+        spec::scratch_problem(max_slot_tokens, pass_scratch).map_err(Qwen4Error::new)?;
+        state.make_control_table();
+        state.run_load_canary();
+
+        let canary_key = canary::Key {
+            checkpoint: digest.clone(),
+            fast_mm,
+        };
+        let canary_hash = canary::record(&canary_key).unwrap_or_default();
+        let identity = spec::identity(
+            &paths.model_dir,
+            shard_count,
+            &build,
+            fast_mm,
+            &digest,
+            &text,
+            canary_hash,
+        );
+        let limits = spec::limits(arena_bytes, classes).map_err(Qwen4Error::new)?;
+        Ok((
+            state,
+            Spec {
+                identity,
+                limits,
+                pass_scratch,
+                canary_key,
+            },
+        ))
+    }
+
+    fn load_again(&mut self) -> Result<(), String> {
+        if self.weights.is_some() {
+            return Ok(());
+        }
+        let Some(reload) = &self.reload else {
+            return Err("this engine has no checkpoint to reload".to_owned());
+        };
+        reload.paths.validate().map_err(|e| e.to_string())?;
+        check_memory(reload.arena_bytes).map_err(|e| e.to_string())?;
+        let digest = arena::spot_digest(&reload.paths.model_dir)?;
+        if digest != reload.digest {
+            return Err(
+                "the Qwen4 checkpoint changed since the first load, and the identity names the first one; \
+                 restart the process"
+                    .to_owned(),
+            );
+        }
+        let (arena, ple, weights, arena_bytes) = arena::load(&reload.paths.model_dir, &self.binding)?;
+        if arena_bytes != reload.arena_bytes {
+            return Err(format!(
+                "reloaded arena has {arena_bytes} bytes, first load had {}; restart the process",
+                reload.arena_bytes
+            ));
+        }
+        self.ple = Some(ple);
+        self._arena = Some(arena);
+        self.weights = Some(weights);
+        self.run_load_canary();
+        Ok(())
+    }
+
+    fn run_load_canary(&mut self) {
+        canary::count_load_run();
+        self.load_canary = Some(self.run_canary());
+    }
+
+    fn unload(&mut self) -> Result<(), String> {
+        if !self.contexts.is_empty() {
+            return Err(format!(
+                "{} contexts are still open; free them before unloading weights",
+                self.contexts.len()
+            ));
+        }
+        self.weights = None;
+        self.ple = None;
+        self._arena = None;
+        Ok(())
+    }
+
+    fn free_device_bytes(&self) -> Result<u64, String> {
+        let mut free = 0usize;
+        let mut total = 0usize;
+        let code = unsafe { (self.binding.mem_get_info)(&mut free, &mut total) };
+        if code != 0 {
+            return Err(format!("hipMemGetInfo failed with HIP error {code}"));
+        }
+        Ok(free as u64)
+    }
+
+    fn measure_pass_scratch(&mut self) -> Result<u64, String> {
+        let before = self.free_device_bytes()?;
+        let context = unsafe { (self.binding.ctx_new)(self.engine, spec::PROBE_CAPACITY) };
+        if context.is_null() {
+            return Err(format!(
+                "the Qwen4 engine made no context of {} tokens for the pass scratch probe",
+                spec::PROBE_CAPACITY
+            ));
+        }
+        let result = self.probe_passes(context);
+        unsafe { (self.binding.ctx_free)(self.engine, context) };
+        let after = self.free_device_bytes()?;
+        result?;
+        before
+            .checked_sub(after)
+            .ok_or_else(|| format!("free device memory grew from {before} to {after} bytes during the scratch probe"))
+    }
+
+    fn probe_passes(&mut self, context: *mut c_void) -> Result<(), String> {
+        let tokens: Vec<i32> = (1..=spec::PROBE_CAPACITY as i32).collect();
+        let mut start = 0;
+        for (count, want_logits) in probe_shapes(spec::PROBE_CAPACITY) {
+            let end = start + count as usize;
+            self.probe_pass(context, &tokens[start..end], want_logits)?;
+            start = end;
+        }
+        Ok(())
+    }
+
+    fn probe_pass(&mut self, context: *mut c_void, tokens: &[i32], want_logits: bool) -> Result<(), String> {
+        let segments = binding::segments(&[context], &[tokens.len() as u32], tokens);
+        let rows = usize::from(want_logits);
+        let mut logits = vec![0f32; rows * spec::VOCAB as usize];
+        let logits = want_logits.then_some(logits.as_mut_slice());
+        match self.run_pass(&segments, logits) {
+            Ok(_ms) => Ok(()),
+            Err(PassStop::Refused(why)) => Err(format!("the pass scratch probe was refused: {why}")),
+            Err(PassStop::Stopped(why)) => Err(format!("the pass scratch probe stopped: {why}")),
+        }
+    }
+
+    fn run(mut self, receiver: mpsc::Receiver<Command>) {
+        for command in receiver {
+            self.handle(command);
+        }
+    }
+
+    fn handle(&mut self, command: Command) {
+        match command {
+            Command::Open { classes, reply } => {
+                let _ = reply.send(self.open_pool(&classes));
+            }
+            Command::Free { ids, reply } => {
+                self.free_ids(&ids);
+                let _ = reply.send(());
+            }
+            Command::N { id, reply } => {
+                let _ = reply.send(self.with_context(id, |s, c| unsafe { (s.binding.ctx_n)(c.ptr) }));
+            }
+            Command::Max { id, reply } => {
+                let _ = reply.send(self.with_context(id, |s, c| unsafe { (s.binding.ctx_max)(c.ptr) }));
+            }
+            Command::OwnsKv { id, reply } => {
+                let _ = reply.send(self.with_context(id, |s, c| unsafe { (s.binding.ctx_owns_kv)(c.ptr) }));
+            }
+            Command::Poisoned { id, reply } => {
+                let _ = reply.send(self.with_context(id, |s, c| unsafe { (s.binding.ctx_poisoned)(c.ptr) }));
+            }
+            Command::Read { id, part, len, reply } => {
+                let _ = reply.send(self.read(id, part, len));
+            }
+            Command::Write { id, part, bytes, reply } => {
+                let _ = reply.send(self.write(id, part, &bytes));
+            }
+            Command::CellsWrite {
+                id,
+                part,
+                n,
+                bytes,
+                reply,
+            } => {
+                let _ = reply.send(self.cells_write(id, part, n, &bytes));
+            }
+            Command::SetN { id, n, reply } => {
+                let _ = reply.send(self.set_n(id, n));
+            }
+            Command::Seal { id, reply } => {
+                let _ = reply.send(self.seal(id));
+            }
+            Command::Clear { id, reply } => {
+                let _ = reply.send(self.clear(id));
+            }
+            Command::Pass { request, reply } => {
+                let _ = reply.send(self.pass(request));
+            }
+            Command::PartBytes { part, n, reply } => {
+                let _ = reply.send(unsafe { (self.binding.part_bytes)(part, n) });
+            }
+            Command::ControlWrite { index, bytes, reply } => {
+                let _ = reply.send(self.control_write(index, &bytes));
+            }
+            Command::Load { reply } => {
+                let _ = reply.send(self.load_again());
+            }
+            Command::Unload { reply } => {
+                let _ = reply.send(self.unload());
+            }
+            Command::LoadCanary { reply } => {
+                let _ = reply.send(
+                    self.load_canary
+                        .clone()
+                        .unwrap_or_else(|| Err("no load ran a canary; this is a defect of the engine".to_owned())),
+                );
+            }
+            Command::Canary { reply } => {
+                let _ = reply.send(self.run_canary());
+            }
+        }
+    }
+
+    fn open_pool(&mut self, classes: &[SlotClass]) -> Result<Pool, String> {
+        let needed: u64 = classes
+            .iter()
+            .map(|c| u64::from(c.count) * spec::context_declared_bytes(c.capacity))
+            .sum();
+        memory_problem(
+            "the Qwen4 context pool",
+            mem_available().map_err(|e| e.to_string())?,
+            needed,
+        )?;
+        let mut ids = Vec::new();
+        let mut readings = Vec::new();
+        for class in classes {
+            let free_before = self.free_device_bytes();
+            let available_before = mem_available();
+            let made = self.open_states(*class);
+            let free_after = self.free_device_bytes();
+            let available_after = mem_available();
+            match made {
+                Ok(made) => ids.extend(made),
+                Err(error) => {
+                    self.free_ids(&ids);
+                    return Err(error);
+                }
+            }
+            let taken = match (free_before, free_after) {
+                (Ok(before), Ok(after)) => taken_bytes(
+                    before,
+                    after,
+                    &format!("{} contexts of {}", class.count, class.capacity),
+                ),
+                (Err(error), _) | (_, Err(error)) => Err(error),
+            };
+            let device = match taken {
+                Ok(device) => device,
+                Err(error) => {
+                    self.free_ids(&ids);
+                    return Err(error);
+                }
+            };
+            if let Err(problem) = spec::class_problem(*class, device) {
+                self.free_ids(&ids);
+                return Err(problem);
+            }
+            readings.push(ClassReading {
+                class: *class,
+                declared: u64::from(class.count) * spec::context_declared_bytes(class.capacity),
+                device,
+                available_before: available_before.ok(),
+                available_after: available_after.ok(),
+            });
+        }
+        Ok(Pool { ids, readings })
+    }
+
+    fn run_canary(&mut self) -> Result<canary::Report, String> {
+        if self.weights.is_none() {
+            return Err("the canary needs the weights, and they are not loaded; open a handle first".to_owned());
+        }
+        let capacity = |which: canary::Which| {
+            which.tokens_needed().div_ceil(spec::CAPACITY_STEP as usize) as u32 * spec::CAPACITY_STEP
+        };
+        let classes = [canary::Which::Short, canary::Which::Long].map(|which| SlotClass {
+            count: 1,
+            capacity: capacity(which),
+        });
+        let needed: u64 = classes.iter().map(|c| spec::context_declared_bytes(c.capacity)).sum();
+        memory_problem(
+            "the Qwen4 canary contexts",
+            mem_available().map_err(|e| e.to_string())?,
+            needed,
+        )?;
+        let mut ids = Vec::with_capacity(classes.len());
+        for class in classes {
+            match self.open_states(class) {
+                Ok(made) => ids.extend(made),
+                Err(error) => {
+                    self.free_ids(&ids);
+                    return Err(error);
+                }
+            }
+        }
+        let result = canary::run(|call| {
+            let request = PassRequest {
+                contexts: call.contexts.iter().map(|which| ids[*which as usize]).collect(),
+                lens: call.lens.clone(),
+                tokens: call.tokens.clone(),
+                want_logits: true,
+                wants: vec![true; call.lens.len()],
+                control: vec![Vec::new(); call.lens.len()],
+                taps: TapSet::default(),
+            };
+            let reply = self.pass(request).map_err(|problem| {
+                format!(
+                    "a canary pass failed: {}{}",
+                    problem.message,
+                    if problem.poison {
+                        " (the pass poisoned its contexts)"
+                    } else {
+                        ""
+                    }
+                )
+            })?;
+            let bytes = reply.logits.ok_or_else(|| {
+                "a canary pass gave no logits; the engine must give one row for each segment".to_owned()
+            })?;
+            Ok(bytes
+                .as_chunks::<4>()
+                .0
+                .chunks(spec::VOCAB as usize)
+                .map(|row| row.iter().map(|chunk| f32::from_le_bytes(*chunk)).collect())
+                .collect())
+        });
+        self.free_ids(&ids);
+        result
+    }
+
+    fn free_ids(&mut self, ids: &[u64]) {
+        for id in ids {
+            if let Some(context) = self.contexts.remove(id) {
+                unsafe { (self.binding.ctx_free)(self.engine, context.ptr) };
+            }
+        }
+    }
+
+    fn open_states(&mut self, class: SlotClass) -> Result<Vec<u64>, String> {
+        let SlotClass { count, capacity } = class;
+        if count == 0 {
+            return Err("a handle needs at least one context".to_owned());
+        }
+        if capacity == 0 || capacity > spec::MAX_CONTEXT || !capacity.is_multiple_of(spec::CAPACITY_STEP) {
+            return Err(format!(
+                "a context capacity of {capacity} is not a multiple of {} in 1..={}",
+                spec::CAPACITY_STEP,
+                spec::MAX_CONTEXT
+            ));
+        }
+        let made = open_contexts(
+            count,
+            capacity,
+            |cap| unsafe { (self.binding.ctx_new)(self.engine, cap) },
+            |ptr| unsafe { (self.binding.ctx_max)(ptr) },
+            |ptr| unsafe { (self.binding.ctx_free)(self.engine, ptr) },
+        )?;
+        let mut ids = Vec::with_capacity(made.len());
+        for (ptr, max) in made {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.contexts.insert(
+                id,
+                Context {
+                    ptr,
+                    capacity: max,
+                    restored_kv: 0,
+                    restored_idx: 0,
+                    restored_ple: false,
+                },
+            );
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
+    fn with_context<T>(&self, id: u64, call: impl FnOnce(&Self, &Context) -> T) -> Result<T, String> {
+        let context = self
+            .contexts
+            .get(&id)
+            .ok_or_else(|| format!("context {id} is not in this engine"))?;
+        Ok(call(self, context))
+    }
+
+    fn read(&self, id: u64, part: u32, len: usize) -> Result<Vec<u8>, Call> {
+        let context = self.context(id)?;
+        if unsafe { (self.binding.ctx_poisoned)(context.ptr) } {
+            return Err(Call::Refused(POISONED.to_owned()));
+        }
+        let n = unsafe { (self.binding.ctx_n)(context.ptr) };
+        let expected = match part {
+            0 => spec::GDN_STATE_BYTES,
+            1 => spec::GDN_CONV_BYTES,
+            2 => spec::PLE_CONV_BYTES,
+            3 => u64::from(n) * spec::KV_ROW_BYTES,
+            4 => u64::from(n) * spec::IDX_ROW_BYTES,
+            5 => spec::PLE_HIST_BYTES,
+            other => {
+                return Err(Call::Refused(format!(
+                    "the Qwen4 engine has no part {other}; use a part from 0 to 5"
+                )));
+            }
+        };
+        if len as u64 != expected {
+            return Err(Call::Refused(format!(
+                "the buffer is {len} bytes; part {part} holds {expected} bytes at n = {n}"
+            )));
+        }
+        let mut bytes = Aligned::zeroed(len);
+        unsafe { (self.binding.state_read)(self.engine, context.ptr, part, bytes.as_mut_ptr()) };
+        Ok(bytes.to_vec())
+    }
+
+    fn write(&mut self, id: u64, part: u32, bytes: &[u8]) -> Call {
+        let context = match self.context(id) {
+            Ok(context) => context,
+            Err(call) => return call,
+        };
+        let ptr = context.ptr;
+        let poisoned = unsafe { (self.binding.ctx_poisoned)(ptr) };
+        let n = unsafe { (self.binding.ctx_n)(ptr) };
+        let owns_kv = unsafe { (self.binding.ctx_owns_kv)(ptr) };
+        let bytes = Aligned::copy(bytes);
+        match part {
+            0..=2 => {
+                if poisoned {
+                    return Call::Refused(POISONED.to_owned());
+                }
+                let expected = match part {
+                    0 => spec::GDN_STATE_BYTES,
+                    1 => spec::GDN_CONV_BYTES,
+                    _ => spec::PLE_CONV_BYTES,
+                };
+                if bytes.len() as u64 != expected {
+                    return Call::Refused(format!(
+                        "part {part} holds {expected} bytes; the write has {}",
+                        bytes.len()
+                    ));
+                }
+                unsafe { (self.binding.state_write)(self.engine, ptr, part, bytes.as_ptr()) };
+                if unsafe { (self.binding.ctx_poisoned)(ptr) } {
+                    return Call::Failed("the write poisoned the context".to_owned());
+                }
+                Call::Ok
+            }
+            3 | 4 => Call::Refused(format!("part {part} is cells; use cells_write with the row count")),
+            5 => {
+                if poisoned {
+                    return Call::Refused(POISONED.to_owned());
+                }
+                if n != 0 || !owns_kv {
+                    return Call::Refused(format!(
+                        "ple_hist needs an empty context that owns its K/V; this one has {n} tokens and owns_kv={owns_kv}"
+                    ));
+                }
+                if bytes.len() as u64 != spec::PLE_HIST_BYTES {
+                    return Call::Refused(format!(
+                        "ple_hist holds {} bytes; the write has {}",
+                        spec::PLE_HIST_BYTES,
+                        bytes.len()
+                    ));
+                }
+                let history = bytes.to_vec();
+                let first = i32::from_ne_bytes([history[0], history[1], history[2], history[3]]);
+                let second = i32::from_ne_bytes([history[4], history[5], history[6], history[7]]);
+                for (index, value) in [first, second].into_iter().enumerate() {
+                    if value < 0 || value as u32 >= spec::VOCAB {
+                        return Call::Refused(format!(
+                            "ple_hist[{index}] = {value} is not a token id in 0..{}",
+                            spec::VOCAB
+                        ));
+                    }
+                }
+                unsafe { (self.binding.state_write)(self.engine, ptr, part, bytes.as_ptr()) };
+                if unsafe { (self.binding.ctx_poisoned)(ptr) } {
+                    return Call::Failed("the write poisoned the context".to_owned());
+                }
+                if let Some(context) = self.contexts.get_mut(&id) {
+                    context.restored_ple = true;
+                }
+                Call::Ok
+            }
+            other => Call::Refused(format!("the Qwen4 engine has no part {other}; use a part from 0 to 5")),
+        }
+    }
+
+    fn cells_write(&mut self, id: u64, part: u32, n: u32, bytes: &[u8]) -> Call {
+        let context = match self.context(id) {
+            Ok(context) => context,
+            Err(call) => return call,
+        };
+        let ptr = context.ptr;
+        let capacity = context.capacity;
+        let poisoned = unsafe { (self.binding.ctx_poisoned)(ptr) };
+        let current = unsafe { (self.binding.ctx_n)(ptr) };
+        let owns_kv = unsafe { (self.binding.ctx_owns_kv)(ptr) };
+        if poisoned {
+            return Call::Refused(POISONED.to_owned());
+        }
+        let bytes = Aligned::copy(bytes);
+        let row = match part {
+            3 => spec::KV_ROW_BYTES,
+            4 => spec::IDX_ROW_BYTES,
+            other => {
+                return Call::Refused(format!(
+                    "the Qwen4 engine has cells only in parts 3 and 4, not {other}; use part 3 or 4"
+                ));
+            }
+        };
+        if current != 0 || !owns_kv {
+            return Call::Refused(format!(
+                "a cells write needs an empty context that owns its K/V; this one has {current} tokens and owns_kv={owns_kv}"
+            ));
+        }
+        if n == 0 || n > capacity {
+            return Call::Refused(format!("{n} cells do not fit a context of capacity {capacity}"));
+        }
+        if bytes.len() as u64 != u64::from(n) * row {
+            return Call::Refused(format!(
+                "{n} rows of {row} bytes are {} bytes; the write has {}",
+                u64::from(n) * row,
+                bytes.len()
+            ));
+        }
+        unsafe { (self.binding.cells_write)(self.engine, ptr, part, n, bytes.as_ptr()) };
+        if unsafe { (self.binding.ctx_poisoned)(ptr) } {
+            return Call::Failed("the cells write poisoned the context".to_owned());
+        }
+        if let Some(context) = self.contexts.get_mut(&id) {
+            if part == 3 {
+                context.restored_kv = n;
+            } else {
+                context.restored_idx = n;
+            }
+        }
+        Call::Ok
+    }
+
+    fn set_n(&mut self, id: u64, n: u32) -> Call {
+        let context = match self.context(id) {
+            Ok(context) => context,
+            Err(call) => return call,
+        };
+        let ptr = context.ptr;
+        let capacity = context.capacity;
+        let poisoned = unsafe { (self.binding.ctx_poisoned)(ptr) };
+        let current = unsafe { (self.binding.ctx_n)(ptr) };
+        let owns_kv = unsafe { (self.binding.ctx_owns_kv)(ptr) };
+        let restored = (context.restored_kv, context.restored_idx, context.restored_ple);
+        if poisoned {
+            return Call::Refused(POISONED.to_owned());
+        }
+        if current != 0 || !owns_kv {
+            return Call::Refused(format!(
+                "set_n needs an empty context that owns its K/V; this one has {current} tokens and owns_kv={owns_kv}"
+            ));
+        }
+        if n == 0 || n > capacity {
+            return Call::Refused(format!("set_n({n}) is not in 1..=the capacity {capacity}"));
+        }
+        if restored != (n, n, true) {
+            return Call::Refused(format!(
+                "set_n({n}): K/V written for {} cells, index keys for {}, PLE history written={}",
+                restored.0, restored.1, restored.2
+            ));
+        }
+        unsafe { (self.binding.set_n)(self.engine, ptr, n) };
+        if let (Some(host), Some(weights)) = (self.host.as_mut(), self.weights.as_ref()) {
+            let ctx = unsafe { &*(ptr as *const crate::context::Qwen4Context) };
+            unsafe { gpu_host::pool_context(&self.binding, self.engine, host, weights, ctx) };
+        }
+        if unsafe { (self.binding.ctx_poisoned)(ptr) } {
+            return Call::Failed("set_n poisoned the context".to_owned());
+        }
+        if unsafe { (self.binding.ctx_n)(ptr) } != n {
+            return Call::Failed(format!("set_n({n}) did not set the token count"));
+        }
+        if let Some(context) = self.contexts.get_mut(&id) {
+            context.restored_kv = 0;
+            context.restored_idx = 0;
+            context.restored_ple = false;
+        }
+        Call::Ok
+    }
+
+    fn clear(&mut self, id: u64) -> Call {
+        let Some(context) = self.contexts.get(&id) else {
+            return Call::Refused(format!("context {id} is not in this engine"));
+        };
+        let (old, capacity) = (context.ptr, context.capacity);
+        let made = remake_context(
+            old,
+            capacity,
+            |ptr| unsafe { (self.binding.ctx_free)(self.engine, ptr) },
+            |cap| unsafe { (self.binding.ctx_new)(self.engine, cap) },
+            |ptr| unsafe { (self.binding.ctx_max)(ptr) },
+        );
+        match made {
+            Ok(ptr) => {
+                self.contexts.insert(
+                    id,
+                    Context {
+                        ptr,
+                        capacity,
+                        restored_kv: 0,
+                        restored_idx: 0,
+                        restored_ple: false,
+                    },
+                );
+                Call::Ok
+            }
+            Err(message) => {
+                self.contexts.remove(&id);
+                Call::Failed(message)
+            }
+        }
+    }
+
+    fn seal(&mut self, id: u64) -> Call {
+        let context = match self.context(id) {
+            Ok(context) => context,
+            Err(call) => return call,
+        };
+        let ptr = context.ptr;
+        if unsafe { (self.binding.ctx_poisoned)(ptr) } {
+            return Call::Refused(POISONED.to_owned());
+        }
+        let mut state = Aligned::zeroed(spec::GDN_STATE_BYTES as usize);
+        unsafe { (self.binding.state_read)(self.engine, ptr, 0, state.as_mut_ptr()) };
+        for (index, value) in state.f32_values().enumerate() {
+            if !value.is_finite() || !rounds_to_finite(value) {
+                return Call::Refused(format!(
+                    "gdn_state[{index}] = {value} is not finite after a bf16 round; write finite values only"
+                ));
+            }
+        }
+        unsafe { (self.binding.round_gdn)(self.engine, ptr) };
+        if unsafe { (self.binding.ctx_poisoned)(ptr) } {
+            return Call::Failed("the seal poisoned the context".to_owned());
+        }
+        Call::Ok
+    }
+
+    fn pass(&mut self, request: PassRequest) -> Result<PassReply, PassProblem> {
+        let problem = |message: String| PassProblem { message, poison: false };
+        match fast_mm() {
+            Ok(value) if value == self.fast_mm => {}
+            Ok(value) => {
+                return Err(problem(format!(
+                    "QWEN4_FAST_MM changed from {} to {} after the engine opened",
+                    u8::from(self.fast_mm),
+                    u8::from(value)
+                )));
+            }
+            Err(error) => return Err(problem(error.to_string())),
+        }
+        let count = request.contexts.len();
+        if count == 0 || count > spec::MAX_SEGMENTS as usize {
+            return Err(problem(format!(
+                "a pass needs 1..={} segments; this one has {count}",
+                spec::MAX_SEGMENTS
+            )));
+        }
+        if request.lens.len() != count {
+            return Err(problem("the segment and length counts differ".to_owned()));
+        }
+        let total: u32 = request.lens.iter().sum();
+        if total as u64 != request.tokens.len() as u64 {
+            return Err(problem("the lengths and the token count differ".to_owned()));
+        }
+        if total > spec::MAX_PASS_TOKENS {
+            return Err(problem(format!(
+                "{total} tokens are past the {}-token limit of a pass of the Qwen4 engine; split the pass",
+                spec::MAX_PASS_TOKENS
+            )));
+        }
+        let mut pointers = Vec::with_capacity(count);
+        for id in &request.contexts {
+            let context = self
+                .contexts
+                .get(id)
+                .ok_or_else(|| problem(format!("context {id} is not in this engine")))?;
+            if unsafe { (self.binding.ctx_poisoned)(context.ptr) } {
+                return Err(problem(format!("context {id} is poisoned; free it")));
+            }
+            pointers.push(context.ptr);
+        }
+
+        let segments = binding::segments(&pointers, &request.lens, &request.tokens);
+        let mut cuts = self.plan_cuts(&request).map_err(problem)?;
+        let rows = if request.want_logits { count } else { 0 };
+        let mut logits = vec![0f32; rows * spec::VOCAB as usize];
+        let buffer = request.want_logits.then_some(logits.as_mut_slice());
+        let ms = match self.run_pass_cut(&segments, buffer, cuts.as_mut()) {
+            Ok(ms) => ms,
+            Err(PassStop::Refused(message)) => return Err(problem(message)),
+            Err(PassStop::Stopped(message)) => return Err(PassProblem { message, poison: true }),
+        };
+        let logits = request
+            .want_logits
+            .then(|| logits.iter().flat_map(|value| value.to_le_bytes()).collect());
+        let taps = match cuts.map(Cuts::into_outputs).transpose() {
+            Ok(taps) => taps.unwrap_or_default(),
+            Err(message) => return Err(PassProblem { message, poison: true }),
+        };
+        Ok(PassReply { ms, logits, taps })
+    }
+
+    fn plan_cuts(&self, request: &PassRequest) -> Result<Option<Cuts>, String> {
+        let count = request.contexts.len();
+        if request.wants.len() != count || request.control.len() != count {
+            return Err("the segment, logit-row and control-list counts differ".to_owned());
+        }
+        let steered = request.control.iter().any(|list| !list.is_empty());
+        if !steered && !request.taps.any() {
+            return Ok(None);
+        }
+        let shapes: Vec<SegmentShape> = (0..count)
+            .map(|i| SegmentShape {
+                rows: request.lens[i] as usize,
+                logit_row: request.wants[i],
+                control: &request.control[i],
+            })
+            .collect();
+        let cuts = Cuts::new(&shapes, request.taps)?;
+        if steered {
+            let table = self.host.as_ref().and_then(|host| host.control.as_ref());
+            let Some(table) = table else {
+                return Err("the pass has control items, but the engine has no control table".to_owned());
+            };
+            let lists: Vec<&[ControlItem]> = request.control.iter().map(Vec::as_slice).collect();
+            if let Some(problem) = table.unwritten(&lists) {
+                return Err(problem);
+            }
+        }
+        Ok(Some(cuts))
+    }
+
+    fn make_control_table(&mut self) {
+        if let Some(host) = self.host.as_mut() {
+            host.control = Some(unsafe { ControlTable::new(&self.binding) });
+        }
+    }
+
+    fn control_write(&mut self, index: u32, bytes: &[u8]) -> Result<(), String> {
+        let Some(table) = self.host.as_mut().and_then(|host| host.control.as_mut()) else {
+            return Err("the engine has no control table".to_owned());
+        };
+        unsafe { table.write(&self.binding, index, bytes) }
+    }
+
+    fn knobs(&self, _want_logits: bool) -> Result<Knobs, String> {
+        Knobs::from(self.fast_mm, env_text)
+    }
+
+    fn run_pass(&mut self, segments: &[Qwen4Segment], logits: Option<&mut [f32]>) -> Result<f64, PassStop> {
+        self.run_pass_cut(segments, logits, None)
+    }
+
+    fn run_pass_cut(
+        &mut self,
+        segments: &[Qwen4Segment],
+        logits: Option<&mut [f32]>,
+        cuts: Option<&mut Cuts>,
+    ) -> Result<f64, PassStop> {
+        if let Some(problem) = gpu_host::segments_problem(segments) {
+            return Err(PassStop::Refused(problem));
+        }
+        for (index, segment) in segments.iter().enumerate() {
+            if unsafe { (self.binding.ctx_poisoned)(segment.context) } {
+                return Err(PassStop::Refused(format!(
+                    "segment {index}: the context is poisoned; free it"
+                )));
+            }
+        }
+        if let Some(logits) = &logits {
+            assert_eq!(
+                logits.len(),
+                segments.len() * spec::VOCAB as usize,
+                "the logits buffer must hold one row of VOCAB values for each segment"
+            );
+        }
+        let knobs = self.knobs(logits.is_some()).map_err(PassStop::Refused)?;
+        let launch = LaunchKnobs::from(env_text).map_err(PassStop::Refused)?;
+        let ple = self.ple_rows(segments).map_err(PassStop::Refused)?;
+        let (Some(host), Some(weights)) = (self.host.as_mut(), self.weights.as_ref()) else {
+            return Err(PassStop::Refused("this engine has no pass host".to_owned()));
+        };
+        let input = PassIn {
+            segments,
+            ple: &ple,
+            knobs,
+            launch,
+            cuts,
+        };
+        unsafe { gpu_host::run_pass(&self.binding, self.engine, host, weights, input, logits) }
+    }
+
+    fn ple_rows(&self, segments: &[Qwen4Segment]) -> Result<Vec<f32>, String> {
+        let Some(ple) = &self.ple else {
+            return Err("this engine has no PLE table".to_owned());
+        };
+        let embd = spec::EMBD as usize;
+        let tokens: usize = segments.iter().map(|s| s.t as usize).sum();
+        let mut rows = vec![0f32; tokens * embd];
+        let mut at = 0;
+        for (index, segment) in segments.iter().enumerate() {
+            if segment.context.is_null() || segment.tokens.is_null() {
+                return Err(format!("segment {index}: no context or no tokens pointer"));
+            }
+            if unsafe { (self.binding.ctx_poisoned)(segment.context) } {
+                return Err(format!("segment {index}: the context is poisoned; free it"));
+            }
+            let mut history = [0i32; 2];
+            unsafe { (self.binding.state_read)(self.engine, segment.context, 5, history.as_mut_ptr().cast()) };
+            let seg_tokens = unsafe { std::slice::from_raw_parts(segment.tokens, segment.t as usize) };
+            let end = at + seg_tokens.len() * embd;
+            ple.gather(history, seg_tokens, &mut rows[at..end])?;
+            at = end;
+        }
+        Ok(rows)
+    }
+
+    fn context(&self, id: u64) -> Result<&Context, Call> {
+        self.contexts
+            .get(&id)
+            .ok_or_else(|| Call::Refused(format!("context {id} is not in this engine")))
+    }
+}
+
+#[repr(align(8))]
+#[derive(Clone, Copy)]
+struct Word([u8; 8]);
+
+struct Aligned {
+    words: Vec<Word>,
+    len: usize,
+}
+
+impl Aligned {
+    fn zeroed(len: usize) -> Self {
+        Self {
+            words: vec![Word([0; 8]); len.div_ceil(8)],
+            len,
+        }
+    }
+
+    fn copy(bytes: &[u8]) -> Self {
+        let mut buffer = Self::zeroed(bytes.len());
+        for (word, chunk) in buffer.words.iter_mut().zip(bytes.chunks(8)) {
+            word.0[..chunk.len()].copy_from_slice(chunk);
+        }
+        buffer
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn to_vec(&self) -> Vec<u8> {
+        self.words.iter().flat_map(|word| word.0).take(self.len).collect()
+    }
+
+    fn f32_values(&self) -> impl Iterator<Item = f32> + '_ {
+        (0..self.len / 4).map(move |index| {
+            let start = index * 4;
+            let word = self.words[start / 8].0;
+            let offset = start % 8;
+            f32::from_ne_bytes([word[offset], word[offset + 1], word[offset + 2], word[offset + 3]])
+        })
+    }
+
+    fn as_ptr(&self) -> *const c_void {
+        self.words.as_ptr().cast()
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut c_void {
+        self.words.as_mut_ptr().cast()
+    }
+}
+
+fn rounds_to_finite(value: f32) -> bool {
+    let bits = value.to_bits();
+    let rounded = bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) & 0xffff_0000;
+    f32::from_bits(rounded).is_finite()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_mm_and_watchdog_parsing() {
+        assert_eq!(fast_mm_from(None), Ok(true));
+        assert_eq!(fast_mm_from(Some("1")), Ok(true));
+        assert_eq!(fast_mm_from(Some("0")), Ok(false));
+        assert!(fast_mm_from(Some("2")).is_err());
+
+        assert_eq!(watchdog_deadline(None), Ok(10.0));
+        assert_eq!(watchdog_deadline(Some("30")), Ok(30.0));
+        assert!(watchdog_deadline(Some("0")).is_err());
+        assert!(watchdog_deadline(Some("3601")).is_err());
+    }
+
+    #[test]
+    fn memory_floor_and_rounds_to_finite() {
+        assert!(memory_problem("test", MEMORY_FLOOR + 1024, 1024).is_ok());
+        assert!(memory_problem("test", MEMORY_FLOOR + 1023, 1024).is_err());
+        assert!(open_memory_problem(1024, MEMORY_FLOOR, 1024).is_ok());
+        assert!(open_memory_problem(1024, MEMORY_FLOOR, 1023).is_err());
+        assert!(rounds_to_finite(1.0));
+        assert!(rounds_to_finite(3.38e38));
+        assert!(!rounds_to_finite(f32::MAX));
+    }
+}

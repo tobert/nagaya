@@ -67,9 +67,9 @@ fn is_prime(value: u64) -> bool {
 pub fn find_nth_prime_after(start: u64, count: usize) -> u64 {
     let mut prime = start;
     for _ in 0..count {
-        prime += 1;
+        prime = prime.checked_add(1).expect("prime search overflowed u64");
         while !is_prime(prime) {
-            prime += 1;
+            prime = prime.checked_add(1).expect("prime search overflowed u64");
         }
     }
     prime
@@ -203,10 +203,54 @@ mod tests {
         assert_eq!(layout.head_vocab_sizes[0], 10_000_019);
         assert_eq!(layout.head_offsets[0], 0);
         assert_eq!(layout.head_offsets[1], 10_000_019);
-        // Multipliers must all be positive odd integers.
-        for m in layout.multipliers {
-            assert!(m > 0 && m % 2 == 1, "multiplier {m} must be positive odd");
-        }
+        // Pin exact golden multipliers and 16-head row IDs against transformers Qwen4MoeTextNGramEmbedding.
+        assert_eq!(
+            layout.multipliers,
+            [23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071]
+        );
+        let plain_ids = layout.row_ids([PLE_EOS, PLE_EOS], &[760, 6511, 314, 9338, 369]);
+        assert_eq!(
+            &plain_ids[..PLE_HEADS],
+            &[
+                5_400_450,
+                11_138_969,
+                20_352_362,
+                32_606_316,
+                47_297_707,
+                55_376_920,
+                60_532_479,
+                79_412_883,
+                80_078_243,
+                92_417_250,
+                108_927_314,
+                110_928_384,
+                124_576_503,
+                136_425_375,
+                142_097_157,
+                153_104_212,
+            ]
+        );
+        assert_eq!(
+            &plain_ids[4 * PLE_HEADS..5 * PLE_HEADS],
+            &[
+                5_837_027,
+                14_227_077,
+                21_237_745,
+                37_866_351,
+                45_669_552,
+                59_942_607,
+                61_285_309,
+                76_842_022,
+                86_537_928,
+                95_352_900,
+                102_591_320,
+                111_935_612,
+                124_600_516,
+                130_762_205,
+                144_949_473,
+                150_408_723,
+            ]
+        );
     }
 
     #[test]

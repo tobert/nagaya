@@ -1382,6 +1382,8 @@ name = "nagaya-family-qwen4"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "gogi-proto",
+ "nagaya-council",
  "nagaya-jinja",
  "serde_json",
  "sha2",
@@ -1594,8 +1596,15 @@ dependencies = [
 name = "nagaya-mk-qwen4-gfx1151"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "nagaya-abi",
+ "nagaya-conformance",
+ "nagaya-sched",
+ "nagaya-store",
+ "rayon",
+ "safetensors",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 
