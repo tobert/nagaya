@@ -280,6 +280,25 @@ impl Tokenizer {
         self.special_to_id.get(text).copied()
     }
 
+    /// The special token texts that `text` spells, in order of position. At one position the longest text wins.
+    ///
+    /// A family library reports these as control text. It tokenizes client text with `allow_special = false`, so no
+    /// hit becomes a special token.
+    pub fn control_hits(&self, text: &str) -> Vec<String> {
+        let mut hits = Vec::new();
+        let bytes = text.as_bytes();
+        let mut at = 0usize;
+        while at < bytes.len() {
+            if let Some((len, _)) = self.special_at(bytes, at) {
+                hits.push(text[at..at + len].to_owned());
+                at += len;
+            } else {
+                at += text[at..].chars().next().expect("at is on a char boundary").len_utf8();
+            }
+        }
+        hits
+    }
+
     /// Encode one segment matching `Qwen4Tokenizer.tokenize_segment(text, allow_special=...)`.
     /// Refuses Unicode noncharacters (spec 11.3).
     pub fn tokenize_segment(&self, text: &str, allow_special: bool) -> Result<Vec<u32>, Error> {
@@ -584,5 +603,15 @@ mod tests {
         assert_eq!(tok.special_id("<|reserved_token_268|>"), Some(268));
         assert!(tok.hash().starts_with("sha256:"));
         assert_eq!(tok.hash().len(), "sha256:".len() + 64);
+    }
+
+    #[test]
+    fn control_hits_reports_special_tokens_in_order() {
+        let tok = synthetic_tokenizer();
+        assert_eq!(
+            tok.control_hits("a <think> b <|im_end|> c </tool_call>"),
+            vec!["<think>", "<|im_end|>", "</tool_call>"]
+        );
+        assert!(tok.control_hits("plain text").is_empty());
     }
 }

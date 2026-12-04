@@ -11,6 +11,7 @@ pub enum Error {
     Reserved { ch: char, offset: usize },
     Bytes(String),
     Encoding(String),
+    Tools(String),
     Parse(String),
 }
 
@@ -33,6 +34,7 @@ impl fmt::Display for Error {
             ),
             Self::Bytes(msg) => write!(f, "Qwen4 byte decoding error: {msg}"),
             Self::Encoding(msg) => write!(f, "Qwen4 chat encoding error: {msg}"),
+            Self::Tools(msg) => write!(f, "Qwen4 tool schema error: {msg}"),
             Self::Parse(msg) => write!(f, "Qwen4 reply parse error: {msg}"),
         }
     }

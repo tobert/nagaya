@@ -5,6 +5,8 @@ edition = "2024"
 
 [dependencies]
 base64 = "0.22.1"
+gogi-proto.workspace = true
+nagaya-council = { version = "0.1.0", path = "../nagaya-council" }
 nagaya-jinja = { version = "0.1.0", path = "../nagaya-jinja" }
 # `preserve_order` preserves tool schema key order; `float_roundtrip` preserves numeric formatting (spec 11.3a).
 serde_json = { version = "1.0.154", features = ["float_roundtrip", "preserve_order"] }

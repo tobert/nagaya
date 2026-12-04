@@ -489,33 +489,45 @@ fn normalize_arguments(args: Option<&Value>) -> Result<Vec<(String, Value)>, Err
     Err(Error::Encoding(format!("unsupported tool arguments value: {val}")))
 }
 
-fn render_tools_block(segs: &mut Vec<EncodeSegment>, tools: &[Value]) -> Result<(), Error> {
-    push_special(
-        segs,
-        "# Tools\n\n\
+const TOOLS_BLOCK_HEAD: &str = "# Tools\n\n\
          You may call one or more functions to assist with the user query.\n\n\
          You are provided with function signatures within <tools></tools> XML tags:\n\
-         <tools>\n",
-    );
-    for t in tools {
-        let json =
-            serde_json::to_string(t).map_err(|e| Error::Encoding(format!("cannot serialize tool schema: {e}")))?;
-        push_data(segs, json);
-        push_special(segs, "\n");
-    }
-    push_special(
-        segs,
-        "</tools>\n\nIf you choose to call a function, use exactly this format:\n",
-    );
-    push_special(segs, format!("{TOOL_CALL_OPEN}\n"));
-    push_data(
-        segs,
-        "<function={function-name}>\n\
+         <tools>\n";
+const TOOLS_BLOCK_MID: &str = "</tools>\n\nIf you choose to call a function, use exactly this format:\n";
+const TOOLS_BLOCK_EXAMPLE: &str = "<function={function-name}>\n\
          <parameter={parameter-name}>\n\
          {parameter-value}\n\
          </parameter>\n\
-         </function>\n",
-    );
+         </function>\n";
+
+impl Qwen4ChatEncoder {
+    /// Canonical text derived directly from this encoder's fixed scaffolding strings, hashed into the
+    /// `qwen4-chat:<hash>` half of `template_id` (spec 11.3a). Changing any rendered scaffolding string
+    /// changes this text; comment or structural edits keep it unchanged.
+    pub fn template_description() -> String {
+        format!(
+            "{IM_START}{{role}}\n{{body}}{IM_END}\n\
+             {THINK_OPEN}{{reasoning}}{THINK_CLOSE}\n\
+             {TOOL_CALL_OPEN}\n<function={{name}}>\n<parameter={{key}}>\n{{val}}\n</parameter>\n</function>\n{TOOL_CALL_CLOSE}\n\
+             {}\n{}\n{}\n{}\n\
+             {TOOLS_BLOCK_HEAD}{TOOLS_BLOCK_MID}{TOOLS_BLOCK_EXAMPLE}",
+            ReasoningEffort::Off.system_instruction(),
+            ReasoningEffort::Low.system_instruction(),
+            ReasoningEffort::High.system_instruction(),
+            ReasoningEffort::XHigh.system_instruction(),
+        )
+    }
+}
+
+fn render_tools_block(segs: &mut Vec<EncodeSegment>, tools: &[Value]) -> Result<(), Error> {
+    push_special(segs, TOOLS_BLOCK_HEAD);
+    for t in tools {
+        push_data(segs, py_json_dumps(t));
+        push_special(segs, "\n");
+    }
+    push_special(segs, TOOLS_BLOCK_MID);
+    push_special(segs, format!("{TOOL_CALL_OPEN}\n"));
+    push_data(segs, TOOLS_BLOCK_EXAMPLE);
     push_special(segs, TOOL_CALL_CLOSE);
     Ok(())
 }
@@ -591,8 +603,92 @@ fn reasoning_to_text(reasoning: Option<&Value>) -> String {
 fn as_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
-        other => other.to_string(),
+        other => py_json_dumps(other),
     }
+}
+
+/// Format JSON identically to Python's `json.dumps(v, ensure_ascii=False)` (`, ` and `: ` separators).
+pub fn py_json_dumps(v: &Value) -> String {
+    let mut out = String::new();
+    write_py_json(v, &mut out);
+    out
+}
+
+fn write_py_json(v: &Value, out: &mut String) {
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                out.push_str(&i.to_string());
+            } else if let Some(u) = n.as_u64() {
+                out.push_str(&u.to_string());
+            } else if let Some(f) = n.as_f64() {
+                out.push_str(&py_float(f));
+            } else {
+                out.push_str(&n.to_string());
+            }
+        }
+        Value::String(s) => {
+            out.push_str(&serde_json::to_string(s).expect("string serializes to JSON"));
+        }
+        Value::Array(arr) => {
+            out.push('[');
+            for (i, elem) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_py_json(elem, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            for (i, (k, val)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&serde_json::to_string(k).expect("key serializes to JSON"));
+                out.push_str(": ");
+                write_py_json(val, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn py_float(f: f64) -> String {
+    let sign = if f.is_sign_negative() { "-" } else { "" };
+    if f == 0.0 {
+        return format!("{sign}0.0");
+    }
+    let scientific = format!("{:e}", f.abs());
+    let (mantissa, exponent) = scientific.split_once('e').expect("LowerExp always has an exponent");
+    let exponent: i32 = exponent.parse().expect("exponent is an integer");
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    let point = exponent + 1;
+    let body = if (-3..=16).contains(&point) {
+        if point <= 0 {
+            format!("0.{}{digits}", "0".repeat((-point) as usize))
+        } else if point as usize >= digits.len() {
+            format!("{digits}{}.0", "0".repeat(point as usize - digits.len()))
+        } else {
+            format!("{}.{}", &digits[..point as usize], &digits[point as usize..])
+        }
+    } else {
+        let rest = if digits.len() > 1 {
+            format!(".{}", &digits[1..])
+        } else {
+            String::new()
+        };
+        format!(
+            "{}{rest}e{}{:02}",
+            &digits[..1],
+            if exponent < 0 { '-' } else { '+' },
+            exponent.abs()
+        )
+    };
+    format!("{sign}{body}")
 }
 
 /// Parse generated assistant token ids (including leading `<think>` prefill if present) using control token ids
