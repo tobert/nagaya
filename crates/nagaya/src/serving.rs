@@ -135,8 +135,9 @@ impl FamilyRegistry {
         Self::default()
     }
 
-    /// Make a registry with every family library that this build has: `toy` with the feature `fake`, `qwen38`
-    /// with the feature `hip`, `gemma4` and `lfm3` with the feature `xe`, and `inkling2` with `xe` or `cuda`.
+    /// Make a registry with every family library that this build has: `qwen4` unconditionally, `toy` with the feature
+    /// `fake`, `qwen38` with the feature `hip`, `gemma4` and `lfm3` with the feature `xe`, and `inkling2` with `xe` or
+    /// `cuda`.
     pub fn compiled_in() -> Self {
         #[allow(unused_mut)]
         let mut registry = Self::new();
@@ -151,6 +152,7 @@ impl FamilyRegistry {
         });
         #[cfg(feature = "hip")]
         registry.register("qwen38", open_qwen38);
+        registry.register(nagaya_mk_qwen4_gfx1151::spec::FAMILY, crate::qwen4::open_family);
         #[cfg(feature = "xe")]
         registry.register(nagaya_mk_gemma4_bmg::spec::FAMILY, crate::gemma4::open_family);
         #[cfg(feature = "xe")]

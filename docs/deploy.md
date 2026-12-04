@@ -4,7 +4,7 @@ This doc tells how to build the nagaya and install it as a systemd user unit. Th
 2.4, 3.3 and 10.1-10.4. The directory `deploy/` holds three examples:
 
 - `deploy/strix-halo/`: an AMD Strix Halo machine, with one gfx1151 GPU and 128 GB of unified memory. Qwen-Image 2.1
-  is resident, and the Qwen3.8 engine is on demand.
+  is resident, and the Qwen3.8 and Qwen4 engines are on demand.
 - `deploy/b70-pair/`: a machine with two Intel Arc Pro B70 cards and an iGPU that drives the display. LFM3, LFM3-Omni,
   SDXL and EmbeddingGemma 2 are resident. Gemma 4 is on demand on both cards, and Inkling 2 Mini on card 0.
 - `deploy/dgx-spark/`: an NVIDIA DGX Spark, with one GB10 GPU and 128 GB of unified memory. One engine,
@@ -72,8 +72,9 @@ cd ~/src/nagaya
 PATH=/usr/local/cuda/bin:$PATH nice -n 10 cargo build --release -p nagaya --features cuda
 ```
 
-- The feature `hip` registers the kinds `mk-qwen38-gfx1151` and `qwenimage21`. The build compiles the HIP code of
-  the Qwen3.8 engine with ROCm's `clang++` and links it statically. It needs ROCm at `/opt/rocm`.
+- The feature `hip` registers the kinds `mk-qwen38-gfx1151`, `mk-qwen4-gfx1151`, and `qwenimage21`. The build compiles
+  the HIP code of the Qwen3.8 and Qwen4 engines with ROCm's `clang++` and links them statically. It needs ROCm at
+  `/opt/rocm`.
 - The feature `xe` registers the kinds `mk-gemma4-bmg`, `qwen3tts-bmg`, `mk-sdxl-bmg`, `mk-embeddinggemma2-bmg`,
   `mk-lfm3-bmg` and `mk-inkling2-bmg`. `build.rs` compiles the kernels with `ocloc`.
 - The feature `cuda` registers the kind `mk-inkling2-sm121`. `build.rs` compiles the kernels with `nvcc` 13.2 for
@@ -247,6 +248,29 @@ When the canary refuses an open, for example after an update of ROCm or a change
 The card tests of a deploy open the engine in the checked form, so a deploy finds a mismatch before the service does.
 A mismatch at a swap after the start stops the process, as each failed open of a swap does.
 
+## The Qwen4 engine (`mk-qwen4-gfx1151`)
+
+The Qwen4 engine serves `Qwen/Qwen4-35B-A3B-FP8` from a sharded safetensors directory. Set `QWEN4_MODEL_DIR` in the
+unit environment (required when `qwen4` is `on_demand`, since an on-demand text engine has no `[engines.family]` table),
+or set `model_dir` in both `[engines.config]` and `[engines.family]` for a resident engine. Its served model name is the
+final component of the model folder path (for example `Qwen4-35B-A3B-FP8`). `[engines.config]` accepts optional
+`model_dir`, `weights_bytes` (defaults to the exact deterministic arena size `37,876,834,304` bytes / `35.28 GiB`), and
+`slots` (defaults to `2 x 32,768 + 2 x 262,144`, `26.26 GiB`).
+
+- **Memory budget:** With the default `2 x 32K + 2 x 256K` slot pool, Qwen4 declares `35.28 GiB` of locked weights,
+  `26.26 GiB` of slots, `296 MiB` of pass scratch, and `10 MiB` of control table (`~61.86 GiB` total). Together with
+  `qwen-image-fusal` (`~34.82 GiB`) and the `2 GiB` host store (`~98.68 GiB` total), both fit inside the `112 GiB`
+  Strix Halo pool with ~13.3 GiB free. Qwen3.8 (`78.0 GB`) and Qwen4 (`66.4 GB`) cannot be co-loaded in the `112 GiB`
+  pool; unload one before loading the other.
+- **Canary:** Like Qwen3.8, Qwen4 runs a fixed-token canary at each open (`crates/nagaya-mk-qwen4-gfx1151/src/canary.rs`,
+  ~1.5 s with `QWEN4_FAST_MM=1` or ~2.4 s with `QWEN4_FAST_MM=0`) and refuses to start (exit 3) on mismatch or when a
+  checkpoint has no recorded canary (including `describe` for an unloaded engine). Measure a new checkpoint or setting
+  with `cargo test -p nagaya-mk-qwen4-gfx1151 --features hip --test hip_canary -- --nocapture`.
+- **Precision vs prefill setting (`QWEN4_FAST_MM`):** Unset (`1`, default) uses WMMA F16/BF16 matmuls (~554 tok/s
+  prefill, ~13.4 tok/s batch=1 decode, ~23.8 tok/s batch=2 decode). `QWEN4_FAST_MM=0` uses exact F32 matmuls (~197 tok/s
+  prefill, ~18.0 tok/s batch=1 decode, ~28.7 tok/s batch=2 decode, `<= 2.5e-5` top-64 logit diff against CPU F32). The
+  setting is part of the engine identity, and both modes have recorded canaries.
+
 ## The kaijutsu gate
 
 kaijutsu is a client whose gate council reads decisions from a nagaya. Its gate config names the address of the
@@ -329,11 +353,13 @@ then.
 
 ## Settings left unset
 
-The unit leaves one setting of the Qwen3.8 engine unset. Set it with a drop-in file:
+The unit leaves two settings of the Strix Halo text engines unset. Set either with a drop-in file:
 `systemctl --user edit nagaya.service`.
 
-- `QWEN38_FAST_QMM=0` selects the exact path. Unset means the fast path, an approximation. The identity carries the
-  setting (`docs/engine-abi.md`). A change of it changes the identity.
+- `QWEN38_FAST_QMM=0` selects the exact path of Qwen3.8. Unset means the fast path, an approximation. The identity
+  carries the setting (`docs/engine-abi.md`). A change of it changes the identity.
+- `QWEN4_FAST_MM=0` selects the exact F32 path of Qwen4. Unset (`1`) selects the WMMA fast-prefill path. Both modes are
+  recorded in `canary.rs` and carried in the identity.
 
 The B70 unit sets no Level Zero variable. `ZE_AFFINITY_MASK` would hide a card, and the engine finds its cards by PCI
 address.
@@ -346,7 +372,8 @@ The B70 unit keeps the arenas of the engines through a restart (spec 10.2). It s
 - `systemctl --user restart` attaches the stored arenas, for example the 31 slabs of Gemma 4, in about 1.2 s.
 - `systemctl --user stop` clears the fd store, so the next start loads cold.
 
-The Qwen3.8 engine exports no arena, so the Strix Halo unit sets no fd store. Each restart loads the weights again.
+Neither the Qwen3.8 nor the Qwen4 engine exports an arena, so the Strix Halo unit sets no fd store. Each restart loads
+the weights again.
 
 ## The B70 example
 

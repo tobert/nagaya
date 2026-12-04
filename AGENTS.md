@@ -5,7 +5,7 @@ Coding-agent and contributor guide for **nagaya** — an exokernel for GPU megak
 ## Where to look
 
 - [`README.md`](README.md) — Architecture overview, hardware targets, and code reading order.
-- [`Cargo.toml`](Cargo.toml) — All 30 workspace crates (`nagaya-<kind>-<model>-<target>` across `gfx1151`, `bmg`, `sm121`). Keep pure logic out of engine crates and `crates/nagaya`.
+- [`Cargo.toml`](Cargo.toml) — All 32 workspace crates (`nagaya-<kind>-<model>-<target>` across `gfx1151`, `bmg`, `sm121`). Keep pure logic out of engine crates and `crates/nagaya`.
 - [`docs/spec.md`](docs/spec.md) & [`docs/engine-abi.md`](docs/engine-abi.md) — Normative specification and `Engine` trait contract (D1–D11).
 - [`docs/ontology.md`](docs/ontology.md) — Canonical terms (`Quantum`, `Ledger`, `Recipe`, `ContentId`). Use them in prose and code.
 - [`docs/deploy.md`](docs/deploy.md) — Release builds, systemd user units (`nagaya.service`; `nagaya-web.service`, the web app behind `tailscale serve`), device release/reclaim, and rollback.

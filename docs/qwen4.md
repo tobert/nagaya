@@ -21,7 +21,7 @@ Measured on 2026-12-04 from Hugging Face repo metadata and local 33-shard header
 **Why FP8 wins for `nagaya-mk-qwen4-gfx1151`:**
 1. Official Alibaba FP8 calibration keeps every non-expert, non-PLE weight in full `BF16`/`F32` (`embed_tokens`, `lm_head`, all GDN, all full-attention QKV/O and QSA indexer projections, all hyper-connections, router, shared experts, PLE projections, vision tower), quantizing only the routed MoE experts (`[128, 128]` block `F8_E4M3`) and the 20B PLE n-gram table (scalar `BF16` scale over `F8_E4M3`).
 2. Keeping the 20.48 GB PLE table mmap'd (`MADV_RANDOM` + per-pass `MADV_WILLNEED`, as in `nagaya-mk-qwen38-gfx1151`) puts GPU-resident text weights at **37.87 GB (35.27 GiB)**.
-3. With the default long-context slot pool (`2 x 32K + 2 x 256K` = 26.26 GiB, configurable in `[engines.config]`, decided 2026-12-04) plus provisional 256 MiB scratch, total mandatory memory is **61.78 GiB** — leaving ~50 GiB free inside a 112 GiB pool (room for 4x 256K slots, a 512K slot, or even a 1M slot).
+3. With the default long-context slot pool (`2 x 32K + 2 x 256K` = 26.26 GiB, configurable in `[engines.config]`, decided 2026-12-04) plus 296 MiB pass scratch and 10 MiB control table, total mandatory memory is **61.86 GiB** — fitting alongside `qwen-image-fusal` (~34.82 GiB) and the 2 GiB host store inside the 112 GiB pool with ~13.3 GiB free.
 4. Active weight reads per decode token are ~3.8–4.5 GB in FP8 vs ~7.6+ GB in BF16 (roughly 2x higher bandwidth-bound decode ceiling on `gfx1151`).
 5. **Exact `gfx1151` WMMA match:** Every finite FP8 E4M3FN value (`2^-9` to `448`, 3-bit mantissa) is **bit-exact in `f16`** (`2^-14` to `65504`, 10-bit mantissa). Because each `[128, 128]` block shares a single `weight_scale_inv`, prefill and batched decode can feed exact E4M3-as-`f16` weights directly into `v_wmma_f32_16x16x16_f16` (just like `qmmh.h` in `nagaya-mk-qwen38-gfx1151`) and apply `weight_scale_inv` once per 128 K-elements in `f32`.
 
@@ -85,26 +85,28 @@ Each phase ends with `cargo fmt --all`, `cargo clippy --workspace --all-targets 
   - Final `hyper_connection_mixer` + `lm_head`
 - [x] Gate host forward against the Phase 1 CPU oracle (every intermediate layer residual + top-64 logits + logsumexp) and verify multi-step KV/GDN/PLE cache equivalence against full-sequence prefill.
 
-### Phase 4: `gfx1151` HIP Kernels & Persistent Megakernel (`hip/`, `--features hip`)
-- [ ] Add `build.rs` compiling `hip/` with `hipcc --offload-arch=gfx1151 -ffp-contract=off -fno-fast-math` (gated on `CARGO_FEATURE_HIP`), recording compiler/HIP versions and archive SHA-256 for `Identity::numbers`.
-- [ ] Build weight uploader & mmap'd PLE table loader (`arena.rs`, `ple.rs` host gather with `MADV_RANDOM`/`MADV_WILLNEED`), keeping GPU-resident weights packed (`F8_E4M3` + `weight_scale_inv` + `BF16`).
-- [ ] Port/implement `gfx1151` device ops with per-op GPU tests gated against the Phase 3 host forward:
-  - FP8 `[128, 128]` dequant-in-register GEMV/GEMM (`mm_fp8`) and BF16 GEMV/GEMM (`mm_bf16`)
+### Phase 4: `gfx1151` HIP Kernels & Persistent Megakernel (`hip/`, `--features hip`) (Done)
+- [x] Add `build.rs` compiling `hip/` with `hipcc --offload-arch=gfx1151 -ffp-contract=off -fno-fast-math` (gated on `CARGO_FEATURE_HIP`), recording compiler/HIP versions and archive SHA-256 for `Identity::numbers`.
+- [x] Build weight uploader & mmap'd PLE table loader (`arena.rs`, `ple.rs` host gather with `MADV_RANDOM`/`MADV_WILLNEED`), keeping GPU-resident weights packed (`F8_E4M3` + `weight_scale_inv` + `BF16`, 35.28 GiB locked in 2.2–3.3 s).
+- [x] Port/implement `gfx1151` device ops with per-op GPU tests gated against the Phase 3 host forward:
+  - FP8 `[128, 128]` dequant-in-register GEMV/GEMM (`mm_fp8`, exact F32 + WMMA F16/BF16) and BF16 GEMV/GEMM (`mm_bf16`)
   - Hyper-connection mix/inject + grouped `+1` RMSNorm + PLE block
-  - Gated DeltaNet (conv1d + recurrent/chunk delta rule + **`sigmoid`** gated RMSNorm)
+  - Gated DeltaNet (conv1d + recurrent delta rule + **`sigmoid`** gated RMSNorm)
   - Qwen Sparse Attention + 4x compressed indexer + top-512 block selection
   - MoE top-8 routing + FP8 routed experts + BF16 shared expert
-  - Persistent megakernel task ring (`mega.hip`) supporting batched decode segments (`max_segments = 16`) and split-invariant checkpoint grain (`256`).
-- [ ] Implement `nagaya_abi::Engine` (`parts`, `coverage`, `slots`, `last_error`, `pass`) and canary check (`Identity::canary_hash`).
-- [ ] Run `nagaya-conformance` (`run_all`) and oracle bench on `gfx1151` (respecting `AGENTS.md` GPU safety: check `nagaya.service`, `--test-threads=1`, separate `CARGO_TARGET_DIR`).
+  - Persistent megakernel task ring (`mega.hip`: 181 VGPRs, 107 SGPRs, 0 B scratch, ~10.4 KiB LDS, grid 80) supporting batched decode segments (`max_segments <= 16`) and split-invariant checkpoint grain (`256`).
+- [x] Implement `nagaya_abi::Engine` (`parts`, `coverage`, `slots`, `last_error`, `pass`), `residual`/`fold` taps, device control vectors (`Add`/`Ablate`/`Clamp`), and canary checks (`Identity::canary_hash` recorded for both `QWEN4_FAST_MM=1` and `0`).
+- [x] Run `nagaya-conformance` (8/8 applicable gates pass, 0 fail) and oracle bench on `gfx1151`:
+  - `QWEN4_FAST_MM=1` (default WMMA): 554.3 tok/s prefill, 13.36 tok/s batch=1 decode (74.86 ms/tok), 23.79 tok/s batch=2 decode; 5/5 exact argmax & 8/8 top-8-in-top-16; 27 vs 16+11 split bit-exact (`0.0000e0`).
+  - `QWEN4_FAST_MM=0` (exact F32): 197.1 tok/s prefill, 17.98 tok/s batch=1 decode (55.60 ms/tok), 28.69 tok/s batch=2 decode; 5/5 oracle prompts within `max_top64_diff = 9.54e-6..2.48e-5`.
 
-### Phase 5: Council Integration, Long Context & Deployment
-- [ ] Add `crates/nagaya/src/qwen4.rs` (`Qwen4Factory` + `open_problem` memory check) and register in `Registry::compiled_in` and `FamilyRegistry::compiled_in` under `--features hip`.
-- [ ] Run process tests and full `gogi-conformance` suite (contexts, decisions, raw reads, continuations, context records, decoded head, shared prefix, `forks` multi-reply).
-- [ ] Measure prefill & decode tok/s and peak memory at 32K, 128K, 256K, and 512K context lengths; verify no silent paging or OOM inside the 112 GiB pool.
-- [ ] Add example profile entries in `deploy/strix-halo/` and update `docs/deploy.md` & `AGENTS.md` before first live start.
+### Phase 5: Council Integration, Long Context & Deployment (Done)
+- [x] Add `crates/nagaya/src/qwen4.rs` (`Qwen4Factory`, `served_names`, `open_problem`, `describe`, `open_family`) and register in `Registry::compiled_in` (`--features hip`) and `FamilyRegistry::compiled_in`.
+- [x] Verify `2×32K + 2×256K` slot pool allocation on `gfx1151` (`3,088 MiB + 23,808 MiB` slots, `292.15 MiB <= 296.00 MiB` pass scratch, `35.28 GiB` locked weights, ~61.86 GiB mandatory total — fits alongside `qwen-image-fusal` and 2 GiB store inside the 112 GiB pool).
+- [x] Add example profile entries in `deploy/strix-halo/` and update `docs/deploy.md`, `docs/engine-abi.md`, & `AGENTS.md`.
+- [x] Run `hip_qwen4_process` (`gogi-conformance` with clean park-and-restart) against `mk-qwen4-gfx1151` on `gfx1151`: **490 OK, 15 SKIP, 0 FAIL** (reopened in 5.0 s).
 
-### Phase 6: Lab Features, Vision, and MTP Speculative Drafting
-- [ ] **Lab features:** `residual` (4x2048 streams) and `fold` (2048 post-mixer row) taps, device control vectors (`add`, `ablate`, `clamp`), latent steps, and `project`/`trace` lab routes.
+### Phase 6: Lab Routes, Vision, and MTP Speculative Drafting
+- [ ] **Lab routes & latent steps:** Engine-side `residual` (4x2048 streams) and `fold` (2048 post-mixer row) taps and device control vectors (`add`, `ablate`, `clamp`) are verified bit-exact against host; wire latent steps and `project`/`trace` lab routes as needed.
 - [ ] **Vision (`model.visual.*`, 0.89 GB):** 27-layer ViT (`hidden_size = 1152`, patch 16, spatial merge 2, `out_hidden_size = 2048`), 3D M-RoPE (`mrope_section = [11, 11, 10]`), `tokens+rows` engine inputs, image preprocessing in `nagaya-family-qwen4`, gated against `transformers` `AutoProcessor` + vision oracle.
 - [ ] **MTP Drafting (`mtp.*`, 0.91 GB):** 1-layer full-attention + MoE MTP drafter integrated via `nagaya_abi` drafts capability (`spec 6.14`), verifying bit-exact equivalence with undrafted greedy/sampled outputs and measuring net decode speedup.

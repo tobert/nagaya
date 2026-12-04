@@ -234,6 +234,14 @@ impl Registry {
         registry
     }
 
+    /// Make a registry with the Qwen4 engine only. The tests of the Qwen4 engine use it.
+    #[cfg(feature = "hip")]
+    pub fn with_qwen4() -> Self {
+        let mut registry = Self::new();
+        registry.register(crate::qwen4::KIND, Box::new(crate::qwen4::Qwen4Factory));
+        registry
+    }
+
     /// Make a registry with a factory for each engine kind that this build has: the Qwen3.8 engine with the feature
     /// `hip`, the Gemma 4, Qwen3-TTS, SDXL, EmbeddingGemma 2, LFM3 and Inkling 2 engines with the feature `xe`, and the fake
     /// kinds with the feature `fake`.
@@ -248,6 +256,8 @@ impl Registry {
         );
         #[cfg(feature = "hip")]
         registry.register(crate::qwen38::KIND, Box::new(crate::qwen38::Qwen38Factory));
+        #[cfg(feature = "hip")]
+        registry.register(crate::qwen4::KIND, Box::new(crate::qwen4::Qwen4Factory));
         #[cfg(feature = "hip")]
         registry.register(
             crate::qwenimage21::KIND,

@@ -1,0 +1,379 @@
+//! The Qwen4-35B-A3B-FP8 (`mk-qwen4-gfx1151`) engine factory and `qwen4` family opener (milestone 38, spec 2.4, 11.3).
+//!
+//! Config parsing, `plan`, and family loading build with no GPU and no ROCm toolchain. Opening the GPU engine links
+//! `libqwen4engine.a` under `--features hip`.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use nagaya_abi::{Engine, Identity, Limits};
+use nagaya_mk_qwen4_gfx1151::{DEFAULT_SLOT_CLASSES, Qwen4Error, Qwen4ErrorKind, Qwen4Paths, SlotClass};
+
+use crate::admission::{Factory, GroupDevice, OpenError, OpenErrorKind, PlanError};
+use crate::serving::{OpenedFamily, ServedName};
+
+/// Engine kind registered in placement profiles (`docs/engine-abi.md` "Qwen4").
+pub const KIND: &str = nagaya_mk_qwen4_gfx1151::spec::KIND;
+
+/// Optional key in `[engines.config]` naming the weight arena size in bytes (defaults to `planned_arena_bytes()`).
+pub const WEIGHTS_KEY: &str = "weights_bytes";
+
+/// Optional key in `[engines.config]` and `[engines.family]` naming the model folder (defaults to `QWEN4_MODEL_DIR`).
+pub const MODEL_DIR_KEY: &str = "model_dir";
+
+/// Optional key in `[engines.config]` naming slot classes (`[{ count = 2, capacity = 32768 }, ...]`).
+pub const SLOTS_KEY: &str = "slots";
+
+/// Parsed configuration of a `mk-qwen4-gfx1151` placement entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Qwen4Config {
+    pub model_dir: Option<PathBuf>,
+    pub weights_bytes: u64,
+    pub slots: Vec<SlotClass>,
+}
+
+impl Qwen4Config {
+    /// Parse `[engines.config]` for `mk-qwen4-gfx1151`, refusing unknown keys or invalid slot shapes.
+    pub fn parse(config: &toml::Table) -> Result<Self, PlanError> {
+        let fail = |message: String| PlanError { message };
+        for key in config.keys() {
+            if !matches!(key.as_str(), WEIGHTS_KEY | MODEL_DIR_KEY | SLOTS_KEY) {
+                return Err(fail(format!(
+                    "the config of `{KIND}` has unknown key `{key}`; allowed keys are `{MODEL_DIR_KEY}`, \
+                     `{WEIGHTS_KEY}`, and `{SLOTS_KEY}`"
+                )));
+            }
+        }
+        let model_dir = match config.get(MODEL_DIR_KEY) {
+            None => None,
+            Some(value) => {
+                let text = value.as_str().ok_or_else(|| {
+                    fail(format!(
+                        "`{MODEL_DIR_KEY}` in the config of `{KIND}` must be a string path; got {value}"
+                    ))
+                })?;
+                if text.is_empty() {
+                    return Err(fail(format!(
+                        "`{MODEL_DIR_KEY}` in the config of `{KIND}` must not be empty"
+                    )));
+                }
+                Some(PathBuf::from(text))
+            }
+        };
+        let weights_bytes = match config.get(WEIGHTS_KEY) {
+            None => nagaya_mk_qwen4_gfx1151::planned_arena_bytes(),
+            Some(value) => match value.as_integer().and_then(|n| u64::try_from(n).ok()) {
+                Some(bytes) if bytes > 0 => bytes,
+                _ => {
+                    return Err(fail(format!(
+                        "`{WEIGHTS_KEY}` in the config of `{KIND}` must be a positive integer byte count; got {value}"
+                    )));
+                }
+            },
+        };
+        let slots = match config.get(SLOTS_KEY) {
+            None => DEFAULT_SLOT_CLASSES.to_vec(),
+            Some(value) => parse_slots(value)?,
+        };
+        Ok(Self {
+            model_dir,
+            weights_bytes,
+            slots,
+        })
+    }
+
+    /// Resolve model paths from `[engines.config].model_dir` or `QWEN4_MODEL_DIR`.
+    pub fn paths(&self) -> Result<Qwen4Paths, PlanError> {
+        match &self.model_dir {
+            Some(dir) => Ok(Qwen4Paths::from_dir(dir)),
+            None => Qwen4Paths::from_env().map_err(|e| PlanError {
+                message: e.message().to_owned(),
+            }),
+        }
+    }
+}
+
+fn parse_slots(value: &toml::Value) -> Result<Vec<SlotClass>, PlanError> {
+    let fail = |message: String| PlanError { message };
+    let arr = value.as_array().ok_or_else(|| {
+        fail(format!(
+            "`{SLOTS_KEY}` in the config of `{KIND}` must be an array of `{{ count, capacity }}` tables; got {value}"
+        ))
+    })?;
+    if arr.is_empty() {
+        return Err(fail(format!(
+            "`{SLOTS_KEY}` in the config of `{KIND}` must list at least one slot class"
+        )));
+    }
+    let mut classes = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let table = item.as_table().ok_or_else(|| {
+            fail(format!(
+                "`{SLOTS_KEY}[{idx}]` in the config of `{KIND}` must be a table `{{ count, capacity }}`; got {item}"
+            ))
+        })?;
+        for key in table.keys() {
+            if !matches!(key.as_str(), "count" | "capacity") {
+                return Err(fail(format!(
+                    "`{SLOTS_KEY}[{idx}]` in the config of `{KIND}` has unknown key `{key}`; use `count` and `capacity`"
+                )));
+            }
+        }
+        let u32_key = |key: &str| -> Result<u32, PlanError> {
+            let v = table.get(key).ok_or_else(|| {
+                fail(format!(
+                    "`{SLOTS_KEY}[{idx}]` in the config of `{KIND}` is missing `{key}`"
+                ))
+            })?;
+            v.as_integer()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .ok_or_else(|| {
+                    fail(format!(
+                        "`{SLOTS_KEY}[{idx}].{key}` in the config of `{KIND}` must be a positive u32; got {v}"
+                    ))
+                })
+        };
+        classes.push(SlotClass {
+            count: u32_key("count")?,
+            capacity: u32_key("capacity")?,
+        });
+    }
+    Ok(classes)
+}
+
+/// Plan `Limits` for `mk-qwen4-gfx1151` without opening a GPU or loading weights (spec 2.4).
+pub fn plan(config: &toml::Table, devices: &[GroupDevice]) -> Result<Limits, PlanError> {
+    check_devices(devices)?;
+    let parsed = Qwen4Config::parse(config)?;
+    check_planned_weights(parsed.weights_bytes).map_err(|e| PlanError { message: e.message })?;
+    let paths = parsed.paths()?;
+    paths.validate().map_err(|e| PlanError {
+        message: e.message().to_owned(),
+    })?;
+    nagaya_mk_qwen4_gfx1151::plan(parsed.weights_bytes, &parsed.slots).map_err(|message| PlanError { message })
+}
+
+/// Factory for `mk-qwen4-gfx1151`.
+pub struct Qwen4Factory;
+
+impl Factory for Qwen4Factory {
+    fn plan(&self, config: &toml::Table, devices: &[GroupDevice]) -> Result<Limits, PlanError> {
+        plan(config, devices)
+    }
+
+    fn open(&self, config: &toml::Table, devices: &[GroupDevice]) -> Result<Box<dyn Engine>, OpenError> {
+        check_devices(devices).map_err(|e| OpenError {
+            kind: OpenErrorKind::Other,
+            message: e.message,
+        })?;
+        let parsed = Qwen4Config::parse(config).map_err(|e| OpenError {
+            kind: OpenErrorKind::Other,
+            message: e.message,
+        })?;
+        check_planned_weights(parsed.weights_bytes)?;
+        let paths = parsed.paths().map_err(|e| OpenError {
+            kind: OpenErrorKind::Other,
+            message: e.message,
+        })?;
+        let planned =
+            nagaya_mk_qwen4_gfx1151::plan(parsed.weights_bytes, &parsed.slots).map_err(|message| OpenError {
+                kind: OpenErrorKind::Other,
+                message,
+            })?;
+        let engine = nagaya_mk_qwen4_gfx1151::open_with_classes(
+            &paths,
+            &parsed.slots,
+            nagaya_mk_qwen4_gfx1151::CanaryCheck::Record,
+        )
+        .map_err(open_error)?;
+        log_load_canary(&engine);
+        weights_problem(&planned, &engine.limits())?;
+        let (identity, _) =
+            nagaya_mk_qwen4_gfx1151::describe_with(&paths, &parsed.slots, nagaya_mk_qwen4_gfx1151::CanaryCheck::Record)
+                .map_err(open_error)?;
+        if identity != engine.identity() {
+            return Err(OpenError {
+                kind: OpenErrorKind::Other,
+                message: "the opened Qwen4 engine has another identity than its description; \
+                          the checkpoint or knobs changed after start, so restart the process"
+                    .to_owned(),
+            });
+        }
+        Ok(Box::new(engine))
+    }
+
+    fn open_problem(&self, config: &toml::Table, devices: &[GroupDevice], freed_bytes: u64) -> Option<String> {
+        if let Err(e) = check_devices(devices) {
+            return Some(e.message);
+        }
+        let parsed = match Qwen4Config::parse(config) {
+            Ok(p) => p,
+            Err(e) => return Some(e.message),
+        };
+        if let Err(e) = check_planned_weights(parsed.weights_bytes) {
+            return Some(e.message);
+        }
+        let paths = match parsed.paths() {
+            Ok(p) => p,
+            Err(e) => return Some(e.message),
+        };
+        nagaya_mk_qwen4_gfx1151::open_problem_for(&paths, &parsed.slots, freed_bytes)
+    }
+
+    fn served_names(&self, _engine: &str, config: &toml::Table) -> Option<Vec<String>> {
+        let parsed = Qwen4Config::parse(config).ok()?;
+        let paths = parsed.paths().ok()?;
+        Some(vec![nagaya_mk_qwen4_gfx1151::spec::model_name_from_dir(
+            &paths.model_dir,
+        )])
+    }
+
+    fn describe(&self, config: &toml::Table, devices: &[GroupDevice]) -> Result<Option<(Identity, Limits)>, PlanError> {
+        check_devices(devices)?;
+        let parsed = Qwen4Config::parse(config)?;
+        check_planned_weights(parsed.weights_bytes).map_err(|e| PlanError { message: e.message })?;
+        let paths = parsed.paths()?;
+        let planned = nagaya_mk_qwen4_gfx1151::plan(parsed.weights_bytes, &parsed.slots)
+            .map_err(|message| PlanError { message })?;
+        let (identity, limits) =
+            nagaya_mk_qwen4_gfx1151::describe_with(&paths, &parsed.slots, nagaya_mk_qwen4_gfx1151::CanaryCheck::Record)
+                .map_err(|e| PlanError {
+                    message: e.message().to_owned(),
+                })?;
+        weights_problem(&planned, &limits).map_err(|e| PlanError { message: e.message })?;
+        Ok(Some((identity, limits)))
+    }
+}
+
+/// Open the `qwen4` family library from `[engines.family].model_dir` or `QWEN4_MODEL_DIR`.
+pub fn open_family(identity: &Identity, table: &toml::Table) -> Result<OpenedFamily, String> {
+    let _ = identity;
+    for key in table.keys() {
+        if key != MODEL_DIR_KEY {
+            return Err(format!(
+                "the table `[engines.family]` for `qwen4` has unknown key `{key}`; the only allowed key is `{MODEL_DIR_KEY}`"
+            ));
+        }
+    }
+    let dir = match table.get(MODEL_DIR_KEY) {
+        Some(value) => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| format!("`{MODEL_DIR_KEY}` in `[engines.family]` must be a string path"))?;
+            if text.is_empty() {
+                return Err(format!("`{MODEL_DIR_KEY}` in `[engines.family]` must not be empty"));
+            }
+            PathBuf::from(text)
+        }
+        None => {
+            Qwen4Paths::from_env()
+                .map_err(|e| {
+                    format!(
+                        "{}; set `[engines.family].{MODEL_DIR_KEY}` or export `QWEN4_MODEL_DIR`",
+                        e.message()
+                    )
+                })?
+                .model_dir
+        }
+    };
+    let tokenizer = nagaya_family_qwen4::Tokenizer::from_dir(&dir)
+        .map_err(|e| format!("cannot load Qwen4 tokenizer from `{}`: {e}", dir.display()))?;
+    let hash = tokenizer.hash().to_owned();
+    let family = nagaya_family_qwen4::Qwen4Family::new(tokenizer)
+        .map_err(|e| format!("cannot build Qwen4 family from `{}`: {e}", dir.display()))?;
+    Ok(OpenedFamily {
+        family: Arc::new(family),
+        tokenizer_hash: Some(hash),
+        speech: None,
+        served: ServedName::Identity,
+    })
+}
+
+fn check_planned_weights(configured: u64) -> Result<(), OpenError> {
+    let expected = nagaya_mk_qwen4_gfx1151::planned_arena_bytes();
+    if configured == expected {
+        return Ok(());
+    }
+    Err(OpenError {
+        kind: OpenErrorKind::PartSize,
+        message: format!(
+            "the weight arena of the Qwen4 engine is {expected} bytes, and the profile plans {configured} bytes; \
+             set `{WEIGHTS_KEY} = {expected}` in the config of the engine (or omit `{WEIGHTS_KEY}`)"
+        ),
+    })
+}
+
+fn check_devices(devices: &[GroupDevice]) -> Result<(), PlanError> {
+    if devices.len() != 1 {
+        return Err(PlanError {
+            message: format!(
+                "the Qwen4 engine runs on exactly one device, but its profile names {}: name one device in `devices`",
+                devices.len()
+            ),
+        });
+    }
+    if devices[0].id != 0 {
+        return Err(PlanError {
+            message: format!(
+                "the Qwen4 engine targets HIP device 0, but its profile names device {}; set `devices = [0]`",
+                devices[0].id
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn log_load_canary(engine: &nagaya_mk_qwen4_gfx1151::Qwen4Engine) {
+    let report = engine.load_canary();
+    let identity = engine.identity();
+    let fact = |key: &str| identity.build.get(key).map_or("", String::as_str);
+    tracing::info!(
+        canary_hash = %nagaya_mk_qwen4_gfx1151::canary::hex(&report.canary_hash),
+        canary_ms = report.total_ms.round() as u64,
+        engine_build_sha256 = fact("engine_build_sha256"),
+        engine_compiler = fact("engine_compiler"),
+        engine_hip = fact("engine_hip"),
+        "the Qwen4 engine passed its canary at load"
+    );
+}
+
+pub fn open_error(error: Qwen4Error) -> OpenError {
+    let kind = match error.kind() {
+        Qwen4ErrorKind::Canary => OpenErrorKind::Canary,
+        Qwen4ErrorKind::Other => OpenErrorKind::Other,
+    };
+    OpenError {
+        kind,
+        message: error.message().to_owned(),
+    }
+}
+
+pub fn weights_problem(planned: &Limits, opened: &Limits) -> Result<(), OpenError> {
+    let weights = |limits: &Limits| {
+        limits
+            .memory
+            .mandatory
+            .iter()
+            .find(|term| term.name == "weights")
+            .map(|term| term.bytes)
+    };
+    let (Some(planned), Some(opened)) = (weights(planned), weights(opened)) else {
+        return Err(OpenError {
+            kind: OpenErrorKind::Other,
+            message: "the limits table of the Qwen4 engine has no weights term; \
+                      build the engine and the process from one source"
+                .to_owned(),
+        });
+    };
+    if planned == opened {
+        return Ok(());
+    }
+    Err(OpenError {
+        kind: OpenErrorKind::PartSize,
+        message: format!(
+            "the weight arena of the Qwen4 engine is {opened} bytes, and the profile plans {planned} bytes; \
+             set `{WEIGHTS_KEY} = {opened}` in the config of the engine (or omit `{WEIGHTS_KEY}`)"
+        ),
+    })
+}

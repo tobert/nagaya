@@ -117,7 +117,7 @@ fn the_two_examples_seed_each_other_for_one_cluster() {
 #[test]
 fn the_profile_names_the_qwen38_engine_and_the_store_budgets() {
     let profile = profile();
-    assert_eq!(profile.engines.len(), 2, "the Qwen3.8 engine and Qwen-Image");
+    assert_eq!(profile.engines.len(), 3, "the Qwen3.8 engine, Qwen-Image, and Qwen4");
     let engine = &profile.engines[0];
     assert_eq!(engine.name, "qwen38");
     assert_eq!(engine.kind, "mk-qwen38-gfx1151");
@@ -151,6 +151,34 @@ fn the_profile_names_qwen_image_with_its_files_and_a_plan_table() {
     assert!(
         config.plan_dir.is_some(),
         "the plan table is a file in the store directory (spec 12.1)"
+    );
+}
+
+#[test]
+fn the_profile_names_qwen4_with_long_context_slots_that_fit_the_pool() {
+    let profile = profile();
+    let engine = &profile.engines[2];
+    assert_eq!(engine.name, "qwen4");
+    assert_eq!(engine.kind, nagaya::qwen4::KIND);
+    assert_eq!(engine.residency, Residency::OnDemand);
+    assert!(
+        engine.family.is_empty(),
+        "an on-demand text engine keeps its family table empty (admission::check_residency)"
+    );
+    assert_eq!(engine.devices, vec![0]);
+    let cfg = nagaya::qwen4::Qwen4Config::parse(&engine.config).expect("valid qwen4 config");
+    let limits = nagaya_mk_qwen4_gfx1151::plan(cfg.weights_bytes, &cfg.slots).expect("valid qwen4 limits");
+    let mandatory: u64 = limits.memory.mandatory.iter().map(|t| t.bytes).sum();
+    let pool = [TierSpec::from(Tier::Device(0)), TierSpec::from(Tier::Host)];
+    let budget = profile.budgets.iter().find(|b| b.tiers == pool).unwrap();
+    let store = profile.store.unwrap().host.unwrap();
+    // Qwen-Image declared total from docs/deploy.md (29,873,193,256 weights + 7 GiB scratch).
+    let qwen_image_bytes: u64 = 29_873_193_256 + (7u64 << 30);
+    let combined = mandatory + qwen_image_bytes + store;
+    assert!(
+        combined + (12u64 << 30) <= budget.bytes,
+        "qwen4 ({mandatory}) + qwen-image ({qwen_image_bytes}) + store ({store}) = {combined} must fit 112 GiB pool ({}) with >= 12 GiB free",
+        budget.bytes
     );
 }
 
