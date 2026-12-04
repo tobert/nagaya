@@ -1,0 +1,15 @@
+[package]
+name = "nagaya-mk-qwen4-gfx1151"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+# Build the Qwen4 HIP kernels for gfx1151 and link ROCm. Without this feature, host spec/formats/PLE/safetensors build and test with no GPU.
+hip = []
+
+[dependencies]
+nagaya-abi = { version = "0.1.0", path = "../nagaya-abi" }
+serde_json = { version = "1.0.154", features = ["float_roundtrip", "preserve_order"] }
+
+[dev-dependencies]
+tempfile = "3"

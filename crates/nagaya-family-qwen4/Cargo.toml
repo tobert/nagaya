@@ -1,0 +1,11 @@
+[package]
+name = "nagaya-family-qwen4"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+base64 = "0.22.1"
+nagaya-jinja = { version = "0.1.0", path = "../nagaya-jinja" }
+# `preserve_order` preserves tool schema key order; `float_roundtrip` preserves numeric formatting (spec 11.3a).
+serde_json = { version = "1.0.154", features = ["float_roundtrip", "preserve_order"] }
+sha2 = "0.10.9"

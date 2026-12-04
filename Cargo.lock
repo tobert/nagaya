@@ -1378,6 +1378,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nagaya-family-qwen4"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "nagaya-jinja",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "nagaya-family-qwenimage21"
 version = "0.1.0"
 dependencies = [
@@ -1578,6 +1588,15 @@ dependencies = [
  "nagaya-mk-bmg",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "nagaya-mk-qwen4-gfx1151"
+version = "0.1.0"
+dependencies = [
+ "nagaya-abi",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
