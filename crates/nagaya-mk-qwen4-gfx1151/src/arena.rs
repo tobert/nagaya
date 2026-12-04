@@ -878,11 +878,7 @@ fn fill_entry(st: &ShardedSafetensors, src: &LoadSource, ne: [u64; 3], dst: &mut
     match src {
         LoadSource::Bf16Raw(name) => {
             let info = st.get(name).ok_or_else(|| format!("missing tensor {name}"))?;
-            let want_shape: Vec<usize> = if ne[1] > 1 {
-                vec![ne[1] as usize, ne[0] as usize]
-            } else {
-                vec![ne[0] as usize]
-            };
+            let want_shape = [ne[1] as usize, ne[0] as usize];
             if info.dtype != TensorDtype::Bf16 || info.shape != want_shape || info.n_bytes() as usize != dst.len() {
                 return Err(format!(
                     "{name}: expected BF16 {want_shape:?} ({} B), got {:?} {:?} ({} B)",
