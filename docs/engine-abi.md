@@ -3710,6 +3710,46 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
     132 floats. At 512 rows it takes 324,403,296 bytes for 409,600 positions and 415,236,192 bytes for 524,288
     (`attn_scratch_bytes`, `spec.rs`).
 
+## Qwen4
+
+The engine kind `mk-qwen4-gfx1151` serves `Qwen/Qwen4-35B-A3B-FP8` (architecture `qwen4_moe`) on `gfx1151` unified memory (milestone 38). The facts come from the checkpoint `config.json`, `encoding_qwen4.py`, `tokenization_qwen4.py`, and transformers `qwen4_moe`. Each rule below is **Proposed**.
+
+**Names and crates.**
+- Engine crate: `nagaya-mk-qwen4-gfx1151`, kind `mk-qwen4-gfx1151`, feature `hip`.
+- Family crate: `nagaya-family-qwen4`, family name `qwen4`.
+- Default environment variable for the model folder when `[engines.family]` omits `model_dir`: `QWEN4_MODEL_DIR`.
+
+**Architecture (`qwen4_moe`, 35B-A3B).**
+- **Layers.** 40 layers of width `hidden_size = 2048` in 10 groups of 4: 3 Gated DeltaNet (`linear_attention`) layers followed by 1 Qwen Sparse Attention (`full_attention`) layer (`il % 4 == 3`: layers 3, 7, ..., 39).
+- **Hyper-connections (gated residual).** `hc_count = 4` parallel streams (`hc_hidden_size = 8192`, `hc_lowrank = 256`). Each attention and MoE block mixes the 4 streams through grouped `RMSNorm` (`+1` weight convention, `eps = 1e-6`), down/up projection (`silu(down(x) / 4)` then `sigmoid(up)`), and injects the block output back with `2 * sigmoid(block_inject_weight(x_normed) / 4)`. A final `hyper_connection_mixer` collapses the 4 streams to width 2048 before `lm_head`.
+- **Gated DeltaNet (30 layers).** `num_k_heads = 16`, `num_v_heads = 32`, `head_k_dim = head_v_dim = 128`, `conv_dim = 8192`, `conv_kernel_size = 4` (SiLU after depthwise conv). Output norm is `RMSNormGated` with `output_gate_type = "sigmoid"` (not SiLU).
+- **Qwen Sparse Attention (10 layers).** `num_attention_heads = 16`, `num_key_value_heads = 2`, `head_dim = 256`, `partial_rotary_factor = 0.25` (64 RoPE dims, `rope_theta = 1e7`, interleaved M-RoPE `[11, 11, 10]`). `q_proj` outputs query + gate (`8192`), and attention output multiplies by `sigmoid(gate)` before `o_proj`. The QSA indexer has `4` query heads and `1` key head of dim `128`, `compress_ratio = 4`, and `budget = 2048` (512 blocks of 4 tokens).
+- **MoE.** 256 routed experts (`num_experts_per_tok = 8`, softmax routing with `norm_topk_prob = true`, `moe_intermediate_size = 512`, SwiGLU) plus 1 sigmoid-gated shared expert (`shared_expert_intermediate_size = 512`).
+- **PLE n-gram embedding (1-indexed layer 2, 0-indexed layer 1).** `ngram_size = 3`, `heads_per_ngram = 8` (16 heads: 8 bigram + 8 trigram), `ple_embed_dim = 2048` (`128` per head), `ngram_vocab_size_base = 10_000_000`, `seed = 1234`, `eos_token_id = 248_044`, 160,003,584 rows across 128 checkpoint shards (`[1_250_028, 128]` `F8_E4M3` with scalar `BF16` `weight_scale`, 20.48 GB), followed by `ple_conv_kernel_size = 4` with dilation `3` (`short_conv_state_len = 9`, width `8192`).
+- **Vocabulary.** `vocab_size = 248_320` (`248_044` base `tiktoken.model` BPE entries + `276` special/reserved slots).
+
+**Weights and precision (`Qwen/Qwen4-35B-A3B-FP8`).**
+- **Format.** Sharded safetensors (`model.safetensors.index.json`, 33 shards, 60.16 GB total). Routed MoE experts and full-attention QKV/O linear projections are stored as `F8_E4M3` with `[128, 128]` `F32` `weight_scale_inv` blocks. All sensitive weights (`embed_tokens`, `lm_head`, GDN, hyper-connections, router, shared experts, PLE projections, norms, vision, MTP) remain `BF16`/`F32`.
+- **Expansion rule (Proposed).** `gfx1151` has no native FP8 matrix unit, so FP8 weights stay packed in memory and expand in registers/LDS to `f32` (or `bf16` if measured to match the oracle): `val = decode_e4m3(code) * weight_scale_inv[row / 128, col / 128]`. Any E4M3 NaN code (`0x7F`, `0xFF`) or non-finite scale is a load-time error (spec 8.5).
+- **PLE table placement (Proposed).** Keep the 128-shard `F8_E4M3` PLE n-gram table (20.48 GB) memory-mapped with `MADV_RANDOM` + per-pass `MADV_WILLNEED` (as in `nagaya-mk-qwen38-gfx1151`), gathering and dequantizing 16 rows per token on the host before launch (`val = decode_e4m3(code) * weight_scale`). GPU-resident weights then take ~39.7 GB (~37 GiB) including vision/MTP, or ~36.5 GB (~34 GiB) text-only, leaving >70 GiB of the 112 GiB unified pool for long-context slots and scratch.
+
+**The parts of one state (7 parts, mirroring Qwen3.8).**
+- `gdn_state` (Fixed, `F32`, `[30, 32, 128, 128]`): 62,914,560 bytes.
+- `gdn_conv` (Fixed, `F32`, `[30, 3, 8192]`): 2,949,120 bytes.
+- `ple_conv` (Fixed, `F32`, `[9, 8192]`): 294,912 bytes.
+- `kv` (Cells, `F32`, `[10, 2, 2, 256]`): 40,960 bytes/token.
+- `idx_keys` (Cells, `F32`, `[10, 128]`): 5,120 bytes/token.
+- `ple_hist` (Fixed, `U32`, `[2]`): 8 bytes.
+- `idx_pooled` (Derived, `F32`, `[10, 128]`): 1,280 bytes/token (1 pooled row per 4 tokens).
+
+Total state bytes for a slot of capacity `C` tokens (a multiple of `256`):
+`66_158_600 + 47_360 * C` bytes (fixed ~63.1 MiB, plus 46.25 KiB/token; 32K = 1.51 GiB, 256K = 11.6 GiB, 512K = 23.2 GiB).
+
+**Family rules (`nagaya-family-qwen4`, Proposed).**
+- **Tokenizer.** Read `tiktoken.model` (base64-encoded token bytes + rank) and `tokenizer_config.json` (`added_tokens_decoder`). Hash `tiktoken.model` with `sha256:` for `Identity::tokenizer_hash` (spec 12.3).
+- **Chat encoding.** Implement Qwen4's native segment-based encoder (`encoding_qwen4.py`: `allow_special=True` for scaffolding, `allow_special=False` for client/tool/reasoning text) rather than the backward-compatibility Jinja template in `tokenizer-compat/`. Reason: `README-tokenizer.md` explicitly warns that the compat Jinja template produces different token IDs on special-looking user text.
+- **Thinking controls.** `thinking: false` maps to `reasoning_effort = "off"` (prefills `<think></think>`); `thinking: true` maps to `reasoning_effort = "high"` (the model default, prefills `<think>`), with `preserve_thinking = true`. Typed `ReasoningEffort` (`Off`, `Low`, `High`, `XHigh`) is kept in the library for future council support.
+
 ## Not covered yet
 
 - Streams. They need a period, a deadline and a late policy, in `limits()` or per job. A pass blocks, so the

@@ -16,6 +16,7 @@ This is the order:
 5. Milestone 35, Inkling 2, on the B70 machine: planned on 2026-11-21. @tobert decides how much of it to do.
 6. Milestone 36, the speed of Inkling 2: a list of findings, not started. An agent of kaijutsu may take an item.
 7. Milestone 37, Inkling 2 on GB10 (`sm_121`): started on 2026-11-22 on a DGX Spark.
+8. Milestone 38, Qwen4-35B-A3B on `gfx1151`: started on 2026-12-04 on Strix Halo (`Qwen/Qwen4-35B-A3B-FP8`).
 
 Milestone 32, context records, starts in gogi and runs beside these. It changes the contract, so it must be done
 before the publication.
@@ -1286,3 +1287,21 @@ plan and the allocation share one source.
 - The waves of step 9 can run in parallel lanes. One lane writes the ring of the pass and merges the ops.
 - The B70 engine lives on the B70 machine. Read its ops and milestone 36 before you write an op here. Its code for the
   Xe cards is not a model for this engine.
+
+## Milestone 38: Qwen4-35B-A3B on `gfx1151`
+
+Alibaba released `Qwen/Qwen4-35B-A3B` and `Qwen/Qwen4-35B-A3B-FP8` under Apache 2.0 on 2026-12-04. This milestone brings the `qwen4_moe` architecture to `gfx1151` unified memory (128 GB, 112 GiB pool) as a high-precision, long-context megakernel for offline persistent agents.
+
+**Checkpoint choice (Decided 2026-12-04):** Target official `Qwen/Qwen4-35B-A3B-FP8` (60.16 GB safetensors) rather than BF16 (113.65 GB) or 4-bit GGUFs. Reason: BF16 weights alone exceed the usable headroom of a 112 GiB pool once store and KV slots are counted, whereas official FP8 keeps all sensitive layers (`embed_tokens`, `lm_head`, Gated DeltaNet, hyper-connections, router, shared experts, PLE projections, vision, MTP) in `BF16`/`F32`, quantizes only routed experts, full-attention QKV/O (`[128, 128]` block `F8_E4M3`), and the 20B PLE n-gram table (scalar `F8_E4M3`, 20.48 GB), halves active bandwidth per token (~3.8B active params), and leaves >70 GiB for long-context slots when the PLE table stays mmap'd.
+
+**Crates and ABI.** `nagaya-family-qwen4` (`family = "qwen4"`) and `nagaya-mk-qwen4-gfx1151` (`kind = "mk-qwen4-gfx1151"`, feature `hip`). Rules are recorded as **Proposed** in `docs/engine-abi.md`, "Qwen4".
+
+Do the steps in this order. Each step ends with the workspace checks green:
+
+1. **Docs & crate scaffolding.** Add `docs/engine-abi.md` "Qwen4", Milestone 38, and host-testable `nagaya-family-qwen4` (`tiktoken.model` BPE + `Qwen4ChatEncoder` segment encoder + reply parser) and `nagaya-mk-qwen4-gfx1151` (`spec.rs`, `formats.rs` FP8 E4M3 `[128, 128]` expansion, `ple.rs` n-gram hash/prime table, `safetensors.rs` strict sharded reader). Validate all 33 shards, `config.json`, and `tiktoken.model` against the downloaded checkpoint.
+2. **CPU oracle & fixtures.** Run transformers `qwen4_moe` on CPU to capture five oracle prompts (top-64 logits, logsumexp, intermediate layer residuals) and `Qwen4Tokenizer` / `Qwen4ChatEncoder` / `parse_assistant_response_ids` fixtures in `tools/qwen4_reference.py` and `tools/qwen4_family_fixture.py`.
+3. **Complete family crate (`nagaya-family-qwen4`).** Implement `nagaya_council::family::Family` (council rendering, decision/raw reads, streaming `ReplyParser`, template id, noncharacter checks) tested bit-for-bit against the reference fixtures.
+4. **Host `f32` reference forward (`nagaya-mk-qwen4-gfx1151/src/host/`).** Pure Rust text forward (PLE gather, hyper-connections, GDN with sigmoid output gate, QSA + 4x compressed indexer, MoE with FP8 `[128, 128]` dequant) verified against the CPU oracle.
+5. **HIP device ops & megakernel (`hip/`, `--features hip`).** Port the proven `gfx1151` persistent megakernel design from `nagaya-mk-qwen38-gfx1151` to `Qwen4-35B-A3B-FP8` dimensions, FP8 `[128, 128]` + BF16 matmul kernels, and sigmoid GDN output gate, keeping `-ffp-contract=off -fno-fast-math`. Gate each op against the host forward, then run `nagaya-conformance` and the oracle bench on `gfx1151`.
+6. **Council integration & deploy.** Wire `Qwen4Factory` and `FamilyRegistry` under `--features hip`, add example profile/unit updates, measure decode t/s and long-context slot sizing (256K–512K), and run `gogi-conformance`.
+7. **Vision, MTP drafts, and lab taps.** Add the 27-layer ViT (`model.visual.*`), 1-layer MTP drafter (`mtp.*`), and `residual` / `fold` taps and control vectors.
