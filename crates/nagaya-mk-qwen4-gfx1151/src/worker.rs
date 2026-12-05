@@ -1956,7 +1956,7 @@ impl ThreadState {
                     &seg_toks[0..c_len],
                     knobs,
                     launch,
-                    None,
+                    gpu_host::MtpReadout::None,
                 )?;
             }
             pos = c_len;
@@ -1976,7 +1976,7 @@ impl ThreadState {
                     &seg_toks[pos..pos + c_len],
                     knobs,
                     launch,
-                    None,
+                    gpu_host::MtpReadout::None,
                 )?;
             }
             pos += c_len;
@@ -2051,7 +2051,6 @@ impl ThreadState {
             "mtp_hin",
             spec::MTP_MAX_CHUNK as usize * spec::HC_DIM as usize,
         );
-        let mut logits = vec![0.0f32; spec::VOCAB as usize];
         let mut tokens = Vec::with_capacity(spec::DRAFT_MAX_K as usize);
         let mut confidence = Vec::with_capacity(spec::DRAFT_MAX_K as usize);
         let mut cur_tok = anchor as i32;
@@ -2062,6 +2061,7 @@ impl ThreadState {
             } else {
                 mtp_hin as *const f32
             };
+            let mut out = (0u32, 0.0f32);
             let run = unsafe {
                 gpu_host::run_mtp(
                     &self.binding,
@@ -2074,7 +2074,7 @@ impl ThreadState {
                     &[cur_tok],
                     knobs,
                     launch,
-                    Some(&mut logits),
+                    gpu_host::MtpReadout::Argmax(&mut out),
                 )
             };
             if let Err(stop) = run {
@@ -2090,13 +2090,7 @@ impl ThreadState {
                     }
                 };
             }
-            let (tok, conf) = match crate::mtp::argmax_and_confidence(&logits) {
-                Ok(v) => v,
-                Err(msg) => {
-                    mtp.reset(main_n);
-                    return Err(DraftError::Failed(msg));
-                }
-            };
+            let (tok, conf) = out;
             tokens.push(tok);
             confidence.push(conf);
             if step + 1 < spec::DRAFT_MAX_K as usize {

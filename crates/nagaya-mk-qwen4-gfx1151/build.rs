@@ -26,6 +26,7 @@ const ENGINE_UNITS: &[&str] = &[
     "round.hip",
     "control.hip",
     "vision.hip",
+    "argmax.hip",
 ];
 const OBJECT_TO_STDOUT: &[&str] = &["-o", "-"];
 

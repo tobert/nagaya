@@ -242,8 +242,14 @@ __device__ __attribute__((always_inline)) inline void op_moe_down(const MoeFfnAr
     q.n = kMoeDnRows;
     q.k = kMoeGuRows;
     q.t = a.count[e];
-    q.x = a.h + uint64_t(a.offset[e]) * kMoeGuRows;
-    q.ldx = kMoeGuRows;
+    if (a.h == nullptr) {
+      q.x = a.gu + uint64_t(a.offset[e]) * 2 * kMoeGuRows;
+      q.ldx = 2 * kMoeGuRows;
+      q.xin = 3u;
+    } else {
+      q.x = a.h + uint64_t(a.offset[e]) * kMoeGuRows;
+      q.ldx = kMoeGuRows;
+    }
     q.y = a.y;
     q.ldy = kMoeDnRows;
     q.y_row = a.assign + a.offset[e];

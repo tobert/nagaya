@@ -34,8 +34,8 @@ pub const ONE_REWIND_SNAP_BYTES: u64 = GDN_STATE_BYTES + GDN_CONV_BYTES + PLE_CO
 /// Total device bytes of per-slot rewind buffers (`4 * 66.16 MiB` = 264.6 MiB).
 pub const REWIND_SLOT_BYTES: u64 = (REWIND_SLOTS as u64) * ONE_REWIND_SNAP_BYTES;
 
-/// Shared MTP scratch bytes (`mtp_enorm`, `mtp_eproj`, `mtp_hin`, `mtp_hnorm`, `mtp_hproj`, plus `mtp_h_save`
-/// `[MAX_PASS_TOKENS, HC_DIM]` = 8 MiB absorbed by the 32 MiB margin).
+/// Shared MTP scratch bytes (`mtp_enorm`, `mtp_eproj`, `mtp_hin`, `mtp_hnorm`, `mtp_hproj`, `mtp_argmax` [1.9 KiB],
+/// plus `mtp_h_save` `[MAX_PASS_TOKENS, HC_DIM]` = 8 MiB absorbed by the 32 MiB margin).
 pub const MTP_SCRATCH_DECLARED_BYTES: u64 =
     (MTP_MAX_CHUNK as u64) * ((2 * spec::EMBD as u64 + 3 * HC_DIM as u64) * 4) + (32 << 20);
 

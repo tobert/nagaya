@@ -994,20 +994,25 @@ impl Builder<'_> {
         let mut fg = st(ST_MOE_GU, il);
         fg.args.ffn = f;
         s.push(fg);
-        let mut sw = st(ST_SWIGLU, il);
-        sw.args.swiglu = SwigluArgs {
-            g: gu,
-            u: gu.wrapping_add(FF as usize),
-            ldg: 2 * FF,
-            ldu: 2 * FF,
-            out: hh,
-            ldo: FF,
-            rows: a_rows,
-            cols: FF,
-        };
-        s.push(sw);
         let mut fd = st(ST_MOE_DOWN, il);
         fd.args.ffn = f;
+        if self.knobs.fast_mm && self.knobs.fuse {
+            // Fused SwiGLU inside op_moe_down: reads gate|up directly from `gu` during LDS staging (zero ST_SWIGLU stage).
+            fd.args.ffn.h = std::ptr::null_mut();
+        } else {
+            let mut sw = st(ST_SWIGLU, il);
+            sw.args.swiglu = SwigluArgs {
+                g: gu,
+                u: gu.wrapping_add(FF as usize),
+                ldg: 2 * FF,
+                ldu: 2 * FF,
+                out: hh,
+                ldo: FF,
+                rows: a_rows,
+                cols: FF,
+            };
+            s.push(sw);
+        }
         s.push(fd);
         s.push(mm_st(il, &l.get("gate_shexp"), FF_SHARED, EMBD, mixed, t, sg));
         s.push(mm_st(il, &l.get("up_shexp"), FF_SHARED, EMBD, mixed, t, su));

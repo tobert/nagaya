@@ -81,11 +81,11 @@ pub const MTP_TERM: &str = "mtp";
 /// Mandatory device memory term name for the resident 27-layer vision tower (`model.visual.*` + workspace).
 pub const VISION_TERM: &str = "vision";
 /// Cost of a verify pass of `1..=4` rows in decode steps (measured on `gfx1151` in `hip_drafts`:
-/// `[50.39, 59.29, 61.41, 64.24]` ms vs `50.40` ms plain decode).
-pub const DRAFT_BLOCK_COST: [f32; MAX_VERIFY_ROWS as usize] = [1.0, 1.18, 1.22, 1.28];
-/// Cost of one `Drafts::draft` call (`DRAFT_MAX_K` MTP steps) in decode steps (measured on `gfx1151`:
-/// `21.83` ms vs `50.40` ms plain decode).
-pub const DRAFT_COST: f32 = 0.43;
+/// `[48.60, 56.55, 59.31, 62.12]` ms vs `48.74` ms plain decode).
+pub const DRAFT_BLOCK_COST: [f32; MAX_VERIFY_ROWS as usize] = [1.0, 1.16, 1.22, 1.27];
+/// Cost of one `Drafts::draft` call (`DRAFT_MAX_K` MTP steps with device `argmax_conf`) in decode steps
+/// (measured on `gfx1151`: `19.53` ms vs `48.74` ms plain decode).
+pub const DRAFT_COST: f32 = 0.40;
 
 /// `DraftLimits` declared when Qwen4 MTP speculative drafting is enabled (`rows_exact: true`).
 pub fn draft_limits() -> DraftLimits {

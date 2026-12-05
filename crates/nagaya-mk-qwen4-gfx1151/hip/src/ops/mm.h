@@ -53,6 +53,20 @@ __device__ __attribute__((always_inline)) inline _Float16 fp8_e4m3_to_f16(uint8_
   return v.h;
 }
 
+// Weight-only variant: load-time arena validation (`arena.rs`) rejects all E4M3FN NaN codes (0x7f/0xff).
+__device__ __attribute__((always_inline)) inline _Float16 fp8_e4m3_to_f16_weight(uint8_t b) {
+  const uint32_t s = uint32_t(b & 0x80u) << 8;
+  const uint32_t em = uint32_t(b & 0x7fu);
+  const uint32_t sub = __builtin_amdgcn_perm(0x23222120u, 0x1e1c1800u, em) << 8;
+  const uint32_t norm = (em + 64u) << 7;
+  const uint32_t mag = em >= 8u ? norm : sub;
+  union {
+    uint16_t u;
+    _Float16 h;
+  } v{uint16_t(s | mag)};
+  return v.h;
+}
+
 __device__ __attribute__((always_inline)) inline float fp8_e4m3_to_f32(uint8_t b) {
   return float(fp8_e4m3_to_f16(b));
 }
@@ -595,9 +609,11 @@ __device__ __attribute__((always_inline)) inline void mm_hcmix_store(const MmArg
   if (a.mix_z != nullptr && rg == 0 && r < 4) a.mix_inject[tok * 4 + r] = hc_inject_elem(a.mix_z[tok * 4 + r]);
 }
 
-// Rows per workgroup item for BF16 WMMA: decode (t <= 16) uses all 8 waves (128 rows) whenever aligned,
-// matching prefill's exact per-row K-slice and WMMA reduction order (segments_exact).
-__host__ __device__ constexpr uint32_t mm_wmma_rows_for(uint32_t n, uint32_t t, uint32_t yout, uint32_t mix_e) {
+// Rows per workgroup item for BF16 WMMA: decode (t <= 16) uses all 8 waves (128 rows) whenever aligned and
+// 128-row items already fill >= 64 WGs, otherwise 64 rows (4 waves) so 32-item shapes (n=256 ks=16, n=512 ks=8,
+// n=4096 ks=1, n=2048 ks=1) spread across all 40 CUs. Exact same per-row K-slice and WMMA order (segments_exact).
+__host__ __device__ constexpr uint32_t mm_wmma_rows_for(uint32_t n, uint32_t t, uint32_t yout, uint32_t mix_e,
+                                                        uint32_t /*ks*/) {
   if (t <= 16) {
     if (yout == kYoutPlain && n >= 128 && (n % 128) == 0) return 128;
     if (yout == kYoutHcMix && mix_e >= 32 && (mix_e % 32) == 0) return 128;
@@ -748,7 +764,7 @@ __device__ __attribute__((always_inline)) inline void mm_wmma_bf16_item(const Mm
     QWEN4_HIP_TRAP(kTrapBadArgs, kTrapFileMm);
   if (ks > 1 && (u0 >= u1 || a.y_row)) QWEN4_HIP_TRAP(kTrapBadArgs, kTrapFileMm);
   mm_wmma_check_yout<Sh>(a, ks);
-  const bool wide128 = mm_wmma_rows_for(a.n, a.t, a.yout, a.mix_e) == 128;
+  const bool wide128 = mm_wmma_rows_for(a.n, a.t, a.yout, a.mix_e, ks) == 128;
   if (a.t <= 16 || ntb == 1) {
     mm_wmma_bf16_decode(a, rg, t0, nt, u0, u1, slice, ks, wide128);
     return;
@@ -847,7 +863,8 @@ __device__ __attribute__((always_inline)) inline void mm_wmma_bf16_item(const Mm
 }
 
 // FP8_BLOCK128 / FP8_TILED WMMA for MoE experts (128 rows x 16 tokens, 8 waves along N, 128 K values per chunk).
-// Stages activations first (zero vmcnt FIFO stall), then streams 16-row tiled weights with 1-unit lookahead (8 VGPRs).
+// Stages activations first (zero vmcnt FIFO stall), optionally fusing SwiGLU from `gu` (`a.xin == 3`), then streams
+// 16-row tiled weights with 1-unit lookahead (8 VGPRs).
 __device__ __attribute__((always_inline)) inline void mm_wmma_fp8_moe_item(const MmArgs &a, uint32_t item) {
   using Sh = MmMoe;
   const uint32_t n_tt = (a.t + Sh::kToks - 1) / Sh::kToks;
@@ -859,34 +876,75 @@ __device__ __attribute__((always_inline)) inline void mm_wmma_fp8_moe_item(const
   const uint32_t n = g * 16 + r;
   const uint32_t t0 = tt * Sh::kToks;
   const uint32_t nt = min(Sh::kToks, a.t - t0);
-  if (a.n % 128 || a.k % 128 || a.ksplit > 1 || a.xin != kXinPlain || a.yout != kYoutPlain || a.scales == nullptr ||
-      (reinterpret_cast<uintptr_t>(a.x) & 15) || (a.ldx & 3) || (reinterpret_cast<uintptr_t>(a.w) & 15) ||
-      (a.ldw & 15))
+  if (a.n % 128 || a.k % 128 || a.ksplit > 1 || (a.xin != kXinPlain && a.xin != 3u) || a.yout != kYoutPlain ||
+      a.scales == nullptr || (reinterpret_cast<uintptr_t>(a.x) & 15) || (a.ldx & 3) ||
+      (reinterpret_cast<uintptr_t>(a.w) & 15) || (a.ldw & 15))
     QWEN4_HIP_TRAP(kTrapBadArgs, kTrapFileMm);
   _Float16 *xs = reinterpret_cast<_Float16 *>(lds_arena());
   const uint32_t units = a.k / 32;
   const uint32_t k_blocks = a.k / 128;
   const float *srow = a.scales + uint64_t(rg) * k_blocks;  // all 128 rows of item share row block rg
-  v8f acc = {};
-#pragma unroll 1
-  for (uint32_t kb = 0; kb < k_blocks; ++kb) {
-    const uint32_t k0 = kb * 128;
-    const float scale = srow[kb];
+  const bool stage_all = nt * a.k <= 4096u;
+  const uint32_t row_stride = stage_all ? a.k : 128u;
+  if (stage_all) {
+    const uint32_t k_q4 = a.k >> 2;
     lds_sync();
     if (tid < 32) xs[tid] = _Float16(0.f);
-    for (uint32_t i = tid; i < nt * 32; i += kBlockThreads) {
-      const uint32_t t = i >> 5, q4 = i & 31;
-      const float4 v = mm_wmma_x4(a, t0 + t, k0 + q4 * 4);
+#pragma unroll 1
+    for (uint32_t i = tid; i < nt * k_q4; i += kBlockThreads) {
+      const uint32_t t = i / k_q4, q4 = i % k_q4;
+      const uint32_t tok = t0 + t;
+      const float *row = a.x + uint64_t(a.x_row ? a.x_row[tok] : tok) * a.ldx;
+      float4 v = *reinterpret_cast<const float4 *>(row + q4 * 4);
+      if (a.xin == 3u) {
+        const float4 u = *reinterpret_cast<const float4 *>(row + a.k + q4 * 4);
+        v.x = (v.x * sigmoidf_(v.x)) * u.x;
+        v.y = (v.y * sigmoidf_(v.y)) * u.y;
+        v.z = (v.z * sigmoidf_(v.z)) * u.z;
+        v.w = (v.w * sigmoidf_(v.w)) * u.w;
+      }
       if (!(fabsf(v.x) <= 65504.f && fabsf(v.y) <= 65504.f && fabsf(v.z) <= 65504.f && fabsf(v.w) <= 65504.f))
         QWEN4_HIP_TRAP(kTrapActRange, kTrapFileMm);
-      _Float16 *dst = xs + 32 + t * 128 + q4 * 4;
+      _Float16 *dst = xs + 32 + t * row_stride + q4 * 4;
       dst[0] = _Float16(v.x);
       dst[1] = _Float16(v.y);
       dst[2] = _Float16(v.z);
       dst[3] = _Float16(v.w);
     }
     lds_sync();
-    const uint32_t a_base = r < nt ? (32u + r * 128u) : 0u;
+  }
+  v8f acc = {};
+#pragma unroll 1
+  for (uint32_t kb = 0; kb < k_blocks; ++kb) {
+    const uint32_t k0 = kb * 128;
+    const float scale = srow[kb];
+    if (!stage_all) {
+      lds_sync();
+      if (tid < 32) xs[tid] = _Float16(0.f);
+#pragma unroll 1
+      for (uint32_t i = tid; i < nt * 32; i += kBlockThreads) {
+        const uint32_t t = i >> 5, q4 = i & 31;
+        const uint32_t tok = t0 + t;
+        const float *row = a.x + uint64_t(a.x_row ? a.x_row[tok] : tok) * a.ldx;
+        float4 v = *reinterpret_cast<const float4 *>(row + k0 + q4 * 4);
+        if (a.xin == 3u) {
+          const float4 u = *reinterpret_cast<const float4 *>(row + a.k + k0 + q4 * 4);
+          v.x = (v.x * sigmoidf_(v.x)) * u.x;
+          v.y = (v.y * sigmoidf_(v.y)) * u.y;
+          v.z = (v.z * sigmoidf_(v.z)) * u.z;
+          v.w = (v.w * sigmoidf_(v.w)) * u.w;
+        }
+        if (!(fabsf(v.x) <= 65504.f && fabsf(v.y) <= 65504.f && fabsf(v.z) <= 65504.f && fabsf(v.w) <= 65504.f))
+          QWEN4_HIP_TRAP(kTrapActRange, kTrapFileMm);
+        _Float16 *dst = xs + 32 + t * 128 + q4 * 4;
+        dst[0] = _Float16(v.x);
+        dst[1] = _Float16(v.y);
+        dst[2] = _Float16(v.z);
+        dst[3] = _Float16(v.w);
+      }
+      lds_sync();
+    }
+    const uint32_t a_base = r < nt ? (32u + r * row_stride + (stage_all ? k0 : 0u)) : 0u;
     const uint32_t a_step = r < nt ? 32u : 0u;
     uint4 cur = mm_wmma_fp8_load_unit(a, g, kb * 4, units, lane);
     v8f partial = {};
@@ -901,7 +959,7 @@ __device__ __attribute__((always_inline)) inline void mm_wmma_fp8_moe_item(const
       } mine, other;
       const uint32_t words[4] = {cur.x, cur.y, cur.z, cur.w};
 #pragma unroll
-      for (int j = 0; j < 16; ++j) mine.e[j] = fp8_e4m3_to_f16(uint8_t(words[j / 4] >> (8 * (j % 4))));
+      for (int j = 0; j < 16; ++j) mine.e[j] = fp8_e4m3_to_f16_weight(uint8_t(words[j / 4] >> (8 * (j % 4))));
 #pragma unroll
       for (int j = 0; j < 8; ++j) other.w[j] = __shfl_xor(mine.w[j], 16, kWave);
       const v16h b_lo = h == 0 ? mine.v : other.v;
@@ -929,7 +987,7 @@ __device__ __attribute__((always_inline)) inline void mm_wmma_fp8_moe_item(const
 
 __device__ inline uint32_t mm_wmma_items(const MmArgs &a) {
   const uint32_t ks = a.ksplit > 1 ? a.ksplit : 1;
-  const uint32_t rows = mm_wmma_rows_for(a.n, a.t, a.yout, a.mix_e);
+  const uint32_t rows = mm_wmma_rows_for(a.n, a.t, a.yout, a.mix_e, ks);
   return ((a.n + rows - 1) / rows) * ((a.t + kMmWmmaToks - 1) / kMmWmmaToks) * ks;
 }
 

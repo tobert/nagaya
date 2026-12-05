@@ -235,7 +235,11 @@ pub(crate) fn stage_footprint(s: &Stage, kv_cells: u64) -> Result<Footprint, Sch
                 f.rd(addr(a.x), fl(tokens * embd));
                 f.wr(addr(a.gu), fl(most * 2 * u64::from(FF)))?;
             } else {
-                f.rd(addr(a.h), fl(most * u64::from(FF)));
+                if a.h.is_null() {
+                    f.rd(addr(a.gu), fl(most * 2 * u64::from(FF)));
+                } else {
+                    f.rd(addr(a.h), fl(most * u64::from(FF)));
+                }
                 f.wr(addr(a.y), fl(most * embd))?;
             }
         }

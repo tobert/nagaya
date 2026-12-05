@@ -58,6 +58,7 @@ pub(crate) type VisLayerNorm = unsafe extern "C" fn(*const f32, *mut f32, *const
 pub(crate) type VisRopeQkv = unsafe extern "C" fn(*mut f32, u32, u32);
 pub(crate) type VisAttn = unsafe extern "C" fn(*const f32, *mut f32, u32);
 pub(crate) type VisSync = unsafe extern "C" fn();
+pub(crate) type ArgmaxConf = unsafe extern "C" fn(*const f32, u32, *mut c_void, *mut u32, *mut f32) -> c_int;
 
 pub(crate) struct Binding {
     pub engine_open: EngineOpen,
@@ -94,6 +95,7 @@ pub(crate) struct Binding {
     pub vis_rope_qkv: VisRopeQkv,
     pub vis_attn: VisAttn,
     pub vis_sync: VisSync,
+    pub argmax_conf: ArgmaxConf,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -206,6 +208,13 @@ mod linked {
         pub(super) fn qwen4_vis_rope_qkv(qkv: *mut f32, grid_h: u32, grid_w: u32);
         pub(super) fn qwen4_vis_attn(qkv: *const f32, out: *mut f32, p: u32);
         pub(super) fn qwen4_vis_sync();
+        pub(super) fn qwen4_argmax_conf(
+            logits: *const f32,
+            n: u32,
+            part_buf: *mut c_void,
+            out_tok: *mut u32,
+            out_conf: *mut f32,
+        ) -> c_int;
     }
 
     pub(super) const BUILD: super::Build = super::Build {
@@ -255,6 +264,7 @@ pub(crate) fn linked() -> Result<(Binding, Build), String> {
             vis_rope_qkv: qwen4_vis_rope_qkv,
             vis_attn: qwen4_vis_attn,
             vis_sync: qwen4_vis_sync,
+            argmax_conf: qwen4_argmax_conf,
         },
         BUILD,
     ))

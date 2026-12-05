@@ -578,9 +578,16 @@ pub(crate) unsafe fn run_pass(
     Ok(start.elapsed().as_secs_f64() * 1000.0)
 }
 
+/// Requested readout for `run_mtp`.
+pub(crate) enum MtpReadout<'a> {
+    None,
+    Logits(&'a mut [f32]),
+    Argmax(&'a mut (u32, f32)),
+}
+
 /// Run a 1-layer MTP forward pass (`1 <= tokens.len() <= 64`) on `mtp_ctx` using `[t, 8192]` input hidden states
 /// already stored at `h_in`. Leaves `[t, 8192]` output hidden states in scratch `"h"`, advances `mtp_ctx.n`, and
-/// optionally copies `[VOCAB]` logits to `logits` (when `t == 1`).
+/// optionally reads `[VOCAB]` logits or computes device-side `(argmax_token, softmax_confidence)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn run_mtp(
     binding: &Binding,
@@ -593,7 +600,7 @@ pub(crate) unsafe fn run_mtp(
     tokens: &[i32],
     knobs: Knobs,
     launch: LaunchKnobs,
-    logits: Option<&mut [f32]>,
+    readout: MtpReadout<'_>,
 ) -> Result<f64, PassStop> {
     let t = tokens.len() as u32;
     assert!(
@@ -613,7 +620,7 @@ pub(crate) unsafe fn run_mtp(
     }
     let inv_freq = host.inv_freq(binding);
     let max_slot_tokens = host.max_slot_tokens;
-    let want_logits = logits.is_some();
+    let want_logits = !matches!(readout, MtpReadout::None);
     let built = {
         let mut scratch = PoolScratch {
             binding,
@@ -665,17 +672,33 @@ pub(crate) unsafe fn run_mtp(
     mtp_ctx.n += t;
     mtp_ctx.pooled_n = mtp_ctx.n / crate::spec::IDX_COMPRESS_RATIO;
 
-    if let Some(dst) = logits {
-        let row = pass::VOCAB as usize;
-        assert_eq!(dst.len(), row);
-        let src = host.scratch(binding, "logits", pass::MAX_SEGMENTS as usize * row);
-        unsafe {
-            (binding.rt_memcpy)(
-                dst.as_mut_ptr().cast(),
-                src.cast(),
-                std::mem::size_of_val(dst) as u64,
-                Copy::DeviceToHost as u32,
-            );
+    match readout {
+        MtpReadout::None => {}
+        MtpReadout::Logits(dst) => {
+            let row = pass::VOCAB as usize;
+            assert_eq!(dst.len(), row);
+            let src = host.scratch(binding, "logits", pass::MAX_SEGMENTS as usize * row);
+            unsafe {
+                (binding.rt_memcpy)(
+                    dst.as_mut_ptr().cast(),
+                    src.cast(),
+                    std::mem::size_of_val(dst) as u64,
+                    Copy::DeviceToHost as u32,
+                );
+            }
+        }
+        MtpReadout::Argmax(out) => {
+            let row = pass::VOCAB as usize;
+            let src = host.scratch(binding, "logits", pass::MAX_SEGMENTS as usize * row);
+            // 80 * 24 B = 1,920 B = 480 f32s for ArgmaxPart partials.
+            let part = host.scratch(binding, "mtp_argmax", 80 * 6);
+            let mut tok = 0u32;
+            let mut conf = 0.0f32;
+            let rc = unsafe { (binding.argmax_conf)(src, pass::VOCAB, part.cast(), &mut tok, &mut conf) };
+            if rc != 0 {
+                return Err(PassStop::Stopped("MTP logit row contained non-finite value".to_owned()));
+            }
+            *out = (tok, conf);
         }
     }
 

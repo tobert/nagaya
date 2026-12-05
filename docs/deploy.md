@@ -271,8 +271,8 @@ model folder path (for example `Qwen4-35B-A3B-FP8`). `[engines.config]` accepts 
   checkpoint has no recorded canary (including `describe` for an unloaded engine). Measure a new checkpoint or setting
   with `cargo test -p nagaya-mk-qwen4-gfx1151 --features hip --test hip_canary -- --nocapture`.
 - **Precision vs speed (`QWEN4_FAST_MM` and `mtp`):** Unset (`1`, default) uses load-time 16-row tiled weights and
-  8-wave WMMA matmuls (`778.5 tok/s` prefill, `20.4 tok/s` batch=1 decode, `34.1 tok/s` batch=2 decode, `655 ms` for a
-  `512 x 512` image ViT + prefill; with `mtp = true`, `~25.9 tok/s` batch=1 decode at 1.30x speedup with bit-exact
+  8-wave WMMA matmuls (`828.8 tok/s` prefill, `21.0 tok/s` batch=1 decode, `34.9 tok/s` batch=2 decode, `655 ms` for a
+  `512 x 512` image ViT + prefill; with `mtp = true`, `~27.2 tok/s` batch=1 decode at 1.31x speedup with bit-exact
   verify/rewind). `QWEN4_FAST_MM=0` uses exact F32 matmuls (`~197 tok/s` prefill, `~18.0 tok/s` batch=1 decode,
   `<= 2.5e-5` top-64 logit diff against CPU F32, `7.4e-6` GPU ViT max diff vs PyTorch). `QWEN4_FAST_MM` is part of the
   engine identity (both modes have recorded canaries); `mtp` changes zero output bits (`rows_exact = true`) and lives
