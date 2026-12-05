@@ -33,16 +33,16 @@ __device__ inline void op_moe_router(const MoeRouterArgs &a, uint32_t wg, uint32
 #pragma unroll
       for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor(m, off, kWave));
       if (l == 0) scratch[w] = m;
-      __syncthreads();
+      lds_sync();
       m = scratch[0];
       for (uint32_t i = 1; i < kBlockThreads / kWave; ++i) m = fmaxf(m, scratch[i]);
-      __syncthreads();
+      lds_sync();
     }
     const float v = expf(x[tid] - m);
     p[tid] = v;
     const float s = block_sum(v, scratch);
     p[tid] = p[tid] / s;
-    __syncthreads();
+    lds_sync();
     if (tid < kWave) {
       const int32_t l = int32_t(tid);
       uint32_t taken = 0;
@@ -82,7 +82,7 @@ __device__ inline void op_moe_router(const MoeRouterArgs &a, uint32_t wg, uint32
         a.topk_w[t * kTopK + uint32_t(l)] = my_v / sum;
       }
     }
-    __syncthreads();
+    lds_sync();
   }
 }
 
@@ -104,10 +104,10 @@ static_assert(kMoeGuRows % kMmRows == 0 && kMoeDnRows % kMmRows == 0, "expert ro
 static_assert(kMoeGuRows % MmMoe::kRows == 0 && kMoeDnRows % MmMoe::kRows == 0, "expert rows fill wmma items");
 
 struct MoeTile {
-  uint32_t rows, toks;
+  uint32_t rows_gu, rows_dn, toks;
 };
 __host__ __device__ constexpr MoeTile moe_tile(uint32_t fast) {
-  return fast ? MoeTile{MmMoe::kRows, MmMoe::kToks} : MoeTile{kMmRows, kMmToks};
+  return fast ? MoeTile{MmMoe::kRows, MmMoe::kRows, MmMoe::kToks} : MoeTile{kMmRows, 2 * kMmRows, kMmToks};
 }
 
 __device__ inline void op_moe_group(const MoeGroupArgs &a, uint32_t wg, uint32_t nwg) {
@@ -126,13 +126,13 @@ __device__ inline void op_moe_group(const MoeGroupArgs &a, uint32_t wg, uint32_t
     if (e < 0 || e >= int32_t(kExperts)) QWEN4_HIP_TRAP(kTrapMoeGroup, kTrapFileMoe);
     ids[i] = uint16_t(e);
   }
-  __syncthreads();
+  lds_sync();
   uint32_t c0 = 0;
   for (uint32_t i = 0; i < na; ++i) c0 += ids[i] == tid;
   a.count[tid] = c0;
   const MoeTile tile = moe_tile(a.fast);
   const uint32_t t0 = (c0 + tile.toks - 1) / tile.toks;
-  const uint32_t gu_per = 2 * (kMoeGuRows / tile.rows), dn_per = kMoeDnRows / tile.rows;
+  const uint32_t gu_per = 2 * (kMoeGuRows / tile.rows_gu), dn_per = kMoeDnRows / tile.rows_dn;
   uint32_t v[3] = {c0, gu_per * t0, dn_per * t0}, inc[3];
 #pragma unroll
   for (int q = 0; q < 3; ++q) {
@@ -145,7 +145,7 @@ __device__ inline void op_moe_group(const MoeGroupArgs &a, uint32_t wg, uint32_t
     inc[q] = x;
     if (l == kWave - 1) wtot[q * (kBlockThreads / kWave) + w] = x;
   }
-  __syncthreads();
+  lds_sync();
   uint32_t ex[3];
 #pragma unroll
   for (int q = 0; q < 3; ++q) {
@@ -162,7 +162,7 @@ __device__ inline void op_moe_group(const MoeGroupArgs &a, uint32_t wg, uint32_t
     a.item_dn[kExperts] = ex[2] + v[2];
   }
   per[tid] = ex[0];
-  __syncthreads();
+  lds_sync();
   uint32_t j0 = per[tid];
   for (uint32_t i = 0; i < na; ++i) {
     if (ids[i] == tid) {
@@ -193,20 +193,20 @@ struct MoeFfnArgs {
   uint32_t fast;
 };
 
-__device__ inline void moe_check_total(uint32_t total, uint32_t mats_x_rows, MoeTile tile) {
-  if (total > mats_x_rows / tile.rows * (model::kMaxPassTokens * kTopK / tile.toks + kExperts))
+__device__ inline void moe_check_total(uint32_t total, uint32_t mats_x_rows, uint32_t rows, uint32_t toks) {
+  if (total > mats_x_rows / rows * (model::kMaxPassTokens * kTopK / toks + kExperts))
     QWEN4_HIP_TRAP(kTrapMoeTotal, kTrapFileMoe);
 }
 
 __device__ __attribute__((always_inline)) inline void op_moe_gu(const MoeFfnArgs &a, uint32_t wg, uint32_t nwg) {
   const MoeTile tile = moe_tile(a.fast);
   const uint32_t total = a.item_gu[kExperts];
-  moe_check_total(total, 2 * kMoeGuRows, tile);
+  moe_check_total(total, 2 * kMoeGuRows, tile.rows_gu, tile.toks);
   constexpr uint64_t kScaleStride = (kMoeGuRows / 128) * (model::kEmbd / 128);  // 4 * 16 = 64
   for (uint32_t i = wg; i < total; i += nwg) {
     const uint32_t e = moe_expert_of(a.item_gu, i);
     const uint32_t local = i - a.item_gu[e];
-    const uint32_t per = (kMoeGuRows / tile.rows) * ((a.count[e] + tile.toks - 1) / tile.toks);
+    const uint32_t per = (kMoeGuRows / tile.rows_gu) * ((a.count[e] + tile.toks - 1) / tile.toks);
     const bool is_up = local >= per;
     MmArgs q{};
     q.type = wtype::FP8_BLOCK128;
@@ -230,7 +230,7 @@ __device__ __attribute__((always_inline)) inline void op_moe_gu(const MoeFfnArgs
 __device__ __attribute__((always_inline)) inline void op_moe_down(const MoeFfnArgs &a, uint32_t wg, uint32_t nwg) {
   const MoeTile tile = moe_tile(a.fast);
   const uint32_t total = a.item_dn[kExperts];
-  moe_check_total(total, kMoeDnRows, tile);
+  moe_check_total(total, kMoeDnRows, tile.rows_dn, tile.toks);
   constexpr uint64_t kScaleStride = (kMoeDnRows / 128) * (kMoeGuRows / 128);  // 16 * 4 = 64
   for (uint32_t i = wg; i < total; i += nwg) {
     const uint32_t e = moe_expert_of(a.item_dn, i);
@@ -281,23 +281,40 @@ struct MoeCombineArgs {
 };
 
 __device__ inline void op_moe_combine(const MoeCombineArgs &a, uint32_t wg, uint32_t nwg) {
+  static_assert(model::kEmbd % kBlockThreads == 0, "moe combine assumes one token per workgroup");
   const uint32_t E = model::kEmbd, n = a.t * E;
-  for (uint32_t i = wg * kBlockThreads + thread_id(); i < n; i += nwg * kBlockThreads) {
-    const uint32_t t = i / E, c = i % E;
-    uint32_t order[kTopK];
-    for (uint32_t k = 0; k < kTopK; ++k) order[k] = k;
-    for (uint32_t k = 1; k < kTopK; ++k)
-      for (uint32_t j = k; j > 0 && a.topk_idx[t * kTopK + order[j]] < a.topk_idx[t * kTopK + order[j - 1]]; --j) {
-        const uint32_t tmp = order[j];
-        order[j] = order[j - 1];
-        order[j - 1] = tmp;
+  const uint32_t tid = thread_id();
+  uint32_t *order = reinterpret_cast<uint32_t *>(lds_arena());
+  float *weights = reinterpret_cast<float *>(order + kTopK);
+  int32_t *idx = reinterpret_cast<int32_t *>(weights + kTopK);
+  for (uint32_t base = wg * kBlockThreads; base < n; base += nwg * kBlockThreads) {
+    const uint32_t t = base / E, c = base % E + tid;
+    if (tid == 0) {
+      for (uint32_t k = 0; k < kTopK; ++k) {
+        order[k] = k;
+        idx[k] = a.topk_idx[t * kTopK + k];
       }
+      for (uint32_t k = 1; k < kTopK; ++k) {
+        const uint32_t ok = order[k];
+        const int32_t ik = idx[ok];
+        uint32_t j = k;
+        while (j > 0 && ik < idx[order[j - 1]]) {
+          order[j] = order[j - 1];
+          --j;
+        }
+        order[j] = ok;
+      }
+      for (uint32_t k = 0; k < kTopK; ++k) weights[k] = a.topk_w[t * kTopK + order[k]];
+    }
+    lds_sync();
     float s = 0.f;
+#pragma unroll
     for (uint32_t k = 0; k < kTopK; ++k) {
       const uint32_t slot = order[k];
-      s = s + a.y[uint64_t(t * kTopK + slot) * E + c] * a.topk_w[t * kTopK + slot];
+      s = s + a.y[uint64_t(t * kTopK + slot) * E + c] * weights[k];
     }
-    a.out[i] = s + sigmoidf_(a.shared_gate[t]) * a.shared[i];
+    a.out[base + tid] = s + sigmoidf_(a.shared_gate[t]) * a.shared[base + tid];
+    lds_sync();
   }
 }
 

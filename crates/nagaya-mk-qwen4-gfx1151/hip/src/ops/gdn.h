@@ -30,7 +30,8 @@ __device__ inline float gdn_conv_ext(const GdnConvArgs &a, uint32_t c, uint32_t 
 }
 
 __device__ inline void gdn_conv_item(const GdnConvArgs &a, uint32_t c) {
-  const float *wc = a.w + uint64_t(c) * model::kGdnConv;
+  const float4 wv = *reinterpret_cast<const float4 *>(a.w + uint64_t(c) * model::kGdnConv);
+  const float wc[4] = {wv.x, wv.y, wv.z, wv.w};
   for (uint32_t t = 0; t < a.t; ++t) {
     float acc = 0.f;
 #pragma unroll
@@ -76,7 +77,10 @@ __device__ inline float gdn_quad_sum(float x) {
 }
 
 __device__ inline void gdn_core_item(const GdnCoreArgs &a, uint32_t p) {
-  __shared__ float qkL[2][model::kGdnKDim];
+  static_assert(16 * model::kGdnVDim * sizeof(float) + 2 * model::kGdnKDim * sizeof(float) <= kLdsArenaBytes,
+                "gdn state staging (8 KiB) + qkL (1 KiB) fit the 9216-byte LDS arena");
+  float *stage = reinterpret_cast<float *>(lds_arena());
+  float *qkL = stage + 16 * model::kGdnVDim;  // [2][128]
   __shared__ float red_qk[kBlockThreads / kWave];
   __shared__ float red_o[kBlockThreads / kWave];
 
@@ -95,11 +99,22 @@ __device__ inline void gdn_core_item(const GdnCoreArgs &a, uint32_t p) {
   const float kQScale = rsqrtf(float(model::kGdnKDim));
   const float *st_in = a.state_in + uint64_t(p) * model::kGdnKDim * model::kGdnVDim;
 
+  // Coalesced float4 state load through LDS in 8 chunks of 16 x 128 floats (8 KiB each).
   float s0[kGdnKPerLane], s1[kGdnKPerLane];
 #pragma unroll
-  for (uint32_t i = 0; i < kGdnKPerLane; ++i) {
-    s0[i] = st_in[(kGdnQuad * i + j) * model::kGdnVDim + c];
-    s1[i] = st_in[(kGdnQuad * i + j) * model::kGdnVDim + c + kGdnColHalf];
+  for (uint32_t ch = 0; ch < model::kGdnKDim / 16; ++ch) {
+    const float4 *src4 = reinterpret_cast<const float4 *>(st_in + uint64_t(ch * 16) * model::kGdnVDim);
+    float4 *dst4 = reinterpret_cast<float4 *>(stage);
+    dst4[tid] = src4[tid];
+    dst4[tid + kBlockThreads] = src4[tid + kBlockThreads];
+    lds_sync();
+#pragma unroll
+    for (uint32_t d = 0; d < 4; ++d) {
+      const uint32_t i = 4 * ch + d;
+      s0[i] = stage[(kGdnQuad * d + j) * model::kGdnVDim + c];
+      s1[i] = stage[(kGdnQuad * d + j) * model::kGdnVDim + c + kGdnColHalf];
+    }
+    lds_sync();
   }
 
   for (uint32_t t = 0; t < a.t; ++t) {
@@ -107,12 +122,12 @@ __device__ inline void gdn_core_item(const GdnCoreArgs &a, uint32_t p) {
     const float x = row[qkoff + comp];
     const float sq = wave_sum(x * x);
     if (tid % kWave == 0) red_qk[w] = sq;
-    __syncthreads();
+    lds_sync();
     const uint32_t r = half * (model::kGdnKDim / kWave);
     const float ss = ((red_qk[r] + red_qk[r + 1]) + red_qk[r + 2]) + red_qk[r + 3];
     const float xn = x * rsqrtf(ss + 1e-6f);
-    qkL[half][comp] = half ? xn : xn * kQScale;
-    __syncthreads();
+    qkL[half * model::kGdnKDim + comp] = half ? xn : xn * kQScale;
+    lds_sync();
 
     const float v0 = row[voff + c], v1 = row[voff + c + kGdnColHalf];
     const float beta_t = sigmoidf_(a.b[uint64_t(t) * model::kGdnVHeads + p]);
@@ -122,7 +137,7 @@ __device__ inline void gdn_core_item(const GdnCoreArgs &a, uint32_t p) {
     float kv0 = 0.f, kv1 = 0.f;
 #pragma unroll
     for (uint32_t i = 0; i < kGdnKPerLane; ++i) {
-      const float kk = qkL[1][kGdnQuad * i + j];
+      const float kk = qkL[model::kGdnKDim + kGdnQuad * i + j];
       s0[i] *= decay;
       s1[i] *= decay;
       kv0 = fmaf(s0[i], kk, kv0);
@@ -137,7 +152,7 @@ __device__ inline void gdn_core_item(const GdnCoreArgs &a, uint32_t p) {
     float o0 = 0.f, o1 = 0.f;
 #pragma unroll
     for (uint32_t i = 0; i < kGdnKPerLane; ++i) {
-      const float kk = qkL[1][kGdnQuad * i + j], qq = qkL[0][kGdnQuad * i + j];
+      const float kk = qkL[model::kGdnKDim + kGdnQuad * i + j], qq = qkL[kGdnQuad * i + j];
       s0[i] = fmaf(kk, d0, s0[i]);
       s1[i] = fmaf(kk, d1, s1[i]);
       o0 = fmaf(s0[i], qq, o0);
@@ -148,7 +163,7 @@ __device__ inline void gdn_core_item(const GdnCoreArgs &a, uint32_t p) {
 
     const float osq = wave_sum(j == 0 ? o0 * o0 + o1 * o1 : 0.f);
     if (tid % kWave == 0) red_o[w] = osq;
-    __syncthreads();
+    lds_sync();
     float tot = 0.f;
 #pragma unroll
     for (uint32_t i = 0; i < kBlockThreads / kWave; ++i) tot += red_o[i];
@@ -160,11 +175,22 @@ __device__ inline void gdn_core_item(const GdnCoreArgs &a, uint32_t p) {
     }
   }
 
+  // Coalesced float4 state store through LDS in 8 chunks of 16 x 128 floats.
   float *st_out = a.state_out + uint64_t(p) * model::kGdnKDim * model::kGdnVDim;
 #pragma unroll
-  for (uint32_t i = 0; i < kGdnKPerLane; ++i) {
-    st_out[(kGdnQuad * i + j) * model::kGdnVDim + c] = s0[i];
-    st_out[(kGdnQuad * i + j) * model::kGdnVDim + c + kGdnColHalf] = s1[i];
+  for (uint32_t ch = 0; ch < model::kGdnKDim / 16; ++ch) {
+    lds_sync();
+#pragma unroll
+    for (uint32_t d = 0; d < 4; ++d) {
+      const uint32_t i = 4 * ch + d;
+      stage[(kGdnQuad * d + j) * model::kGdnVDim + c] = s0[i];
+      stage[(kGdnQuad * d + j) * model::kGdnVDim + c + kGdnColHalf] = s1[i];
+    }
+    lds_sync();
+    float4 *dst4 = reinterpret_cast<float4 *>(st_out + uint64_t(ch * 16) * model::kGdnVDim);
+    const float4 *src4 = reinterpret_cast<const float4 *>(stage);
+    dst4[tid] = src4[tid];
+    dst4[tid + kBlockThreads] = src4[tid + kBlockThreads];
   }
 }
 

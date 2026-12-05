@@ -61,11 +61,11 @@ pub(crate) struct Host {
 
 impl Host {
     pub(crate) unsafe fn new(binding: &Binding, max_slot_tokens: u32) -> Host {
-        let tokens = unsafe { (binding.rt_malloc)(4 * u64::from(pass::MAX_PASS_TOKENS)) } as *mut i32;
-        let head_rows = unsafe { (binding.rt_malloc)(4 * u64::from(pass::MAX_SEGMENTS)) } as *mut u32;
+        let tokens = unsafe { (binding.rt_host_malloc)(4 * u64::from(pass::MAX_PASS_TOKENS)) } as *mut i32;
+        let head_rows = unsafe { (binding.rt_host_malloc)(4 * u64::from(pass::MAX_SEGMENTS)) } as *mut u32;
         assert!(
             !tokens.is_null() && !head_rows.is_null(),
-            "qwen4_rt_malloc gave no pass buffer"
+            "qwen4_rt_host_malloc gave no pass buffer"
         );
         Host {
             pool: Pool::default(),
@@ -114,15 +114,7 @@ impl Host {
             self.stages = unsafe { (binding.rt_host_malloc)(bytes) } as *mut Stage;
             assert!(!self.stages.is_null(), "qwen4_rt_host_malloc gave no stage list");
         }
-        let bytes = std::mem::size_of_val(stages) as u64;
-        unsafe {
-            (binding.rt_memcpy)(
-                self.stages.cast(),
-                stages.as_ptr().cast(),
-                bytes,
-                Copy::HostToDevice as u32,
-            )
-        };
+        unsafe { std::ptr::copy_nonoverlapping(stages.as_ptr(), self.stages, stages.len()) };
         self.stages
     }
 
@@ -297,19 +289,9 @@ pub(crate) unsafe fn run_pass(
 
     let start = Instant::now();
     unsafe {
-        (binding.rt_memcpy)(
-            host.tokens.cast(),
-            tokens.as_ptr().cast(),
-            4 * u64::from(t),
-            Copy::HostToDevice as u32,
-        );
+        std::ptr::copy_nonoverlapping(tokens.as_ptr(), host.tokens, tokens.len());
         if ns > 1 {
-            (binding.rt_memcpy)(
-                host.head_rows.cast(),
-                head_rows.as_ptr().cast(),
-                4 * ns as u64,
-                Copy::HostToDevice as u32,
-            );
+            std::ptr::copy_nonoverlapping(head_rows.as_ptr(), host.head_rows, ns);
         }
     }
     let ple_emb = host.scratch(binding, "ple_emb", pass::MAX_PASS_TOKENS as usize * pass::EMBD as usize);

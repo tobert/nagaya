@@ -46,13 +46,13 @@ __device__ inline float wave_sum(float v) {
 __device__ inline float block_sum(float v, float *scratch) {
   const uint32_t w = threadIdx.x / kWave, l = threadIdx.x % kWave;
   v = wave_sum(v);
-  __syncthreads();
+  lds_sync();
   if (l == 0) scratch[w] = v;
-  __syncthreads();
+  lds_sync();
   float t = 0.f;
 #pragma unroll
   for (uint32_t i = 0; i < kBlockThreads / kWave; ++i) t += scratch[i];
-  __syncthreads();
+  lds_sync();
   return t;
 }
 

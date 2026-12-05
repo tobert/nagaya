@@ -455,7 +455,15 @@ pub(crate) fn stage_items(s: &Stage) -> u32 {
             let ks = if q.ksplit > 1 { q.ksplit } else { 1 };
             cdiv(q.n.into(), MM_WMMA_ROWS) * cdiv(q.t.into(), MM_WMMA_TOKS) * ks
         }
-        ST_MM => cdiv(s.mm().n.into(), MM_ROWS) * cdiv(s.mm().t.into(), MM_TOKS),
+        ST_MM => {
+            let q = s.mm();
+            let rows = match q.k {
+                256 => 4 * MM_ROWS,
+                512 => 2 * MM_ROWS,
+                _ => MM_ROWS,
+            };
+            cdiv(q.n.into(), rows) * cdiv(q.t.into(), MM_TOKS)
+        }
         ST_MM_KSUM => cdiv(u64::from(s.mm().t) * u64::from(s.mm().n), BLOCK_THREADS),
         ST_RMS => s.rms().t * s.rms().n_groups,
         ST_SILU_SCALE => cdiv(s.silu().n.into(), BLOCK_THREADS),
@@ -494,7 +502,12 @@ pub(crate) fn stage_items(s: &Stage) -> u32 {
 const TAIL_MAX_ITEMS: u32 = 4;
 
 fn tail_op(s: &Stage) -> bool {
-    s.op == ST_HC_COMBINE_RMS || (s.op == ST_MOE_GROUP && s.group().t == 1)
+    s.op == ST_HC_COMBINE_RMS
+        || (s.op == ST_MOE_GROUP && s.group().t == 1)
+        || (s.op == ST_MOE_ROUTER && s.router().t == 1)
+        || (s.op == ST_SILU_SCALE && s.silu().n <= 1024)
+        || (s.op == ST_ATTN_EMIT && s.asel().t == 1)
+        || s.op == ST_ATTN_POOL
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -568,13 +581,9 @@ pub(crate) fn plan(stages: &[Stage], window_starts: &[u32], enable_tail: bool) -
                 let first_of_level = k == 0 || level[order[k - 1]] != level[order[k]];
                 if first_of_level && last_of_level {
                     let before = *out.sched.last().unwrap();
-                    if before & (SCHED_NO_BARRIER | SCHED_TAIL) != 0 {
-                        return refuse(format!(
-                            "schedule: tail stage {} preceded by sched {before:x}",
-                            out.sched.len()
-                        ));
+                    if before & (SCHED_NO_BARRIER | SCHED_TAIL) == 0 {
+                        sched |= SCHED_TAIL;
                     }
-                    sched |= SCHED_TAIL;
                 }
             }
             dealt = if last_of_level {

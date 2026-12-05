@@ -30,18 +30,17 @@ typedef _Float16 v16h __attribute__((ext_vector_type(16)));
 typedef short v16s __attribute__((ext_vector_type(16)));
 typedef float v8f __attribute__((ext_vector_type(8)));
 
-// Exact bit-level conversion of IEEE/OCP E4M3FN byte to IEEE binary16 bit pattern.
+// Exact bit-level conversion of IEEE/OCP E4M3FN byte to IEEE binary16 bit pattern (branchless).
 // Every finite E4M3FN value (including subnormals 1..7 * 2^-9 and -0.0) is exact in f16; 0x7f/0xff -> qNaN.
 __device__ __attribute__((always_inline)) inline uint16_t fp8_e4m3_to_f16_bits(uint8_t b) {
   const uint32_t s = uint32_t(b & 0x80u) << 8;
   const uint32_t em = uint32_t(b & 0x7fu);
-  if (em == 0x7fu) return uint16_t(s | 0x7e00u);
-  if (em >= 8u) return uint16_t(s | ((em + 64u) << 7));
-  if (em == 0u) return uint16_t(s);
-  const uint32_t msb = 31u - uint32_t(__clz(em));
-  const uint32_t exp = 6u + msb;
-  const uint32_t mant = (em << (10u - msb)) & 0x3ffu;
-  return uint16_t(s | (exp << 10) | mant);
+  // Subnormal high bytes for em = 0..7: 0x00, 0x18, 0x1c, 0x1e, 0x20, 0x21, 0x22, 0x23 (low byte is always 0x00).
+  const uint32_t sub = __builtin_amdgcn_perm(0x23222120u, 0x1e1c1800u, em) << 8;
+  const uint32_t norm = (em + 64u) << 7;
+  uint32_t mag = em >= 8u ? norm : sub;
+  mag = em == 0x7fu ? 0x7e00u : mag;
+  return uint16_t(s | mag);
 }
 
 __device__ __attribute__((always_inline)) inline _Float16 fp8_e4m3_to_f16(uint8_t b) {
@@ -162,12 +161,84 @@ __device__ inline float mm_narrow_sum(const uint8_t *wrow, const float *x, uint3
   return acc;
 }
 
+__host__ __device__ constexpr uint32_t mm_rows_for_k(uint32_t k) {
+  return k == 256 ? 4 * kMmRows : (k == 512 ? 2 * kMmRows : kMmRows);
+}
+
+// Dot 32 BF16 weights (4 uint4 loads) with 32 f32 activations (8 float4 loads) in exact 0..31 order.
+__device__ __attribute__((always_inline)) inline float mm_dot_bf16_u32(const uint4 w[4], const float *xp, float acc) {
+  const float4 *x4 = reinterpret_cast<const float4 *>(xp);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t d[4] = {w[i].x, w[i].y, w[i].z, w[i].w};
+    const float4 xa = x4[2 * i], xb = x4[2 * i + 1];
+    acc = fmaf(__uint_as_float(d[0] << 16), xa.x, acc);
+    acc = fmaf(__uint_as_float(d[0] & 0xffff0000u), xa.y, acc);
+    acc = fmaf(__uint_as_float(d[1] << 16), xa.z, acc);
+    acc = fmaf(__uint_as_float(d[1] & 0xffff0000u), xa.w, acc);
+    acc = fmaf(__uint_as_float(d[2] << 16), xb.x, acc);
+    acc = fmaf(__uint_as_float(d[2] & 0xffff0000u), xb.y, acc);
+    acc = fmaf(__uint_as_float(d[3] << 16), xb.z, acc);
+    acc = fmaf(__uint_as_float(d[3] & 0xffff0000u), xb.w, acc);
+  }
+  return acc;
+}
+
+// Dot 32 FP8 weights (2 uint4 loads) * sc with 32 f32 activations (8 float4 loads) in exact 0..31 order.
+__device__ __attribute__((always_inline)) inline float mm_dot_fp8_u32(const uint4 w[2], float sc, const float *xp,
+                                                                      float acc) {
+  const float4 *x4 = reinterpret_cast<const float4 *>(xp);
+  const uint32_t words[8] = {w[0].x, w[0].y, w[0].z, w[0].w, w[1].x, w[1].y, w[1].z, w[1].w};
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const uint32_t wd = words[i];
+    const float4 xv = x4[i];
+    acc = fmaf(fp8_e4m3_to_f32(uint8_t(wd)) * sc, xv.x, acc);
+    acc = fmaf(fp8_e4m3_to_f32(uint8_t(wd >> 8)) * sc, xv.y, acc);
+    acc = fmaf(fp8_e4m3_to_f32(uint8_t(wd >> 16)) * sc, xv.z, acc);
+    acc = fmaf(fp8_e4m3_to_f32(uint8_t(wd >> 24)) * sc, xv.w, acc);
+  }
+  return acc;
+}
+
+// Hoisted 2-unit (K = 2048) BF16 dot: issues all 8 uint4 weight loads upfront (32 VGPRs) for 2x MLP.
+__device__ __attribute__((always_inline)) inline float mm_bf16_k2048_sum(const uint8_t *wrow, const float *x,
+                                                                         uint32_t lane) {
+  const uint4 *p0 = reinterpret_cast<const uint4 *>(wrow + uint64_t(lane) * 64);
+  const uint4 *p1 = reinterpret_cast<const uint4 *>(wrow + uint64_t(lane + kWave) * 64);
+  uint4 w0[4], w1[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) w0[i] = p0[i];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) w1[i] = p1[i];
+  float acc = mm_dot_bf16_u32(w0, x + uint64_t(lane) * 32, 0.f);
+  return mm_dot_bf16_u32(w1, x + uint64_t(lane + kWave) * 32, acc);
+}
+
+// Hoisted 2-unit (K = 2048) FP8_BLOCK128 dot: issues all 4 uint4 weight loads upfront (16 VGPRs).
+__device__ __attribute__((always_inline)) inline float mm_fp8_k2048_sum(const uint8_t *wrow, const float *srow,
+                                                                        const float *x, uint32_t lane) {
+  const uint4 *p0 = reinterpret_cast<const uint4 *>(wrow + uint64_t(lane) * 32);
+  const uint4 *p1 = reinterpret_cast<const uint4 *>(wrow + uint64_t(lane + kWave) * 32);
+  const uint4 w0[2] = {p0[0], p0[1]};
+  const uint4 w1[2] = {p1[0], p1[1]};
+  const float sc0 = srow[lane / 4];
+  const float sc1 = srow[(lane + kWave) / 4];
+  float acc = mm_dot_fp8_u32(w0, sc0, x + uint64_t(lane) * 32, 0.f);
+  return mm_dot_fp8_u32(w1, sc1, x + uint64_t(lane + kWave) * 32, acc);
+}
+
 template <uint32_t T>
 __device__ inline void mm_item(const MmArgs &a, uint32_t item) {
-  const uint32_t n_rg = (a.n + kMmRows - 1) / kMmRows;
+  const uint32_t units = a.k / 32;
+  const uint32_t rpw = (units == 8) ? 4u : ((units == 16) ? 2u : 1u);
+  const uint32_t item_rows = kMmRows * rpw;
+  const uint32_t n_rg = (a.n + item_rows - 1) / item_rows;
   const uint32_t rg = item % n_rg, tt = item / n_rg;
-  const uint32_t n = rg * kMmRows + thread_id() / kWave;
-  const uint32_t lane = thread_id() % kWave;
+  const uint32_t wave = thread_id() / kWave, lane = thread_id() % kWave;
+  const uint32_t sub_lanes = kWave / rpw;
+  const uint32_t sub_id = lane / sub_lanes, u_lane = lane % sub_lanes;
+  const uint32_t n = rg * item_rows + wave * rpw + sub_id;
   const uint32_t t0 = tt * kMmToks;
   const uint32_t nt = min(kMmToks, a.t - t0);
   if (a.xin != kXinPlain || a.yout != kYoutPlain) QWEN4_HIP_TRAP(kTrapBadArgs, kTrapFileMm);
@@ -179,52 +250,150 @@ __device__ inline void mm_item(const MmArgs &a, uint32_t item) {
     const uint32_t tok = t0 + (t < nt ? t : 0);
     xr[t] = a.x + uint64_t(a.x_row ? a.x_row[tok] : tok) * a.ldx;
   }
-  if constexpr (T == wtype::F32 || T == wtype::BF16) {
-    if (nt == 1) {
-      const uint32_t units = a.k / 32, nu = (units + kWave - 1) / kWave;
-      if (nu == 2 || nu == 8) {  // K = 2048 and K = 8192
-        const float *x = xr[0];
-        if ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(wrow)) & 15)
-          QWEN4_HIP_TRAP(kTrapBadArgs, kTrapFileMm);
-        const float s = wave_sum(nu == 2 ? mm_narrow_sum<T, 2>(wrow, x, units, lane)
-                                         : mm_narrow_sum<T, 8>(wrow, x, units, lane));
+  const uint32_t k_blocks = a.k / 128;
+  const float *srow = T == wtype::FP8_BLOCK128 ? a.scales + uint64_t(n / 128) * k_blocks : nullptr;
+  const bool aligned = ((reinterpret_cast<uintptr_t>(wrow) | reinterpret_cast<uintptr_t>(xr[0])) & 15) == 0 &&
+                       (a.ldx & 3) == 0;
+  if (nt == 1 && aligned) {
+    const float *x = xr[0];
+    if (rpw > 1) {
+      // K = 256 (units = 8, 4 rows/wave) or K = 512 (units = 16, 2 rows/wave).
+      float acc = 0.f;
+      if constexpr (T == wtype::BF16) {
+        const uint4 *p = reinterpret_cast<const uint4 *>(wrow + uint64_t(u_lane) * 64);
+        const uint4 wv[4] = {p[0], p[1], p[2], p[3]};
+        acc = mm_dot_bf16_u32(wv, x + uint64_t(u_lane) * 32, 0.f);
+      } else if constexpr (T == wtype::FP8_BLOCK128) {
+        const uint4 *p = reinterpret_cast<const uint4 *>(wrow + uint64_t(u_lane) * 32);
+        const uint4 wv[2] = {p[0], p[1]};
+        acc = mm_dot_fp8_u32(wv, srow[u_lane / 4], x + uint64_t(u_lane) * 32, 0.f);
+      } else {
+        float wv[32];
+        NarrowLd<wtype::F32>::w(wrow, u_lane, wv);
+        const float4 *xp = reinterpret_cast<const float4 *>(x + uint64_t(u_lane) * 32);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const float4 v = xp[i];
+          acc = fmaf(wv[4 * i], v.x, acc);
+          acc = fmaf(wv[4 * i + 1], v.y, acc);
+          acc = fmaf(wv[4 * i + 2], v.z, acc);
+          acc = fmaf(wv[4 * i + 3], v.w, acc);
+        }
+      }
+      // Canonicalize -0.0f to +0.0f matching the idle +0.0f lanes of the full 32-lane wave_sum.
+      acc = acc + 0.f;
+      if (rpw == 2) acc += __shfl_xor(acc, 8, kWave);
+      acc += __shfl_xor(acc, 4, kWave);
+      acc += __shfl_xor(acc, 2, kWave);
+      acc += __shfl_xor(acc, 1, kWave);
+      if (u_lane == 0) a.y[uint64_t(a.y_row ? a.y_row[t0] : t0) * a.ldy + n] = acc;
+      return;
+    }
+    const uint32_t nu = (units + kWave - 1) / kWave;
+    if constexpr (T == wtype::BF16) {
+      if (units == 64) {  // K = 2048
+        const float s = wave_sum(mm_bf16_k2048_sum(wrow, x, lane));
+        if (lane == 0) a.y[uint64_t(a.y_row ? a.y_row[t0] : t0) * a.ldy + n] = s;
+        return;
+      }
+      if (nu == 4 || nu == 8) {  // K = 4096 and K = 8192
+        const float s = wave_sum(nu == 4 ? mm_narrow_sum<wtype::BF16, 4>(wrow, x, units, lane)
+                                         : mm_narrow_sum<wtype::BF16, 8>(wrow, x, units, lane));
+        if (lane == 0) a.y[uint64_t(a.y_row ? a.y_row[t0] : t0) * a.ldy + n] = s;
+        return;
+      }
+    } else if constexpr (T == wtype::FP8_BLOCK128) {
+      if (units == 64) {  // K = 2048 (op_moe_gu)
+        const float s = wave_sum(mm_fp8_k2048_sum(wrow, srow, x, lane));
+        if (lane == 0) a.y[uint64_t(a.y_row ? a.y_row[t0] : t0) * a.ldy + n] = s;
+        return;
+      }
+    } else if constexpr (T == wtype::F32) {
+      if (nu == 2 || nu == 4 || nu == 8) {
+        const float sum = nu == 2 ? mm_narrow_sum<wtype::F32, 2>(wrow, x, units, lane)
+                                  : (nu == 4 ? mm_narrow_sum<wtype::F32, 4>(wrow, x, units, lane)
+                                             : mm_narrow_sum<wtype::F32, 8>(wrow, x, units, lane));
+        const float s = wave_sum(sum);
         if (lane == 0) a.y[uint64_t(a.y_row ? a.y_row[t0] : t0) * a.ldy + n] = s;
         return;
       }
     }
   }
+
   float acc[kMmToks] = {};
   float w[32];
-  const uint32_t units = a.k / 32;
-  const uint32_t k_blocks = a.k / 128;
-  for (uint32_t u = lane; u < units; u += kWave) {
+  const uint32_t u_step = rpw > 1 ? units : kWave;
+  for (uint32_t u = u_lane; u < units; u += u_step) {
     if constexpr (T == wtype::F32) {
-      const float *p = reinterpret_cast<const float *>(wrow + uint64_t(u) * 128);
+      if (aligned) {
+        NarrowLd<wtype::F32>::w(wrow, u, w);
+      } else {
+        const float *p = reinterpret_cast<const float *>(wrow + uint64_t(u) * 128);
 #pragma unroll
-      for (int j = 0; j < 32; ++j) w[j] = p[j];
+        for (int j = 0; j < 32; ++j) w[j] = p[j];
+      }
     } else if constexpr (T == wtype::BF16) {
-      const uint16_t *p = reinterpret_cast<const uint16_t *>(wrow + uint64_t(u) * 64);
+      if (aligned) {
+        NarrowLd<wtype::BF16>::w(wrow, u, w);
+      } else {
+        const uint16_t *p = reinterpret_cast<const uint16_t *>(wrow + uint64_t(u) * 64);
 #pragma unroll
-      for (int j = 0; j < 32; ++j) w[j] = __uint_as_float(uint32_t(p[j]) << 16);
+        for (int j = 0; j < 32; ++j) w[j] = __uint_as_float(uint32_t(p[j]) << 16);
+      }
     } else if constexpr (T == wtype::FP8_BLOCK128) {
-      const float sc = a.scales[uint64_t(n / 128) * k_blocks + (u / 4)];
-      const uint8_t *p = wrow + uint64_t(u) * 32;
+      const float sc = srow[u / 4];
+      if (aligned) {
+        const uint4 *p = reinterpret_cast<const uint4 *>(wrow + uint64_t(u) * 32);
+        const uint4 v0 = p[0], v1 = p[1];
+        const uint32_t words[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
 #pragma unroll
-      for (int j = 0; j < 32; ++j) w[j] = fp8_e4m3_to_f32(p[j]) * sc;
+        for (int i = 0; i < 8; ++i) {
+          const uint32_t wd = words[i];
+          w[4 * i] = fp8_e4m3_to_f32(uint8_t(wd)) * sc;
+          w[4 * i + 1] = fp8_e4m3_to_f32(uint8_t(wd >> 8)) * sc;
+          w[4 * i + 2] = fp8_e4m3_to_f32(uint8_t(wd >> 16)) * sc;
+          w[4 * i + 3] = fp8_e4m3_to_f32(uint8_t(wd >> 24)) * sc;
+        }
+      } else {
+        const uint8_t *p = wrow + uint64_t(u) * 32;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) w[j] = fp8_e4m3_to_f32(p[j]) * sc;
+      }
     }
 #pragma unroll
     for (uint32_t t = 0; t < kMmToks; ++t) {
       if (t < nt) {
-        const float *xp = xr[t] + u * 32;
+        if (aligned) {
+          const float4 *xp = reinterpret_cast<const float4 *>(xr[t] + u * 32);
 #pragma unroll
-        for (int j = 0; j < 32; ++j) acc[t] = fmaf(w[j], xp[j], acc[t]);
+          for (int i = 0; i < 8; ++i) {
+            const float4 v = xp[i];
+            acc[t] = fmaf(w[4 * i], v.x, acc[t]);
+            acc[t] = fmaf(w[4 * i + 1], v.y, acc[t]);
+            acc[t] = fmaf(w[4 * i + 2], v.z, acc[t]);
+            acc[t] = fmaf(w[4 * i + 3], v.w, acc[t]);
+          }
+        } else {
+          const float *xp = xr[t] + u * 32;
+#pragma unroll
+          for (int j = 0; j < 32; ++j) acc[t] = fmaf(w[j], xp[j], acc[t]);
+        }
       }
     }
   }
 #pragma unroll
   for (uint32_t t = 0; t < kMmToks; ++t) {
-    const float s = wave_sum(acc[t]);
-    if (t < nt && lane == 0) {
+    float s = acc[t];
+    if (rpw > 1) {
+      s = s + 0.f;
+      if (rpw == 2) s += __shfl_xor(s, 8, kWave);
+      s += __shfl_xor(s, 4, kWave);
+      s += __shfl_xor(s, 2, kWave);
+      s += __shfl_xor(s, 1, kWave);
+    } else {
+      s = wave_sum(s);
+    }
+    if (t < nt && u_lane == 0) {
       const uint32_t tok = t0 + t;
       a.y[uint64_t(a.y_row ? a.y_row[tok] : tok) * a.ldy + n] = s;
     }
@@ -232,7 +401,8 @@ __device__ inline void mm_item(const MmArgs &a, uint32_t item) {
 }
 
 __device__ inline uint32_t mm_items(const MmArgs &a) {
-  return ((a.n + kMmRows - 1) / kMmRows) * ((a.t + kMmToks - 1) / kMmToks);
+  const uint32_t rows = mm_rows_for_k(a.k);
+  return ((a.n + rows - 1) / rows) * ((a.t + kMmToks - 1) / kMmToks);
 }
 
 template <uint32_t T>

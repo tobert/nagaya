@@ -1051,14 +1051,12 @@ fn fuse_prologues(stages: &mut Vec<Stage>, ends: &mut [u32], part2: *mut f32, pa
 }
 
 fn fuse_hc(stages: &mut Vec<Stage>, ends: &mut [u32]) {
-    let end_set: Vec<usize> = ends.iter().map(|&e| e as usize).collect();
-    let is_end = |idx: usize| end_set.binary_search(&idx).is_ok();
     let mut out = Vec::with_capacity(stages.len());
     let mut map_end = vec![0u32; stages.len() + 1];
     let mut i = 0usize;
     while i < stages.len() {
         map_end[i] = out.len() as u32;
-        if i + 1 < stages.len() && !is_end(i + 1) && stages[i].op == ST_HC_COMBINE && stages[i + 1].op == ST_RMS {
+        if i + 1 < stages.len() && stages[i].op == ST_HC_COMBINE && stages[i + 1].op == ST_RMS {
             let c = *stages[i].comb();
             let r = *stages[i + 1].rms();
             if r.x.cast_mut() == c.h

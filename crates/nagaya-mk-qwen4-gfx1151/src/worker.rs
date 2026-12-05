@@ -1449,9 +1449,18 @@ impl ThreadState {
             Err(PassStop::Refused(message)) => return Err(problem(message)),
             Err(PassStop::Stopped(message)) => return Err(PassProblem { message, poison: true }),
         };
-        let logits = request
-            .want_logits
-            .then(|| logits.iter().flat_map(|value| value.to_le_bytes()).collect());
+        let logits = request.want_logits.then(|| {
+            if cfg!(target_endian = "little") {
+                let bytes = std::mem::size_of_val(logits.as_slice());
+                let mut out = vec![0u8; bytes];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(logits.as_ptr().cast::<u8>(), out.as_mut_ptr(), bytes);
+                }
+                out
+            } else {
+                logits.iter().flat_map(|value| value.to_le_bytes()).collect()
+            }
+        });
         let taps = match cuts.map(Cuts::into_outputs).transpose() {
             Ok(taps) => taps.unwrap_or_default(),
             Err(message) => return Err(PassProblem { message, poison: true }),

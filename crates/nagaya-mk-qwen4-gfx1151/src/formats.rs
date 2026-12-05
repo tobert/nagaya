@@ -118,6 +118,29 @@ pub fn expand_fp8_block_f32(
     Ok(())
 }
 
+/// Compile-time lookup table mapping every OCP FP8 E4M3FN byte to `f32` (`f32::NAN` for `0x7F`/`0xFF`).
+const E4M3_LUT: [f32; 256] = {
+    let mut table = [0.0f32; 256];
+    let mut c = 0usize;
+    while c < 256 {
+        let code = c as u8;
+        if code & 0x7F == 0x7F {
+            table[c] = f32::NAN;
+        } else {
+            let exp = ((code >> 3) & 0xF) as i32;
+            let mant = (code & 7) as f32;
+            let mag = if exp == 0 {
+                mant * f32::from_bits(((-9 + 127) as u32) << 23)
+            } else {
+                (8.0 + mant) * f32::from_bits(((exp - 10 + 127) as u32) << 23)
+            };
+            table[c] = if code & 0x80 == 0 { mag } else { -mag };
+        }
+        c += 1;
+    }
+    table
+};
+
 /// Expand one scalar-scaled `F8_E4M3` PLE n-gram embedding row into `f32`:
 /// `out[i] = decode_e4m3(codes[i]) * bf16_to_f32(weight_scale_bf16)`.
 pub fn expand_ple_fp8_row_f32(codes: &[u8], weight_scale_bf16: u16, out: &mut [f32]) -> Result<(), FormatError> {
@@ -127,7 +150,11 @@ pub fn expand_ple_fp8_row_f32(codes: &[u8], weight_scale_bf16: u16, out: &mut [f
         return Err(FormatError::NonFiniteScale);
     }
     for (dst, &code) in out.iter_mut().zip(codes) {
-        let val = decode_e4m3(code)? * scale;
+        let base = E4M3_LUT[usize::from(code)];
+        if base.is_nan() {
+            return Err(FormatError::E4m3Nan(code));
+        }
+        let val = base * scale;
         if !val.is_finite() {
             return Err(FormatError::NonFiniteScale);
         }
@@ -206,5 +233,15 @@ mod tests {
         let mut out = [0.0f32; 3];
         expand_ple_fp8_row_f32(&codes, scale_bf16, &mut out).unwrap();
         assert_eq!(out, [0.25, -0.375, 0.0]);
+    }
+
+    #[test]
+    fn e4m3_lut_matches_decode_e4m3_for_all_256_bytes() {
+        for c in 0u8..=255 {
+            match decode_e4m3(c) {
+                Ok(v) => assert_eq!(E4M3_LUT[usize::from(c)].to_bits(), v.to_bits(), "byte 0x{c:02x}"),
+                Err(_) => assert!(E4M3_LUT[usize::from(c)].is_nan(), "byte 0x{c:02x}"),
+            }
+        }
     }
 }
