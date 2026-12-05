@@ -82,13 +82,14 @@ struct Record {
 
 /// Recorded canary hashes measured on `gfx1151` (spec 8.1).
 ///
-/// Measured on 2026-12-04 on `gfx1151` across separate processes (`fast_mm=true` verified across 2 fused + 1 unfused
-/// process; `fast_mm=false` verified across 2 processes), all matching bit-for-bit.
+/// `fast_mm=true` re-measured on 2026-12-05 on `gfx1151` after routing narrow matrices (`n < 512`, except `hc_down`)
+/// to exact `ST_MM` and enabling `ksplit=4` on `N=2048` projections (verified bit-exact across fused and unfused
+/// processes); `fast_mm=false` unchanged since 2026-12-04.
 const RECORDS: &[Record] = &[
     Record {
         checkpoint: "spot-sha256:c585fe85eb9b58de4e39459992cc798854afccfcba6ebd03348d7596df457b85",
         fast_mm: true,
-        canary_hash: "27fe1bad733a04188e688ad0c43e03f3651af6c0c0408aa79de77af51a4e476b",
+        canary_hash: "6d91830c138c55ed236d26683d0879d9f8eee711e71596867602a1cae3bc3055",
     },
     Record {
         checkpoint: "spot-sha256:c585fe85eb9b58de4e39459992cc798854afccfcba6ebd03348d7596df457b85",
@@ -469,7 +470,7 @@ mod tests {
         };
         assert_eq!(
             record(&recorded_fast),
-            Some("27fe1bad733a04188e688ad0c43e03f3651af6c0c0408aa79de77af51a4e476b")
+            Some("6d91830c138c55ed236d26683d0879d9f8eee711e71596867602a1cae3bc3055")
         );
         assert_eq!(
             record(&recorded_exact),
@@ -477,7 +478,7 @@ mod tests {
         );
         assert_eq!(
             identity_hash(CanaryCheck::Record, &recorded_fast).unwrap(),
-            "27fe1bad733a04188e688ad0c43e03f3651af6c0c0408aa79de77af51a4e476b"
+            "6d91830c138c55ed236d26683d0879d9f8eee711e71596867602a1cae3bc3055"
         );
         let key = Key {
             checkpoint: "spot-sha256:abc".to_owned(),

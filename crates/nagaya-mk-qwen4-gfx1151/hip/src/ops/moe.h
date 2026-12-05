@@ -209,7 +209,7 @@ __device__ __attribute__((always_inline)) inline void op_moe_gu(const MoeFfnArgs
     const uint32_t per = (kMoeGuRows / tile.rows_gu) * ((a.count[e] + tile.toks - 1) / tile.toks);
     const bool is_up = local >= per;
     MmArgs q{};
-    q.type = wtype::FP8_BLOCK128;
+    q.type = a.fast ? wtype::FP8_TILED : wtype::FP8_BLOCK128;
     q.ldw = model::kEmbd;
     q.w = (is_up ? a.up : a.gate) + uint64_t(e) * kMoeGuRows * model::kEmbd;
     q.scales = (is_up ? a.up_s : a.gate_s) + uint64_t(e) * kScaleStride;
@@ -235,7 +235,7 @@ __device__ __attribute__((always_inline)) inline void op_moe_down(const MoeFfnAr
   for (uint32_t i = wg; i < total; i += nwg) {
     const uint32_t e = moe_expert_of(a.item_dn, i);
     MmArgs q{};
-    q.type = wtype::FP8_BLOCK128;
+    q.type = a.fast ? wtype::FP8_TILED : wtype::FP8_BLOCK128;
     q.ldw = kMoeGuRows;
     q.w = a.down + uint64_t(e) * kMoeDnRows * kMoeGuRows;
     q.scales = a.down_s + uint64_t(e) * kScaleStride;

@@ -24,6 +24,8 @@ namespace wtype {
 constexpr uint32_t F32 = 0;
 constexpr uint32_t BF16 = 1;
 constexpr uint32_t FP8_BLOCK128 = 2;
+constexpr uint32_t BF16_TILED = 3;
+constexpr uint32_t FP8_TILED = 4;
 }  // namespace wtype
 
 typedef _Float16 v16h __attribute__((ext_vector_type(16)));
@@ -441,9 +443,9 @@ constexpr uint32_t kMmWmmaChunkUnits = 2;         // 64 K values per general BF1
 constexpr uint32_t kMmWmmaRowHalfs = kMmWmmaChunkUnits * 32 + 8;  // 72 shorts/halves (+8 pad)
 static_assert(MmDense::kToks * kMmWmmaRowHalfs * 2 <= kLdsArenaBytes, "64x72 bf16 tile fits the LDS arena");
 
-constexpr uint32_t kBf16DecChunkUnits = 8;                        // 256 K values per decode BF16 chunk
+constexpr uint32_t kBf16DecChunkUnits = 4;                        // 128 K values per decode BF16 chunk
 constexpr uint32_t kBf16DecRowHalfs = kBf16DecChunkUnits * 32 + 8;
-static_assert(16 * kBf16DecRowHalfs * 2 <= kLdsArenaBytes, "16x264 bf16 tile fits the LDS arena");
+static_assert(16 * kBf16DecRowHalfs * 2 <= kLdsArenaBytes, "16x136 bf16 tile fits the LDS arena");
 
 constexpr uint32_t kFp8ChunkUnits = 4;                            // 128 K values = 1 exact FP8 scale block
 constexpr uint32_t kFp8RowHalfs = kFp8ChunkUnits * 32 + 8;
@@ -462,12 +464,39 @@ __host__ __device__ constexpr bool mm_wmma_ksplit_ok(uint32_t k, uint32_t ksplit
 
 __host__ __device__ constexpr uint32_t mm_wmma_ksplit(uint32_t n, uint32_t k) {
   const uint32_t groups = (n + kMmWmmaRows - 1) / kMmWmmaRows, units = k / 32;
-  if (groups >= 20 || units < 16) return 1;
-  uint32_t ks = (80 + groups - 1) / groups;
+  if (groups >= 40 || units < 32) return 1;
+  const uint32_t max_part_ks = (16u * 512u) / n;  // PART_FLOATS / (MAX_PASS_TOKENS * n)
+  const uint32_t dec_groups = (n + 2 * kMmWmmaRows - 1) / (2 * kMmWmmaRows);
+  uint32_t ks = (80 + dec_groups - 1) / dec_groups;
   if (ks > kMaxKsplit) ks = kMaxKsplit;
   if (ks > units / 8) ks = units / 8;
+  if (ks > max_part_ks) ks = max_part_ks;
   while (ks > 1 && !mm_wmma_ksplit_ok(k, ks)) --ks;
   return ks;
+}
+
+// Batched 4-wide clamped split-K float4 sum (16 VGPRs instead of 64; exact 0..ks-1 order).
+__device__ __attribute__((always_inline)) inline float4 sum_partials_f4(const float *base, uint64_t stride,
+                                                                        uint64_t off, uint32_t ks) {
+  float4 g = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll 1
+  for (uint32_t b = 0; b < ks; b += 4) {
+    float4 v[4];
+#pragma unroll
+    for (uint32_t s = 0; s < 4; ++s) {
+      v[s] = *reinterpret_cast<const float4 *>(base + uint64_t(min(b + s, ks - 1)) * stride + off);
+    }
+#pragma unroll
+    for (uint32_t s = 0; s < 4; ++s) {
+      if (b + s < ks) {
+        g.x += v[s].x;
+        g.y += v[s].y;
+        g.z += v[s].z;
+        g.w += v[s].w;
+      }
+    }
+  }
+  return g;
 }
 
 // Four consecutive activation values for token `tok` at `k0`. Supports fused staging from split-K partials.
@@ -476,34 +505,52 @@ __device__ __attribute__((always_inline)) inline float4 mm_wmma_x4(const MmArgs 
     const float *row = a.x + uint64_t(a.x_row ? a.x_row[tok] : tok) * a.ldx;
     return *reinterpret_cast<const float4 *>(row + k0);
   }
-  if (a.xks == 0) QWEN4_HIP_TRAP(kTrapBadArgs, kTrapFileMm);
+  if (a.xks == 0 || a.xks > kMaxKsplit) QWEN4_HIP_TRAP(kTrapBadArgs, kTrapFileMm);
   const uint64_t stride = uint64_t(a.t) * a.k;
   const uint64_t off = uint64_t(tok) * a.k + k0;
-  float4 g = make_float4(0.f, 0.f, 0.f, 0.f);
-  for (uint32_t s = 0; s < a.xks; ++s) {
-    const float4 p = *reinterpret_cast<const float4 *>(a.xp + s * stride + off);
-    g.x += p.x;
-    g.y += p.y;
-    g.z += p.z;
-    g.w += p.w;
-  }
+  const float4 g = sum_partials_f4(a.xp, stride, off, a.xks);
   if (a.xin == kXinSiluSum) {
     return make_float4(siluf_(g.x * a.xscale), siluf_(g.y * a.xscale), siluf_(g.z * a.xscale),
                        siluf_(g.w * a.xscale));
   }
   if (a.xin == kXinSwigluSum) {
-    float4 u = make_float4(0.f, 0.f, 0.f, 0.f);
-    for (uint32_t s = 0; s < a.xks; ++s) {
-      const float4 p = *reinterpret_cast<const float4 *>(a.xp2 + s * stride + off);
-      u.x += p.x;
-      u.y += p.y;
-      u.z += p.z;
-      u.w += p.w;
-    }
+    const float4 u = sum_partials_f4(a.xp2, stride, off, a.xks);
     return make_float4((g.x * sigmoidf_(g.x)) * u.x, (g.y * sigmoidf_(g.y)) * u.y,
                        (g.z * sigmoidf_(g.z)) * u.z, (g.w * sigmoidf_(g.w)) * u.w);
   }
   QWEN4_HIP_TRAP(kTrapBadArgs, kTrapFileMm);
+}
+
+// Load 16 bf16 weights (2 x uint4) for 16-row group `g`, K-unit `u`, wave lane `lane`.
+// BF16_TILED layout: tile (g, u) is 1024 B = [32 x uint4 (w0)] [32 x uint4 (w1)] -> 100% coalesced 512 B wave loads.
+__device__ __attribute__((always_inline)) inline void mm_wmma_bf16_load_unit(const MmArgs &a, uint32_t g, uint32_t u,
+                                                                             uint32_t units, uint32_t lane, uint4 &w0,
+                                                                             uint4 &w1) {
+  if (a.type == wtype::BF16_TILED) {
+    const uint8_t *tile = a.w + (uint64_t(g) * units + u) * 1024;
+    w0 = *reinterpret_cast<const uint4 *>(tile + lane * 16);
+    w1 = *reinterpret_cast<const uint4 *>(tile + 512 + lane * 16);
+  } else {
+    const uint32_t r = lane % 16, h = lane / 16;
+    const uint32_t row = g * 16 + r;
+    const uint4 *p = reinterpret_cast<const uint4 *>(
+        a.w + uint64_t(row < a.n ? row : 0) * a.ldw + uint64_t(u) * 64 + uint64_t(h) * 32);
+    w0 = p[0];
+    w1 = p[1];
+  }
+}
+
+// Load 16 FP8 weights (1 x uint4) for 16-row group `g`, K-unit `u`, wave lane `lane`.
+// FP8_TILED layout: tile (g, u) is 512 B = [32 x uint4] -> 100% coalesced 512 B wave load.
+__device__ __attribute__((always_inline)) inline uint4 mm_wmma_fp8_load_unit(const MmArgs &a, uint32_t g, uint32_t u,
+                                                                             uint32_t units, uint32_t lane) {
+  if (a.type == wtype::FP8_TILED) {
+    const uint8_t *tile = a.w + (uint64_t(g) * units + u) * 512;
+    return *reinterpret_cast<const uint4 *>(tile + lane * 16);
+  }
+  const uint32_t r = lane % 16, h = lane / 16;
+  const uint32_t row = g * 16 + r;
+  return *reinterpret_cast<const uint4 *>(a.w + uint64_t(row) * a.ldw + uint64_t(u) * 32 + uint64_t(h) * 16);
 }
 
 // Row map for hc_up + hc_mix fused epilogue.
@@ -548,87 +595,125 @@ __device__ __attribute__((always_inline)) inline void mm_hcmix_store(const MmArg
   if (a.mix_z != nullptr && rg == 0 && r < 4) a.mix_inject[tok * 4 + r] = hc_inject_elem(a.mix_z[tok * 4 + r]);
 }
 
-// Decode-specialized BF16 WMMA for <= 16 tokens: 8 units (256 K values) per chunk, overlapping weight loads
-// with activation staging. Same K order and exact same WMMA ops as the general BF16 loop -> identical bits.
+// Rows per workgroup item for BF16 WMMA: decode (t <= 16) uses all 8 waves (128 rows) whenever aligned,
+// matching prefill's exact per-row K-slice and WMMA reduction order (segments_exact).
+__host__ __device__ constexpr uint32_t mm_wmma_rows_for(uint32_t n, uint32_t t, uint32_t yout, uint32_t mix_e) {
+  if (t <= 16) {
+    if (yout == kYoutPlain && n >= 128 && (n % 128) == 0) return 128;
+    if (yout == kYoutHcMix && mix_e >= 32 && (mix_e % 32) == 0) return 128;
+  }
+  return kMmWmmaRows;
+}
+
+// Decode-specialized BF16 WMMA for <= 16 tokens: all 8 waves active (128 rows/WG for aligned plain or 2x16 hc_mix
+// channels), 4-unit (128 K) activation staging FIRST (zero vmcnt FIFO stall), then 1-unit weight lookahead (16 VGPRs).
+// Same K order and exact same WMMA ops as the general BF16 loop -> identical bits.
 __device__ __attribute__((always_inline)) inline void mm_wmma_bf16_decode(const MmArgs &a, uint32_t rg, uint32_t t0,
                                                                           uint32_t nt, uint32_t u0, uint32_t u1,
-                                                                          uint32_t slice, uint32_t ks) {
+                                                                          uint32_t slice, uint32_t ks, bool wide128) {
   using Sh = MmDense;
-  const uint32_t wave = thread_id() / kWave, lane = thread_id() % kWave;
+  const uint32_t tid = thread_id();
+  const uint32_t wave = tid / kWave, lane = tid % kWave;
   const uint32_t wn = wave % Sh::kWavesN, wm = wave / Sh::kWavesN;
   const uint32_t r = lane % 16, h = lane / 16;
-  const uint32_t n = mm_wmma_row<Sh>(a, rg, wn, r);
-  const uint8_t *wrow = a.w + uint64_t(n < a.n ? n : 0) * a.ldw;
+  const uint32_t units = a.k / 32;
+  const bool active = wide128 || (wm == 0);
+  uint32_t g = 0;
+  uint32_t my_rg = rg;
+  if (a.yout == kYoutHcMix) {
+    my_rg = wide128 ? (2 * rg + wm) : rg;
+    g = wn * (a.mix_e / 16) + my_rg;
+  } else {
+    g = wide128 ? (rg * 8 + wave) : (rg * Sh::kWavesN + wn);
+  }
+  const uint32_t n = g * 16 + r;
   short *xs = reinterpret_cast<short *>(lds_arena());
   v8f acc = {};
-  for (uint32_t cu0 = u0; cu0 < u1; cu0 += kBf16DecChunkUnits) {
-    const uint32_t cn = min(kBf16DecChunkUnits, u1 - cu0);
-    // Issue 2 uint4 loads (32 B = 16 bf16) for each unit in the chunk before staging activations.
-    uint4 w0[kBf16DecChunkUnits], w1[kBf16DecChunkUnits];
-    if (wm == 0) {
-#pragma unroll
-      for (uint32_t uu = 0; uu < kBf16DecChunkUnits; ++uu) {
-        const uint32_t u = min(cu0 + uu, u1 - 1);
-        const uint4 *p = reinterpret_cast<const uint4 *>(wrow + uint64_t(u) * 64 + uint64_t(h) * 32);
-        w0[uu] = p[0];
-        w1[uu] = p[1];
-      }
-    }
+  const uint32_t slice_u = u1 - u0;
+  const uint32_t chunk_u = nt == 1 ? 128u : (nt == 2 ? 64u : (nt <= 4 ? 32u : (nt <= 8 ? 16u : 8u)));
+  const uint32_t stride_k = min(chunk_u, slice_u) * 32u;
+#pragma unroll 1
+  for (uint32_t cu0 = u0; cu0 < u1; cu0 += chunk_u) {
+    const uint32_t cn = min(chunk_u, u1 - cu0);
+    const uint32_t cn_q4 = cn * 8;
     lds_sync();
-    for (uint32_t i = thread_id(); i < 16 * kBf16DecChunkUnits * 8; i += kBlockThreads) {
-      const uint32_t t = i / (kBf16DecChunkUnits * 8), q4 = i % (kBf16DecChunkUnits * 8);
-      short b0 = 0, b1 = 0, b2 = 0, b3 = 0;
-      if (t < nt && q4 / 8 < cn) {
+    if (tid < 32) xs[tid] = 0;
+#pragma unroll 1
+    for (uint32_t t = 0; t < nt; ++t) {
+      short *row_dst = xs + 32 + t * stride_k;
+#pragma unroll 1
+      for (uint32_t q4 = tid; q4 < cn_q4; q4 += kBlockThreads) {
         const float4 v = mm_wmma_x4(a, t0 + t, cu0 * 32 + q4 * 4);
-        b0 = f32_to_bf16_rne(v.x);
-        b1 = f32_to_bf16_rne(v.y);
-        b2 = f32_to_bf16_rne(v.z);
-        b3 = f32_to_bf16_rne(v.w);
+        short *dst = row_dst + q4 * 4;
+        dst[0] = f32_to_bf16_rne(v.x);
+        dst[1] = f32_to_bf16_rne(v.y);
+        dst[2] = f32_to_bf16_rne(v.z);
+        dst[3] = f32_to_bf16_rne(v.w);
       }
-      short *dst = xs + t * kBf16DecRowHalfs + q4 * 4;
-      dst[0] = b0;
-      dst[1] = b1;
-      dst[2] = b2;
-      dst[3] = b3;
     }
     lds_sync();
-    if (wm != 0) continue;
+    if (!active) continue;
+    const uint32_t a_base = r < nt ? (32u + r * stride_k) : 0u;
+    const uint32_t a_step = r < nt ? 32u : 0u;
+    uint4 w0, w1;
+    mm_wmma_bf16_load_unit(a, g, cu0, units, lane, w0, w1);
+#pragma unroll 1
+    for (uint32_t uu = 0; uu < cn; ++uu) {
+      uint4 nw0 = w0, nw1 = w1;
+      if (uu + 1 < cn) mm_wmma_bf16_load_unit(a, g, cu0 + uu + 1, units, lane, nw0, nw1);
+      union {
+        v16s v;
+        uint4 q[2];
+        int32_t w[8];
+      } mine, other;
+      mine.q[0] = w0;
+      mine.q[1] = w1;
 #pragma unroll
-    for (uint32_t uu = 0; uu < kBf16DecChunkUnits; ++uu) {
-      if (uu < cn) {
-        union {
-          v16s v;
-          uint4 q[2];
-          int32_t w[8];
-        } mine, other;
-        mine.q[0] = w0[uu];
-        mine.q[1] = w1[uu];
-#pragma unroll
-        for (int j = 0; j < 8; ++j) other.w[j] = __shfl_xor(mine.w[j], 16, kWave);
-        const v16s b_lo = h == 0 ? mine.v : other.v;
-        const v16s b_hi = h == 0 ? other.v : mine.v;
-        const short *ap = xs + r * kBf16DecRowHalfs + uu * 32;
-        const v16s a_lo = *reinterpret_cast<const v16s *>(ap);
-        const v16s a_hi = *reinterpret_cast<const v16s *>(ap + 16);
-        acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
-            a_hi, b_hi, __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_lo, b_lo, acc));
-      }
+      for (int j = 0; j < 8; ++j) other.w[j] = __shfl_xor(mine.w[j], 16, kWave);
+      const v16s b_lo = h == 0 ? mine.v : other.v;
+      const v16s b_hi = h == 0 ? other.v : mine.v;
+      const short *ap = xs + a_base + uu * a_step;
+      const v16s a_lo = *reinterpret_cast<const v16s *>(ap);
+      const v16s a_hi = *reinterpret_cast<const v16s *>(ap + 16);
+      acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+          a_hi, b_hi, __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_lo, b_lo, acc));
+      w0 = nw0;
+      w1 = nw1;
       __builtin_amdgcn_sched_barrier(0);
     }
   }
   if (a.yout == kYoutHcMix) {
-    float *slot = reinterpret_cast<float *>(lds_arena());
+    float *slots = reinterpret_cast<float *>(lds_arena());
+    if (wide128) {
+      float *slot = slots + wm * kHcMixSlotFloats;
+      const uint32_t g_tid = thread_id() % (kBlockThreads / 2);
+      const uint32_t tl = g_tid / 16, tr = g_tid % 16;
+      lds_sync();
+      mm_hcmix_put(slot, acc, wn, h, r);
+      lds_sync();
+#pragma unroll
+      for (uint32_t p = 0; p < 2; ++p) {
+        const uint32_t row_in_tb = tl + 8 * p;
+        if (row_in_tb < nt) {
+          float xnv[4];
+          mm_hcmix_load(a, my_rg, t0 + row_in_tb, tr, xnv);
+          mm_hcmix_store(a, slot, xnv, my_rg, t0 + row_in_tb, row_in_tb, tr);
+        }
+      }
+      lds_sync();
+      return;
+    }
     const uint32_t tl = thread_id() / 16, tr = thread_id() % 16;
     float xnv[4] = {};
     if (tl < nt) mm_hcmix_load(a, rg, t0 + tl, tr, xnv);
     lds_sync();
-    if (wm == 0) mm_hcmix_put(slot, acc, wn, h, r);
+    if (wm == 0) mm_hcmix_put(slots, acc, wn, h, r);
     lds_sync();
-    if (tl < nt) mm_hcmix_store(a, slot, xnv, rg, t0 + tl, tl, tr);
+    if (tl < nt) mm_hcmix_store(a, slots, xnv, rg, t0 + tl, tl, tr);
     lds_sync();
     return;
   }
-  if (wm == 0 && n < a.n) {
+  if (active && n < a.n) {
 #pragma unroll
     for (uint32_t i = 0; i < 8; ++i) {
       const uint32_t t = 2 * i + h;
@@ -641,7 +726,7 @@ __device__ __attribute__((always_inline)) inline void mm_wmma_bf16_decode(const 
   }
 }
 
-// General BF16 WMMA (64 rows x 64 tokens).
+// General BF16 WMMA (64 rows x 64 tokens for prefill; 128 rows x 16 tokens for decode).
 __device__ __attribute__((always_inline)) inline void mm_wmma_bf16_item(const MmArgs &a, uint32_t item) {
   using Sh = MmDense;
   const uint32_t ks = a.ksplit > 1 ? a.ksplit : 1;
@@ -652,7 +737,6 @@ __device__ __attribute__((always_inline)) inline void mm_wmma_bf16_item(const Mm
   const uint32_t wave = thread_id() / kWave, lane = thread_id() % kWave;
   const uint32_t wn = wave % Sh::kWavesN, wm = wave / Sh::kWavesN;
   const uint32_t r = lane % 16, h = lane / 16;
-  const uint32_t n = mm_wmma_row<Sh>(a, rg, wn, r);
   const uint32_t t0 = tt * Sh::kToks;
   const uint32_t nt = min(Sh::kToks, a.t - t0);
   const uint32_t ntb = (nt + 15) / 16;
@@ -664,12 +748,14 @@ __device__ __attribute__((always_inline)) inline void mm_wmma_bf16_item(const Mm
     QWEN4_HIP_TRAP(kTrapBadArgs, kTrapFileMm);
   if (ks > 1 && (u0 >= u1 || a.y_row)) QWEN4_HIP_TRAP(kTrapBadArgs, kTrapFileMm);
   mm_wmma_check_yout<Sh>(a, ks);
-  if (ntb == 1) {
-    mm_wmma_bf16_decode(a, rg, t0, nt, u0, u1, slice, ks);
+  const bool wide128 = mm_wmma_rows_for(a.n, a.t, a.yout, a.mix_e) == 128;
+  if (a.t <= 16 || ntb == 1) {
+    mm_wmma_bf16_decode(a, rg, t0, nt, u0, u1, slice, ks, wide128);
     return;
   }
+  const uint32_t g = a.yout == kYoutHcMix ? (wn * (a.mix_e / 16) + rg) : (rg * Sh::kWavesN + wn);
+  const uint32_t n = g * 16 + r;
   short *xs = reinterpret_cast<short *>(lds_arena());
-  const uint8_t *wrow = a.w + uint64_t(n < a.n ? n : 0) * a.ldw;
   v8f acc[Sh::kWaveBlocks] = {};
   for (uint32_t cu0 = u0; cu0 < u1; cu0 += kMmWmmaChunkUnits) {
     const uint32_t cn = min(kMmWmmaChunkUnits, u1 - cu0);
@@ -698,9 +784,7 @@ __device__ __attribute__((always_inline)) inline void mm_wmma_bf16_item(const Mm
         uint4 q[2];
         int32_t w[8];
       } mine, other;
-      const uint4 *p = reinterpret_cast<const uint4 *>(wrow + uint64_t(u) * 64 + uint64_t(h) * 32);
-      mine.q[0] = p[0];
-      mine.q[1] = p[1];
+      mm_wmma_bf16_load_unit(a, g, u, units, lane, mine.q[0], mine.q[1]);
 #pragma unroll
       for (int j = 0; j < 8; ++j) other.w[j] = __shfl_xor(mine.w[j], 16, kWave);
       const v16s b_lo = h == 0 ? mine.v : other.v;
@@ -762,14 +846,17 @@ __device__ __attribute__((always_inline)) inline void mm_wmma_bf16_item(const Mm
   }
 }
 
-// FP8_BLOCK128 WMMA for MoE experts (128 rows x 16 tokens, 8 waves along N, 128 K values per chunk).
+// FP8_BLOCK128 / FP8_TILED WMMA for MoE experts (128 rows x 16 tokens, 8 waves along N, 128 K values per chunk).
+// Stages activations first (zero vmcnt FIFO stall), then streams 16-row tiled weights with 1-unit lookahead (8 VGPRs).
 __device__ __attribute__((always_inline)) inline void mm_wmma_fp8_moe_item(const MmArgs &a, uint32_t item) {
   using Sh = MmMoe;
   const uint32_t n_tt = (a.t + Sh::kToks - 1) / Sh::kToks;
   const uint32_t rg = item / n_tt, tt = item % n_tt;
-  const uint32_t wave = thread_id() / kWave, lane = thread_id() % kWave;
+  const uint32_t tid = thread_id();
+  const uint32_t wave = tid / kWave, lane = tid % kWave;
   const uint32_t wn = wave, r = lane % 16, h = lane / 16;
-  const uint32_t n = rg * Sh::kRows + wn * 16 + r;
+  const uint32_t g = rg * Sh::kWavesN + wn;
+  const uint32_t n = g * 16 + r;
   const uint32_t t0 = tt * Sh::kToks;
   const uint32_t nt = min(Sh::kToks, a.t - t0);
   if (a.n % 128 || a.k % 128 || a.ksplit > 1 || a.xin != kXinPlain || a.yout != kYoutPlain || a.scales == nullptr ||
@@ -777,55 +864,54 @@ __device__ __attribute__((always_inline)) inline void mm_wmma_fp8_moe_item(const
       (a.ldw & 15))
     QWEN4_HIP_TRAP(kTrapBadArgs, kTrapFileMm);
   _Float16 *xs = reinterpret_cast<_Float16 *>(lds_arena());
-  const uint8_t *wrow = a.w + uint64_t(n) * a.ldw;
+  const uint32_t units = a.k / 32;
   const uint32_t k_blocks = a.k / 128;
   const float *srow = a.scales + uint64_t(rg) * k_blocks;  // all 128 rows of item share row block rg
   v8f acc = {};
+#pragma unroll 1
   for (uint32_t kb = 0; kb < k_blocks; ++kb) {
     const uint32_t k0 = kb * 128;
-    // Prefetch all 4 units (64 B = 4 x uint4) of this lane's half before the LDS staging barriers.
-    uint4 wv[kFp8ChunkUnits];
-#pragma unroll
-    for (uint32_t uu = 0; uu < kFp8ChunkUnits; ++uu) {
-      wv[uu] = *reinterpret_cast<const uint4 *>(wrow + k0 + uu * 32 + h * 16);
-    }
     const float scale = srow[kb];
     lds_sync();
-    for (uint32_t i = thread_id(); i < 16 * kFp8ChunkUnits * 8; i += kBlockThreads) {
-      const uint32_t t = i / (kFp8ChunkUnits * 8), q4 = i % (kFp8ChunkUnits * 8);
-      float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-      if (t < nt) {
-        v = mm_wmma_x4(a, t0 + t, k0 + q4 * 4);
-        if (!(fabsf(v.x) <= 65504.f && fabsf(v.y) <= 65504.f && fabsf(v.z) <= 65504.f && fabsf(v.w) <= 65504.f))
-          QWEN4_HIP_TRAP(kTrapActRange, kTrapFileMm);
-      }
-      _Float16 *dst = xs + t * kFp8RowHalfs + q4 * 4;
+    if (tid < 32) xs[tid] = _Float16(0.f);
+    for (uint32_t i = tid; i < nt * 32; i += kBlockThreads) {
+      const uint32_t t = i >> 5, q4 = i & 31;
+      const float4 v = mm_wmma_x4(a, t0 + t, k0 + q4 * 4);
+      if (!(fabsf(v.x) <= 65504.f && fabsf(v.y) <= 65504.f && fabsf(v.z) <= 65504.f && fabsf(v.w) <= 65504.f))
+        QWEN4_HIP_TRAP(kTrapActRange, kTrapFileMm);
+      _Float16 *dst = xs + 32 + t * 128 + q4 * 4;
       dst[0] = _Float16(v.x);
       dst[1] = _Float16(v.y);
       dst[2] = _Float16(v.z);
       dst[3] = _Float16(v.w);
     }
     lds_sync();
+    const uint32_t a_base = r < nt ? (32u + r * 128u) : 0u;
+    const uint32_t a_step = r < nt ? 32u : 0u;
+    uint4 cur = mm_wmma_fp8_load_unit(a, g, kb * 4, units, lane);
     v8f partial = {};
 #pragma unroll
     for (uint32_t uu = 0; uu < kFp8ChunkUnits; ++uu) {
+      uint4 nxt = cur;
+      if (uu + 1 < kFp8ChunkUnits) nxt = mm_wmma_fp8_load_unit(a, g, kb * 4 + uu + 1, units, lane);
       union {
         v16h v;
         _Float16 e[16];
         int32_t w[8];
       } mine, other;
-      const uint32_t words[4] = {wv[uu].x, wv[uu].y, wv[uu].z, wv[uu].w};
+      const uint32_t words[4] = {cur.x, cur.y, cur.z, cur.w};
 #pragma unroll
       for (int j = 0; j < 16; ++j) mine.e[j] = fp8_e4m3_to_f16(uint8_t(words[j / 4] >> (8 * (j % 4))));
 #pragma unroll
       for (int j = 0; j < 8; ++j) other.w[j] = __shfl_xor(mine.w[j], 16, kWave);
       const v16h b_lo = h == 0 ? mine.v : other.v;
       const v16h b_hi = h == 0 ? other.v : mine.v;
-      const _Float16 *ap = xs + r * kFp8RowHalfs + uu * 32;
+      const _Float16 *ap = xs + a_base + uu * a_step;
       const v16h a_lo = *reinterpret_cast<const v16h *>(ap);
       const v16h a_hi = *reinterpret_cast<const v16h *>(ap + 16);
       partial = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
           a_hi, b_hi, __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_lo, b_lo, partial));
+      cur = nxt;
       __builtin_amdgcn_sched_barrier(0);
     }
 #pragma unroll
@@ -843,24 +929,40 @@ __device__ __attribute__((always_inline)) inline void mm_wmma_fp8_moe_item(const
 
 __device__ inline uint32_t mm_wmma_items(const MmArgs &a) {
   const uint32_t ks = a.ksplit > 1 ? a.ksplit : 1;
-  return ((a.n + kMmWmmaRows - 1) / kMmWmmaRows) * ((a.t + kMmWmmaToks - 1) / kMmWmmaToks) * ks;
+  const uint32_t rows = mm_wmma_rows_for(a.n, a.t, a.yout, a.mix_e);
+  return ((a.n + rows - 1) / rows) * ((a.t + kMmWmmaToks - 1) / kMmWmmaToks) * ks;
 }
 
 __device__ __attribute__((always_inline)) inline void op_mm_wmma(const MmArgs &a, uint32_t wg, uint32_t nwg) {
-  if (a.type != wtype::BF16) QWEN4_HIP_TRAP(kTrapBadOp, kTrapFileMm);
+  if (a.type != wtype::BF16 && a.type != wtype::BF16_TILED) QWEN4_HIP_TRAP(kTrapBadOp, kTrapFileMm);
   const uint32_t items = mm_wmma_items(a);
   for (uint32_t i = wg; i < items; i += nwg) mm_wmma_bf16_item(a, i);
 }
 
+template <uint32_t MAX_S>
+__device__ __attribute__((always_inline)) inline float sum_partials_f1_n(const float *base, uint64_t stride,
+                                                                         uint64_t idx, uint32_t ks) {
+  float v[MAX_S];
+#pragma unroll
+  for (uint32_t k = 0; k < MAX_S; ++k) v[k] = base[uint64_t(min(k, ks - 1)) * stride + idx];
+  float s = 0.f;
+#pragma unroll
+  for (uint32_t k = 0; k < MAX_S; ++k) {
+    if (k < ks) s += v[k];
+  }
+  return s;
+}
+
 __device__ inline void op_mm_ksum(const MmArgs &a, uint32_t wg, uint32_t nwg) {
   const uint32_t ks = a.ksplit;
-  if (ks <= 1 || a.part == nullptr) QWEN4_HIP_TRAP(kTrapBadArgs, kTrapFileMm);
+  if (ks <= 1 || ks > kMaxKsplit || a.part == nullptr) QWEN4_HIP_TRAP(kTrapBadArgs, kTrapFileMm);
   const uint32_t total = a.t * a.n;
   const uint64_t stride = uint64_t(a.t) * a.n;
   for (uint32_t idx = wg * kBlockThreads + thread_id(); idx < total; idx += nwg * kBlockThreads) {
     const uint32_t tok = idx / a.n, col = idx % a.n;
-    float s = 0.f;
-    for (uint32_t k = 0; k < ks; ++k) s += a.part[k * stride + idx];
+    const float s = ks <= 4 ? sum_partials_f1_n<4>(a.part, stride, idx, ks)
+                            : (ks <= 8 ? sum_partials_f1_n<8>(a.part, stride, idx, ks)
+                                       : sum_partials_f1_n<kMaxKsplit>(a.part, stride, idx, ks));
     a.y[uint64_t(tok) * a.ldy + col] = s;
   }
 }

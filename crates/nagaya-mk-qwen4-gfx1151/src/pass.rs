@@ -225,8 +225,13 @@ pub(crate) fn st(op: u32, layer: u32) -> Stage {
 }
 
 fn mm_op(kind: u32, n: u32, k: u32, fast: bool) -> u32 {
-    // Use BF16 WMMA for dense BF16 projections with n >= 16 and k % 64 == 0; tiny scalar/4-row gates stay exact f32.
-    if fast && kind == WTYPE_BF16 && n >= 16 && k.is_multiple_of(64) {
+    // Use BF16 WMMA for dense BF16 projections with n >= 512 (or hc_down: n >= 256, k >= 4096) and k % 64 == 0;
+    // narrow gates/routers/alpha/beta/idx_k stay on vectorized exact ST_MM without split-K ksum barriers.
+    if fast
+        && (kind == WTYPE_BF16 || kind == WTYPE_BF16_TILED)
+        && (n >= 512 || (n >= 256 && k >= 4096))
+        && k.is_multiple_of(64)
+    {
         ST_MM_WMMA
     } else {
         ST_MM
@@ -244,10 +249,16 @@ fn mm_wmma_ksplit_ok(k: u32, ksplit: u32) -> bool {
 pub(crate) fn mm_wmma_ksplit(n: u32, k: u32) -> u32 {
     let groups = n.div_ceil(MM_WMMA_ROWS);
     let units = k / 32;
-    if groups >= 20 || units < 16 {
+    if groups >= 40 || units < 32 {
         return 1;
     }
-    let mut ks = 80u32.div_ceil(groups).min(MAX_KSPLIT).min(units / 8);
+    let max_part_ks = (PART_FLOATS / (MAX_PASS_TOKENS as usize * n as usize)) as u32;
+    let dec_groups = n.div_ceil(2 * MM_WMMA_ROWS);
+    let mut ks = 80u32
+        .div_ceil(dec_groups)
+        .min(MAX_KSPLIT)
+        .min(units / 8)
+        .min(max_part_ks);
     while ks > 1 && !mm_wmma_ksplit_ok(k, ks) {
         ks -= 1;
     }

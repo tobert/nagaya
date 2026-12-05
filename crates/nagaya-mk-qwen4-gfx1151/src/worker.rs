@@ -727,7 +727,8 @@ impl ThreadState {
         }
 
         let text = spec::text_facts(&paths.model_dir).map_err(Qwen4Error::new)?;
-        let (arena, ple, weights, arena_bytes) = arena::load(&paths.model_dir, &binding).map_err(Qwen4Error::new)?;
+        let (arena, ple, weights, arena_bytes) =
+            arena::load(&paths.model_dir, &binding, fast_mm).map_err(Qwen4Error::new)?;
         let deadline = watchdog_deadline(env_text("QWEN4_WATCHDOG_DEADLINE_S").as_deref())?;
         let engine = unsafe { (binding.engine_open)(deadline) };
         if engine.is_null() {
@@ -802,7 +803,7 @@ impl ThreadState {
                     .to_owned(),
             );
         }
-        let (arena, ple, weights, arena_bytes) = arena::load(&reload.paths.model_dir, &self.binding)?;
+        let (arena, ple, weights, arena_bytes) = arena::load(&reload.paths.model_dir, &self.binding, self.fast_mm)?;
         if arena_bytes != reload.arena_bytes {
             return Err(format!(
                 "reloaded arena has {arena_bytes} bytes, first load had {}; restart the process",

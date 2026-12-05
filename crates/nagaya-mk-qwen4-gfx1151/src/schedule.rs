@@ -453,7 +453,15 @@ pub(crate) fn stage_items(s: &Stage) -> u32 {
         ST_MM_WMMA => {
             let q = s.mm();
             let ks = if q.ksplit > 1 { q.ksplit } else { 1 };
-            cdiv(q.n.into(), MM_WMMA_ROWS) * cdiv(q.t.into(), MM_WMMA_TOKS) * ks
+            let rows = if q.t <= 16
+                && ((q.yout == YOUT_PLAIN && q.n >= 128 && q.n.is_multiple_of(128))
+                    || (q.yout == YOUT_HC_MIX && q.mix_e >= 32 && q.mix_e.is_multiple_of(32)))
+            {
+                2 * MM_WMMA_ROWS
+            } else {
+                MM_WMMA_ROWS
+            };
+            cdiv(q.n.into(), rows) * cdiv(q.t.into(), MM_WMMA_TOKS) * ks
         }
         ST_MM => {
             let q = s.mm();

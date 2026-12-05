@@ -29,7 +29,7 @@ use crate::spec::{
     IDX_HEAD_DIM, IDX_HEADS, LAYERS, MOE_INTERMEDIATE, ModelConfig, PLE_LAYER_INDEX_0, QSA_HEAD_DIM, QSA_HEADS,
     QSA_KV_HEADS, SHARED_INTERMEDIATE, VOCAB,
 };
-use crate::stage::{WTYPE_BF16, WTYPE_F32, WTYPE_FP8_BLOCK128};
+use crate::stage::{WTYPE_BF16, WTYPE_BF16_TILED, WTYPE_F32, WTYPE_FP8_BLOCK128, WTYPE_FP8_TILED};
 
 const PREFIX: &str = "model.language_model.";
 const ALIGN: u64 = 4096;
@@ -752,8 +752,57 @@ impl PleMmap {
 }
 
 /// Validate `config.json` + shard headers, fill the sealed memfd arena in parallel, register it
+/// Re-layout one 16-row group (`16 x cols` BF16 = `16 * cols * 2` bytes) into read-once 1024-byte tiles:
+/// tile `u` holds `[32 x uint4 (w0)] [32 x uint4 (w1)]` where `lane = h * 16 + r` reads `src[r, u*64 + h*32 .. +32]`.
+pub(crate) fn tile_bf16_group16(src_group: &[u8], dst_group: &mut [u8], cols: usize) {
+    debug_assert_eq!(cols % 32, 0);
+    let row_bytes = cols * 2;
+    debug_assert_eq!(src_group.len(), 16 * row_bytes);
+    debug_assert_eq!(dst_group.len(), 16 * row_bytes);
+    let units = cols / 32;
+    for u in 0..units {
+        let tile = &mut dst_group[u * 1024..(u + 1) * 1024];
+        for lane in 0..32usize {
+            let r = lane & 15;
+            let h = lane >> 4;
+            let s = r * row_bytes + u * 64 + h * 32;
+            tile[lane * 16..lane * 16 + 16].copy_from_slice(&src_group[s..s + 16]);
+            tile[512 + lane * 16..512 + lane * 16 + 16].copy_from_slice(&src_group[s + 16..s + 32]);
+        }
+    }
+}
+
+/// Re-layout a row-major `[rows, cols]` FP8 matrix into read-once 512-byte 16-row x 32-K tiles:
+/// tile `(g, u)` holds `[32 x uint4]` where `lane = h * 16 + r` reads `src[g*16 + r, u*32 + h*16 .. +16]`.
+pub(crate) fn tile_fp8_16x32(src: &[u8], dst: &mut [u8], rows: usize, cols: usize) {
+    debug_assert_eq!(rows % 16, 0);
+    debug_assert_eq!(cols % 32, 0);
+    debug_assert_eq!(src.len(), rows * cols);
+    debug_assert_eq!(dst.len(), rows * cols);
+    let groups = rows / 16;
+    let units = cols / 32;
+    for g in 0..groups {
+        for u in 0..units {
+            let tile = &mut dst[(g * units + u) * 512..(g * units + u + 1) * 512];
+            for lane in 0..32usize {
+                let r = lane & 15;
+                let h = lane >> 4;
+                let s = (g * 16 + r) * cols + u * 32 + h * 16;
+                tile[lane * 16..lane * 16 + 16].copy_from_slice(&src[s..s + 16]);
+            }
+        }
+    }
+}
+
+fn should_tile_bf16(name: &str, rows: u64, cols: u64) -> bool {
+    name != "tok_embd"
+        && (rows >= 512 || (rows >= 256 && cols >= 4096))
+        && rows.is_multiple_of(16)
+        && cols.is_multiple_of(64)
+}
+
 /// coarse-grained with HIP, and open the mmap'd PLE table.
-pub(crate) fn load(dir: &Path, binding: &Binding) -> Result<(Arena, PleMmap, Weights, u64), String> {
+pub(crate) fn load(dir: &Path, binding: &Binding, fast_mm: bool) -> Result<(Arena, PleMmap, Weights, u64), String> {
     let cfg_bytes = std::fs::read(dir.join("config.json")).map_err(|e| format!("read config.json: {e}"))?;
     let cfg = ModelConfig::from_json(&cfg_bytes)?;
     if cfg.fp8_block_size != Some([128, 128]) {
@@ -764,7 +813,16 @@ pub(crate) fn load(dir: &Path, binding: &Binding) -> Result<(Arena, PleMmap, Wei
     }
     let st = ShardedSafetensors::open_dir(dir).map_err(|e| e.to_string())?;
     let ple = PleMmap::open(&st)?;
-    let (entries, total_bytes) = build_plan();
+    let (mut entries, total_bytes) = build_plan();
+    if fast_mm {
+        for e in &mut entries {
+            if e.kind == WTYPE_BF16 && should_tile_bf16(&e.name, e.ne[1], e.ne[0]) {
+                e.kind = WTYPE_BF16_TILED;
+            } else if e.kind == WTYPE_FP8_BLOCK128 {
+                e.kind = WTYPE_FP8_TILED;
+            }
+        }
+    }
 
     let started = std::time::Instant::now();
     // Create sealable anonymous memfd sized to `total_bytes`.
@@ -815,7 +873,7 @@ pub(crate) fn load(dir: &Path, binding: &Binding) -> Result<(Arena, PleMmap, Wei
     let fill_res: Result<(), String> = entries.par_iter().try_for_each(|e| {
         let dst =
             unsafe { std::slice::from_raw_parts_mut((base_addr + e.offset as usize) as *mut u8, e.bytes as usize) };
-        fill_entry(&st, &e.src, e.ne, dst)
+        fill_entry(&st, &e.src, e.kind, e.ne, dst)
     });
     if let Err(err) = fill_res {
         unsafe {
@@ -874,7 +932,13 @@ pub(crate) fn load(dir: &Path, binding: &Binding) -> Result<(Arena, PleMmap, Wei
     Ok((arena, ple, weights, total_bytes))
 }
 
-fn fill_entry(st: &ShardedSafetensors, src: &LoadSource, ne: [u64; 3], dst: &mut [u8]) -> Result<(), String> {
+fn fill_entry(
+    st: &ShardedSafetensors,
+    src: &LoadSource,
+    kind: u32,
+    ne: [u64; 3],
+    dst: &mut [u8],
+) -> Result<(), String> {
     match src {
         LoadSource::Bf16Raw(name) => {
             let info = st.get(name).ok_or_else(|| format!("missing tensor {name}"))?;
@@ -888,7 +952,22 @@ fn fill_entry(st: &ShardedSafetensors, src: &LoadSource, ne: [u64; 3], dst: &mut
                     info.n_bytes()
                 ));
             }
-            st.read_tensor_into(name, dst).map_err(|e| e.to_string())
+            if kind == WTYPE_BF16_TILED {
+                let rows = ne[1] as usize;
+                let cols = ne[0] as usize;
+                let grp_bytes = 16 * cols * 2;
+                let f = File::open(&st.shard_paths()[info.shard]).map_err(|e| format!("open shard for {name}: {e}"))?;
+                let mut buf = vec![0u8; grp_bytes];
+                for g in 0..(rows / 16) {
+                    let off = info.start + (g * grp_bytes) as u64;
+                    f.read_exact_at(&mut buf, off)
+                        .map_err(|e| format!("read {name} group {g}: {e}"))?;
+                    tile_bf16_group16(&buf, &mut dst[g * grp_bytes..(g + 1) * grp_bytes], cols);
+                }
+                Ok(())
+            } else {
+                st.read_tensor_into(name, dst).map_err(|e| e.to_string())
+            }
         }
         LoadSource::Bf16Rows {
             name,
@@ -910,7 +989,18 @@ fn fill_entry(st: &ShardedSafetensors, src: &LoadSource, ne: [u64; 3], dst: &mut
                 return Err(format!("{name}: row slice past tensor end"));
             }
             let f = File::open(&st.shard_paths()[info.shard]).map_err(|e| format!("open shard for {name}: {e}"))?;
-            f.read_exact_at(dst, byte_off).map_err(|e| format!("read {name}: {e}"))
+            if kind == WTYPE_BF16_TILED {
+                let grp_bytes = 16 * row_bytes;
+                let mut buf = vec![0u8; grp_bytes];
+                for g in 0..(*rows / 16) {
+                    f.read_exact_at(&mut buf, byte_off + (g * grp_bytes) as u64)
+                        .map_err(|e| format!("read {name} group {g}: {e}"))?;
+                    tile_bf16_group16(&buf, &mut dst[g * grp_bytes..(g + 1) * grp_bytes], *cols);
+                }
+                Ok(())
+            } else {
+                f.read_exact_at(dst, byte_off).map_err(|e| format!("read {name}: {e}"))
+            }
         }
         LoadSource::Bf16PlusOneF32(name) => {
             let info = st.get(name).ok_or_else(|| format!("missing tensor {name}"))?;
@@ -983,6 +1073,11 @@ fn fill_entry(st: &ShardedSafetensors, src: &LoadSource, ne: [u64; 3], dst: &mut
             cols,
         } => {
             let per = rows * cols;
+            let mut raw = if kind == WTYPE_FP8_TILED {
+                vec![0u8; per]
+            } else {
+                Vec::new()
+            };
             for e in 0..EXPERTS as usize {
                 let name = format!("{PREFIX}layers.{layer}.mlp.experts.{e}.{proj}.weight");
                 let info = st.get(&name).ok_or_else(|| format!("missing tensor {name}"))?;
@@ -993,10 +1088,18 @@ fn fill_entry(st: &ShardedSafetensors, src: &LoadSource, ne: [u64; 3], dst: &mut
                     ));
                 }
                 let slice = &mut dst[e * per..(e + 1) * per];
-                st.read_tensor_into(&name, slice).map_err(|err| err.to_string())?;
-                // Spec 8.5 fail-fast: reject any E4M3FN NaN byte (0x7F or 0xFF) at load time.
-                if let Some((pos, &code)) = slice.iter().enumerate().find(|(_, b)| (**b & 0x7F) == 0x7F) {
-                    return Err(format!("{name}: E4M3 NaN code 0x{code:02x} at byte {pos}"));
+                if kind == WTYPE_FP8_TILED {
+                    st.read_tensor_into(&name, &mut raw).map_err(|err| err.to_string())?;
+                    if let Some((pos, &code)) = raw.iter().enumerate().find(|(_, b)| (**b & 0x7F) == 0x7F) {
+                        return Err(format!("{name}: E4M3 NaN code 0x{code:02x} at byte {pos}"));
+                    }
+                    tile_fp8_16x32(&raw, slice, *rows, *cols);
+                } else {
+                    st.read_tensor_into(&name, slice).map_err(|err| err.to_string())?;
+                    // Spec 8.5 fail-fast: reject any E4M3FN NaN byte (0x7F or 0xFF) at load time.
+                    if let Some((pos, &code)) = slice.iter().enumerate().find(|(_, b)| (**b & 0x7F) == 0x7F) {
+                        return Err(format!("{name}: E4M3 NaN code 0x{code:02x} at byte {pos}"));
+                    }
                 }
             }
             Ok(())
@@ -1026,6 +1129,61 @@ fn fill_entry(st: &ShardedSafetensors, src: &LoadSource, ne: [u64; 3], dst: &mut
                 }
             }
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tile_bf16_group16_matches_lane_layout() {
+        let cols = 64usize;
+        let row_bytes = cols * 2;
+        let mut src = vec![0u8; 16 * row_bytes];
+        for r in 0..16 {
+            for b in 0..row_bytes {
+                src[r * row_bytes + b] = ((r * 131 + b * 17) & 0xff) as u8;
+            }
+        }
+        let mut dst = vec![0u8; src.len()];
+        tile_bf16_group16(&src, &mut dst, cols);
+        for u in 0..(cols / 32) {
+            let tile = &dst[u * 1024..(u + 1) * 1024];
+            for lane in 0..32usize {
+                let r = lane & 15;
+                let h = lane >> 4;
+                let s = r * row_bytes + u * 64 + h * 32;
+                assert_eq!(&tile[lane * 16..lane * 16 + 16], &src[s..s + 16]);
+                assert_eq!(&tile[512 + lane * 16..512 + lane * 16 + 16], &src[s + 16..s + 32]);
+            }
+        }
+    }
+
+    #[test]
+    fn tile_fp8_16x32_matches_lane_layout() {
+        let rows = 32usize;
+        let cols = 128usize;
+        let mut src = vec![0u8; rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                src[r * cols + c] = ((r * 73 + c * 29) & 0x7e) as u8;
+            }
+        }
+        let mut dst = vec![0u8; src.len()];
+        tile_fp8_16x32(&src, &mut dst, rows, cols);
+        let units = cols / 32;
+        for g in 0..(rows / 16) {
+            for u in 0..units {
+                let tile = &dst[(g * units + u) * 512..(g * units + u + 1) * 512];
+                for lane in 0..32usize {
+                    let r = lane & 15;
+                    let h = lane >> 4;
+                    let s = (g * 16 + r) * cols + u * 32 + h * 16;
+                    assert_eq!(&tile[lane * 16..lane * 16 + 16], &src[s..s + 16]);
+                }
+            }
         }
     }
 }
