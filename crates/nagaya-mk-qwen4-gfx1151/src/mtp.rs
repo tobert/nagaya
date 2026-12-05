@@ -34,7 +34,8 @@ pub const ONE_REWIND_SNAP_BYTES: u64 = GDN_STATE_BYTES + GDN_CONV_BYTES + PLE_CO
 /// Total device bytes of per-slot rewind buffers (`4 * 66.16 MiB` = 264.6 MiB).
 pub const REWIND_SLOT_BYTES: u64 = (REWIND_SLOTS as u64) * ONE_REWIND_SNAP_BYTES;
 
-/// Shared MTP scratch bytes (`mtp_enorm`, `mtp_eproj`, `mtp_hin`, `mtp_hnorm`, `mtp_hproj`) + alignment margin.
+/// Shared MTP scratch bytes (`mtp_enorm`, `mtp_eproj`, `mtp_hin`, `mtp_hnorm`, `mtp_hproj`, plus `mtp_h_save`
+/// `[MAX_PASS_TOKENS, HC_DIM]` = 8 MiB absorbed by the 32 MiB margin).
 pub const MTP_SCRATCH_DECLARED_BYTES: u64 =
     (MTP_MAX_CHUNK as u64) * ((2 * spec::EMBD as u64 + 3 * HC_DIM as u64) * 4) + (32 << 20);
 
@@ -91,7 +92,8 @@ impl VerifyWindow {
 pub(crate) struct MtpSlotState {
     /// 1-layer QSA context (`kv`, `idx_keys`, `idx_pooled`; `gdn_*`/`ple_conv` null).
     pub ctx: Box<Qwen4Context>,
-    /// Sequence position in the main context corresponding to `ctx` index `0` (0 on cold build, restored `n` after `set_n`).
+    /// Main-context position anchor: MTP index `i` holds the fusion `(h[base + i], tok[base + i + 1])`, so
+    /// `ctx.n == main_n.saturating_sub(1).saturating_sub(base)` whenever `main_n > base` (0 on cold build, restored `n` after `set_n`).
     pub base: u32,
     /// True once `last_h` holds `L39.out` of main context position `c.n - 1`.
     pub has_last_h: bool,

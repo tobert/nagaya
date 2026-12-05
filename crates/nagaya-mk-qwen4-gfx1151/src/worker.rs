@@ -1836,10 +1836,11 @@ impl ThreadState {
                         if let Some(mtp) = self.contexts.get_mut(&id).and_then(|c| c.mtp.as_mut()) {
                             mtp.reset(main_n);
                         }
-                        return match stop {
-                            PassStop::Refused(message) => Err(problem(message)),
-                            PassStop::Stopped(message) => Err(PassProblem { message, poison: true }),
+                        // The main pass has already advanced slot state, so never return Refused ("nothing ran", D6).
+                        let message = match stop {
+                            PassStop::Refused(message) | PassStop::Stopped(message) => message,
                         };
+                        return Err(PassProblem { message, poison: true });
                     }
                     let mtp = self.contexts.get_mut(&id).unwrap().mtp.as_mut().unwrap();
                     let last_src = unsafe { mtp_h_save.add((r0 + len - 1) * spec::HC_DIM as usize) };

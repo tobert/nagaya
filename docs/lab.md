@@ -52,7 +52,7 @@ POST /nagaya/v1/lab/project
 - **Models.** The route serves a model whose engine kind is `mk-lfm3-bmg`, `mk-inkling2-bmg`, or
   `mk-qwen4-gfx1151`: `lfm3`, `lfm3-omni`, `inkling2-mini`, and `Qwen4-35B-A3B-FP8`. Another served model is a 400
   that names `model`. A model of a peer is a 400 too: the route does not forward.
-- **Qwen4.** The head is `model.language_model.lm_head.weight` (`[248_320, 2048]` BF16), and a residual vector has
+- **Qwen4.** The head is `lm_head.weight` (`[248_320, 2048]` BF16), and a residual vector has
   width `8192` (4 hyper-connection streams). Projection collapses the 4 streams through
   `hyper_connection_mixer` (`out_hc_norm` with `+1` convention, element-wise, no RMS division) to width `2048` and then
   multiplies by `lm_head`. The end token is `eos_token_id` (`248_044`). The profile names no J-Lens of Qwen4. **Proposed**.

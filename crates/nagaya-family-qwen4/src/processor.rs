@@ -29,9 +29,9 @@ pub const MIN_PIXELS: usize = 65_536;
 pub const MAX_PIXELS: usize = 1_048_576;
 /// Maximum aspect ratio (`smart_resize` rejects images with `max(h, w) / min(h, w) > 200`).
 pub const MAX_ASPECT_RATIO: f64 = 200.0;
-/// Maximum merged image tokens per image (`MAX_PIXELS / (FACTOR * FACTOR) = 4,096`).
+/// Maximum merged image tokens per image (`MAX_PIXELS / (FACTOR * FACTOR) = 1,024`).
 pub const MAX_TOKENS: usize = MAX_PIXELS / (FACTOR * FACTOR);
-/// Maximum spatial patches per image (`MAX_TOKENS * MERGE * MERGE = 16,384`).
+/// Maximum spatial patches per image (`MAX_TOKENS * MERGE * MERGE = 4,096`).
 pub const MAX_PATCHES: usize = MAX_TOKENS * MERGE * MERGE;
 
 /// Merged image-token grid `(rows, columns)` where each token covers `32 × 32` pixels (`2 × 2` patches).
