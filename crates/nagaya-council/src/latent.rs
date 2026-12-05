@@ -13,14 +13,17 @@ pub const MAX_STEPS: usize = 256;
 pub struct LatentMap {
     /// The layers of the residual tap: the tap gives one row for each layer, in layer order.
     pub layers: usize,
-    /// The width of the residual.
+    /// The width of the latent row (the residual width for `fold == false`, or the folded hidden width for `fold == true`).
     pub width: usize,
-    /// The weight of the final norm.
+    /// The weight of the final norm (unused when `fold == true`, where the engine's `fold` tap is already post-norm).
     pub norm: Vec<f32>,
-    /// The epsilon of the final norm.
+    /// The epsilon of the final norm (unused when `fold == true`).
     pub eps: f64,
     /// The mean L2 norm of the rows of the embedding table.
     pub scale: f32,
+    /// True when the engine provides the post-mixer folded hidden state directly via tap `"fold"` (e.g. Qwen4's
+    /// 4-stream hyper-connection mixer output) instead of applying a 1D final norm to the last layer of `"residual"`.
+    pub fold: bool,
 }
 
 /// Why the bytes of a tap do not give a row.
@@ -44,17 +47,41 @@ impl std::fmt::Display for LatentError {
 impl std::error::Error for LatentError {}
 
 impl LatentMap {
-    /// The input row of the next position, from the bytes of the tap `residual` of one logit row. The tap holds
-    /// `layers` rows of `width` little-endian f32 values, and the last row is the residual after the last layer.
-    pub fn row(&self, residual: &[u8]) -> Result<Vec<f32>, LatentError> {
-        let want = self.layers * self.width * 4;
-        if residual.len() != want || self.width == 0 {
-            return Err(LatentError::Size {
-                got: residual.len(),
-                want,
-            });
+    /// Build a latent map that reads the engine's post-norm/post-mixer `fold` tap directly and scales it to `scale`.
+    pub fn from_fold(width: usize, scale: f32) -> Self {
+        Self {
+            layers: 1,
+            width,
+            norm: Vec::new(),
+            eps: 0.0,
+            scale,
+            fold: true,
         }
-        let last: Vec<f32> = residual[want - self.width * 4..]
+    }
+
+    /// Name of the engine tap this map consumes (`"fold"` or `"residual"`).
+    pub fn tap_name(&self) -> &'static str {
+        if self.fold { "fold" } else { "residual" }
+    }
+
+    /// The input row of the next position, from the bytes of the tap (`residual` or `fold`) of one logit row.
+    /// For `fold == false`, the tap holds `layers` rows of `width` little-endian f32 values and the last row is
+    /// passed through the final norm before scaling. For `fold == true`, the tap holds one folded row of `width`
+    /// little-endian f32 values, which is scaled directly to `scale`.
+    pub fn row(&self, tap: &[u8]) -> Result<Vec<f32>, LatentError> {
+        if self.fold {
+            let want = self.width * 4;
+            if tap.len() != want || self.width == 0 {
+                return Err(LatentError::Size { got: tap.len(), want });
+            }
+            let vals: Vec<f32> = tap.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            return self.scaled(&vals);
+        }
+        let want = self.layers * self.width * 4;
+        if tap.len() != want || self.width == 0 {
+            return Err(LatentError::Size { got: tap.len(), want });
+        }
+        let last: Vec<f32> = tap[want - self.width * 4..]
             .as_chunks::<4>()
             .0
             .iter()
@@ -107,6 +134,7 @@ mod tests {
             norm: vec![2.0, 0.5, -1.0],
             eps: 0.25,
             scale: 3.0,
+            fold: false,
         }
     }
 
@@ -154,5 +182,20 @@ mod tests {
         assert_eq!(top(&[0.5, 2.0, -1.0, 2.0]), Some(1));
         assert_eq!(top(&[3.0, 2.0]), Some(0));
         assert_eq!(top(&[]), None);
+    }
+
+    #[test]
+    fn from_fold_scales_folded_row_directly_and_checks_size() {
+        let m = LatentMap::from_fold(3, 5.0);
+        assert!(m.fold);
+        assert_eq!(m.tap_name(), "fold");
+        // [3, 4, 0] has L2 norm 5.0 -> scaling to 5.0 is identity.
+        let got = m.row(&bytes(&[3.0, 4.0, 0.0])).unwrap();
+        assert_eq!(got, vec![3.0, 4.0, 0.0]);
+        assert_eq!(
+            m.row(&bytes(&[1.0, 2.0])).unwrap_err(),
+            LatentError::Size { got: 8, want: 12 }
+        );
+        assert_eq!(m.row(&bytes(&[0.0, 0.0, 0.0])).unwrap_err(), LatentError::Degenerate);
     }
 }

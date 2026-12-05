@@ -14,6 +14,7 @@ use crate::canary;
 use crate::control::{SegmentShape, TapSet};
 use crate::cuts::{ControlTable, Cuts};
 use crate::gpu_host::{self, Host, LaunchKnobs, PassIn};
+use crate::media::LatentOverride;
 use crate::pass::{Knobs, Weights};
 use crate::safetensors::ShardedSafetensors;
 use crate::spec::{self, SlotClass};
@@ -160,7 +161,7 @@ pub(crate) struct PassProblem {
     pub poison: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PassRequest {
     pub contexts: Vec<u64>,
     pub lens: Vec<u32>,
@@ -169,6 +170,7 @@ pub(crate) struct PassRequest {
     pub wants: Vec<bool>,
     pub control: Vec<Vec<ControlItem>>,
     pub taps: TapSet,
+    pub latent_rows: Vec<LatentOverride>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1056,6 +1058,7 @@ impl ThreadState {
                 wants: vec![true; call.lens.len()],
                 control: vec![Vec::new(); call.lens.len()],
                 taps: TapSet::default(),
+                latent_rows: Vec::new(),
             };
             let reply = self.pass(request).map_err(|problem| {
                 format!(
@@ -1445,7 +1448,7 @@ impl ThreadState {
         let rows = if request.want_logits { count } else { 0 };
         let mut logits = vec![0f32; rows * spec::VOCAB as usize];
         let buffer = request.want_logits.then_some(logits.as_mut_slice());
-        let ms = match self.run_pass_cut(&segments, buffer, cuts.as_mut()) {
+        let ms = match self.run_pass_cut(&segments, buffer, cuts.as_mut(), &request.latent_rows) {
             Ok(ms) => ms,
             Err(PassStop::Refused(message)) => return Err(problem(message)),
             Err(PassStop::Stopped(message)) => return Err(PassProblem { message, poison: true }),
@@ -1517,7 +1520,7 @@ impl ThreadState {
     }
 
     fn run_pass(&mut self, segments: &[Qwen4Segment], logits: Option<&mut [f32]>) -> Result<f64, PassStop> {
-        self.run_pass_cut(segments, logits, None)
+        self.run_pass_cut(segments, logits, None, &[])
     }
 
     fn run_pass_cut(
@@ -1525,6 +1528,7 @@ impl ThreadState {
         segments: &[Qwen4Segment],
         logits: Option<&mut [f32]>,
         cuts: Option<&mut Cuts>,
+        latent_rows: &[LatentOverride],
     ) -> Result<f64, PassStop> {
         if let Some(problem) = gpu_host::segments_problem(segments) {
             return Err(PassStop::Refused(problem));
@@ -1555,6 +1559,7 @@ impl ThreadState {
             knobs,
             launch,
             cuts,
+            latent_rows,
         };
         unsafe { gpu_host::run_pass(&self.binding, self.engine, host, weights, input, logits) }
     }

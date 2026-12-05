@@ -232,3 +232,47 @@ fn plan_and_family_succeed_on_real_checkpoint_when_present() {
     assert_eq!(opened.family.vocab_size(), 248_320);
     assert!(opened.tokenizer_hash.as_deref().unwrap_or("").starts_with("sha256:"));
 }
+
+#[test]
+fn lab_files_registers_qwen4_model_dir_and_refuses_jlens_table() {
+    let ok = nagaya::profile::PlacementProfile::parse(
+        r#"
+        [[engines]]
+        name = "qwen4"
+        kind = "mk-qwen4-gfx1151"
+        devices = [0]
+        share = 1
+        residency = "resident"
+        [engines.config]
+        model_dir = "/models/qwen4"
+        [[budgets]]
+        tiers = ["device(0)"]
+        bytes = 1000
+        "#,
+    )
+    .expect("valid profile");
+    let (folders, lenses) = nagaya::serving::lab_files(&ok).expect("lab_files accepts qwen4");
+    assert_eq!(folders.get("qwen4"), Some(&PathBuf::from("/models/qwen4")));
+    assert!(lenses.is_empty());
+
+    let with_lab = nagaya::profile::PlacementProfile::parse(
+        r#"
+        [[engines]]
+        name = "qwen4"
+        kind = "mk-qwen4-gfx1151"
+        devices = [0]
+        share = 1
+        residency = "resident"
+        [engines.config]
+        model_dir = "/models/qwen4"
+        [engines.lab]
+        jlens = "/models/qwen4/jlens.safetensors"
+        [[budgets]]
+        tiers = ["device(0)"]
+        bytes = 1000
+        "#,
+    )
+    .expect("valid profile with lab");
+    let err = nagaya::serving::lab_files(&with_lab).unwrap_err();
+    assert!(err.contains("[engines.lab]"), "{err}");
+}

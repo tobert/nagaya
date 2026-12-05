@@ -14,6 +14,8 @@ mod engine;
 pub mod formats;
 mod gpu_host;
 pub mod host;
+pub mod lab;
+pub mod media;
 mod pass;
 pub mod ple;
 pub mod safetensors;

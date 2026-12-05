@@ -10,6 +10,7 @@ use nagaya_abi::{
 
 use crate::canary::CanaryCheck;
 use crate::control::{self, TapSet};
+use crate::media::{self, LatentOverride};
 use crate::spec::{self, SlotClass};
 use crate::worker::{Call, ClassReading, PassProblem, PassRequest, Qwen4Error, Qwen4Paths, Worker, start};
 
@@ -291,7 +292,7 @@ struct SegmentContext {
     n: u64,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq)]
 struct PassPlan {
     contexts: Vec<u64>,
     lens: Vec<u32>,
@@ -299,6 +300,7 @@ struct PassPlan {
     wants: Vec<bool>,
     control: Vec<Vec<ControlItem>>,
     taps: TapSet,
+    latent_rows: Vec<LatentOverride>,
 }
 
 impl PassPlan {
@@ -326,11 +328,12 @@ fn plan_pass(segments: &[Segment], taps: &[Tap], contexts: &[SegmentContext]) ->
         if let Some(problem) = control::list_problem(index, &segment.control) {
             return Err(refused(problem));
         }
-        let segment_tokens = match &segment.inputs {
-            SegmentInputs::Tokens(tokens) => tokens,
-            _ => {
+        let (segment_tokens, segment_rows) = match &segment.inputs {
+            SegmentInputs::Tokens(tokens) => (tokens, None),
+            SegmentInputs::TokensAndRows { tokens, rows } => (tokens, Some(rows.as_slice())),
+            SegmentInputs::Rows(_) => {
                 return Err(refused(format!(
-                    "segment {index}: the Qwen4 engine takes token ids, not rows; send token ids"
+                    "segment {index}: the Qwen4 engine takes token ids (with optional latent rows), not rows alone"
                 )));
             }
         };
@@ -361,11 +364,22 @@ fn plan_pass(segments: &[Segment], taps: &[Tap], contexts: &[SegmentContext]) ->
                 "segment {index}: the Qwen4 engine declares no layer_loops or cycles; send neither"
             )));
         }
-        if !segment.meta.is_empty() {
-            return Err(refused(format!(
-                "segment {index} has {} metadata bytes, but the Qwen4 engine reads no per-token metadata; send none",
-                segment.meta.len()
-            )));
+        let pass_row_base = plan.tokens.len() as u32;
+        match segment_rows {
+            None => {
+                if !segment.meta.is_empty() {
+                    return Err(refused(format!(
+                        "segment {index} has {} metadata bytes with Tokens input; send TokensAndRows with latent rows or empty metadata",
+                        segment.meta.len()
+                    )));
+                }
+            }
+            Some(rows) => {
+                let overrides =
+                    media::parse_latent_segment(index, context.n, segment_tokens, &segment.meta, rows, pass_row_base)
+                        .map_err(refused)?;
+                plan.latent_rows.extend(overrides);
+            }
         }
         for token in segment_tokens {
             if *token >= spec::VOCAB {
@@ -451,6 +465,7 @@ impl Engine for Qwen4Engine {
             wants: plan.wants.clone(),
             control: plan.control,
             taps: plan.taps,
+            latent_rows: plan.latent_rows,
         }) {
             Ok(reply) => reply,
             Err(PassProblem { message, poison }) => {
@@ -723,5 +738,42 @@ mod tests {
         let err = plan_pass(&[bad_cycles], &[], &contexts).unwrap_err();
         assert_eq!(err.kind, PassErrorKind::Refused);
         assert!(err.message.contains("layer_loops or cycles"));
+    }
+
+    #[test]
+    fn plan_pass_accepts_latent_tokens_and_rows_and_tracks_pass_row_offset() {
+        let contexts = [SegmentContext { id: 0, n: 2 }, SegmentContext { id: 1, n: 5 }];
+        let seg0 = token_segment(&[11, 12], 2);
+        let row: Vec<f32> = (0..spec::EMBD as usize).map(|i| i as f32 * 0.01).collect();
+        let bytes: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut meta = Vec::with_capacity(crate::media::RECORD_BYTES);
+        meta.extend(crate::media::LATENT_KIND.to_le_bytes());
+        meta.extend(1u32.to_le_bytes());
+        meta.extend(5u64.to_le_bytes());
+        meta.extend(spec::EMBD.to_le_bytes());
+        meta.extend([0u8; 12]);
+        let seg1 = Segment {
+            decode_rows: false,
+            control: Vec::new(),
+            state: State::Slot(1),
+            inputs: SegmentInputs::TokensAndRows {
+                tokens: vec![crate::media::LATENT_PLACEHOLDER],
+                rows: bytes,
+            },
+            positions: vec![5],
+            meta,
+            outputs: OutputsWanted::default(),
+            layer_loop: None,
+            cycles: None,
+        };
+        let plan = plan_pass(&[seg0, seg1], &[], &contexts).expect("valid latent pass");
+        assert_eq!(plan.latent_rows.len(), 1);
+        assert_eq!(plan.latent_rows[0].pass_row, 2);
+        assert_eq!(plan.latent_rows[0].values, row);
+
+        let mut rows_only = token_segment(&[11], 2);
+        rows_only.inputs = SegmentInputs::Rows(vec![0u8; 16]);
+        let err = plan_pass(&[rows_only], &[], &[contexts[0]]).unwrap_err();
+        assert_eq!(err.kind, PassErrorKind::Refused);
     }
 }

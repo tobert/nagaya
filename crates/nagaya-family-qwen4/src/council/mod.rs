@@ -465,4 +465,17 @@ impl Family for Qwen4Family {
     fn thinks(&self) -> bool {
         true
     }
+
+    fn latent_record(&self, first: usize, count: usize, width: usize) -> Option<(u32, Vec<u8>)> {
+        let pad = self.tokenizer.special_id("<|endoftext|>")?;
+        let word = |value: usize| u32::try_from(value).expect("a latent span fits in 32 bits");
+        let mut record = Vec::with_capacity(32);
+        record.extend(5u32.to_le_bytes());
+        record.extend(word(count).to_le_bytes());
+        record.extend((first as u64).to_le_bytes());
+        for value in [width, 0, 0, 0] {
+            record.extend(word(value).to_le_bytes());
+        }
+        Some((pad, record))
+    }
 }

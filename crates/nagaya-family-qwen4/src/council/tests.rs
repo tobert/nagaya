@@ -864,3 +864,17 @@ fn tokenize_detokenize_and_pieces_match_contract() {
         other => panic!("expected Client(tokens), got {other:?}"),
     }
 }
+
+#[test]
+fn latent_record_uses_endoftext_placeholder_and_kind_5_layout() {
+    let f = family();
+    let eot = f.tokenizer().special_id("<|endoftext|>").unwrap();
+    let (pad, rec) = f.latent_record(17, 2, 2048).expect("Qwen4 family gives latent records");
+    assert_eq!(pad, eot);
+    assert_eq!(rec.len(), 32);
+    assert_eq!(u32::from_le_bytes(rec[0..4].try_into().unwrap()), 5);
+    assert_eq!(u32::from_le_bytes(rec[4..8].try_into().unwrap()), 2);
+    assert_eq!(u64::from_le_bytes(rec[8..16].try_into().unwrap()), 17);
+    assert_eq!(u32::from_le_bytes(rec[16..20].try_into().unwrap()), 2048);
+    assert_eq!(&rec[20..32], &[0u8; 12]);
+}

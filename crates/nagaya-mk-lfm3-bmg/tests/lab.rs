@@ -535,6 +535,7 @@ fn the_latent_map_gives_the_input_rows_of_the_oracle() {
         norm: lab.norm().to_vec(),
         eps: lab.eps(),
         scale: ours,
+        fold: false,
     };
     let (inputs, normed) = (golden["inputs"].f32(), golden["final_norm"].f32());
     let mut worst = 0f32;

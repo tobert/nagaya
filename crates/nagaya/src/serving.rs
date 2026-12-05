@@ -344,12 +344,17 @@ pub fn lab_files(
     let (mut folders, mut lenses) = (BTreeMap::new(), BTreeMap::new());
     for placement in &profile.engines {
         let name = &placement.name;
-        // The lab reads the head of Inkling 2 too. The profile names no J-Lens of it (docs/lab.md, "Inkling 2").
+        // The lab reads the head of Inkling 2 and Qwen4 too. Neither names a J-Lens (`docs/lab.md`).
         if (placement.kind == crate::inkling2::KIND || placement.kind == crate::inkling2_sm121::KIND)
             && placement.lab.is_empty()
         {
             let what = format!("the config of engine `{name}`");
             folders.insert(name.clone(), crate::inkling2::model_dir(&placement.config, &what)?);
+            continue;
+        }
+        if placement.kind == crate::qwen4::KIND && placement.lab.is_empty() {
+            let what = format!("the config of engine `{name}`");
+            folders.insert(name.clone(), crate::qwen4::model_dir(&placement.config, &what)?);
             continue;
         }
         if placement.kind != crate::lfm3::KIND {

@@ -31,6 +31,7 @@ impl Then for TapThen {
                 tokens: std::mem::take(&mut self.tokens),
                 kind: Kind::Prefill,
                 lens: false,
+                fold: false,
             }),
             Got::Tapped { residual, .. } => {
                 self.rows = Some(residual);

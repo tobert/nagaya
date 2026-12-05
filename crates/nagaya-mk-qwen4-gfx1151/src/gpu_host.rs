@@ -10,9 +10,10 @@ use std::time::Instant;
 use crate::binding::{Binding, PassStop, Qwen4Launch, Qwen4Segment};
 use crate::context::{Copy, Qwen4Context};
 use crate::cuts::{ControlTable, CutDevice, Cuts};
+use crate::media::LatentOverride;
 use crate::pass::{self, Builder, Knobs, PassBuffers, Scratch, Seg, Weights};
 use crate::ple::{PLE_HEAD_DIM, PLE_HEADS};
-use crate::stage::Stage;
+use crate::stage::{ST_EMBED, Stage};
 
 const SPIN_TIMEOUT: u32 = 2;
 const MAX_FUSED_GRID: i32 = 80;
@@ -232,6 +233,7 @@ pub(crate) struct PassIn<'a> {
     pub knobs: Knobs,
     pub launch: LaunchKnobs,
     pub cuts: Option<&'a mut Cuts>,
+    pub latent_rows: &'a [LatentOverride],
 }
 
 pub(crate) fn launch_ranges(n: usize, cuts: &[usize]) -> Result<Vec<Range<usize>>, String> {
@@ -335,11 +337,45 @@ pub(crate) unsafe fn run_pass(
     .map_err(PassStop::Refused)?;
 
     let cut_layers = input.cuts.as_deref().map(Cuts::layers).unwrap_or_default();
-    let cut_stages: Vec<usize> = cut_layers
+    let mut cut_stages: Vec<usize> = cut_layers
         .iter()
         .map(|&layer| built.layer_ends[layer] as usize)
         .collect();
-    let ranges = launch_ranges(built.stages.len(), &cut_stages).map_err(PassStop::Refused)?;
+
+    let e_buf = host.scratch(binding, "e", pass::MAX_PASS_TOKENS as usize * pass::EMBD as usize);
+    let all_latent = !input.latent_rows.is_empty() && input.latent_rows.len() == t as usize;
+    let embed_cut = !input.latent_rows.is_empty() && !all_latent;
+    if !input.latent_rows.is_empty() {
+        assert_eq!(
+            built.stages.first().map(|st| st.op),
+            Some(ST_EMBED),
+            "latent row injection expects stage 0 to be ST_EMBED"
+        );
+    }
+    if all_latent {
+        let embd = pass::EMBD as usize;
+        let mut packed = vec![0.0f32; t as usize * embd];
+        for ov in input.latent_rows {
+            let row = ov.pass_row as usize;
+            packed[row * embd..(row + 1) * embd].copy_from_slice(&ov.values);
+        }
+        unsafe {
+            (binding.rt_memcpy)(
+                e_buf.cast(),
+                packed.as_ptr().cast(),
+                std::mem::size_of_val(packed.as_slice()) as u64,
+                Copy::HostToDevice as u32,
+            );
+        }
+    } else if embed_cut {
+        cut_stages.insert(0, 1);
+    }
+
+    let mut ranges = launch_ranges(built.stages.len(), &cut_stages).map_err(PassStop::Refused)?;
+    if all_latent {
+        // Stage 0 (ST_EMBED) was replaced by direct H2D copy into `e_buf`; start fused execution at ST_REPEAT4.
+        ranges[0].start = 1;
+    }
 
     if ranges.len() > 1 && (input.launch.skip.is_some() || input.launch.stall.is_some()) {
         return Err(PassStop::Refused(format!(
@@ -402,7 +438,23 @@ pub(crate) unsafe fn run_pass(
                 ));
             }
         }
-        if idx < cut_layers.len()
+        if embed_cut && idx == 0 {
+            let embd = pass::EMBD as usize;
+            for ov in input.latent_rows {
+                unsafe {
+                    let dst = e_buf.add(ov.pass_row as usize * embd);
+                    (binding.rt_memcpy)(
+                        dst.cast(),
+                        ov.values.as_ptr().cast(),
+                        (embd * 4) as u64,
+                        Copy::HostToDevice as u32,
+                    );
+                }
+            }
+            continue;
+        }
+        let layer_cut_idx = if embed_cut { idx - 1 } else { idx };
+        if layer_cut_idx < cut_layers.len()
             && let Some(cuts) = input.cuts.as_deref_mut()
         {
             let dev = CutDevice {
@@ -410,7 +462,7 @@ pub(crate) unsafe fn run_pass(
                 h: h_buf,
                 mixed: mixed_buf,
             };
-            if let Err(e) = unsafe { cuts.at_cut(&dev, host.control.as_ref(), cut_layers[idx]) } {
+            if let Err(e) = unsafe { cuts.at_cut(&dev, host.control.as_ref(), cut_layers[layer_cut_idx]) } {
                 for s in segments {
                     unsafe { (*(s.context as *mut Qwen4Context)).poisoned = true };
                 }

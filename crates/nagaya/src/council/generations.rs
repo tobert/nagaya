@@ -408,6 +408,7 @@ impl GenerateThen {
             row: next,
             position,
             tap,
+            fold: run.plan.map.fold,
             kind: Kind::Decode,
         })
     }
@@ -661,6 +662,7 @@ impl GenerateThen {
             row,
             position,
             tap: false,
+            fold: false,
             kind: Kind::Decode,
         })
     }
@@ -851,6 +853,7 @@ impl GenerateThen {
                 tokens,
                 kind,
                 lens: tracing.trace.plan().lens == nagaya_council::trace::Lens::Logit,
+                fold: false,
             },
             None => Want::Feed {
                 tokens,
@@ -1123,13 +1126,15 @@ impl GenerateThen {
                 "the family rendered no generation prompt, so the reply has no first logit row",
             ));
         }
-        // With latent steps, the pass of the last prompt token gives the residual of the first latent row.
-        if self.latent.is_some() {
+        // With latent steps, the pass of the last prompt token gives the residual (or fold) of the first latent row.
+        if let Some(run) = &self.latent {
+            let fold = run.plan.map.fold;
             self.stage = Stage::Latent;
             return Ok(Want::Tap {
                 tokens,
                 kind: Kind::Prefill,
                 lens: false,
+                fold,
             });
         }
         Ok(self.row_feed(tokens, Kind::Prefill))
@@ -1391,11 +1396,24 @@ impl Service {
                 nagaya_council::latent::MAX_STEPS
             )));
         }
-        self.takes_latent(plan.map.width)
+        self.takes_latent(plan.map.width)?;
+        let tap_name = plan.map.tap_name();
+        if self.shared.limits.taps.iter().all(|tap| tap.name != tap_name) {
+            return Err(Invalid::param(
+                "latent",
+                format!(
+                    "nothing ran: the engine of {} has no tap `{tap_name}`, so it cannot run these latent steps; send \
+                     the request with no latent",
+                    self.config.model
+                ),
+            )
+            .into());
+        }
+        Ok(())
     }
 
-    /// Check that the model takes latent rows of `width` values: its engine has the tap `residual`, and its family has
-    /// latent rows. A fault is a 400 that names `latent`.
+    /// Check that the model takes latent rows of `width` values: its engine has the tap `residual` or `fold`, and its
+    /// family has latent rows. A fault is a 400 that names `latent`.
     pub(crate) fn takes_latent(&self, width: usize) -> Result<(), ServiceError> {
         let model = &self.config.model;
         if self
@@ -1403,14 +1421,15 @@ impl Service {
             .limits
             .taps
             .iter()
-            .all(|tap| tap.name != super::build::RESIDUAL_TAP)
+            .all(|tap| tap.name != super::build::RESIDUAL_TAP && tap.name != super::build::FOLD_TAP)
         {
             return Err(Invalid::param(
                 "latent",
                 format!(
-                    "nothing ran: the engine of {model} has no tap `{}`, so it takes no latent steps; send the \
+                    "nothing ran: the engine of {model} has no tap `{}` or `{}`, so it takes no latent steps; send the \
                      request with no latent",
-                    super::build::RESIDUAL_TAP
+                    super::build::RESIDUAL_TAP,
+                    super::build::FOLD_TAP
                 ),
             )
             .into());

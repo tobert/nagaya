@@ -759,7 +759,7 @@ pub fn plan(weights_bytes: u64, pass_scratch_bytes: u64, classes: &[SlotClass]) 
             Capability::Control,
         ],
         parts: parts(),
-        inputs: Inputs::Tokens,
+        inputs: Inputs::TokensAndRows,
         devices: vec![0],
         stages: vec![Stage {
             device: 0,

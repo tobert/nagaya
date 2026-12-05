@@ -90,29 +90,45 @@ impl Readout for JLensReadout {
     }
 }
 
-/// True when the model folder `dir` holds Inkling 2: its `config.json` names the architecture of the kind
-/// `mk-inkling2-bmg`. Another folder is read as LFM3, whose reader names what it misses.
-pub(super) fn is_inkling2(dir: &Path) -> bool {
-    std::fs::read_to_string(dir.join("config.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .is_some_and(|config| config["architectures"][0] == "Inkling2LoopForConditionalGeneration")
+/// Checkpoint family of a lab model folder, detected from `config.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LabKind {
+    Lfm3,
+    Inkling2,
+    Qwen4,
 }
 
-/// The head of a served model of the lab: the table of LFM3, or the head of Inkling 2 (`docs/lab.md`, "The rules of
-/// `project`").
+/// Detect the checkpoint family of `dir` from `config.json`.
+pub(super) fn lab_kind(dir: &Path) -> LabKind {
+    let config = std::fs::read_to_string(dir.join("config.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    let Some(config) = config else {
+        return LabKind::Lfm3;
+    };
+    if config["architectures"][0] == "Inkling2LoopForConditionalGeneration" {
+        return LabKind::Inkling2;
+    }
+    if config["model_type"] == "qwen4_moe" {
+        return LabKind::Qwen4;
+    }
+    LabKind::Lfm3
+}
+
+/// The head of a served model of the lab: LFM3, Inkling 2, or Qwen4 (`docs/lab.md`, "The rules of `project`").
 pub(super) enum Head {
     Lfm3(Unembedding),
     Inkling2(nagaya_mk_inkling2_bmg::lab::Head),
+    Qwen4(nagaya_mk_qwen4_gfx1151::lab::Head),
 }
 
 impl Head {
     /// The head of the folder `dir` of `served`. A folder that does not read is a 500 that names the model.
     pub(super) fn open(served: &Served, dir: &Path) -> Result<Head, ServiceError> {
-        let head = if is_inkling2(dir) {
-            nagaya_mk_inkling2_bmg::lab::Head::open(dir).map(Head::Inkling2)
-        } else {
-            Unembedding::open(dir).map(Head::Lfm3)
+        let head = match lab_kind(dir) {
+            LabKind::Inkling2 => nagaya_mk_inkling2_bmg::lab::Head::open(dir).map(Head::Inkling2),
+            LabKind::Qwen4 => nagaya_mk_qwen4_gfx1151::lab::Head::open(dir).map(Head::Qwen4),
+            LabKind::Lfm3 => Unembedding::open(dir).map(Head::Lfm3),
         };
         head.map_err(|error| {
             ServiceError::internal(format!(
@@ -126,6 +142,7 @@ impl Head {
         match self {
             Head::Lfm3(head) => head.width(),
             Head::Inkling2(head) => head.width(),
+            Head::Qwen4(head) => head.width(),
         }
     }
 
@@ -133,6 +150,7 @@ impl Head {
         match self {
             Head::Lfm3(head) => head.layers(),
             Head::Inkling2(head) => head.facts().layers,
+            Head::Qwen4(head) => head.facts().layers,
         }
     }
 
@@ -140,6 +158,7 @@ impl Head {
         match self {
             Head::Lfm3(head) => head.ends(),
             Head::Inkling2(head) => head.ends(),
+            Head::Qwen4(head) => head.ends(),
         }
     }
 
@@ -147,26 +166,39 @@ impl Head {
         match self {
             Head::Lfm3(head) => head.scores(vectors),
             Head::Inkling2(head) => head.scores(vectors),
+            Head::Qwen4(head) => head.scores(vectors),
         }
     }
 }
 
 /// The facts of the model folder `dir` that a trace needs: the layers, the width and the end tokens.
 fn model_facts(dir: &Path) -> Result<ModelFacts, String> {
-    if is_inkling2(dir) {
-        let facts = nagaya_mk_inkling2_bmg::lab::Facts::open(dir)?;
-        return Ok(ModelFacts {
-            layers: facts.layers,
-            width: facts.width,
-            ends: facts.ends,
-        });
+    match lab_kind(dir) {
+        LabKind::Inkling2 => {
+            let facts = nagaya_mk_inkling2_bmg::lab::Facts::open(dir)?;
+            Ok(ModelFacts {
+                layers: facts.layers,
+                width: facts.width,
+                ends: facts.ends,
+            })
+        }
+        LabKind::Qwen4 => {
+            let facts = nagaya_mk_qwen4_gfx1151::lab::Facts::open(dir)?;
+            Ok(ModelFacts {
+                layers: facts.layers,
+                width: facts.width,
+                ends: facts.ends,
+            })
+        }
+        LabKind::Lfm3 => {
+            let facts = Facts::open(dir)?;
+            Ok(ModelFacts {
+                layers: facts.layers,
+                width: facts.width,
+                ends: facts.ends,
+            })
+        }
     }
-    let facts = Facts::open(dir)?;
-    Ok(ModelFacts {
-        layers: facts.layers,
-        width: facts.width,
-        ends: facts.ends,
-    })
 }
 
 /// The largest trace object. The job keeps the numbers of a trace in host memory, outside the ledger, until the reply
@@ -754,9 +786,18 @@ fn soft_echo(plan: &SoftPlan) -> Value {
     }
 }
 
-/// The map of a latent step of the model in `dir`, from its checkpoint: the final norm and the mean norm of the rows of
-/// its table.
+/// The map of a latent step of the model in `dir`, from its checkpoint: the final norm (or `fold` tap) and the mean
+/// norm of the rows of its embedding table.
 fn latent_map(served: &Served, dir: &Path) -> Result<LatentMap, ServiceError> {
+    if lab_kind(dir) == LabKind::Qwen4 {
+        let head = nagaya_mk_qwen4_gfx1151::lab::Head::open(dir).map_err(|error| {
+            ServiceError::internal(format!(
+                "the lab cannot read the checkpoint of {}: {error}",
+                served.service.model()
+            ))
+        })?;
+        return Ok(LatentMap::from_fold(head.embed_width(), head.mean_row_norm()));
+    }
     let head = Unembedding::open(dir).map_err(|error| {
         ServiceError::internal(format!(
             "the lab cannot read the checkpoint of {}: {error}",
@@ -769,6 +810,7 @@ fn latent_map(served: &Served, dir: &Path) -> Result<LatentMap, ServiceError> {
         norm: head.norm().to_vec(),
         eps: head.eps(),
         scale: head.mean_row_norm(),
+        fold: false,
     })
 }
 
@@ -922,22 +964,39 @@ async fn ensemble(State(council): Shared, Extension(id): Id, body: Body) -> Resp
                     ));
                 }
                 let (soft_served, soft_dir) = (Arc::clone(&lab_served), dir.clone());
-                let table = council
+                let soft = council
                     .call(move || {
-                        Unembedding::open(&soft_dir).map_err(|error| {
+                        if lab_kind(&soft_dir) == LabKind::Qwen4 {
+                            let head = nagaya_mk_qwen4_gfx1151::lab::Head::open(&soft_dir).map_err(|error| {
+                                ServiceError::internal(format!(
+                                    "the lab cannot read the checkpoint of {}: {error}",
+                                    soft_served.service.model()
+                                ))
+                            })?;
+                            let width = head.embed_width();
+                            let head = Arc::new(head);
+                            return Ok(Soft {
+                                plan: soft_plan,
+                                width,
+                                table: Arc::new(move |id| head.embed_row(id)),
+                            });
+                        }
+                        let table = Unembedding::open(&soft_dir).map_err(|error| {
                             ServiceError::internal(format!(
                                 "the lab cannot read the checkpoint of {}: {error}",
                                 soft_served.service.model()
                             ))
+                        })?;
+                        let width = table.width();
+                        let table = Arc::new(table);
+                        Ok(Soft {
+                            plan: soft_plan,
+                            width,
+                            table: Arc::new(move |id| table.head_row(id)),
                         })
                     })
                     .await?;
-                let table = Arc::new(table);
-                Some(Soft {
-                    plan: soft_plan,
-                    width: table.width(),
-                    table: Arc::new(move |id| table.head_row(id)),
-                })
+                Some(soft)
             }
             None => None,
         };
@@ -1001,9 +1060,10 @@ impl Council {
             Failure::from(invalid(
                 "model",
                 format!(
-                    "nothing ran: the lab reads no weights of {name}; it projects models of the engine kinds {} and {}",
+                    "nothing ran: the lab reads no weights of {name}; it projects models of the engine kinds {}, {}, and {}",
                     crate::lfm3::KIND,
-                    crate::inkling2::KIND
+                    crate::inkling2::KIND,
+                    crate::qwen4::KIND
                 ),
             ))
         })?;

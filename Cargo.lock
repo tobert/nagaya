@@ -1601,6 +1601,7 @@ dependencies = [
  "libc",
  "nagaya-abi",
  "nagaya-conformance",
+ "nagaya-council",
  "nagaya-sched",
  "nagaya-store",
  "rayon",

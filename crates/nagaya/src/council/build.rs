@@ -70,6 +70,9 @@ pub struct Shared {
 /// The tap that gives the residual after each layer at each logit row (spec 13.1).
 pub const RESIDUAL_TAP: &str = "residual";
 
+/// The tap that gives the post-mixer folded hidden state at each logit row (docs/engine-abi.md "Qwen4").
+pub const FOLD_TAP: &str = "fold";
+
 /// The rows of each layer from the bytes of the tap `residual` (spec 11.17, "Rows of layers"). An engine whose tap has
 /// the condition `each run` gives the row after each run, and the council reads the row of each layer after its last
 /// run. It needs the counts of cycles and the control table of the engine, for the runs and the layers.
@@ -497,8 +500,8 @@ pub enum Want {
         /// The kind of the quanta (spec 5.2).
         kind: Kind,
     },
-    /// Feed tokens after the rows of the slot, and give the logit row and the residual tap of the last token (spec
-    /// 13.1). The feed takes one quantum of `kind` for each pass, and only its last pass names the tap.
+    /// Feed tokens after the rows of the slot, and give the logit row and the residual (or `fold`) tap of the last
+    /// token (spec 13.1). The feed takes one quantum of `kind` for each pass, and only its last pass names the tap.
     Tap {
         /// The tokens.
         tokens: Vec<u32>,
@@ -506,20 +509,24 @@ pub enum Want {
         kind: Kind,
         /// True when the last pass also names the tap `lens`.
         lens: bool,
+        /// True when the last pass asks for the `fold` tap instead of `residual`.
+        fold: bool,
     },
     /// Feed one latent row at the next position of the slot, and give its logit row (docs/lab.md, "Latent steps in a
-    /// request"). With `tap`, the pass also names the residual tap, and the work gets [`Got::Tapped`]. The slot gets
-    /// no more interval copies, because a recipe names tokens and a latent row is not a token.
+    /// request"). With `tap`, the pass also names the residual (or `fold`) tap, and the work gets [`Got::Tapped`]. The
+    /// slot gets no more interval copies, because a recipe names tokens and a latent row is not a token.
     Latent {
         /// The placeholder token of the position.
         token: u32,
         /// The `meta` record of the latent span, in the layout of the engine.
         meta: Vec<u8>,
-        /// The row of the width of the residual.
+        /// The row of the width of the residual or folded hidden state.
         row: Vec<f32>,
         /// The position of the row. It is the count of rows in the slot.
         position: usize,
         tap: bool,
+        /// True when `tap` asks for `fold` instead of `residual`.
+        fold: bool,
         /// The kind of the quantum (spec 5.2).
         kind: Kind,
     },
@@ -649,8 +656,10 @@ struct Feeding {
     tokens: Vec<u32>,
     kind: Kind,
     base: usize,
-    /// True when the last pass names the residual tap.
+    /// True when the last pass names the residual or fold tap.
     tap: bool,
+    /// True when the last pass names `fold` instead of `residual`.
+    fold: bool,
     /// True when the last pass also names the tap `lens`.
     lens: bool,
     /// The `meta` record and the row bytes of a feed of one latent row.
@@ -1335,6 +1344,7 @@ impl<T: Then> ContextBody<T> {
                 row,
                 position,
                 tap,
+                fold,
                 kind,
             } => {
                 let base = self.rows(engine)?;
@@ -1363,15 +1373,21 @@ impl<T: Then> ContextBody<T> {
                     kind,
                     base,
                     tap,
+                    fold,
                     lens: false,
                     latent: Some((meta, rows)),
                 });
                 kind
             }
             Want::Feed { .. } | Want::Tap { .. } => {
-                let (tokens, logits, kind, tap, lens) = match want {
-                    Want::Feed { tokens, logits, kind } => (tokens, logits, kind, false, false),
-                    Want::Tap { tokens, kind, lens } => (tokens, true, kind, true, lens),
+                let (tokens, logits, kind, tap, fold, lens) = match want {
+                    Want::Feed { tokens, logits, kind } => (tokens, logits, kind, false, false, false),
+                    Want::Tap {
+                        tokens,
+                        kind,
+                        lens,
+                        fold,
+                    } => (tokens, true, kind, true, fold, lens),
                     _ => unreachable!("the arm holds a feed"),
                 };
                 if tokens.is_empty() {
@@ -1399,6 +1415,7 @@ impl<T: Then> ContextBody<T> {
                     kind,
                     base,
                     tap,
+                    fold,
                     lens,
                     latent: None,
                 });
@@ -1465,12 +1482,13 @@ impl<T: Then> ContextBody<T> {
             let last = matches!(unit, Unit::Feed { row: true, .. });
             let feeding = self.feeding.as_ref();
             let tapped = last && feeding.is_some_and(|f| f.tap);
+            let folded = last && feeding.is_some_and(|f| f.fold);
             let lensed = last && feeding.is_some_and(|f| f.lens);
             let segment = self.begin(unit)?;
             let mut taps = Vec::new();
             if tapped {
                 taps.push(Tap {
-                    name: RESIDUAL_TAP.to_owned(),
+                    name: if folded { FOLD_TAP } else { RESIDUAL_TAP }.to_owned(),
                 });
             }
             if lensed {
@@ -1657,19 +1675,22 @@ impl<T: Then> ContextBody<T> {
                     .map_err(|error| ServiceError::internal(format!("the pass over tokens {from} to {to}: {error}")))?,
             };
             self.row = Some(row);
-            if self.feeding.as_ref().is_some_and(|feeding| feeding.tap) {
-                let mut taps = out.outputs.iter().filter(|output| output.name == RESIDUAL_TAP);
+            if let Some(feeding) = self.feeding.as_ref().filter(|feeding| feeding.tap) {
+                let tap_name = if feeding.fold { FOLD_TAP } else { RESIDUAL_TAP };
+                let mut taps = out.outputs.iter().filter(|output| output.name == tap_name);
                 let (Some(output), None) = (taps.next(), taps.next()) else {
                     return Err(ServiceError::internal(format!(
-                        "a pass over tokens {from} to {to} named the tap `{RESIDUAL_TAP}` and did not give one output \
-                         of it"
+                        "a pass over tokens {from} to {to} named the tap `{tap_name}` and did not give one output of \
+                         it"
                     )));
                 };
-                self.residual = Some(
+                self.residual = Some(if feeding.fold {
+                    output.bytes.clone()
+                } else {
                     layer_rows(&self.shared.limits, self.cycles, &output.bytes).map_err(|why| {
                         ServiceError::internal(format!("the tap `{RESIDUAL_TAP}` of tokens {from} to {to}: {why}"))
-                    })?,
-                );
+                    })?
+                });
             }
             if self.feeding.as_ref().is_some_and(|feeding| feeding.lens) {
                 let mut taps = out.outputs.iter().filter(|output| output.name == LENS_TAP);
@@ -2273,6 +2294,7 @@ mod joinable_tests {
             kind,
             base: 0,
             tap,
+            fold: false,
             lens,
             latent: None,
         }

@@ -93,6 +93,16 @@ impl Qwen4Config {
     }
 }
 
+/// Resolve the model directory of a `mk-qwen4-gfx1151` engine config (`[engines.config].model_dir` or
+/// `QWEN4_MODEL_DIR`), naming `what` on error.
+pub fn model_dir(config: &toml::Table, what: &str) -> Result<PathBuf, String> {
+    let parsed = Qwen4Config::parse(config).map_err(|e| format!("{what}: {}", e.message))?;
+    parsed
+        .paths()
+        .map(|paths| paths.model_dir)
+        .map_err(|e| format!("{what}: {}", e.message))
+}
+
 fn parse_slots(value: &toml::Value) -> Result<Vec<SlotClass>, PlanError> {
     let fail = |message: String| PlanError { message };
     let arr = value.as_array().ok_or_else(|| {
