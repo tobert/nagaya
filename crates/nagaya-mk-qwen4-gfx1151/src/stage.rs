@@ -133,6 +133,8 @@ pub(crate) struct PleConvArgs {
     pub y: *mut f32,
     pub t: u32,
     pub c: u32,
+    pub snap_out: *mut f32,
+    pub snap_stride: u64,
 }
 
 #[repr(C)]
@@ -146,6 +148,16 @@ pub(crate) struct AddArgs {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
+pub(crate) struct BcastAddArgs {
+    pub out: *mut f32,
+    pub a: *const f32,
+    pub b: *const f32,
+    pub t: u32,
+    pub e: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct GdnConvArgs {
     pub x: *const f32,
     pub state_in: *const f32,
@@ -153,6 +165,8 @@ pub(crate) struct GdnConvArgs {
     pub y: *mut f32,
     pub state_out: *mut f32,
     pub t: u32,
+    pub snap_out: *mut f32,
+    pub snap_stride: u64,
 }
 
 #[repr(C)]
@@ -169,6 +183,8 @@ pub(crate) struct GdnCoreArgs {
     pub y: *mut f32,
     pub state_out: *mut f32,
     pub t: u32,
+    pub snap_out: *mut f32,
+    pub snap_stride: u64,
 }
 
 #[repr(C)]
@@ -311,6 +327,7 @@ pub(crate) union StageArgs {
     pub pgate: PleGateArgs,
     pub pconv: PleConvArgs,
     pub add: AddArgs,
+    pub badd: BcastAddArgs,
     pub gconv: GdnConvArgs,
     pub gcore: GdnCoreArgs,
     pub router: MoeRouterArgs,
@@ -382,6 +399,10 @@ impl Stage {
     pub(crate) fn add(&self) -> &AddArgs {
         assert_eq!(self.op, ST_ADD);
         unsafe { &self.args.add }
+    }
+    pub(crate) fn badd(&self) -> &BcastAddArgs {
+        assert_eq!(self.op, ST_BCAST_ADD);
+        unsafe { &self.args.badd }
     }
     pub(crate) fn gconv(&self) -> &GdnConvArgs {
         assert_eq!(self.op, ST_GDN_CONV);

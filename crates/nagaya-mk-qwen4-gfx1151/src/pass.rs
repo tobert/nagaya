@@ -64,6 +64,86 @@ pub(crate) struct Weights {
     output: Tensor,
 }
 
+/// Device-resident weights for the 1-layer Qwen4 MTP speculative drafter (`mtp.*`).
+pub(crate) struct MtpWeights {
+    layer: Layer,
+    pre_fc_norm_embedding: Tensor,
+    pre_fc_norm_hidden: Tensor,
+    fc_embedding: Tensor,
+    fc_hidden: Tensor,
+    out_hc_norm: Tensor,
+    out_hc_down: Tensor,
+    out_hc_up: Tensor,
+}
+
+impl MtpWeights {
+    pub(crate) fn new(tensors: &HashMap<String, Tensor>) -> Result<MtpWeights, String> {
+        let get = |name: &str| {
+            tensors
+                .get(name)
+                .copied()
+                .ok_or_else(|| format!("no MTP tensor {name}"))
+        };
+        let b = "mtp.0.";
+        let mut layer = Layer::default();
+        for role in [
+            "hc_norm0",
+            "hc_down0",
+            "hc_up0",
+            "hc_inject0",
+            "hc_norm1",
+            "hc_down1",
+            "hc_up1",
+            "hc_inject1",
+            "q",
+            "k",
+            "v",
+            "o",
+            "q_norm",
+            "k_norm",
+            "idx_q",
+            "idx_k",
+            "idx_q_norm",
+            "idx_k_norm",
+            "gate_inp",
+            "gate_inp_shexp",
+            "gate_shexp",
+            "up_shexp",
+            "down_shexp",
+            "gate_exps",
+            "gate_exps_s",
+            "up_exps",
+            "up_exps_s",
+            "down_exps",
+            "down_exps_s",
+        ] {
+            layer.t.insert(role, get(&format!("{b}{role}"))?);
+        }
+        Ok(MtpWeights {
+            layer,
+            pre_fc_norm_embedding: get("pre_fc_norm_embedding")?,
+            pre_fc_norm_hidden: get("pre_fc_norm_hidden")?,
+            fc_embedding: get("fc_embedding")?,
+            fc_hidden: get("fc_hidden")?,
+            out_hc_norm: get("out_hc_norm")?,
+            out_hc_down: get("out_hc_down")?,
+            out_hc_up: get("out_hc_up")?,
+        })
+    }
+}
+
+/// Optional per-token intermediate recurrent snapshot buffers written during a verify pass (`t > 1`).
+/// Snapshot slot `ti` (`0..t-1`) stores the state immediately after token `ti` finishes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RewindTargets {
+    /// Base pointer for per-token `gdn_state` snapshots (`(t - 1) * 30 * 32 * 128 * 128` floats).
+    pub gdn_state: *mut f32,
+    /// Base pointer for per-token `gdn_conv` snapshots (`(t - 1) * 30 * 3 * 8192` floats).
+    pub gdn_conv: *mut f32,
+    /// Base pointer for per-token `ple_conv` snapshots (`(t - 1) * 9 * 8192` floats).
+    pub ple_conv: *mut f32,
+}
+
 fn is_attn_layer(il: u32) -> bool {
     il % 4 == 3
 }
@@ -363,9 +443,203 @@ impl Builder<'_> {
     }
 
     pub(crate) fn build(&mut self, seg: &[Seg], t: u32, want_logits: bool) -> Result<Built, String> {
+        self.build_with(seg, t, want_logits, false, None)
+    }
+
+    pub(crate) fn build_with(
+        &mut self,
+        seg: &[Seg],
+        t: u32,
+        want_logits: bool,
+        all_logit_rows: bool,
+        rewind: Option<RewindTargets>,
+    ) -> Result<Built, String> {
         KNOB_FAST.with(|f| f.set(self.knobs.fast_mm));
         let mut ends = Vec::new();
-        let mut s = self.build_stages(seg, t, want_logits, &mut ends);
+        let s = self.build_stages(seg, t, want_logits, all_logit_rows, rewind, &mut ends);
+        self.optimize_and_schedule(s, ends, t)
+    }
+
+    /// Build a 1-layer MTP forward pass for `t` tokens (`1 <= t <= spec::MTP_MAX_CHUNK`).
+    /// `h_in` holds `[t, 8192]` input hidden states; `self.buffers.tokens` holds `[t]` next token IDs;
+    /// output `[t, 8192]` is left in scratch `"h"`, and when `want_logits` is true (`t == 1`),
+    /// `[1, VOCAB]` logits are written into scratch `"logits"`.
+    pub(crate) fn build_mtp(
+        &mut self,
+        mtp: &MtpWeights,
+        mtp_ctx: *mut Qwen4Context,
+        h_in: *const f32,
+        t: u32,
+        want_logits: bool,
+    ) -> Result<Built, String> {
+        assert!(
+            (1..=spec::MTP_MAX_CHUNK).contains(&t),
+            "MTP pass takes 1..={} tokens, got {t}",
+            spec::MTP_MAX_CHUNK
+        );
+        if want_logits {
+            assert_eq!(t, 1, "MTP logits readout supports t == 1");
+        }
+        KNOB_FAST.with(|f| f.set(self.knobs.fast_mm));
+        let cap = spec::MTP_MAX_CHUNK as usize;
+        let e = self.scratch("e", MP * EMBD as usize);
+        let h = self.scratch("h", MP * HC_DIM as usize);
+        let xn = self.scratch("xn", MP * HC_DIM as usize);
+        let down = self.scratch("down", MP * HC_RANK as usize);
+        let act = self.scratch("act", MP * HC_RANK as usize);
+        let up = self.scratch("up", MP * HC_DIM as usize);
+        let z4 = self.scratch("z4", MP * 4);
+        let inj = self.scratch("inj", MP * 4);
+        let mixed = self.scratch("mixed", MP * EMBD as usize);
+        let out = self.scratch("out", MP * EMBD as usize);
+        let mtp_enorm = self.scratch("mtp_enorm", cap * EMBD as usize);
+        let mtp_eproj = self.scratch("mtp_eproj", cap * EMBD as usize);
+        let mtp_hnorm = self.scratch("mtp_hnorm", cap * HC_DIM as usize);
+        let mtp_hproj = self.scratch("mtp_hproj", cap * HC_DIM as usize);
+
+        let mut s: Vec<Stage> = Vec::new();
+        // 1. Embed next tokens using shared `embed_tokens`.
+        let mut emb = st(ST_EMBED, 0);
+        emb.args.embed = EmbedArgs {
+            w: self.w.tok_embd.d,
+            ldw: self.w.tok_embd.row_bytes,
+            k: EMBD,
+            ids: self.buffers.tokens,
+            t,
+            out: e,
+        };
+        s.push(emb);
+        // 2. RMSNorm(e, 1 + pre_fc_norm_embedding) -> fc_embedding -> mtp_eproj [t, 2048].
+        s.push(rms_stage(
+            0,
+            e,
+            mtp_enorm,
+            &mtp.pre_fc_norm_embedding,
+            t,
+            1,
+            EMBD,
+            false,
+        ));
+        s.push(mm_stage(
+            0,
+            &mtp.fc_embedding,
+            EMBD,
+            EMBD,
+            mtp_enorm,
+            EMBD,
+            t,
+            mtp_eproj,
+            EMBD,
+        ));
+        // 3. 1-group 8192-wide RMSNorm(h_in, 1 + pre_fc_norm_hidden) -> shared fc_hidden per stream [4*t, 2048].
+        s.push(rms_stage(
+            0,
+            h_in,
+            mtp_hnorm,
+            &mtp.pre_fc_norm_hidden,
+            t,
+            1,
+            HC_DIM,
+            false,
+        ));
+        s.push(mm_stage(
+            0,
+            &mtp.fc_hidden,
+            EMBD,
+            EMBD,
+            mtp_hnorm,
+            EMBD,
+            t * HC,
+            mtp_hproj,
+            EMBD,
+        ));
+        // 4. Broadcast-add mtp_eproj [t, 2048] across all 4 streams of mtp_hproj [t, 4, 2048] -> h [t, 8192].
+        let mut ba = st(ST_BCAST_ADD, 0);
+        ba.args.badd = BcastAddArgs {
+            out: h,
+            a: mtp_hproj,
+            b: mtp_eproj,
+            t,
+            e: EMBD,
+        };
+        s.push(ba);
+
+        // 5. Single full-attention (QSA) + HC + FP8 MoE layer (`mtp.layers.0`).
+        let hc_pre_tensors =
+            |s: &mut Vec<Stage>, il: u32, gn: Tensor, wd: Tensor, wu: Tensor, inj_w: Option<Tensor>| {
+                s.push(rms_stage(il, h, xn, &gn, t, 4, EMBD, true));
+                s.push(mm_stage(il, &wd, HC_RANK, HC_DIM, xn, HC_DIM, t, down, HC_RANK));
+                let mut a = st(ST_SILU_SCALE, il);
+                a.args.silu = SiluScaleArgs {
+                    x: down,
+                    y: act,
+                    n: t * HC_RANK,
+                    scale: 1.0 / HC as f32,
+                };
+                s.push(a);
+                s.push(mm_stage(il, &wu, HC_DIM, HC_RANK, act, HC_RANK, t, up, HC_DIM));
+                if let Some(iw) = inj_w {
+                    s.push(mm_stage(il, &iw, 4, HC_DIM, xn, HC_DIM, t, z4, 4));
+                }
+                let mut m = st(ST_HC_MIX, il);
+                m.args.mix = HcMixArgs {
+                    xn,
+                    up,
+                    mixed,
+                    z: if inj_w.is_some() { z4 } else { std::ptr::null() },
+                    inject: inj,
+                    t,
+                    e: EMBD,
+                };
+                s.push(m);
+            };
+        let hc_post = |s: &mut Vec<Stage>, il: u32| {
+            let mut cmb = st(ST_HC_COMBINE, il);
+            cmb.args.comb = HcCombineArgs {
+                h,
+                out,
+                inject: inj,
+                t,
+                e: EMBD,
+            };
+            s.push(cmb);
+        };
+
+        let l = &mtp.layer;
+        hc_pre_tensors(
+            &mut s,
+            0,
+            l.get("hc_norm0"),
+            l.get("hc_down0"),
+            l.get("hc_up0"),
+            Some(l.get("hc_inject0")),
+        );
+        let mtp_seg = [Seg { c: mtp_ctx, t }];
+        self.add_attn_layer(&mut s, &mtp_seg, l, 0, 0, t, mixed, out);
+        hc_post(&mut s, 0);
+        hc_pre_tensors(
+            &mut s,
+            0,
+            l.get("hc_norm1"),
+            l.get("hc_down1"),
+            l.get("hc_up1"),
+            Some(l.get("hc_inject1")),
+        );
+        self.add_moe_layer(&mut s, l, 0, t, mixed, out);
+        hc_post(&mut s, 0);
+        let ends = vec![s.len() as u32];
+
+        // 6. Optional output mixer + shared `lm_head` (draft steps only; skipped during KV catch-up).
+        if want_logits {
+            hc_pre_tensors(&mut s, 1, mtp.out_hc_norm, mtp.out_hc_down, mtp.out_hc_up, None);
+            let logits = self.scratch("logits", MAX_SEGMENTS as usize * VOCAB as usize);
+            s.push(mm_stage(1, &self.w.output, VOCAB, EMBD, mixed, EMBD, 1, logits, VOCAB));
+        }
+
+        self.optimize_and_schedule(s, ends, t)
+    }
+
+    fn optimize_and_schedule(&mut self, mut s: Vec<Stage>, mut ends: Vec<u32>, t: u32) -> Result<Built, String> {
         let elide = self.knobs.elide;
         let part = self.scratch("mm_part", PART_FLOATS);
         split_k(&mut s, &mut ends, part, PART_FLOATS, elide);
@@ -395,7 +669,15 @@ impl Builder<'_> {
         })
     }
 
-    fn build_stages(&mut self, seg: &[Seg], t: u32, want_logits: bool, ends: &mut Vec<u32>) -> Vec<Stage> {
+    fn build_stages(
+        &mut self,
+        seg: &[Seg],
+        t: u32,
+        want_logits: bool,
+        all_logit_rows: bool,
+        rewind: Option<RewindTargets>,
+        ends: &mut Vec<u32>,
+    ) -> Vec<Stage> {
         let mut s: Vec<Stage> = Vec::new();
         let e = self.scratch("e", MP * EMBD as usize);
         let h = self.scratch("h", MP * HC_DIM as usize);
@@ -498,6 +780,10 @@ impl Builder<'_> {
                 let ns = seg.len() as u32;
                 let mut r0 = 0usize;
                 for (i, sg) in seg.iter().enumerate() {
+                    let (snap_out, snap_stride) = match rewind {
+                        Some(rw) if ns == 1 && sg.t > 1 => (rw.ple_conv, spec::PLE_CONV_BYTES / 4),
+                        _ => (std::ptr::null_mut(), 0),
+                    };
                     let mut cv = st(ST_PLE_CONV, il);
                     cv.sub = if ns > 1 { i as u32 + 1 } else { 0 };
                     cv.args.pconv = PleConvArgs {
@@ -507,6 +793,8 @@ impl Builder<'_> {
                         y: py.wrapping_add(r0 * HC_DIM as usize),
                         t: sg.t,
                         c: HC_DIM,
+                        snap_out,
+                        snap_stride,
                     };
                     s.push(cv);
                     r0 += sg.t as usize;
@@ -524,7 +812,7 @@ impl Builder<'_> {
             if is_attn_layer(il) {
                 self.add_attn(&mut s, seg, il, t, mixed, out);
             } else {
-                self.add_gdn(&mut s, seg, il, t, mixed, out);
+                self.add_gdn(&mut s, seg, il, t, mixed, out, rewind);
             }
             hc_post(&mut s, il);
             hc_pre(&mut s, il, 1, true);
@@ -536,7 +824,13 @@ impl Builder<'_> {
         if want_logits {
             let logits = self.scratch("logits", MAX_SEGMENTS as usize * VOCAB as usize);
             let ns = seg.len() as u32;
-            if ns == 1 {
+            if ns == 1 && all_logit_rows {
+                assert!(
+                    t <= MAX_SEGMENTS,
+                    "all_logit_rows t={t} exceeds logits scratch rows {MAX_SEGMENTS}"
+                );
+                s.push(mm_stage(LAYERS, &w.output, VOCAB, EMBD, mixed, EMBD, t, logits, VOCAB));
+            } else if ns == 1 {
                 let x = mixed.wrapping_add((t as usize - 1) * EMBD as usize);
                 s.push(mm_stage(LAYERS, &w.output, VOCAB, EMBD, x, EMBD, 1, logits, VOCAB));
             } else {
@@ -548,7 +842,16 @@ impl Builder<'_> {
         s
     }
 
-    fn add_gdn(&mut self, s: &mut Vec<Stage>, seg: &[Seg], il: u32, t: u32, mixed: *const f32, out: *mut f32) {
+    fn add_gdn(
+        &mut self,
+        s: &mut Vec<Stage>,
+        seg: &[Seg],
+        il: u32,
+        t: u32,
+        mixed: *const f32,
+        out: *mut f32,
+        rewind: Option<RewindTargets>,
+    ) {
         let l = &self.w.layers[il as usize];
         let g = (il - (il + 1) / 4) as usize;
         let qkv = self.scratch("gdn_qkv", MP * GDN_CONV_DIM as usize);
@@ -565,10 +868,12 @@ impl Builder<'_> {
         let sub = |i: usize| if ns > 1 { i as u32 + 1 } else { 0 };
         let mut r0 = 0usize;
         for (i, sg) in seg.iter().enumerate() {
-            let conv_state = sg
-                .ctx()
-                .gdn_conv
-                .wrapping_add(g * GDN_CONV_DIM as usize * (GDN_CONV as usize - 1));
+            let conv_off = g * GDN_CONV_DIM as usize * (GDN_CONV as usize - 1);
+            let conv_state = sg.ctx().gdn_conv.wrapping_add(conv_off);
+            let (snap_out, snap_stride) = match rewind {
+                Some(rw) if ns == 1 && sg.t > 1 => (rw.gdn_conv.wrapping_add(conv_off), spec::GDN_CONV_BYTES / 4),
+                _ => (std::ptr::null_mut(), 0),
+            };
             let mut cv = st(ST_GDN_CONV, il);
             cv.sub = sub(i);
             cv.args.gconv = GdnConvArgs {
@@ -578,16 +883,20 @@ impl Builder<'_> {
                 y: qkvc.wrapping_add(r0 * GDN_CONV_DIM as usize),
                 state_out: conv_state,
                 t: sg.t,
+                snap_out,
+                snap_stride,
             };
             s.push(cv);
             r0 += sg.t as usize;
         }
         let mut r0 = 0usize;
         for (i, sg) in seg.iter().enumerate() {
-            let state = sg
-                .ctx()
-                .gdn_state
-                .wrapping_add(g * (GDN_V_HEADS * GDN_K_DIM * GDN_V_DIM) as usize);
+            let state_off = g * (GDN_V_HEADS * GDN_K_DIM * GDN_V_DIM) as usize;
+            let state = sg.ctx().gdn_state.wrapping_add(state_off);
+            let (snap_out, snap_stride) = match rewind {
+                Some(rw) if ns == 1 && sg.t > 1 => (rw.gdn_state.wrapping_add(state_off), spec::GDN_STATE_BYTES / 4),
+                _ => (std::ptr::null_mut(), 0),
+            };
             let mut co = st(ST_GDN_CORE, il);
             co.sub = sub(i);
             co.args.gcore = GdnCoreArgs {
@@ -602,6 +911,8 @@ impl Builder<'_> {
                 y: core.wrapping_add(r0 * GDN_VAL_DIM as usize),
                 state_out: state,
                 t: sg.t,
+                snap_out,
+                snap_stride,
             };
             s.push(co);
             r0 += sg.t as usize;
@@ -610,7 +921,10 @@ impl Builder<'_> {
     }
 
     fn add_moe(&mut self, s: &mut Vec<Stage>, il: u32, t: u32, mixed: *const f32, out: *mut f32) {
-        let l = &self.w.layers[il as usize];
+        self.add_moe_layer(s, &self.w.layers[il as usize], il, t, mixed, out);
+    }
+
+    fn add_moe_layer(&mut self, s: &mut Vec<Stage>, l: &Layer, il: u32, t: u32, mixed: *const f32, out: *mut f32) {
         let a_rows = t * TOP_K;
         let e = EXPERTS as usize;
         let tk = TOP_K as usize;
@@ -725,8 +1039,21 @@ impl Builder<'_> {
     }
 
     fn add_attn(&mut self, s: &mut Vec<Stage>, seg: &[Seg], il: u32, t: u32, mixed: *const f32, out: *mut f32) {
-        let l = &self.w.layers[il as usize];
         let ai = (il / 4) as usize;
+        self.add_attn_layer(s, seg, &self.w.layers[il as usize], ai, il, t, mixed, out);
+    }
+
+    fn add_attn_layer(
+        &mut self,
+        s: &mut Vec<Stage>,
+        seg: &[Seg],
+        l: &Layer,
+        ai: usize,
+        il: u32,
+        t: u32,
+        mixed: *const f32,
+        out: *mut f32,
+    ) {
         let max_sel = IDX_BUDGET + IDX_RATIO - 1;
         let topk = IDX_BUDGET / IDX_RATIO;
         let scores_cap = MP * (self.buffers.max_slot_tokens / IDX_RATIO) as usize;

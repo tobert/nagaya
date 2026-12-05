@@ -172,6 +172,9 @@ pub(crate) fn stage_footprint(s: &Stage, kv_cells: u64) -> Result<Footprint, Sch
             f.rd(addr(a.state), fl(9 * c));
             f.wr(addr(a.state), fl(9 * c))?;
             f.wr(addr(a.y), fl(t * c))?;
+            if !a.snap_out.is_null() && t > 1 {
+                f.wr(addr(a.snap_out), fl((t - 1) * a.snap_stride))?;
+            }
         }
         ST_ADD => {
             let a = s.add();
@@ -181,6 +184,13 @@ pub(crate) fn stage_footprint(s: &Stage, kv_cells: u64) -> Result<Footprint, Sch
             f.rd(addr(a.a), fl(n));
             f.rd(addr(a.b), fl(n));
         }
+        ST_BCAST_ADD => {
+            let a = s.badd();
+            let (t, e) = (u64::from(a.t), u64::from(a.e));
+            f.rd(addr(a.a), fl(t * 4 * e));
+            f.rd(addr(a.b), fl(t * e));
+            f.wr(addr(a.out), fl(t * 4 * e))?;
+        }
         ST_GDN_CONV => {
             let a = s.gconv();
             let (t, conv_dim) = (u64::from(a.t), u64::from(GDN_CONV_DIM));
@@ -189,6 +199,9 @@ pub(crate) fn stage_footprint(s: &Stage, kv_cells: u64) -> Result<Footprint, Sch
             f.rd(addr(a.state_in), fl(state));
             f.wr(addr(a.y), fl(t * conv_dim))?;
             f.wr(addr(a.state_out), fl(state))?;
+            if !a.snap_out.is_null() && t > 1 {
+                f.wr(addr(a.snap_out), fl((t - 1) * a.snap_stride))?;
+            }
         }
         ST_MOE_ROUTER => {
             let a = s.router();
@@ -267,6 +280,9 @@ fn state_footprint(s: &Stage, kv_cells: u64, f: &mut Footprint) -> Result<(), Sc
             f.rd(addr(a.state_in), fl(state));
             f.wr(addr(a.y), fl(t * val_dim))?;
             f.wr(addr(a.state_out), fl(state))?;
+            if !a.snap_out.is_null() && t > 1 {
+                f.wr(addr(a.snap_out), fl((t - 1) * a.snap_stride))?;
+            }
         }
         ST_ATTN_PREP => {
             let a = s.aprep();
@@ -477,6 +493,7 @@ pub(crate) fn stage_items(s: &Stage) -> u32 {
         ST_SILU_SCALE => cdiv(s.silu().n.into(), BLOCK_THREADS),
         ST_HC_MIX => cdiv(u64::from(s.mix().t) * u64::from(s.mix().e), BLOCK_THREADS),
         ST_HC_COMBINE => cdiv(u64::from(s.comb().t) * 4 * u64::from(s.comb().e), BLOCK_THREADS),
+        ST_BCAST_ADD => cdiv(u64::from(s.badd().t) * 4 * u64::from(s.badd().e), BLOCK_THREADS),
         ST_HC_COMBINE_RMS => s.combrms().c.t * 4,
         ST_SWIGLU => cdiv(u64::from(s.swiglu().rows) * u64::from(s.swiglu().cols), BLOCK_THREADS),
         ST_MOE_ROUTER => s.router().t,

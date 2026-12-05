@@ -7,9 +7,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use nagaya_abi::{
-    BitClass, BitSetting, CONTROL_TERM, Capability, ChainLimits, CoverageSpan, Determinism, Dtype, ElasticTerm,
-    Identity, Inputs, Kind, Lifetime, Limits, MandatoryTerm, MemoryLimits, PartKind, PartLimits, SlotLimit, Stage,
-    TapLimit, Tier,
+    BitClass, BitSetting, CONTROL_TERM, Capability, ChainLimits, CoverageSpan, Determinism, DraftLimits, Dtype,
+    ElasticTerm, Identity, Inputs, Kind, Lifetime, Limits, MandatoryTerm, MemoryLimits, PartKind, PartLimits,
+    SlotLimit, Stage, TapLimit, Tier,
 };
 use sha2::{Digest, Sha256};
 
@@ -70,6 +70,31 @@ pub const MAX_CONTEXT: u32 = 1_048_576;
 /// Pass and slot granularity.
 pub const MAX_PASS_TOKENS: u32 = 256;
 pub const MAX_SEGMENTS: u32 = 16;
+/// Maximum drafts produced by one `Drafts::draft` call when MTP is enabled (`spec 6.14`, `1 + 3 = 4` verify rows).
+pub const DRAFT_MAX_K: u32 = 3;
+/// Maximum verify rows (`anchor + DRAFT_MAX_K`).
+pub const MAX_VERIFY_ROWS: u32 = DRAFT_MAX_K + 1;
+/// Maximum tokens processed in one MTP KV catch-up chunk (`4 * 64 = 256 <= MAX_PASS_TOKENS`).
+pub const MTP_MAX_CHUNK: u32 = 64;
+/// Mandatory device memory term name for the optional MTP drafter (`docs/engine-abi.md` "Qwen4").
+pub const MTP_TERM: &str = "mtp";
+/// Cost of a verify pass of `1..=4` rows in decode steps (measured on `gfx1151` in `hip_drafts`:
+/// `[50.39, 59.29, 61.41, 64.24]` ms vs `50.40` ms plain decode).
+pub const DRAFT_BLOCK_COST: [f32; MAX_VERIFY_ROWS as usize] = [1.0, 1.18, 1.22, 1.28];
+/// Cost of one `Drafts::draft` call (`DRAFT_MAX_K` MTP steps) in decode steps (measured on `gfx1151`:
+/// `21.83` ms vs `50.40` ms plain decode).
+pub const DRAFT_COST: f32 = 0.43;
+
+/// `DraftLimits` declared when Qwen4 MTP speculative drafting is enabled (`rows_exact: true`).
+pub fn draft_limits() -> DraftLimits {
+    DraftLimits {
+        max_k: DRAFT_MAX_K,
+        cycles: Vec::new(),
+        block_cost: DRAFT_BLOCK_COST.to_vec(),
+        draft_cost: DRAFT_COST,
+        rows_exact: true,
+    }
+}
 pub const CAPACITY_STEP: u32 = 256;
 pub const PROBE_CAPACITY: u32 = CAPACITY_STEP;
 pub const CHECKPOINT_GRAIN: u64 = 256;
@@ -411,8 +436,11 @@ pub fn model_name_from_dir(dir: &Path) -> String {
         .to_owned()
 }
 
-/// Build the `Identity` of `mk-qwen4-gfx1151`.
-pub(crate) fn identity(
+/// Build the `Identity` with optional MTP build metadata. Because Qwen4 MTP declares `rows_exact: true` and moves
+/// zero bits of any output row, `mtp` appears only in `build` (not `numbers` or `bit_settings`), preserving snapshot
+/// identity across `mtp = false` / `mtp = true`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn identity_with_mtp(
     dir: &Path,
     shard_count: usize,
     build: &crate::binding::Build,
@@ -420,12 +448,17 @@ pub(crate) fn identity(
     checkpoint_digest: &str,
     text: &TextFacts,
     canary_hash: &str,
+    mtp: bool,
 ) -> Identity {
     let mut numbers = BTreeMap::new();
     let mut facts = BTreeMap::new();
     facts.insert("engine_build_sha256".to_owned(), build.library_sha256.to_owned());
     facts.insert("engine_compiler".to_owned(), build.compiler.to_owned());
     facts.insert("engine_hip".to_owned(), build.hip.to_owned());
+    if mtp {
+        facts.insert("mtp".to_owned(), "1".to_owned());
+        facts.insert("mtp_max_k".to_owned(), DRAFT_MAX_K.to_string());
+    }
     numbers.insert("fast_mm".to_owned(), u8::from(fast_mm).to_string());
     numbers.insert("fused".to_owned(), "1".to_owned());
     numbers.insert("device".to_owned(), "0".to_owned());
@@ -698,17 +731,33 @@ impl ModelConfig {
 }
 
 /// Build validated `nagaya_abi::Limits` for `mk-qwen4-gfx1151` from planned weight bytes and slot classes,
-/// using `pass_scratch_declared_bytes(max_slot_tokens(classes))`.
+/// using `pass_scratch_declared_bytes(max_slot_tokens(classes))` with MTP disabled.
 pub fn limits(weights_bytes: u64, classes: &[SlotClass]) -> Result<Limits, String> {
-    plan(
+    limits_with_mtp(weights_bytes, classes, false)
+}
+
+/// Build validated `nagaya_abi::Limits` for `mk-qwen4-gfx1151`, optionally enabling the MTP speculative drafter.
+pub fn limits_with_mtp(weights_bytes: u64, classes: &[SlotClass], mtp: bool) -> Result<Limits, String> {
+    plan_with_mtp(
         weights_bytes,
         pass_scratch_declared_bytes(max_slot_tokens(classes)),
         classes,
+        mtp,
     )
 }
 
 /// Build validated `nagaya_abi::Limits` for `mk-qwen4-gfx1151` from planned weight bytes, scratch bytes, and slot classes.
 pub fn plan(weights_bytes: u64, pass_scratch_bytes: u64, classes: &[SlotClass]) -> Result<Limits, String> {
+    plan_with_mtp(weights_bytes, pass_scratch_bytes, classes, false)
+}
+
+/// Build validated `nagaya_abi::Limits` with optional MTP drafting (`Capability::Drafts`, `"mtp"` term, `DraftLimits`).
+pub fn plan_with_mtp(
+    weights_bytes: u64,
+    pass_scratch_bytes: u64,
+    classes: &[SlotClass],
+    mtp: bool,
+) -> Result<Limits, String> {
     if weights_bytes == 0 {
         return Err("weights_bytes must be non-zero".to_owned());
     }
@@ -748,16 +797,64 @@ pub fn plan(weights_bytes: u64, pass_scratch_bytes: u64, classes: &[SlotClass]) 
         });
     }
     let max_segments = MAX_SEGMENTS.min(total_slots).max(1);
+    let max_logit_rows = if mtp {
+        max_segments.max(MAX_VERIFY_ROWS)
+    } else {
+        max_segments
+    };
+    let mut capabilities = vec![
+        Capability::Parts,
+        Capability::Coverage,
+        Capability::Seal,
+        Capability::Slots,
+        Capability::Close,
+        Capability::Control,
+    ];
+    if mtp {
+        capabilities.push(Capability::Drafts);
+    }
+    let mut mandatory = vec![
+        MandatoryTerm {
+            name: "weights".to_owned(),
+            tier: Tier::Device(0),
+            bytes: weights_bytes,
+            lifetime: Lifetime::Engine,
+            kinds: vec![Kind::Read, Kind::Prefill, Kind::Decode],
+        },
+        MandatoryTerm {
+            name: "pass_scratch".to_owned(),
+            tier: Tier::Device(0),
+            bytes: pass_scratch_bytes,
+            lifetime: Lifetime::Engine,
+            kinds: vec![Kind::Prefill, Kind::Decode],
+        },
+        MandatoryTerm {
+            name: "context".to_owned(),
+            tier: Tier::Device(0),
+            bytes: pool_bytes,
+            lifetime: Lifetime::Engine,
+            kinds: vec![Kind::Prefill, Kind::Decode],
+        },
+        MandatoryTerm {
+            name: CONTROL_TERM.to_owned(),
+            tier: Tier::Device(0),
+            bytes: crate::control::LIMIT.table_bytes(),
+            lifetime: Lifetime::Engine,
+            kinds: vec![Kind::Prefill, Kind::Decode],
+        },
+    ];
+    if mtp {
+        mandatory.push(MandatoryTerm {
+            name: MTP_TERM.to_owned(),
+            tier: Tier::Device(0),
+            bytes: crate::mtp::mtp_declared_bytes(classes),
+            lifetime: Lifetime::Engine,
+            kinds: vec![Kind::Prefill, Kind::Decode],
+        });
+    }
 
     let limits = Limits {
-        capabilities: vec![
-            Capability::Parts,
-            Capability::Coverage,
-            Capability::Seal,
-            Capability::Slots,
-            Capability::Close,
-            Capability::Control,
-        ],
+        capabilities,
         parts: parts(),
         inputs: Inputs::TokensAndRows,
         devices: vec![0],
@@ -768,41 +865,12 @@ pub fn plan(weights_bytes: u64, pass_scratch_bytes: u64, classes: &[SlotClass]) 
         }],
         max_segments,
         max_pass_inputs: MAX_PASS_TOKENS,
-        max_logit_rows: max_segments,
+        max_logit_rows,
         slots,
         max_quantum_ms: MAX_QUANTUM_MS,
         max_long_quantum_ms: None,
         memory: MemoryLimits {
-            mandatory: vec![
-                MandatoryTerm {
-                    name: "weights".to_owned(),
-                    tier: Tier::Device(0),
-                    bytes: weights_bytes,
-                    lifetime: Lifetime::Engine,
-                    kinds: vec![Kind::Read, Kind::Prefill, Kind::Decode],
-                },
-                MandatoryTerm {
-                    name: "pass_scratch".to_owned(),
-                    tier: Tier::Device(0),
-                    bytes: pass_scratch_bytes,
-                    lifetime: Lifetime::Engine,
-                    kinds: vec![Kind::Prefill, Kind::Decode],
-                },
-                MandatoryTerm {
-                    name: "context".to_owned(),
-                    tier: Tier::Device(0),
-                    bytes: pool_bytes,
-                    lifetime: Lifetime::Engine,
-                    kinds: vec![Kind::Prefill, Kind::Decode],
-                },
-                MandatoryTerm {
-                    name: CONTROL_TERM.to_owned(),
-                    tier: Tier::Device(0),
-                    bytes: crate::control::LIMIT.table_bytes(),
-                    lifetime: Lifetime::Engine,
-                    kinds: vec![Kind::Prefill, Kind::Decode],
-                },
-            ],
+            mandatory,
             elastic: Vec::<ElasticTerm>::new(),
         },
         chain: ChainLimits {
@@ -828,7 +896,7 @@ pub fn plan(weights_bytes: u64, pass_scratch_bytes: u64, classes: &[SlotClass]) 
         control: Some(crate::control::LIMIT),
         layer_loops: None,
         cycles: None,
-        drafts: None,
+        drafts: mtp.then(draft_limits),
     };
     limits
         .check()

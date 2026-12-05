@@ -6,16 +6,18 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 
-use nagaya_abi::{ControlItem, Identity, Limits};
+use nagaya_abi::{ControlItem, DraftError, DraftOut, Identity, Limits};
 
 use crate::arena::{self, Arena, PleMmap};
 use crate::binding::{self, Binding, PassStop, Qwen4Segment};
 use crate::canary;
+use crate::context::Qwen4Context;
 use crate::control::{SegmentShape, TapSet};
 use crate::cuts::{ControlTable, Cuts};
 use crate::gpu_host::{self, Host, LaunchKnobs, PassIn};
 use crate::media::LatentOverride;
-use crate::pass::{Knobs, Weights};
+use crate::mtp::MtpSlotState;
+use crate::pass::{Knobs, MtpWeights, Weights};
 use crate::safetensors::ShardedSafetensors;
 use crate::spec::{self, SlotClass};
 
@@ -167,6 +169,7 @@ pub(crate) struct PassRequest {
     pub lens: Vec<u32>,
     pub tokens: Vec<i32>,
     pub want_logits: bool,
+    pub all_logit_rows: bool,
     pub wants: Vec<bool>,
     pub control: Vec<Vec<ControlItem>>,
     pub taps: TapSet,
@@ -192,6 +195,7 @@ struct Context {
     restored_kv: u32,
     restored_idx: u32,
     restored_ple: bool,
+    mtp: Option<MtpSlotState>,
 }
 
 /// Device and host memory readings observed while creating one slot class.
@@ -216,6 +220,9 @@ struct ThreadState {
     ple: Option<PleMmap>,
     _arena: Option<Arena>,
     weights: Option<Weights>,
+    _mtp_arena: Option<Arena>,
+    mtp_weights: Option<MtpWeights>,
+    mtp: bool,
     host: Option<Host>,
     contexts: HashMap<u64, Context>,
     next_id: u64,
@@ -307,6 +314,16 @@ enum Command {
     Canary {
         reply: mpsc::Sender<Result<canary::Report, String>>,
     },
+    Draft {
+        id: u64,
+        anchor: u32,
+        reply: mpsc::Sender<Result<DraftOut, DraftError>>,
+    },
+    Rewind {
+        id: u64,
+        to: u32,
+        reply: mpsc::Sender<Call>,
+    },
 }
 
 pub(crate) struct Worker {
@@ -314,6 +331,7 @@ pub(crate) struct Worker {
     spec: Spec,
     paths: Qwen4Paths,
     classes: Vec<SlotClass>,
+    mtp: bool,
     handles: Mutex<usize>,
 }
 
@@ -328,6 +346,10 @@ impl Worker {
 
     pub fn classes(&self) -> &[SlotClass] {
         &self.classes
+    }
+
+    pub fn mtp(&self) -> bool {
+        self.mtp
     }
 
     fn ask<T>(&self, make: impl FnOnce(mpsc::Sender<T>) -> Command) -> Option<T> {
@@ -490,6 +512,20 @@ impl Worker {
         self.ask(|reply| Command::ControlWrite { index, bytes, reply })
             .unwrap_or_else(|| Err("the Qwen4 engine worker stopped; restart the process".to_owned()))
     }
+
+    pub fn draft(&self, id: u64, anchor: u32) -> Result<DraftOut, DraftError> {
+        self.ask(|reply| Command::Draft { id, anchor, reply })
+            .unwrap_or_else(|| {
+                Err(DraftError::Failed(
+                    "the Qwen4 engine worker stopped; restart the process".to_owned(),
+                ))
+            })
+    }
+
+    pub fn rewind(&self, id: u64, to: u32) -> Call {
+        self.ask(|reply| Command::Rewind { id, to, reply })
+            .unwrap_or_else(|| Call::Failed("the Qwen4 engine worker stopped; restart the process".to_owned()))
+    }
 }
 
 fn part_id(part: usize) -> Result<u32, Call> {
@@ -498,11 +534,12 @@ fn part_id(part: usize) -> Result<u32, Call> {
 }
 
 /// Start the singleton worker thread and load the Qwen4 engine.
-pub(crate) fn start(paths: Qwen4Paths, classes: Vec<SlotClass>) -> Result<Arc<Worker>, Qwen4Error> {
+pub(crate) fn start(paths: Qwen4Paths, classes: Vec<SlotClass>, mtp: bool) -> Result<Arc<Worker>, Qwen4Error> {
     paths.validate()?;
     let arena_bytes = arena::planned_arena_bytes();
-    spec::limits(arena_bytes, &classes).map_err(Qwen4Error::new)?;
-    check_memory(arena_bytes)?;
+    spec::limits_with_mtp(arena_bytes, &classes, mtp).map_err(Qwen4Error::new)?;
+    let weight_need = arena_bytes + if mtp { arena::planned_mtp_arena_bytes() } else { 0 };
+    check_memory(weight_need)?;
 
     let (sender, receiver) = mpsc::channel();
     let (ready, first) = mpsc::channel();
@@ -510,7 +547,7 @@ pub(crate) fn start(paths: Qwen4Paths, classes: Vec<SlotClass>) -> Result<Arc<Wo
     let thread_classes = classes.clone();
     std::thread::Builder::new()
         .name("qwen4-engine".to_owned())
-        .spawn(move || match ThreadState::open(&thread_paths, &thread_classes) {
+        .spawn(move || match ThreadState::open(&thread_paths, &thread_classes, mtp) {
             Ok((state, spec)) => {
                 if ready.send(Ok(spec)).is_ok() {
                     state.run(receiver);
@@ -530,6 +567,7 @@ pub(crate) fn start(paths: Qwen4Paths, classes: Vec<SlotClass>) -> Result<Arc<Wo
         spec,
         paths,
         classes,
+        mtp,
         handles: Mutex::new(0),
     }))
 }
@@ -539,6 +577,7 @@ pub(crate) fn describe(
     paths: &Qwen4Paths,
     classes: &[SlotClass],
     check: canary::CanaryCheck,
+    mtp: bool,
 ) -> Result<(Identity, Limits), Qwen4Error> {
     let (_, shard_count) = paths.validate()?;
     let digest = arena::spot_digest(&paths.model_dir).map_err(Qwen4Error::new)?;
@@ -551,9 +590,9 @@ pub(crate) fn describe(
         fast_mm,
     };
     let canary_hash = canary::identity_hash(check, &key)?;
-    let limits = spec::limits(arena_bytes, classes).map_err(Qwen4Error::new)?;
+    let limits = spec::limits_with_mtp(arena_bytes, classes, mtp).map_err(Qwen4Error::new)?;
     Ok((
-        spec::identity(
+        spec::identity_with_mtp(
             &paths.model_dir,
             shard_count,
             &build,
@@ -561,6 +600,7 @@ pub(crate) fn describe(
             &digest,
             &text,
             &canary_hash,
+            mtp,
         ),
         limits,
     ))
@@ -637,12 +677,12 @@ fn open_memory_problem(needed: u64, available: u64, freed: u64) -> Result<(), St
 }
 
 /// Memory/checkpoint pre-check before starting an open (spec 3.3b).
-pub(crate) fn open_problem(paths: &Qwen4Paths, classes: &[SlotClass], freed: u64) -> Option<String> {
+pub(crate) fn open_problem(paths: &Qwen4Paths, classes: &[SlotClass], freed: u64, mtp: bool) -> Option<String> {
     if let Err(error) = paths.validate() {
         return Some(error.to_string());
     }
     let arena_bytes = arena::planned_arena_bytes();
-    let limits = match spec::limits(arena_bytes, classes) {
+    let limits = match spec::limits_with_mtp(arena_bytes, classes, mtp) {
         Ok(l) => l,
         Err(e) => return Some(e),
     };
@@ -716,7 +756,7 @@ fn probe_shapes(capacity: u32) -> [(u32, bool); 2] {
 }
 
 impl ThreadState {
-    fn open(paths: &Qwen4Paths, classes: &[SlotClass]) -> Result<(Self, Spec), Qwen4Error> {
+    fn open(paths: &Qwen4Paths, classes: &[SlotClass], mtp: bool) -> Result<(Self, Spec), Qwen4Error> {
         let (_, shard_count) = paths.validate()?;
         let digest = arena::spot_digest(&paths.model_dir).map_err(Qwen4Error::new)?;
         let fast_mm = fast_mm()?;
@@ -731,6 +771,12 @@ impl ThreadState {
         let text = spec::text_facts(&paths.model_dir).map_err(Qwen4Error::new)?;
         let (arena, ple, weights, arena_bytes) =
             arena::load(&paths.model_dir, &binding, fast_mm).map_err(Qwen4Error::new)?;
+        let (mtp_arena, mtp_weights) = if mtp {
+            let (ma, mw, _) = arena::load_mtp(&paths.model_dir, &binding, fast_mm).map_err(Qwen4Error::new)?;
+            (Some(ma), Some(mw))
+        } else {
+            (None, None)
+        };
         let deadline = watchdog_deadline(env_text("QWEN4_WATCHDOG_DEADLINE_S").as_deref())?;
         let engine = unsafe { (binding.engine_open)(deadline) };
         if engine.is_null() {
@@ -745,6 +791,9 @@ impl ThreadState {
             ple: Some(ple),
             _arena: Some(arena),
             weights: Some(weights),
+            _mtp_arena: mtp_arena,
+            mtp_weights,
+            mtp,
             host: Some(host),
             contexts: HashMap::new(),
             next_id: 0,
@@ -767,7 +816,7 @@ impl ThreadState {
             fast_mm,
         };
         let canary_hash = canary::record(&canary_key).unwrap_or_default();
-        let identity = spec::identity(
+        let identity = spec::identity_with_mtp(
             &paths.model_dir,
             shard_count,
             &build,
@@ -775,8 +824,9 @@ impl ThreadState {
             &digest,
             &text,
             canary_hash,
+            mtp,
         );
-        let limits = spec::limits(arena_bytes, classes).map_err(Qwen4Error::new)?;
+        let limits = spec::limits_with_mtp(arena_bytes, classes, mtp).map_err(Qwen4Error::new)?;
         Ok((
             state,
             Spec {
@@ -796,7 +846,8 @@ impl ThreadState {
             return Err("this engine has no checkpoint to reload".to_owned());
         };
         reload.paths.validate().map_err(|e| e.to_string())?;
-        check_memory(reload.arena_bytes).map_err(|e| e.to_string())?;
+        let need = reload.arena_bytes + if self.mtp { arena::planned_mtp_arena_bytes() } else { 0 };
+        check_memory(need).map_err(|e| e.to_string())?;
         let digest = arena::spot_digest(&reload.paths.model_dir)?;
         if digest != reload.digest {
             return Err(
@@ -812,9 +863,17 @@ impl ThreadState {
                 reload.arena_bytes
             ));
         }
+        let (mtp_arena, mtp_weights) = if self.mtp {
+            let (ma, mw, _) = arena::load_mtp(&reload.paths.model_dir, &self.binding, self.fast_mm)?;
+            (Some(ma), Some(mw))
+        } else {
+            (None, None)
+        };
         self.ple = Some(ple);
         self._arena = Some(arena);
         self.weights = Some(weights);
+        self._mtp_arena = mtp_arena;
+        self.mtp_weights = mtp_weights;
         self.run_load_canary();
         Ok(())
     }
@@ -831,6 +890,8 @@ impl ThreadState {
                 self.contexts.len()
             ));
         }
+        self.mtp_weights = None;
+        self._mtp_arena = None;
         self.weights = None;
         self.ple = None;
         self._arena = None;
@@ -964,13 +1025,27 @@ impl ThreadState {
             Command::Canary { reply } => {
                 let _ = reply.send(self.run_canary());
             }
+            Command::Draft { id, anchor, reply } => {
+                let _ = reply.send(self.draft(id, anchor));
+            }
+            Command::Rewind { id, to, reply } => {
+                let _ = reply.send(self.rewind(id, to));
+            }
         }
     }
 
     fn open_pool(&mut self, classes: &[SlotClass]) -> Result<Pool, String> {
         let needed: u64 = classes
             .iter()
-            .map(|c| u64::from(c.count) * spec::context_declared_bytes(c.capacity))
+            .map(|c| {
+                u64::from(c.count)
+                    * (spec::context_declared_bytes(c.capacity)
+                        + if self.mtp {
+                            crate::mtp::mtp_slot_bytes(c.capacity)
+                        } else {
+                            0
+                        })
+            })
             .sum();
         memory_problem(
             "the Qwen4 context pool",
@@ -985,13 +1060,16 @@ impl ThreadState {
             let made = self.open_states(*class);
             let free_after = self.free_device_bytes();
             let available_after = mem_available();
-            match made {
-                Ok(made) => ids.extend(made),
+            let made_ids = match made {
+                Ok(made) => {
+                    ids.extend(&made);
+                    made
+                }
                 Err(error) => {
                     self.free_ids(&ids);
                     return Err(error);
                 }
-            }
+            };
             let taken = match (free_before, free_after) {
                 (Ok(before), Ok(after)) => taken_bytes(
                     before,
@@ -1010,6 +1088,22 @@ impl ThreadState {
             if let Err(problem) = spec::class_problem(*class, device) {
                 self.free_ids(&ids);
                 return Err(problem);
+            }
+            if self.mtp {
+                for id in made_ids {
+                    let cap = self.contexts[&id].capacity;
+                    match unsafe { MtpSlotState::new(&self.binding, cap) } {
+                        Ok(slot) => {
+                            if let Some(ctx) = self.contexts.get_mut(&id) {
+                                ctx.mtp = Some(slot);
+                            }
+                        }
+                        Err(error) => {
+                            self.free_ids(&ids);
+                            return Err(error);
+                        }
+                    }
+                }
             }
             readings.push(ClassReading {
                 class: *class,
@@ -1055,6 +1149,7 @@ impl ThreadState {
                 lens: call.lens.clone(),
                 tokens: call.tokens.clone(),
                 want_logits: true,
+                all_logit_rows: false,
                 wants: vec![true; call.lens.len()],
                 control: vec![Vec::new(); call.lens.len()],
                 taps: TapSet::default(),
@@ -1088,6 +1183,9 @@ impl ThreadState {
     fn free_ids(&mut self, ids: &[u64]) {
         for id in ids {
             if let Some(context) = self.contexts.remove(id) {
+                if let Some(mtp) = context.mtp {
+                    unsafe { mtp.free(&self.binding) };
+                }
                 unsafe { (self.binding.ctx_free)(self.engine, context.ptr) };
             }
         }
@@ -1124,6 +1222,7 @@ impl ThreadState {
                     restored_kv: 0,
                     restored_idx: 0,
                     restored_ple: false,
+                    mtp: None,
                 },
             );
             ids.push(id);
@@ -1198,6 +1297,11 @@ impl ThreadState {
                 if unsafe { (self.binding.ctx_poisoned)(ptr) } {
                     return Call::Failed("the write poisoned the context".to_owned());
                 }
+                if let Some(context) = self.contexts.get_mut(&id)
+                    && let Some(mtp) = context.mtp.as_mut()
+                {
+                    mtp.window = None;
+                }
                 Call::Ok
             }
             3 | 4 => Call::Refused(format!("part {part} is cells; use cells_write with the row count")),
@@ -1234,6 +1338,9 @@ impl ThreadState {
                 }
                 if let Some(context) = self.contexts.get_mut(&id) {
                     context.restored_ple = true;
+                    if let Some(mtp) = context.mtp.as_mut() {
+                        mtp.window = None;
+                    }
                 }
                 Call::Ok
             }
@@ -1289,6 +1396,9 @@ impl ThreadState {
             } else {
                 context.restored_idx = n;
             }
+            if let Some(mtp) = context.mtp.as_mut() {
+                mtp.window = None;
+            }
         }
         Call::Ok
     }
@@ -1336,15 +1446,19 @@ impl ThreadState {
             context.restored_kv = 0;
             context.restored_idx = 0;
             context.restored_ple = false;
+            if let Some(mtp) = context.mtp.as_mut() {
+                mtp.reset(n);
+            }
         }
         Call::Ok
     }
 
     fn clear(&mut self, id: u64) -> Call {
-        let Some(context) = self.contexts.get(&id) else {
+        let Some(context) = self.contexts.get_mut(&id) else {
             return Call::Refused(format!("context {id} is not in this engine"));
         };
         let (old, capacity) = (context.ptr, context.capacity);
+        let mut mtp = context.mtp.take();
         let made = remake_context(
             old,
             capacity,
@@ -1354,6 +1468,9 @@ impl ThreadState {
         );
         match made {
             Ok(ptr) => {
+                if let Some(slot) = mtp.as_mut() {
+                    slot.reset(0);
+                }
                 self.contexts.insert(
                     id,
                     Context {
@@ -1362,11 +1479,15 @@ impl ThreadState {
                         restored_kv: 0,
                         restored_idx: 0,
                         restored_ple: false,
+                        mtp,
                     },
                 );
                 Call::Ok
             }
             Err(message) => {
+                if let Some(slot) = mtp {
+                    unsafe { slot.free(&self.binding) };
+                }
                 self.contexts.remove(&id);
                 Call::Failed(message)
             }
@@ -1394,6 +1515,11 @@ impl ThreadState {
         unsafe { (self.binding.round_gdn)(self.engine, ptr) };
         if unsafe { (self.binding.ctx_poisoned)(ptr) } {
             return Call::Failed("the seal poisoned the context".to_owned());
+        }
+        if let Some(context) = self.contexts.get_mut(&id)
+            && let Some(mtp) = context.mtp.as_mut()
+        {
+            mtp.window = None;
         }
         Call::Ok
     }
@@ -1443,16 +1569,135 @@ impl ThreadState {
             pointers.push(context.ptr);
         }
 
+        let is_verify = self.mtp
+            && count == 1
+            && request.all_logit_rows
+            && total <= spec::MAX_VERIFY_ROWS
+            && self.contexts[&request.contexts[0]].mtp.is_some();
+
+        for id in &request.contexts {
+            if let Some(context) = self.contexts.get_mut(id)
+                && let Some(mtp) = context.mtp.as_mut()
+            {
+                mtp.window = None;
+            }
+        }
+
+        let mut verify_meta = None;
+        let mut rewind = None;
+        if is_verify {
+            let id = request.contexts[0];
+            let context = self.contexts.get_mut(&id).expect("checked above");
+            let main_ctx = unsafe { &*(context.ptr as *const Qwen4Context) };
+            let mtp = context.mtp.as_mut().expect("checked above");
+            verify_meta = Some((main_ctx.n, main_ctx.ple_hist, mtp.has_last_h, mtp.ctx.n, mtp.base));
+            unsafe { mtp.save_pre_verify(&self.binding, main_ctx) };
+            if total > 1 {
+                rewind = Some(mtp.mid_targets());
+            }
+        }
+
         let segments = binding::segments(&pointers, &request.lens, &request.tokens);
         let mut cuts = self.plan_cuts(&request).map_err(problem)?;
-        let rows = if request.want_logits { count } else { 0 };
+        let rows = if request.want_logits {
+            if request.all_logit_rows { total as usize } else { count }
+        } else {
+            0
+        };
         let mut logits = vec![0f32; rows * spec::VOCAB as usize];
         let buffer = request.want_logits.then_some(logits.as_mut_slice());
-        let ms = match self.run_pass_cut(&segments, buffer, cuts.as_mut(), &request.latent_rows) {
+        let ms = match self.run_pass_cut(
+            &segments,
+            buffer,
+            cuts.as_mut(),
+            &request.latent_rows,
+            request.all_logit_rows,
+            rewind,
+        ) {
             Ok(ms) => ms,
             Err(PassStop::Refused(message)) => return Err(problem(message)),
             Err(PassStop::Stopped(message)) => return Err(PassProblem { message, poison: true }),
         };
+
+        if self.mtp && request.contexts.iter().any(|id| self.contexts[id].mtp.is_some()) {
+            let h_bytes = total as u64 * crate::mtp::H_ROW_BYTES;
+            let mtp_h_save = {
+                let host = self.host.as_mut().expect("pass succeeded with host");
+                let h_buf = host.scratch(
+                    &self.binding,
+                    "h",
+                    spec::MAX_PASS_TOKENS as usize * spec::HC_DIM as usize,
+                );
+                let save = host.scratch(
+                    &self.binding,
+                    "mtp_h_save",
+                    spec::MAX_PASS_TOKENS as usize * spec::HC_DIM as usize,
+                );
+                unsafe {
+                    (self.binding.rt_memcpy)(
+                        save.cast(),
+                        h_buf.cast(),
+                        h_bytes,
+                        crate::context::Copy::DeviceToDevice as u32,
+                    );
+                }
+                save as *const f32
+            };
+            let mut r0 = 0usize;
+            for (i, &id) in request.contexts.iter().enumerate() {
+                let len = request.lens[i] as usize;
+                let seg_toks = &request.tokens[r0..r0 + len];
+                if self.contexts[&id].mtp.is_some() {
+                    if is_verify {
+                        let mtp = self.contexts.get_mut(&id).unwrap().mtp.as_mut().unwrap();
+                        unsafe {
+                            (self.binding.rt_memcpy)(
+                                mtp.verify_h.cast(),
+                                mtp_h_save.cast(),
+                                (len as u64) * crate::mtp::H_ROW_BYTES,
+                                crate::context::Copy::DeviceToDevice as u32,
+                            );
+                        }
+                    }
+                    if let Err(stop) = self.mtp_catch_up(id, seg_toks, mtp_h_save, r0) {
+                        let main_n = unsafe { (self.binding.ctx_n)(self.contexts[&id].ptr) };
+                        if let Some(mtp) = self.contexts.get_mut(&id).and_then(|c| c.mtp.as_mut()) {
+                            mtp.reset(main_n);
+                        }
+                        return match stop {
+                            PassStop::Refused(message) => Err(problem(message)),
+                            PassStop::Stopped(message) => Err(PassProblem { message, poison: true }),
+                        };
+                    }
+                    let mtp = self.contexts.get_mut(&id).unwrap().mtp.as_mut().unwrap();
+                    let last_src = unsafe { mtp_h_save.add((r0 + len - 1) * spec::HC_DIM as usize) };
+                    unsafe {
+                        (self.binding.rt_memcpy)(
+                            mtp.last_h.cast(),
+                            last_src.cast(),
+                            crate::mtp::H_ROW_BYTES,
+                            crate::context::Copy::DeviceToDevice as u32,
+                        );
+                    }
+                    mtp.has_last_h = true;
+                    if is_verify
+                        && let Some((base, prev_ple_hist, prev_has_last_h, prev_mtp_n, prev_mtp_base)) = verify_meta
+                    {
+                        mtp.window = Some(crate::mtp::VerifyWindow {
+                            base,
+                            end: base + total,
+                            prev_ple_hist,
+                            tokens: request.tokens.clone(),
+                            prev_has_last_h,
+                            prev_mtp_n,
+                            prev_mtp_base,
+                        });
+                    }
+                }
+                r0 += len;
+            }
+        }
+
         let logits = request.want_logits.then(|| {
             if cfg!(target_endian = "little") {
                 let bytes = std::mem::size_of_val(logits.as_slice());
@@ -1470,6 +1715,294 @@ impl ThreadState {
             Err(message) => return Err(PassProblem { message, poison: true }),
         };
         Ok(PassReply { ms, logits, taps })
+    }
+
+    fn mtp_catch_up(&mut self, id: u64, seg_toks: &[i32], mtp_h_save: *const f32, r0: usize) -> Result<(), PassStop> {
+        let len = seg_toks.len();
+        let has_last_h = self.contexts[&id].mtp.as_ref().is_some_and(|m| m.has_last_h);
+        if !has_last_h && len <= 1 {
+            return Ok(());
+        }
+        let knobs = self.knobs(false).map_err(PassStop::Refused)?;
+        let launch = LaunchKnobs::from(env_text).map_err(PassStop::Refused)?;
+        let (Some(host), Some(weights), Some(mtp_weights)) =
+            (self.host.as_mut(), self.weights.as_ref(), self.mtp_weights.as_ref())
+        else {
+            return Err(PassStop::Refused(
+                "this engine has no MTP weights or pass host".to_owned(),
+            ));
+        };
+        let mtp = self
+            .contexts
+            .get_mut(&id)
+            .and_then(|c| c.mtp.as_mut())
+            .ok_or_else(|| PassStop::Refused(format!("context {id} has no MTP state")))?;
+
+        let chunk_max = spec::MTP_MAX_CHUNK as usize;
+        let mut pos = if has_last_h { 0 } else { 1 };
+        if has_last_h {
+            let c_len = len.min(chunk_max);
+            let h_in = if c_len == 1 {
+                mtp.last_h as *const f32
+            } else {
+                let hin = host.scratch(&self.binding, "mtp_hin", chunk_max * spec::HC_DIM as usize);
+                unsafe {
+                    (self.binding.rt_memcpy)(
+                        hin.cast(),
+                        mtp.last_h.cast(),
+                        crate::mtp::H_ROW_BYTES,
+                        crate::context::Copy::DeviceToDevice as u32,
+                    );
+                    let src = mtp_h_save.add(r0 * spec::HC_DIM as usize);
+                    (self.binding.rt_memcpy)(
+                        hin.add(spec::HC_DIM as usize).cast(),
+                        src.cast(),
+                        ((c_len - 1) as u64) * crate::mtp::H_ROW_BYTES,
+                        crate::context::Copy::DeviceToDevice as u32,
+                    );
+                }
+                hin as *const f32
+            };
+            unsafe {
+                gpu_host::run_mtp(
+                    &self.binding,
+                    self.engine,
+                    host,
+                    weights,
+                    mtp_weights,
+                    &mut mtp.ctx,
+                    h_in,
+                    &seg_toks[0..c_len],
+                    knobs,
+                    launch,
+                    None,
+                )?;
+            }
+            pos = c_len;
+        }
+        while pos < len {
+            let c_len = (len - pos).min(chunk_max);
+            let h_in = unsafe { mtp_h_save.add((r0 + pos - 1) * spec::HC_DIM as usize) };
+            unsafe {
+                gpu_host::run_mtp(
+                    &self.binding,
+                    self.engine,
+                    host,
+                    weights,
+                    mtp_weights,
+                    &mut mtp.ctx,
+                    h_in,
+                    &seg_toks[pos..pos + c_len],
+                    knobs,
+                    launch,
+                    None,
+                )?;
+            }
+            pos += c_len;
+        }
+        Ok(())
+    }
+
+    fn draft(&mut self, id: u64, anchor: u32) -> Result<DraftOut, DraftError> {
+        if !self.mtp {
+            return Err(DraftError::Refused(
+                "this Qwen4 engine was opened without MTP drafting".to_owned(),
+            ));
+        }
+        if anchor >= spec::VOCAB {
+            return Err(DraftError::Refused(format!(
+                "draft anchor token {anchor} is past the vocabulary of {}",
+                spec::VOCAB
+            )));
+        }
+        let Some(context) = self.contexts.get(&id) else {
+            return Err(DraftError::Refused(format!("context {id} is not in this engine")));
+        };
+        let ptr = context.ptr;
+        if unsafe { (self.binding.ctx_poisoned)(ptr) } {
+            return Err(DraftError::Refused(POISONED.to_owned()));
+        }
+        let main_n = unsafe { (self.binding.ctx_n)(ptr) };
+        if main_n == 0 {
+            return Err(DraftError::Refused(
+                "cannot draft on an empty context; feed at least one token first".to_owned(),
+            ));
+        }
+        let Some(mtp) = context.mtp.as_ref() else {
+            return Err(DraftError::Refused(format!("context {id} has no MTP state")));
+        };
+        if !mtp.has_last_h {
+            return Err(DraftError::Refused(
+                "the slot has no hidden state for MTP drafting after restore; feed one token first".to_owned(),
+            ));
+        }
+        if u64::from(mtp.ctx.n) + u64::from(spec::DRAFT_MAX_K) > u64::from(mtp.ctx.max) {
+            return Err(DraftError::Refused(format!(
+                "MTP context full: {} + {} past capacity {}",
+                mtp.ctx.n,
+                spec::DRAFT_MAX_K,
+                mtp.ctx.max
+            )));
+        }
+        let knobs = self.knobs(true).map_err(DraftError::Refused)?;
+        let launch = LaunchKnobs::from(env_text).map_err(DraftError::Refused)?;
+        let (Some(host), Some(weights), Some(mtp_weights)) =
+            (self.host.as_mut(), self.weights.as_ref(), self.mtp_weights.as_ref())
+        else {
+            return Err(DraftError::Refused(
+                "this engine has no MTP weights or pass host".to_owned(),
+            ));
+        };
+        let mtp = self
+            .contexts
+            .get_mut(&id)
+            .and_then(|c| c.mtp.as_mut())
+            .expect("checked above");
+        let saved_n = mtp.ctx.n;
+        let saved_pooled = mtp.ctx.pooled_n;
+        let h_buf = host.scratch(
+            &self.binding,
+            "h",
+            spec::MAX_PASS_TOKENS as usize * spec::HC_DIM as usize,
+        );
+        let mtp_hin = host.scratch(
+            &self.binding,
+            "mtp_hin",
+            spec::MTP_MAX_CHUNK as usize * spec::HC_DIM as usize,
+        );
+        let mut logits = vec![0.0f32; spec::VOCAB as usize];
+        let mut tokens = Vec::with_capacity(spec::DRAFT_MAX_K as usize);
+        let mut confidence = Vec::with_capacity(spec::DRAFT_MAX_K as usize);
+        let mut cur_tok = anchor as i32;
+
+        for step in 0..spec::DRAFT_MAX_K as usize {
+            let h_in = if step == 0 {
+                mtp.last_h as *const f32
+            } else {
+                mtp_hin as *const f32
+            };
+            let run = unsafe {
+                gpu_host::run_mtp(
+                    &self.binding,
+                    self.engine,
+                    host,
+                    weights,
+                    mtp_weights,
+                    &mut mtp.ctx,
+                    h_in,
+                    &[cur_tok],
+                    knobs,
+                    launch,
+                    Some(&mut logits),
+                )
+            };
+            if let Err(stop) = run {
+                return match stop {
+                    PassStop::Refused(msg) => {
+                        mtp.ctx.n = saved_n;
+                        mtp.ctx.pooled_n = saved_pooled;
+                        Err(DraftError::Refused(msg))
+                    }
+                    PassStop::Stopped(msg) => {
+                        mtp.reset(main_n);
+                        Err(DraftError::Failed(msg))
+                    }
+                };
+            }
+            let (tok, conf) = match crate::mtp::argmax_and_confidence(&logits) {
+                Ok(v) => v,
+                Err(msg) => {
+                    mtp.reset(main_n);
+                    return Err(DraftError::Failed(msg));
+                }
+            };
+            tokens.push(tok);
+            confidence.push(conf);
+            if step + 1 < spec::DRAFT_MAX_K as usize {
+                unsafe {
+                    (self.binding.rt_memcpy)(
+                        mtp_hin.cast(),
+                        h_buf.cast(),
+                        crate::mtp::H_ROW_BYTES,
+                        crate::context::Copy::DeviceToDevice as u32,
+                    );
+                }
+                cur_tok = tok as i32;
+            }
+        }
+        mtp.ctx.n = saved_n;
+        mtp.ctx.pooled_n = saved_pooled;
+        Ok(DraftOut { tokens, confidence })
+    }
+
+    fn rewind(&mut self, id: u64, to: u32) -> Call {
+        if !self.mtp {
+            return Call::Refused("this Qwen4 engine was opened without MTP drafting".to_owned());
+        }
+        let Some(context) = self.contexts.get_mut(&id) else {
+            return Call::Refused(format!("context {id} is not in this engine"));
+        };
+        if unsafe { (self.binding.ctx_poisoned)(context.ptr) } {
+            return Call::Refused(POISONED.to_owned());
+        }
+        let Some(mtp) = context.mtp.as_mut() else {
+            return Call::Refused(format!("context {id} has no MTP state"));
+        };
+        let Some(win) = mtp.window.as_ref() else {
+            return Call::Refused("no active verify pass to rewind on this slot".to_owned());
+        };
+        if to < win.base || to > win.end {
+            return Call::Refused(format!(
+                "rewind target {to} is outside the last verify pass {}..={}",
+                win.base, win.end
+            ));
+        }
+        let main_ctx = unsafe { &mut *(context.ptr as *mut Qwen4Context) };
+        if main_ctx.n != win.end {
+            return Call::Refused(format!(
+                "context token count {} differs from last verify pass end {}",
+                main_ctx.n, win.end
+            ));
+        }
+        let win = mtp.window.take().expect("checked above");
+        if to < win.end {
+            let kept = (to - win.base) as usize;
+            unsafe { mtp.restore_snapshot(&self.binding, main_ctx, kept) };
+            main_ctx.n = to;
+            main_ctx.pooled_n = to / spec::IDX_COMPRESS_RATIO;
+            main_ctx.ple_hist = win.ple_hist_at(to);
+            if kept == 0 {
+                mtp.has_last_h = win.prev_has_last_h;
+                mtp.base = win.prev_mtp_base;
+                mtp.ctx.n = win.prev_mtp_n;
+                mtp.ctx.pooled_n = win.prev_mtp_n / spec::IDX_COMPRESS_RATIO;
+                if win.prev_has_last_h {
+                    unsafe {
+                        (self.binding.rt_memcpy)(
+                            mtp.last_h.cast(),
+                            mtp.prev_last_h.cast(),
+                            crate::mtp::H_ROW_BYTES,
+                            crate::context::Copy::DeviceToDevice as u32,
+                        );
+                    }
+                }
+            } else {
+                let src = unsafe { mtp.verify_h.add((kept - 1) * spec::HC_DIM as usize) };
+                unsafe {
+                    (self.binding.rt_memcpy)(
+                        mtp.last_h.cast(),
+                        src.cast(),
+                        crate::mtp::H_ROW_BYTES,
+                        crate::context::Copy::DeviceToDevice as u32,
+                    );
+                }
+                mtp.has_last_h = true;
+                mtp.base = win.prev_mtp_base;
+                mtp.ctx.n = to.saturating_sub(1).saturating_sub(mtp.base);
+                mtp.ctx.pooled_n = mtp.ctx.n / spec::IDX_COMPRESS_RATIO;
+            }
+        }
+        Call::Ok
     }
 
     fn plan_cuts(&self, request: &PassRequest) -> Result<Option<Cuts>, String> {
@@ -1520,7 +2053,7 @@ impl ThreadState {
     }
 
     fn run_pass(&mut self, segments: &[Qwen4Segment], logits: Option<&mut [f32]>) -> Result<f64, PassStop> {
-        self.run_pass_cut(segments, logits, None, &[])
+        self.run_pass_cut(segments, logits, None, &[], false, None)
     }
 
     fn run_pass_cut(
@@ -1529,6 +2062,8 @@ impl ThreadState {
         logits: Option<&mut [f32]>,
         cuts: Option<&mut Cuts>,
         latent_rows: &[LatentOverride],
+        all_logit_rows: bool,
+        rewind: Option<crate::pass::RewindTargets>,
     ) -> Result<f64, PassStop> {
         if let Some(problem) = gpu_host::segments_problem(segments) {
             return Err(PassStop::Refused(problem));
@@ -1541,10 +2076,15 @@ impl ThreadState {
             }
         }
         if let Some(logits) = &logits {
+            let expected_rows = if all_logit_rows {
+                segments.iter().map(|s| s.t as usize).sum()
+            } else {
+                segments.len()
+            };
             assert_eq!(
                 logits.len(),
-                segments.len() * spec::VOCAB as usize,
-                "the logits buffer must hold one row of VOCAB values for each segment"
+                expected_rows * spec::VOCAB as usize,
+                "the logits buffer must hold one row of VOCAB values for each requested logit row"
             );
         }
         let knobs = self.knobs(logits.is_some()).map_err(PassStop::Refused)?;
@@ -1560,6 +2100,8 @@ impl ThreadState {
             launch,
             cuts,
             latent_rows,
+            all_logit_rows,
+            rewind,
         };
         unsafe { gpu_host::run_pass(&self.binding, self.engine, host, weights, input, logits) }
     }

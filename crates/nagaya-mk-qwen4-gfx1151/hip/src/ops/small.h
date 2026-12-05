@@ -37,20 +37,38 @@ __device__ __attribute__((always_inline)) inline void rms_finish(const float (&x
 
 __device__ inline void op_rms(const RmsArgs &a, uint32_t wg, uint32_t nwg) {
   __shared__ float scratch[kBlockThreads / kWave];
-  if (a.d == 0 || a.d > kRmsPerThread * kBlockThreads) QWEN4_HIP_TRAP(kTrapBadArgs, kTrapFileSmall);
+  if (a.d == 0) QWEN4_HIP_TRAP(kTrapBadArgs, kTrapFileSmall);
   const uint32_t items = a.t * a.n_groups, tid = thread_id();
+  if (a.d <= kRmsPerThread * kBlockThreads) {
+    for (uint32_t it = wg; it < items; it += nwg) {
+      const uint32_t t = it / a.n_groups, g = it % a.n_groups;
+      const float *xr = a.x + uint64_t(t) * a.ldx + uint64_t(g) * a.d;
+      const float *gm = a.gamma + (a.gamma_per_group ? uint64_t(g) * a.d : 0);
+      float xv[kRmsPerThread], gv[kRmsPerThread];
+#pragma unroll
+      for (uint32_t j = 0; j < kRmsPerThread; ++j) {
+        const uint32_t i = min(tid + j * kBlockThreads, a.d - 1);
+        xv[j] = xr[i];
+        gv[j] = gm[i];
+      }
+      rms_finish(xv, gv, a.d, a.eps, a.y + uint64_t(t) * a.ldy + uint64_t(g) * a.d, tid, scratch);
+    }
+    return;
+  }
+  // Streaming two-pass RMSNorm for wide rows (d > 2048, e.g. MTP 8192-wide pre_fc_norm_hidden) with zero extra VGPRs.
   for (uint32_t it = wg; it < items; it += nwg) {
     const uint32_t t = it / a.n_groups, g = it % a.n_groups;
     const float *xr = a.x + uint64_t(t) * a.ldx + uint64_t(g) * a.d;
     const float *gm = a.gamma + (a.gamma_per_group ? uint64_t(g) * a.d : 0);
-    float xv[kRmsPerThread], gv[kRmsPerThread];
-#pragma unroll
-    for (uint32_t j = 0; j < kRmsPerThread; ++j) {
-      const uint32_t i = min(tid + j * kBlockThreads, a.d - 1);
-      xv[j] = xr[i];
-      gv[j] = gm[i];
+    float *yr = a.y + uint64_t(t) * a.ldy + uint64_t(g) * a.d;
+    float s = 0.f;
+    for (uint32_t i = tid; i < a.d; i += kBlockThreads) {
+      const float v = xr[i];
+      s = fmaf(v, v, s);
     }
-    rms_finish(xv, gv, a.d, a.eps, a.y + uint64_t(t) * a.ldy + uint64_t(g) * a.d, tid, scratch);
+    s = block_sum(s, scratch);
+    const float r = 1.0f / sqrtf(s / float(a.d) + a.eps);
+    for (uint32_t i = tid; i < a.d; i += kBlockThreads) yr[i] = xr[i] * r * gm[i];
   }
 }
 

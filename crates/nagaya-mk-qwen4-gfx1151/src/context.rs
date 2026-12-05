@@ -46,6 +46,7 @@ const _: () = {
 pub(crate) enum Copy {
     HostToDevice = 1,
     DeviceToHost = 2,
+    DeviceToDevice = 3,
 }
 
 fn cell_bytes(part: u32) -> u64 {

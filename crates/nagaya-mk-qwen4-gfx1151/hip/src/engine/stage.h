@@ -43,6 +43,7 @@ enum StageOp : uint32_t {
   kStAttnScore,
   kStAttnEmit,
   kStAttnPool,
+  kStBcastAdd,
 };
 
 struct Stage {
@@ -62,6 +63,7 @@ struct Stage {
     PleGateArgs pgate;
     PleConvArgs pconv;
     AddArgs add;
+    BcastAddArgs badd;
     GdnConvArgs gconv;
     GdnCoreArgs gcore;
     MoeRouterArgs router;
@@ -90,6 +92,7 @@ __device__ __attribute__((always_inline)) inline void run_stage(const Stage &s, 
     case kStPleGate: op_ple_gate(s.pgate, wg, nwg); break;
     case kStPleConv: op_ple_conv(s.pconv, wg, nwg); break;
     case kStAdd: op_add(s.add, wg, nwg); break;
+    case kStBcastAdd: op_bcast_add(s.badd, wg, nwg); break;
     case kStGdnConv: op_gdn_conv(s.gconv, wg, nwg); break;
     case kStGdnCore: op_gdn_core(s.gcore, wg, nwg); break;
     case kStMoeRouter: op_moe_router(s.router, wg, nwg); break;

@@ -3,9 +3,9 @@
 use std::sync::{Arc, Mutex};
 
 use nagaya_abi::{
-    Control, ControlItem, Coverage, CoverageSpan, Dtype, Engine, Identity, Limits, Output, PartError, PartId, Parts,
-    PassError, PassErrorKind, PassOut, PassStatus, Seal, SealError, Segment, SegmentInputs, SlotId, Slots, State, Tap,
-    WriteResult,
+    Control, ControlItem, Coverage, CoverageSpan, DraftError, DraftOut, Drafts, Dtype, Engine, Identity, Limits,
+    Output, PartError, PartId, Parts, PassError, PassErrorKind, PassOut, PassStatus, Seal, SealError, Segment,
+    SegmentInputs, SlotId, Slots, State, Tap, WriteResult,
 };
 
 use crate::canary::CanaryCheck;
@@ -19,14 +19,14 @@ use crate::worker::{Call, ClassReading, PassProblem, PassRequest, Qwen4Error, Qw
 /// Stored in a `Mutex<Option<_>>` so transient start failures (e.g. low MemAvailable before an unload) are retryable.
 static WORKER: Mutex<Option<Arc<Worker>>> = Mutex::new(None);
 
-fn worker(paths: Qwen4Paths, classes: &[SlotClass]) -> Result<Arc<Worker>, Qwen4Error> {
+fn worker(paths: Qwen4Paths, classes: &[SlotClass], mtp: bool) -> Result<Arc<Worker>, Qwen4Error> {
     let mut guard = WORKER
         .lock()
         .map_err(|_| Qwen4Error::new("Qwen4 worker mutex poisoned; restart the process"))?;
     let worker = if let Some(existing) = guard.as_ref() {
         Arc::clone(existing)
     } else {
-        let started = start(paths.clone(), classes.to_vec())?;
+        let started = start(paths.clone(), classes.to_vec(), mtp)?;
         *guard = Some(Arc::clone(&started));
         started
     };
@@ -39,6 +39,11 @@ fn worker(paths: Qwen4Paths, classes: &[SlotClass]) -> Result<Arc<Worker>, Qwen4
     if worker.classes() != classes {
         return Err(Qwen4Error::new(
             "Qwen4 slot classes changed after the engine opened; use one slot pool per process".to_owned(),
+        ));
+    }
+    if worker.mtp() != mtp {
+        return Err(Qwen4Error::new(
+            "Qwen4 MTP setting changed after the engine opened; use one MTP setting per process".to_owned(),
         ));
     }
     Ok(worker)
@@ -59,7 +64,17 @@ pub fn describe_with(
     classes: &[SlotClass],
     check: CanaryCheck,
 ) -> Result<(Identity, Limits), Qwen4Error> {
-    crate::worker::describe(paths, classes, check)
+    describe_with_mtp(paths, classes, false, check)
+}
+
+/// Describe `Identity` and `Limits` with optional MTP drafting enabled and no GPU.
+pub fn describe_with_mtp(
+    paths: &Qwen4Paths,
+    classes: &[SlotClass],
+    mtp: bool,
+    check: CanaryCheck,
+) -> Result<(Identity, Limits), Qwen4Error> {
+    crate::worker::describe(paths, classes, check, mtp)
 }
 
 /// Open the Qwen4 engine from `QWEN4_MODEL_DIR` with `DEFAULT_SLOT_CLASSES` and checked canary.
@@ -78,7 +93,17 @@ pub fn open_with_classes(
     classes: &[SlotClass],
     check: CanaryCheck,
 ) -> Result<Qwen4Engine, Qwen4Error> {
-    let worker = worker(paths.clone(), classes)?;
+    open_with_mtp(paths, classes, false, check)
+}
+
+/// Open the Qwen4 engine with explicit `paths`, `classes`, optional MTP drafting, and `CanaryCheck`.
+pub fn open_with_mtp(
+    paths: &Qwen4Paths,
+    classes: &[SlotClass],
+    mtp: bool,
+    check: CanaryCheck,
+) -> Result<Qwen4Engine, Qwen4Error> {
+    let worker = worker(paths.clone(), classes, mtp)?;
     let load_canary = worker.acquire_checked(check)?;
     let pool = match worker.open_states(classes) {
         Ok(pool) => pool,
@@ -90,6 +115,7 @@ pub fn open_with_classes(
     Ok(Qwen4Engine {
         worker,
         classes: classes.to_vec(),
+        mtp,
         states: pool.ids.into_iter().map(Some).collect(),
         readings: pool.readings,
         last_error: None,
@@ -101,6 +127,7 @@ pub fn open_with_classes(
 pub struct Qwen4Engine {
     worker: Arc<Worker>,
     classes: Vec<SlotClass>,
+    mtp: bool,
     states: Vec<Option<u64>>,
     readings: Vec<ClassReading>,
     last_error: Option<String>,
@@ -216,7 +243,16 @@ pub fn hold() -> Result<Hold, Qwen4Error> {
 }
 
 pub fn hold_with(paths: &Qwen4Paths, classes: &[SlotClass], check: CanaryCheck) -> Result<Hold, Qwen4Error> {
-    let worker = worker(paths.clone(), classes)?;
+    hold_with_mtp(paths, classes, false, check)
+}
+
+pub fn hold_with_mtp(
+    paths: &Qwen4Paths,
+    classes: &[SlotClass],
+    mtp: bool,
+    check: CanaryCheck,
+) -> Result<Hold, Qwen4Error> {
+    let worker = worker(paths.clone(), classes, mtp)?;
     worker.acquire_checked(check)?;
     Ok(Hold { worker })
 }
@@ -227,7 +263,29 @@ impl Drop for Hold {
     }
 }
 
-fn logit_outputs(bytes: &[u8], wants: &[bool], row: usize) -> Result<Vec<Output>, PassError> {
+fn logit_outputs(bytes: &[u8], wants: &[bool], all_rows: usize, row: usize) -> Result<Vec<Output>, PassError> {
+    if all_rows > 0 {
+        let mut outputs = Vec::with_capacity(all_rows);
+        for index in 0..all_rows {
+            let start = index * row;
+            let end = start + row;
+            let Some(slice) = bytes.get(start..end) else {
+                return Err(PassError {
+                    kind: PassErrorKind::Ran(PassStatus::Poison),
+                    message: format!(
+                        "the Qwen4 engine returned {} logits bytes, but verify row {index} needs bytes {start}..{end}",
+                        bytes.len()
+                    ),
+                });
+            };
+            outputs.push(Output {
+                name: "logits".to_owned(),
+                dtype: Dtype::F32,
+                bytes: slice.to_vec(),
+            });
+        }
+        return Ok(outputs);
+    }
     let mut outputs = Vec::new();
     for (index, want) in wants.iter().enumerate() {
         if !*want {
@@ -298,6 +356,7 @@ struct PassPlan {
     lens: Vec<u32>,
     tokens: Vec<i32>,
     wants: Vec<bool>,
+    all_logit_rows: bool,
     control: Vec<Vec<ControlItem>>,
     taps: TapSet,
     latent_rows: Vec<LatentOverride>,
@@ -316,7 +375,12 @@ fn refused(message: String) -> PassError {
     }
 }
 
-fn plan_pass(segments: &[Segment], taps: &[Tap], contexts: &[SegmentContext]) -> Result<PassPlan, PassError> {
+fn plan_pass(
+    segments: &[Segment],
+    taps: &[Tap],
+    contexts: &[SegmentContext],
+    max_logit_rows: usize,
+) -> Result<PassPlan, PassError> {
     assert_eq!(segments.len(), contexts.len(), "every segment needs its context");
     let tap_set = control::tap_set(taps).map_err(refused)?;
     let mut plan = PassPlan {
@@ -392,13 +456,30 @@ fn plan_pass(segments: &[Segment], taps: &[Tap], contexts: &[SegmentContext]) ->
         let mut want_logits = false;
         if !segment.outputs.logit_rows.is_empty() {
             let last = *segment.positions.last().expect("token count is non-zero");
-            if segment.outputs.logit_rows != [last] {
+            if segment.outputs.logit_rows == [last] {
+                want_logits = true;
+                if segments.len() == 1 && segment.positions.len() == 1 && segment.decode_rows {
+                    plan.all_logit_rows = true;
+                }
+            } else if segments.len() == 1
+                && segment.outputs.logit_rows == segment.positions
+                && segment.positions.len() <= max_logit_rows
+            {
+                if tap_set.any() {
+                    return Err(refused(format!(
+                        "segment {index} asks for {} logit rows together with taps; taps support only the last-token row",
+                        segment.outputs.logit_rows.len()
+                    )));
+                }
+                want_logits = true;
+                plan.all_logit_rows = true;
+            } else {
                 return Err(refused(format!(
-                    "segment {index} asks for logit rows {:?}, but the Qwen4 engine gives only the row at its last token {last}",
+                    "segment {index} asks for logit rows {:?}, but the Qwen4 engine gives the last row {last} \
+                     (or all 1..={max_logit_rows} rows of a single-segment verify pass)",
                     segment.outputs.logit_rows
                 )));
             }
-            want_logits = true;
         }
         plan.contexts.push(context.id);
         plan.lens.push(segment_tokens.len() as u32);
@@ -430,10 +511,11 @@ impl Engine for Qwen4Engine {
         if segments.is_empty() {
             return Err(self.failed("a pass needs at least one segment".to_owned()));
         }
-        if let Err(message) = nagaya_abi::refuse_decode_rows(segments) {
+        let limits = self.limits();
+        if let Err(message) = limits.check_segment_decode_rows(segments) {
             return Err(self.failed(format!("nothing ran: {message}")));
         }
-        let max_segments = self.limits().max_segments as usize;
+        let max_segments = limits.max_segments as usize;
         if segments.len() > max_segments {
             return Err(self.failed(format!(
                 "a pass holds {} segments, but this Qwen4 pool takes at most {max_segments}; split the pass",
@@ -451,17 +533,19 @@ impl Engine for Qwen4Engine {
             };
             contexts.push(SegmentContext { id, n });
         }
-        let plan = match plan_pass(segments, taps, &contexts) {
+        let plan = match plan_pass(segments, taps, &contexts, limits.max_logit_rows as usize) {
             Ok(plan) => plan,
             Err(error) => return Err(self.failed(error.message)),
         };
 
         let want_logits = plan.want_logits();
+        let all_rows = if plan.all_logit_rows { plan.lens[0] as usize } else { 0 };
         let reply = match self.worker.pass(PassRequest {
             contexts: plan.contexts,
             lens: plan.lens,
             tokens: plan.tokens,
             want_logits,
+            all_logit_rows: plan.all_logit_rows,
             wants: plan.wants.clone(),
             control: plan.control,
             taps: plan.taps,
@@ -484,7 +568,7 @@ impl Engine for Qwen4Engine {
         let mut outputs = Vec::new();
         if let Some(bytes) = reply.logits {
             let row = spec::VOCAB as usize * 4;
-            match logit_outputs(&bytes, &plan.wants, row) {
+            match logit_outputs(&bytes, &plan.wants, all_rows, row) {
                 Ok(found) => outputs = found,
                 Err(error) => {
                     self.last_error = Some(error.message.clone());
@@ -529,6 +613,42 @@ impl Engine for Qwen4Engine {
 
     fn control(&mut self) -> Option<&mut dyn Control> {
         Some(self)
+    }
+
+    fn drafts(&mut self) -> Option<&mut dyn Drafts> {
+        self.mtp.then_some(self)
+    }
+}
+
+impl Drafts for Qwen4Engine {
+    fn rewind(&mut self, state: State, n: u64) -> WriteResult {
+        let Some(id) = self.context(state) else {
+            self.last_error = Some(format!("{state:?} is not in this engine"));
+            return WriteResult::Refused;
+        };
+        if n > u64::from(u32::MAX) {
+            self.last_error = Some(format!(
+                "rewind target {n} does not fit the 32-bit count of the Qwen4 engine"
+            ));
+            return WriteResult::Refused;
+        }
+        let call = self.worker.rewind(id, n as u32);
+        self.write_result(call)
+    }
+
+    fn draft(&mut self, state: State, anchor: u32) -> Result<DraftOut, DraftError> {
+        let Some(id) = self.context(state) else {
+            let msg = format!("{state:?} is not in this engine");
+            self.last_error = Some(msg.clone());
+            return Err(DraftError::Refused(msg));
+        };
+        let result = self.worker.draft(id, anchor);
+        if let Err(DraftError::Refused(msg) | DraftError::Failed(msg)) = &result {
+            self.last_error = Some(msg.clone());
+        } else {
+            self.last_error = None;
+        }
+        result
     }
 }
 
@@ -713,12 +833,12 @@ mod tests {
     fn plan_pass_refuses_bad_positions_tokens_and_control_before_launch() {
         let contexts = [SegmentContext { id: 0, n: 3 }];
         let bad_pos = token_segment(&[11, 12], 4);
-        let err = plan_pass(&[bad_pos], &[], &contexts).unwrap_err();
+        let err = plan_pass(&[bad_pos], &[], &contexts, 1).unwrap_err();
         assert_eq!(err.kind, PassErrorKind::Refused);
         assert!(err.message.contains("appends at 3"));
 
         let bad_tok = token_segment(&[spec::VOCAB], 3);
-        let err = plan_pass(&[bad_tok], &[], &contexts).unwrap_err();
+        let err = plan_pass(&[bad_tok], &[], &contexts, 1).unwrap_err();
         assert_eq!(err.kind, PassErrorKind::Refused);
         assert!(err.message.contains("past the vocabulary"));
 
@@ -729,15 +849,59 @@ mod tests {
             strength: 1.0,
             layers: Some(vec![(40, 1.0)]),
         }];
-        let err = plan_pass(&[bad_ctrl], &[], &contexts).unwrap_err();
+        let err = plan_pass(&[bad_ctrl], &[], &contexts, 1).unwrap_err();
         assert_eq!(err.kind, PassErrorKind::Refused);
         assert!(err.message.contains("layer 40"));
 
         let mut bad_cycles = token_segment(&[11], 3);
         bad_cycles.cycles = Some(2);
-        let err = plan_pass(&[bad_cycles], &[], &contexts).unwrap_err();
+        let err = plan_pass(&[bad_cycles], &[], &contexts, 1).unwrap_err();
         assert_eq!(err.kind, PassErrorKind::Refused);
         assert!(err.message.contains("layer_loops or cycles"));
+    }
+
+    #[test]
+    fn plan_pass_handles_verify_multi_row_logits_and_decode_rows() {
+        let contexts = [SegmentContext { id: 0, n: 3 }];
+        let mut verify = token_segment(&[11, 12, 13, 14], 3);
+        verify.decode_rows = true;
+        verify.outputs.logit_rows = verify.positions.clone();
+
+        // Refused when max_logit_rows == 1 (MTP disabled).
+        let err = plan_pass(std::slice::from_ref(&verify), &[], &contexts, 1).unwrap_err();
+        assert_eq!(err.kind, PassErrorKind::Refused);
+
+        // Accepted when max_logit_rows == 4 (MTP enabled).
+        let plan = plan_pass(
+            std::slice::from_ref(&verify),
+            &[],
+            &contexts,
+            spec::MAX_VERIFY_ROWS as usize,
+        )
+        .expect("verify pass accepted");
+        assert!(plan.all_logit_rows);
+        assert_eq!(plan.wants, vec![true]);
+
+        // Single-row decode_rows verify pass (K=0) also marks all_logit_rows for rewind tracking.
+        let mut single_verify = token_segment(&[11], 3);
+        single_verify.decode_rows = true;
+        single_verify.outputs.logit_rows = vec![3];
+        let plan = plan_pass(&[single_verify], &[], &contexts, spec::MAX_VERIFY_ROWS as usize)
+            .expect("K=0 verify pass accepted");
+        assert!(plan.all_logit_rows);
+
+        // Normal 1-token decode does NOT mark all_logit_rows.
+        let mut normal = token_segment(&[11], 3);
+        normal.outputs.logit_rows = vec![3];
+        let plan = plan_pass(&[normal], &[], &contexts, spec::MAX_VERIFY_ROWS as usize).expect("normal decode");
+        assert!(!plan.all_logit_rows);
+
+        // logit_outputs splits multi-row bytes into one Output per row.
+        let raw: Vec<u8> = (0u8..16).collect();
+        let outs = super::logit_outputs(&raw, &[true], 4, 4).expect("4 rows");
+        assert_eq!(outs.len(), 4);
+        assert_eq!(outs[0].bytes, &[0, 1, 2, 3]);
+        assert_eq!(outs[3].bytes, &[12, 13, 14, 15]);
     }
 
     #[test]
@@ -766,14 +930,14 @@ mod tests {
             layer_loop: None,
             cycles: None,
         };
-        let plan = plan_pass(&[seg0, seg1], &[], &contexts).expect("valid latent pass");
+        let plan = plan_pass(&[seg0, seg1], &[], &contexts, 1).expect("valid latent pass");
         assert_eq!(plan.latent_rows.len(), 1);
         assert_eq!(plan.latent_rows[0].pass_row, 2);
         assert_eq!(plan.latent_rows[0].values, row);
 
         let mut rows_only = token_segment(&[11], 2);
         rows_only.inputs = SegmentInputs::Rows(vec![0u8; 16]);
-        let err = plan_pass(&[rows_only], &[], &[contexts[0]]).unwrap_err();
+        let err = plan_pass(&[rows_only], &[], &[contexts[0]], 1).unwrap_err();
         assert_eq!(err.kind, PassErrorKind::Refused);
     }
 }

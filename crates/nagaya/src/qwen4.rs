@@ -24,12 +24,16 @@ pub const MODEL_DIR_KEY: &str = "model_dir";
 /// Optional key in `[engines.config]` naming slot classes (`[{ count = 2, capacity = 32768 }, ...]`).
 pub const SLOTS_KEY: &str = "slots";
 
+/// Optional key in `[engines.config]` enabling 1-layer MTP speculative drafting (defaults to `false`).
+pub const MTP_KEY: &str = "mtp";
+
 /// Parsed configuration of a `mk-qwen4-gfx1151` placement entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Qwen4Config {
     pub model_dir: Option<PathBuf>,
     pub weights_bytes: u64,
     pub slots: Vec<SlotClass>,
+    pub mtp: bool,
 }
 
 impl Qwen4Config {
@@ -37,10 +41,10 @@ impl Qwen4Config {
     pub fn parse(config: &toml::Table) -> Result<Self, PlanError> {
         let fail = |message: String| PlanError { message };
         for key in config.keys() {
-            if !matches!(key.as_str(), WEIGHTS_KEY | MODEL_DIR_KEY | SLOTS_KEY) {
+            if !matches!(key.as_str(), WEIGHTS_KEY | MODEL_DIR_KEY | SLOTS_KEY | MTP_KEY) {
                 return Err(fail(format!(
                     "the config of `{KIND}` has unknown key `{key}`; allowed keys are `{MODEL_DIR_KEY}`, \
-                     `{WEIGHTS_KEY}`, and `{SLOTS_KEY}`"
+                     `{WEIGHTS_KEY}`, `{SLOTS_KEY}`, and `{MTP_KEY}`"
                 )));
             }
         }
@@ -75,10 +79,19 @@ impl Qwen4Config {
             None => DEFAULT_SLOT_CLASSES.to_vec(),
             Some(value) => parse_slots(value)?,
         };
+        let mtp = match config.get(MTP_KEY) {
+            None => false,
+            Some(value) => value.as_bool().ok_or_else(|| {
+                fail(format!(
+                    "`{MTP_KEY}` in the config of `{KIND}` must be a boolean; got {value}"
+                ))
+            })?,
+        };
         Ok(Self {
             model_dir,
             weights_bytes,
             slots,
+            mtp,
         })
     }
 
@@ -161,7 +174,8 @@ pub fn plan(config: &toml::Table, devices: &[GroupDevice]) -> Result<Limits, Pla
     paths.validate().map_err(|e| PlanError {
         message: e.message().to_owned(),
     })?;
-    nagaya_mk_qwen4_gfx1151::plan(parsed.weights_bytes, &parsed.slots).map_err(|message| PlanError { message })
+    nagaya_mk_qwen4_gfx1151::plan_with_mtp(parsed.weights_bytes, &parsed.slots, parsed.mtp)
+        .map_err(|message| PlanError { message })
 }
 
 /// Factory for `mk-qwen4-gfx1151`.
@@ -186,22 +200,28 @@ impl Factory for Qwen4Factory {
             kind: OpenErrorKind::Other,
             message: e.message,
         })?;
-        let planned =
-            nagaya_mk_qwen4_gfx1151::plan(parsed.weights_bytes, &parsed.slots).map_err(|message| OpenError {
+        let planned = nagaya_mk_qwen4_gfx1151::plan_with_mtp(parsed.weights_bytes, &parsed.slots, parsed.mtp).map_err(
+            |message| OpenError {
                 kind: OpenErrorKind::Other,
                 message,
-            })?;
-        let engine = nagaya_mk_qwen4_gfx1151::open_with_classes(
+            },
+        )?;
+        let engine = nagaya_mk_qwen4_gfx1151::open_with_mtp(
             &paths,
             &parsed.slots,
+            parsed.mtp,
             nagaya_mk_qwen4_gfx1151::CanaryCheck::Record,
         )
         .map_err(open_error)?;
         log_load_canary(&engine);
         weights_problem(&planned, &engine.limits())?;
-        let (identity, _) =
-            nagaya_mk_qwen4_gfx1151::describe_with(&paths, &parsed.slots, nagaya_mk_qwen4_gfx1151::CanaryCheck::Record)
-                .map_err(open_error)?;
+        let (identity, _) = nagaya_mk_qwen4_gfx1151::describe_with_mtp(
+            &paths,
+            &parsed.slots,
+            parsed.mtp,
+            nagaya_mk_qwen4_gfx1151::CanaryCheck::Record,
+        )
+        .map_err(open_error)?;
         if identity != engine.identity() {
             return Err(OpenError {
                 kind: OpenErrorKind::Other,
@@ -228,7 +248,7 @@ impl Factory for Qwen4Factory {
             Ok(p) => p,
             Err(e) => return Some(e.message),
         };
-        nagaya_mk_qwen4_gfx1151::open_problem_for(&paths, &parsed.slots, freed_bytes)
+        nagaya_mk_qwen4_gfx1151::open_problem_with_mtp(&paths, &parsed.slots, freed_bytes, parsed.mtp)
     }
 
     fn served_names(&self, _engine: &str, config: &toml::Table) -> Option<Vec<String>> {
@@ -244,13 +264,17 @@ impl Factory for Qwen4Factory {
         let parsed = Qwen4Config::parse(config)?;
         check_planned_weights(parsed.weights_bytes).map_err(|e| PlanError { message: e.message })?;
         let paths = parsed.paths()?;
-        let planned = nagaya_mk_qwen4_gfx1151::plan(parsed.weights_bytes, &parsed.slots)
+        let planned = nagaya_mk_qwen4_gfx1151::plan_with_mtp(parsed.weights_bytes, &parsed.slots, parsed.mtp)
             .map_err(|message| PlanError { message })?;
-        let (identity, limits) =
-            nagaya_mk_qwen4_gfx1151::describe_with(&paths, &parsed.slots, nagaya_mk_qwen4_gfx1151::CanaryCheck::Record)
-                .map_err(|e| PlanError {
-                    message: e.message().to_owned(),
-                })?;
+        let (identity, limits) = nagaya_mk_qwen4_gfx1151::describe_with_mtp(
+            &paths,
+            &parsed.slots,
+            parsed.mtp,
+            nagaya_mk_qwen4_gfx1151::CanaryCheck::Record,
+        )
+        .map_err(|e| PlanError {
+            message: e.message().to_owned(),
+        })?;
         weights_problem(&planned, &limits).map_err(|e| PlanError { message: e.message })?;
         Ok(Some((identity, limits)))
     }

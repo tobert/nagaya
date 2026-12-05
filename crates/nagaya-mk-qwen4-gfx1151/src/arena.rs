@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 
 use crate::binding::{Binding, RtHostUnregister};
 use crate::formats::{bf16_to_f32, expand_ple_fp8_row_f32};
-use crate::pass::{Tensor, Weights};
+use crate::pass::{MtpWeights, Tensor, Weights};
 use crate::ple::{PLE_HEAD_DIM, PLE_HEADS, PLE_SHARDS, PleLayout};
 use crate::safetensors::{ShardedSafetensors, TensorDtype};
 use crate::spec::{
@@ -101,14 +101,14 @@ enum LoadSource {
     NegExpF32(String),
     /// 256 routed experts packed contiguously (`F8_E4M3`), validated free of NaN codes.
     PackedFp8Experts {
-        layer: u32,
+        prefix: String,
         proj: &'static str,
         rows: usize,
         cols: usize,
     },
     /// 256 routed expert scales packed contiguously (`F32`), validated finite.
     PackedFp8Scales {
-        layer: u32,
+        prefix: String,
         proj: &'static str,
         s_rows: usize,
         s_cols: usize,
@@ -535,7 +535,7 @@ fn build_plan() -> (Vec<EntryPlan>, u64) {
                 cols,
                 exp * rows * cols,
                 LoadSource::PackedFp8Experts {
-                    layer: il,
+                    prefix: lp.clone(),
                     proj,
                     rows: rows as usize,
                     cols: cols as usize,
@@ -550,7 +550,7 @@ fn build_plan() -> (Vec<EntryPlan>, u64) {
                 sc * 4,
                 exp * sr * sc * 4,
                 LoadSource::PackedFp8Scales {
-                    layer: il,
+                    prefix: lp.clone(),
                     proj,
                     s_rows: sr as usize,
                     s_cols: sc as usize,
@@ -570,6 +570,336 @@ fn build_plan() -> (Vec<EntryPlan>, u64) {
 /// Deterministic byte size of the sealed Qwen4 weight arena (no I/O or GPU required).
 pub fn planned_arena_bytes() -> u64 {
     build_plan().1
+}
+
+fn build_mtp_plan() -> (Vec<EntryPlan>, u64) {
+    let mut entries = Vec::with_capacity(64);
+    let mut push = |name: String, kind: u32, ne: [u64; 3], row_bytes: u64, bytes: u64, src: LoadSource| {
+        entries.push(EntryPlan {
+            name,
+            kind,
+            ne,
+            row_bytes,
+            bytes,
+            offset: 0,
+            src,
+        });
+    };
+
+    let bf16 = |rows: u64, cols: u64| (WTYPE_BF16, [cols, rows, 1], cols * 2, rows * cols * 2);
+    let f32v = |len: u64| (WTYPE_F32, [len, 1, 1], len * 4, len * 4);
+
+    // Pre-FC norms (+1 convention) and projections.
+    let (k, ne, rb, b) = f32v(u64::from(EMBD));
+    push(
+        "pre_fc_norm_embedding".to_owned(),
+        k,
+        ne,
+        rb,
+        b,
+        LoadSource::Bf16PlusOneF32("mtp.pre_fc_norm_embedding.weight".to_owned()),
+    );
+    let (k, ne, rb, b) = f32v(u64::from(HC_DIM));
+    push(
+        "pre_fc_norm_hidden".to_owned(),
+        k,
+        ne,
+        rb,
+        b,
+        LoadSource::Bf16PlusOneF32("mtp.pre_fc_norm_hidden.weight".to_owned()),
+    );
+    let (k, ne, rb, b) = bf16(u64::from(EMBD), u64::from(EMBD));
+    push(
+        "fc_embedding".to_owned(),
+        k,
+        ne,
+        rb,
+        b,
+        LoadSource::Bf16Raw("mtp.fc_embedding.weight".to_owned()),
+    );
+    let (k, ne, rb, b) = bf16(u64::from(EMBD), u64::from(EMBD));
+    push(
+        "fc_hidden".to_owned(),
+        k,
+        ne,
+        rb,
+        b,
+        LoadSource::Bf16Raw("mtp.fc_hidden.weight".to_owned()),
+    );
+
+    // Output hyper-connection mixer.
+    let (k, ne, rb, b) = f32v(u64::from(HC_DIM));
+    push(
+        "out_hc_norm".to_owned(),
+        k,
+        ne,
+        rb,
+        b,
+        LoadSource::Bf16PlusOneF32("mtp.hyper_connection_mixer.hc_norm.weight".to_owned()),
+    );
+    let (k, ne, rb, b) = bf16(u64::from(HC_LOWRANK), u64::from(HC_DIM));
+    push(
+        "out_hc_down".to_owned(),
+        k,
+        ne,
+        rb,
+        b,
+        LoadSource::Bf16Raw("mtp.hyper_connection_mixer.input_mix_weight_down.weight".to_owned()),
+    );
+    let (k, ne, rb, b) = bf16(u64::from(HC_DIM), u64::from(HC_LOWRANK));
+    push(
+        "out_hc_up".to_owned(),
+        k,
+        ne,
+        rb,
+        b,
+        LoadSource::Bf16Raw("mtp.hyper_connection_mixer.input_mix_weight_up.weight".to_owned()),
+    );
+
+    // Single MTP full-attention (QSA) + HC + FP8 MoE layer (`mtp.layers.0.`).
+    let lp = "mtp.layers.0.";
+    let bk = "mtp.0.";
+    for (idx, side) in ["attn_hyper_connection", "mlp_hyper_connection"].iter().enumerate() {
+        let (k, ne, rb, b) = f32v(u64::from(HC_DIM));
+        push(
+            format!("{bk}hc_norm{idx}"),
+            k,
+            ne,
+            rb,
+            b,
+            LoadSource::Bf16PlusOneF32(format!("{lp}{side}.hc_norm.weight")),
+        );
+        let (k, ne, rb, b) = bf16(u64::from(HC_LOWRANK), u64::from(HC_DIM));
+        push(
+            format!("{bk}hc_down{idx}"),
+            k,
+            ne,
+            rb,
+            b,
+            LoadSource::Bf16Raw(format!("{lp}{side}.input_mix_weight_down.weight")),
+        );
+        let (k, ne, rb, b) = bf16(u64::from(HC_DIM), u64::from(HC_LOWRANK));
+        push(
+            format!("{bk}hc_up{idx}"),
+            k,
+            ne,
+            rb,
+            b,
+            LoadSource::Bf16Raw(format!("{lp}{side}.input_mix_weight_up.weight")),
+        );
+        let (k, ne, rb, b) = bf16(4, u64::from(HC_DIM));
+        push(
+            format!("{bk}hc_inject{idx}"),
+            k,
+            ne,
+            rb,
+            b,
+            LoadSource::Bf16Raw(format!("{lp}{side}.block_inject_weight.weight")),
+        );
+    }
+
+    let q_rows = u64::from(QSA_HEADS) * 2 * u64::from(QSA_HEAD_DIM);
+    let kv_rows = u64::from(QSA_KV_HEADS) * u64::from(QSA_HEAD_DIM);
+    let o_cols = u64::from(QSA_HEADS) * u64::from(QSA_HEAD_DIM);
+    let (k, ne, rb, b) = bf16(q_rows, u64::from(EMBD));
+    push(
+        format!("{bk}q"),
+        k,
+        ne,
+        rb,
+        b,
+        LoadSource::Bf16Raw(format!("{lp}self_attn.q_proj.weight")),
+    );
+    let (k, ne, rb, b) = bf16(kv_rows, u64::from(EMBD));
+    push(
+        format!("{bk}k"),
+        k,
+        ne,
+        rb,
+        b,
+        LoadSource::Bf16Raw(format!("{lp}self_attn.k_proj.weight")),
+    );
+    let (k, ne, rb, b) = bf16(kv_rows, u64::from(EMBD));
+    push(
+        format!("{bk}v"),
+        k,
+        ne,
+        rb,
+        b,
+        LoadSource::Bf16Raw(format!("{lp}self_attn.v_proj.weight")),
+    );
+    let (k, ne, rb, b) = bf16(u64::from(EMBD), o_cols);
+    push(
+        format!("{bk}o"),
+        k,
+        ne,
+        rb,
+        b,
+        LoadSource::Bf16Raw(format!("{lp}self_attn.o_proj.weight")),
+    );
+    let (k, ne, rb, b) = f32v(u64::from(QSA_HEAD_DIM));
+    push(
+        format!("{bk}q_norm"),
+        k,
+        ne,
+        rb,
+        b,
+        LoadSource::Bf16PlusOneF32(format!("{lp}self_attn.q_norm.weight")),
+    );
+    let (k, ne, rb, b) = f32v(u64::from(QSA_HEAD_DIM));
+    push(
+        format!("{bk}k_norm"),
+        k,
+        ne,
+        rb,
+        b,
+        LoadSource::Bf16PlusOneF32(format!("{lp}self_attn.k_norm.weight")),
+    );
+    let iq_rows = u64::from(IDX_HEADS) * u64::from(IDX_HEAD_DIM);
+    let ik_rows = u64::from(IDX_HEAD_DIM);
+    let qk_name = format!("{lp}self_attn.indexer.index_qk_proj.weight");
+    let (k, ne, rb, b) = bf16(iq_rows, u64::from(EMBD));
+    push(
+        format!("{bk}idx_q"),
+        k,
+        ne,
+        rb,
+        b,
+        LoadSource::Bf16Rows {
+            name: qk_name.clone(),
+            row_start: 0,
+            rows: iq_rows as usize,
+            cols: EMBD as usize,
+        },
+    );
+    let (k, ne, rb, b) = bf16(ik_rows, u64::from(EMBD));
+    push(
+        format!("{bk}idx_k"),
+        k,
+        ne,
+        rb,
+        b,
+        LoadSource::Bf16Rows {
+            name: qk_name,
+            row_start: iq_rows as usize,
+            rows: ik_rows as usize,
+            cols: EMBD as usize,
+        },
+    );
+    let (k, ne, rb, b) = f32v(u64::from(IDX_HEAD_DIM));
+    push(
+        format!("{bk}idx_q_norm"),
+        k,
+        ne,
+        rb,
+        b,
+        LoadSource::Bf16PlusOneF32(format!("{lp}self_attn.indexer.q_layernorm.weight")),
+    );
+    let (k, ne, rb, b) = f32v(u64::from(IDX_HEAD_DIM));
+    push(
+        format!("{bk}idx_k_norm"),
+        k,
+        ne,
+        rb,
+        b,
+        LoadSource::Bf16PlusOneF32(format!("{lp}self_attn.indexer.k_layernorm.weight")),
+    );
+
+    // MoE router + shared expert + 256 packed FP8 routed experts.
+    let (k, ne, rb, b) = bf16(u64::from(EXPERTS), u64::from(EMBD));
+    push(
+        format!("{bk}gate_inp"),
+        k,
+        ne,
+        rb,
+        b,
+        LoadSource::Bf16Raw(format!("{lp}mlp.gate.weight")),
+    );
+    let (k, ne, rb, b) = bf16(1, u64::from(EMBD));
+    push(
+        format!("{bk}gate_inp_shexp"),
+        k,
+        ne,
+        rb,
+        b,
+        LoadSource::Bf16Raw(format!("{lp}mlp.shared_expert_gate.weight")),
+    );
+    let (k, ne, rb, b) = bf16(u64::from(SHARED_INTERMEDIATE), u64::from(EMBD));
+    push(
+        format!("{bk}gate_shexp"),
+        k,
+        ne,
+        rb,
+        b,
+        LoadSource::Bf16Raw(format!("{lp}mlp.shared_expert.gate_proj.weight")),
+    );
+    let (k, ne, rb, b) = bf16(u64::from(SHARED_INTERMEDIATE), u64::from(EMBD));
+    push(
+        format!("{bk}up_shexp"),
+        k,
+        ne,
+        rb,
+        b,
+        LoadSource::Bf16Raw(format!("{lp}mlp.shared_expert.up_proj.weight")),
+    );
+    let (k, ne, rb, b) = bf16(u64::from(EMBD), u64::from(SHARED_INTERMEDIATE));
+    push(
+        format!("{bk}down_shexp"),
+        k,
+        ne,
+        rb,
+        b,
+        LoadSource::Bf16Raw(format!("{lp}mlp.shared_expert.down_proj.weight")),
+    );
+    let exp = u64::from(EXPERTS);
+    let ff = u64::from(MOE_INTERMEDIATE);
+    let embd = u64::from(EMBD);
+    for (role, proj, rows, cols) in [
+        ("gate_exps", "gate_proj", ff, embd),
+        ("up_exps", "up_proj", ff, embd),
+        ("down_exps", "down_proj", embd, ff),
+    ] {
+        push(
+            format!("{bk}{role}"),
+            WTYPE_FP8_BLOCK128,
+            [cols, rows, exp],
+            cols,
+            exp * rows * cols,
+            LoadSource::PackedFp8Experts {
+                prefix: lp.to_owned(),
+                proj,
+                rows: rows as usize,
+                cols: cols as usize,
+            },
+        );
+        let sr = rows / 128;
+        let sc = cols / 128;
+        push(
+            format!("{bk}{role}_s"),
+            WTYPE_F32,
+            [sc, sr, exp],
+            sc * 4,
+            exp * sr * sc * 4,
+            LoadSource::PackedFp8Scales {
+                prefix: lp.to_owned(),
+                proj,
+                s_rows: sr as usize,
+                s_cols: sc as usize,
+            },
+        );
+    }
+
+    let mut offset = DATA_ALIGN;
+    for e in &mut entries {
+        e.offset = offset;
+        offset = round_up(offset + e.bytes, ALIGN);
+    }
+    (entries, offset)
+}
+
+/// Deterministic byte size of the sealed Qwen4 MTP weight arena (~0.91 GB, no I/O or GPU required).
+pub fn planned_mtp_arena_bytes() -> u64 {
+    build_mtp_plan().1
 }
 
 /// Sealed anonymous memfd holding all GPU-resident weights, registered coarse-grained with HIP.
@@ -801,19 +1131,16 @@ fn should_tile_bf16(name: &str, rows: u64, cols: u64) -> bool {
         && cols.is_multiple_of(64)
 }
 
-/// coarse-grained with HIP, and open the mmap'd PLE table.
-pub(crate) fn load(dir: &Path, binding: &Binding, fast_mm: bool) -> Result<(Arena, PleMmap, Weights, u64), String> {
-    let cfg_bytes = std::fs::read(dir.join("config.json")).map_err(|e| format!("read config.json: {e}"))?;
-    let cfg = ModelConfig::from_json(&cfg_bytes)?;
-    if cfg.fp8_block_size != Some([128, 128]) {
-        return Err(format!(
-            "expected FP8 [128, 128] checkpoint, got {:?}",
-            cfg.fp8_block_size
-        ));
-    }
-    let st = ShardedSafetensors::open_dir(dir).map_err(|e| e.to_string())?;
-    let ple = PleMmap::open(&st)?;
-    let (mut entries, total_bytes) = build_plan();
+/// Build and fill a sealed memfd arena from `entries` and `total_bytes`, returning `(Arena, tensor_map)`.
+fn load_entries_into_arena(
+    st: &ShardedSafetensors,
+    binding: &Binding,
+    memfd_name: &str,
+    label: &str,
+    mut entries: Vec<EntryPlan>,
+    total_bytes: u64,
+    fast_mm: bool,
+) -> Result<(Arena, HashMap<String, Tensor>), String> {
     if fast_mm {
         for e in &mut entries {
             if e.kind == WTYPE_BF16 && should_tile_bf16(&e.name, e.ne[1], e.ne[0]) {
@@ -825,11 +1152,13 @@ pub(crate) fn load(dir: &Path, binding: &Binding, fast_mm: bool) -> Result<(Aren
     }
 
     let started = std::time::Instant::now();
-    // Create sealable anonymous memfd sized to `total_bytes`.
-    let name = std::ffi::CString::new("qwen4-weights").unwrap();
+    let name = std::ffi::CString::new(memfd_name).unwrap();
     let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_ALLOW_SEALING | libc::MFD_CLOEXEC) };
     if fd < 0 {
-        return Err(format!("memfd_create failed: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "memfd_create({memfd_name}) failed: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     if unsafe { libc::ftruncate(fd, total_bytes as libc::off_t) } != 0 {
         let err = std::io::Error::last_os_error();
@@ -854,8 +1183,6 @@ pub(crate) fn load(dir: &Path, binding: &Binding, fast_mm: bool) -> Result<(Aren
     unsafe {
         libc::madvise(ptr, total_bytes as usize, libc::MADV_HUGEPAGE);
     }
-    // Lock the arena before GPU registration: swap moving a page under a running persistent megakernel
-    // causes spin-timeouts and GPU page faults (spec 3.1).
     if unsafe { libc::mlock2(ptr, total_bytes as usize, libc::MLOCK_ONFAULT) } != 0 {
         let err = std::io::Error::last_os_error();
         unsafe {
@@ -869,11 +1196,10 @@ pub(crate) fn load(dir: &Path, binding: &Binding, fast_mm: bool) -> Result<(Aren
     unsafe { (binding.rt_host_register)(ptr, total_bytes) };
     let base_addr = ptr as usize;
 
-    // Fill every planned entry into its disjoint slice of the memfd in parallel.
     let fill_res: Result<(), String> = entries.par_iter().try_for_each(|e| {
         let dst =
             unsafe { std::slice::from_raw_parts_mut((base_addr + e.offset as usize) as *mut u8, e.bytes as usize) };
-        fill_entry(&st, &e.src, e.kind, e.ne, dst)
+        fill_entry(st, &e.src, e.kind, e.ne, dst)
     });
     if let Err(err) = fill_res {
         unsafe {
@@ -884,7 +1210,6 @@ pub(crate) fn load(dir: &Path, binding: &Binding, fast_mm: bool) -> Result<(Aren
         return Err(err);
     }
 
-    // Seal memfd against future mappings/resizes (matching `qwen38` arena).
     if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, SEALS) } != 0 {
         let err = std::io::Error::last_os_error();
         unsafe {
@@ -904,12 +1229,11 @@ pub(crate) fn load(dir: &Path, binding: &Binding, fast_mm: bool) -> Result<(Aren
         return Err(format!("arena seals are {got_seals:#x}, expected {SEALS:#x}"));
     }
     eprintln!(
-        "qwen4 engine: loaded {:.2} GiB of weights into sealed arena in {:.1} s",
+        "qwen4 engine: loaded {:.2} GiB of {label} into sealed arena in {:.1} s",
         total_bytes as f64 / f64::from(1u32 << 30),
         started.elapsed().as_secs_f64()
     );
 
-    // Build `Arena` BEFORE fallible `Weights::new` so `Drop` always unregisters, unmaps, and closes `fd` on error.
     let arena = Arena {
         ptr: ptr as *mut u8,
         bytes: total_bytes,
@@ -928,8 +1252,44 @@ pub(crate) fn load(dir: &Path, binding: &Binding, fast_mm: bool) -> Result<(Aren
             },
         );
     }
+    Ok((arena, map))
+}
+
+/// Validate `config.json` + shard headers, fill the sealed memfd arena in parallel, register it
+/// coarse-grained with HIP, and open the mmap'd PLE table.
+pub(crate) fn load(dir: &Path, binding: &Binding, fast_mm: bool) -> Result<(Arena, PleMmap, Weights, u64), String> {
+    let cfg_bytes = std::fs::read(dir.join("config.json")).map_err(|e| format!("read config.json: {e}"))?;
+    let cfg = ModelConfig::from_json(&cfg_bytes)?;
+    if cfg.fp8_block_size != Some([128, 128]) {
+        return Err(format!(
+            "expected FP8 [128, 128] checkpoint, got {:?}",
+            cfg.fp8_block_size
+        ));
+    }
+    let st = ShardedSafetensors::open_dir(dir).map_err(|e| e.to_string())?;
+    let ple = PleMmap::open(&st)?;
+    let (entries, total_bytes) = build_plan();
+    let (arena, map) =
+        load_entries_into_arena(&st, binding, "qwen4-weights", "weights", entries, total_bytes, fast_mm)?;
     let weights = Weights::new(&map)?;
     Ok((arena, ple, weights, total_bytes))
+}
+
+/// Load `mtp.*` weights (~0.91 GB) into their own sealed memfd arena with the same `fast_mm` tiling as main weights.
+pub(crate) fn load_mtp(dir: &Path, binding: &Binding, fast_mm: bool) -> Result<(Arena, MtpWeights, u64), String> {
+    let st = ShardedSafetensors::open_dir(dir).map_err(|e| e.to_string())?;
+    let (entries, total_bytes) = build_mtp_plan();
+    let (arena, map) = load_entries_into_arena(
+        &st,
+        binding,
+        "qwen4-mtp-weights",
+        "MTP weights",
+        entries,
+        total_bytes,
+        fast_mm,
+    )?;
+    let weights = MtpWeights::new(&map)?;
+    Ok((arena, weights, total_bytes))
 }
 
 fn fill_entry(
@@ -1067,7 +1427,7 @@ fn fill_entry(
             }
         }
         LoadSource::PackedFp8Experts {
-            layer,
+            prefix,
             proj,
             rows,
             cols,
@@ -1079,7 +1439,7 @@ fn fill_entry(
                 Vec::new()
             };
             for e in 0..EXPERTS as usize {
-                let name = format!("{PREFIX}layers.{layer}.mlp.experts.{e}.{proj}.weight");
+                let name = format!("{prefix}mlp.experts.{e}.{proj}.weight");
                 let info = st.get(&name).ok_or_else(|| format!("missing tensor {name}"))?;
                 if info.dtype != TensorDtype::F8E4M3 || info.shape != [*rows, *cols] {
                     return Err(format!(
@@ -1105,14 +1465,14 @@ fn fill_entry(
             Ok(())
         }
         LoadSource::PackedFp8Scales {
-            layer,
+            prefix,
             proj,
             s_rows,
             s_cols,
         } => {
             let per = s_rows * s_cols * 4;
             for e in 0..EXPERTS as usize {
-                let name = format!("{PREFIX}layers.{layer}.mlp.experts.{e}.{proj}.weight_scale_inv");
+                let name = format!("{prefix}mlp.experts.{e}.{proj}.weight_scale_inv");
                 let info = st.get(&name).ok_or_else(|| format!("missing tensor {name}"))?;
                 if info.dtype != TensorDtype::F32 || info.shape != [*s_rows, *s_cols] {
                     return Err(format!(

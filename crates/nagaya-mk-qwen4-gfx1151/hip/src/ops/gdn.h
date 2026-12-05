@@ -21,6 +21,8 @@ struct GdnConvArgs {
   float *y;               // [t, kGdnConvDim]
   float *state_out;       // [kGdnConv - 1, kGdnConvDim] (ABI part 1: [30, 3, 8192])
   uint32_t t;
+  float *snap_out;        // optional verify rewind snapshots (nullptr on normal passes)
+  uint64_t snap_stride;   // float stride between consecutive per-token snapshot slots
 };
 
 __device__ inline float gdn_conv_ext(const GdnConvArgs &a, uint32_t c, uint32_t i) {
@@ -37,6 +39,12 @@ __device__ inline void gdn_conv_item(const GdnConvArgs &a, uint32_t c) {
 #pragma unroll
     for (uint32_t j = 0; j < model::kGdnConv; ++j) acc = fmaf(wc[j], gdn_conv_ext(a, c, t + j), acc);
     a.y[uint64_t(t) * model::kGdnConvDim + c] = siluf_(acc);
+    if (a.snap_out != nullptr && t + 1 < a.t) {
+      float *sn = a.snap_out + uint64_t(t) * a.snap_stride;
+#pragma unroll
+      for (uint32_t j = 0; j < model::kGdnConv - 1; ++j)
+        sn[uint64_t(j) * model::kGdnConvDim + c] = gdn_conv_ext(a, c, t + 1 + j);
+    }
   }
 #pragma unroll
   for (uint32_t j = 0; j < model::kGdnConv - 1; ++j)
@@ -60,6 +68,8 @@ struct GdnCoreArgs {
   float *y;               // [t, kGdnValDim]
   float *state_out;       // [kGdnVHeads, kGdnKDim, kGdnVDim]
   uint32_t t;
+  float *snap_out;        // optional verify rewind snapshots (nullptr on normal passes)
+  uint64_t snap_stride;   // float stride between consecutive per-token snapshot slots
 };
 
 __device__ inline float gdn_softplus(float x) { return x > 20.f ? x : log1pf(expf(x)); }
@@ -172,6 +182,24 @@ __device__ inline void gdn_core_item(const GdnCoreArgs &a, uint32_t p) {
       const float rms = o * rsqrtf(tot / float(model::kGdnVDim) + model::kRmsEps);
       const float z_t = a.z[uint64_t(t) * model::kGdnValDim + zoff + col];
       a.y[uint64_t(t) * model::kGdnValDim + zoff + col] = rms * gamma_col * sigmoidf_(z_t);
+    }
+    if (a.snap_out != nullptr && t + 1 < a.t) {
+      float *sn_out = a.snap_out + uint64_t(t) * a.snap_stride + uint64_t(p) * model::kGdnKDim * model::kGdnVDim;
+      for (uint32_t ch = 0; ch < model::kGdnKDim / 16; ++ch) {
+        lds_sync();
+#pragma unroll
+        for (uint32_t d = 0; d < 4; ++d) {
+          const uint32_t i = 4 * ch + d;
+          stage[(kGdnQuad * d + j) * model::kGdnVDim + c] = s0[i];
+          stage[(kGdnQuad * d + j) * model::kGdnVDim + c + kGdnColHalf] = s1[i];
+        }
+        lds_sync();
+        float4 *dst4 = reinterpret_cast<float4 *>(sn_out + uint64_t(ch * 16) * model::kGdnVDim);
+        const float4 *src4 = reinterpret_cast<const float4 *>(stage);
+        dst4[tid] = src4[tid];
+        dst4[tid + kBlockThreads] = src4[tid + kBlockThreads];
+      }
+      lds_sync();
     }
   }
 

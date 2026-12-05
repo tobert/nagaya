@@ -78,6 +78,8 @@ struct PleConvArgs {
   const float *w;  // [C, 4]
   float *y;        // [T, C]
   uint32_t t, c;
+  float *snap_out;      // optional verify rewind snapshots (nullptr on normal passes)
+  uint64_t snap_stride; // float stride between consecutive per-token snapshot slots
 };
 
 __device__ inline void op_ple_conv(const PleConvArgs &a, uint32_t wg, uint32_t nwg) {
@@ -93,6 +95,10 @@ __device__ inline void op_ple_conv(const PleConvArgs &a, uint32_t wg, uint32_t n
       s = fmaf(w2, xp(t + 6), s);
       s = fmaf(w3, xp(t + 9), s);
       a.y[uint64_t(t) * a.c + c] = siluf_(s);
+      if (a.snap_out != nullptr && t + 1 < a.t) {
+        float *sn = a.snap_out + uint64_t(t) * a.snap_stride;
+        for (uint32_t i = 0; i < S; ++i) sn[uint64_t(i) * a.c + c] = xp(t + 1 + i);
+      }
     }
     float keep[S];
     for (uint32_t i = 0; i < S; ++i) keep[i] = xp(a.t + i);
@@ -109,6 +115,22 @@ struct AddArgs {
 __device__ inline void op_add(const AddArgs &a, uint32_t wg, uint32_t nwg) {
   for (uint32_t i = wg * kBlockThreads + thread_id(); i < a.n; i += nwg * kBlockThreads)
     a.h[i] = a.h[i] + (a.a[i] + a.b[i]);
+}
+
+// Broadcast-add [T, 4, E] + [T, 1, E] -> [T, 4, E] (used by MTP pre-FC fusion: fc_hidden(h) + bcast(fc_embedding(e))).
+struct BcastAddArgs {
+  float *out;
+  const float *a;  // [T, 4 * E]
+  const float *b;  // [T, E]
+  uint32_t t, e;
+};
+
+__device__ inline void op_bcast_add(const BcastAddArgs &a, uint32_t wg, uint32_t nwg) {
+  const uint32_t n = a.t * 4 * a.e;
+  for (uint32_t i = wg * kBlockThreads + thread_id(); i < n; i += nwg * kBlockThreads) {
+    const uint32_t row = i / (4 * a.e), col = i % a.e;
+    a.out[i] = a.a[i] + a.b[uint64_t(row) * a.e + col];
+  }
 }
 
 }  // namespace qwen4

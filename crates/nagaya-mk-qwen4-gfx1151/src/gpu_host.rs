@@ -11,7 +11,7 @@ use crate::binding::{Binding, PassStop, Qwen4Launch, Qwen4Segment};
 use crate::context::{Copy, Qwen4Context};
 use crate::cuts::{ControlTable, CutDevice, Cuts};
 use crate::media::LatentOverride;
-use crate::pass::{self, Builder, Knobs, PassBuffers, Scratch, Seg, Weights};
+use crate::pass::{self, Builder, Knobs, MtpWeights, PassBuffers, RewindTargets, Scratch, Seg, Weights};
 use crate::ple::{PLE_HEAD_DIM, PLE_HEADS};
 use crate::stage::{ST_EMBED, Stage};
 
@@ -234,6 +234,8 @@ pub(crate) struct PassIn<'a> {
     pub launch: LaunchKnobs,
     pub cuts: Option<&'a mut Cuts>,
     pub latent_rows: &'a [LatentOverride],
+    pub all_logit_rows: bool,
+    pub rewind: Option<RewindTargets>,
 }
 
 pub(crate) fn launch_ranges(n: usize, cuts: &[usize]) -> Result<Vec<Range<usize>>, String> {
@@ -332,7 +334,7 @@ pub(crate) unsafe fn run_pass(
             },
             knobs,
         };
-        builder.build(&segs, t, want_logits)
+        builder.build_with(&segs, t, want_logits, input.all_logit_rows, input.rewind)
     }
     .map_err(PassStop::Refused)?;
 
@@ -506,7 +508,112 @@ pub(crate) unsafe fn run_pass(
 
     if let Some(dst) = logits {
         let row = pass::VOCAB as usize;
-        assert_eq!(dst.len(), ns * row);
+        let expected_rows = if input.all_logit_rows { t as usize } else { ns };
+        assert_eq!(dst.len(), expected_rows * row);
+        let src = host.scratch(binding, "logits", pass::MAX_SEGMENTS as usize * row);
+        unsafe {
+            (binding.rt_memcpy)(
+                dst.as_mut_ptr().cast(),
+                src.cast(),
+                std::mem::size_of_val(dst) as u64,
+                Copy::DeviceToHost as u32,
+            );
+        }
+    }
+
+    Ok(start.elapsed().as_secs_f64() * 1000.0)
+}
+
+/// Run a 1-layer MTP forward pass (`1 <= tokens.len() <= 64`) on `mtp_ctx` using `[t, 8192]` input hidden states
+/// already stored at `h_in`. Leaves `[t, 8192]` output hidden states in scratch `"h"`, advances `mtp_ctx.n`, and
+/// optionally copies `[VOCAB]` logits to `logits` (when `t == 1`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn run_mtp(
+    binding: &Binding,
+    engine: *mut c_void,
+    host: &mut Host,
+    weights: &Weights,
+    mtp_weights: &MtpWeights,
+    mtp_ctx: &mut Qwen4Context,
+    h_in: *const f32,
+    tokens: &[i32],
+    knobs: Knobs,
+    launch: LaunchKnobs,
+    logits: Option<&mut [f32]>,
+) -> Result<f64, PassStop> {
+    let t = tokens.len() as u32;
+    assert!(
+        (1..=crate::spec::MTP_MAX_CHUNK).contains(&t),
+        "run_mtp takes 1..={} tokens, got {t}",
+        crate::spec::MTP_MAX_CHUNK
+    );
+    if u64::from(mtp_ctx.n) + u64::from(t) > u64::from(mtp_ctx.max) {
+        return Err(PassStop::Refused(format!(
+            "MTP context full: {} + {t} past capacity {}",
+            mtp_ctx.n, mtp_ctx.max
+        )));
+    }
+    let start = Instant::now();
+    unsafe {
+        std::ptr::copy_nonoverlapping(tokens.as_ptr(), host.tokens, tokens.len());
+    }
+    let inv_freq = host.inv_freq(binding);
+    let max_slot_tokens = host.max_slot_tokens;
+    let want_logits = logits.is_some();
+    let built = {
+        let mut scratch = PoolScratch {
+            binding,
+            pool: &mut host.pool,
+        };
+        let mut builder = Builder {
+            w: weights,
+            scratch: &mut scratch,
+            buffers: PassBuffers {
+                tokens: host.tokens,
+                head_rows: host.head_rows,
+                inv_freq,
+                max_slot_tokens,
+            },
+            knobs,
+        };
+        builder.build_mtp(mtp_weights, mtp_ctx as *mut Qwen4Context, h_in, t, want_logits)
+    }
+    .map_err(PassStop::Refused)?;
+
+    let ds = host.upload(binding, &built.stages);
+    let max_grid = unsafe { (binding.max_coop_grid)() };
+    let grid = match launch.grid {
+        Some(g) => g.min(max_grid),
+        None => max_grid.min(MAX_FUSED_GRID),
+    };
+    assert!(grid > 0, "max_coop_grid returned {max_grid}");
+    let mut res = Qwen4Launch::default();
+    if launch.unfused {
+        unsafe { (binding.launch_each)(engine, ds, built.stages.len() as u32, &mut res) };
+    } else {
+        unsafe { (binding.launch_fused)(engine, ds, built.stages.len() as u32, grid, u32::MAX, &mut res) };
+    }
+    if res.status != 0 {
+        if res.status == SPIN_TIMEOUT && res.watchdog_stopped == 0 {
+            mtp_ctx.poisoned = true;
+            return Err(PassStop::Stopped(format!(
+                "qwen4 MTP pass stopped on spin-timeout at stage {} (wg {})",
+                res.site, res.wg
+            )));
+        }
+        let name = status_name(binding, res.status);
+        die(&format!(
+            "MTP pass failed with {name} (status {}) at site {} (wg {}, watchdog {})",
+            res.status, res.site, res.wg, res.watchdog_stopped
+        ));
+    }
+
+    mtp_ctx.n += t;
+    mtp_ctx.pooled_n = mtp_ctx.n / crate::spec::IDX_COMPRESS_RATIO;
+
+    if let Some(dst) = logits {
+        let row = pass::VOCAB as usize;
+        assert_eq!(dst.len(), row);
         let src = host.scratch(binding, "logits", pass::MAX_SEGMENTS as usize * row);
         unsafe {
             (binding.rt_memcpy)(

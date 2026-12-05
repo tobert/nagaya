@@ -29,11 +29,13 @@ fn config_parse_defaults_and_custom_slots_work() {
     assert_eq!(empty.weights_bytes, 37_876_834_304);
     assert_eq!(empty.weights_bytes, nagaya_mk_qwen4_gfx1151::planned_arena_bytes());
     assert_eq!(empty.slots, DEFAULT_SLOT_CLASSES);
+    assert!(!empty.mtp);
 
     let custom = Qwen4Config::parse(&table(
         r#"
 model_dir = "/srv/models/Qwen4-35B-A3B-FP8"
 weights_bytes = 37882000000
+mtp = true
 slots = [
     { count = 2, capacity = 4096 },
     { count = 2, capacity = 65536 },
@@ -43,6 +45,7 @@ slots = [
     .expect("custom config");
     assert_eq!(custom.model_dir, Some(PathBuf::from("/srv/models/Qwen4-35B-A3B-FP8")));
     assert_eq!(custom.weights_bytes, 37_882_000_000);
+    assert!(custom.mtp);
     assert_eq!(
         custom.slots,
         vec![
@@ -74,6 +77,21 @@ fn config_parse_refuses_unknown_keys_and_bad_slots() {
 
     let err = Qwen4Config::parse(&table("model_dir = \"\"")).unwrap_err();
     assert!(err.message.contains("must not be empty"), "{err}");
+
+    let err = Qwen4Config::parse(&table("mtp = \"yes\"")).unwrap_err();
+    assert!(err.message.contains("boolean"), "{err}");
+
+    let limits_mtp = nagaya_mk_qwen4_gfx1151::plan_with_mtp(
+        nagaya_mk_qwen4_gfx1151::planned_arena_bytes(),
+        &DEFAULT_SLOT_CLASSES,
+        true,
+    )
+    .expect("plan_with_mtp");
+    limits_mtp.check().expect("MTP limits ABI check");
+    assert!(limits_mtp.capabilities.contains(&nagaya_abi::Capability::Drafts));
+    assert!(limits_mtp.drafts.as_ref().is_some_and(|d| d.rows_exact && d.max_k == 3));
+    assert_eq!(limits_mtp.max_logit_rows, 4);
+    assert!(limits_mtp.memory.mandatory.iter().any(|t| t.name == "mtp"));
 }
 
 #[test]

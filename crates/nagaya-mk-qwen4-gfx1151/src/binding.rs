@@ -29,6 +29,7 @@ pub(crate) type RtHostUnregister = unsafe extern "C" fn(*mut c_void);
 pub(crate) type RtHostMalloc = unsafe extern "C" fn(u64) -> *mut c_void;
 pub(crate) type RtHostFree = unsafe extern "C" fn(*mut c_void);
 pub(crate) type RtMalloc = unsafe extern "C" fn(u64) -> *mut c_void;
+pub(crate) type RtFree = unsafe extern "C" fn(*mut c_void);
 pub(crate) type RtMemset = unsafe extern "C" fn(*mut c_void, i32, u64);
 pub(crate) type RtMemcpy = unsafe extern "C" fn(*mut c_void, *const c_void, u64, u32);
 pub(crate) type LaunchFused = unsafe extern "C" fn(*mut c_void, *const Stage, u32, i32, u32, *mut Qwen4Launch);
@@ -58,6 +59,7 @@ pub(crate) struct Binding {
     pub rt_host_malloc: RtHostMalloc,
     pub rt_host_free: RtHostFree,
     pub rt_malloc: RtMalloc,
+    pub rt_free: RtFree,
     pub rt_memset: RtMemset,
     pub rt_memcpy: RtMemcpy,
     pub ctx_new: CtxNew,
@@ -189,6 +191,7 @@ pub(crate) fn linked() -> Result<(Binding, Build), String> {
             rt_host_malloc: qwen4_rt_host_malloc,
             rt_host_free: qwen4_rt_host_free,
             rt_malloc: qwen4_rt_malloc,
+            rt_free: qwen4_rt_free,
             rt_memset: qwen4_rt_memset,
             rt_memcpy: qwen4_rt_memcpy,
             ctx_new: context::ctx_new,
