@@ -200,7 +200,7 @@ pub fn class_problem(class: SlotClass, measured: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// The 7 state parts of `mk-qwen4-gfx1151` (`docs/engine-abi.md` "Qwen4").
+/// The 9 state parts of `mk-qwen4-gfx1151` (parts 0..=7 stored, part 8 derived; `docs/engine-abi.md` "Qwen4").
 pub fn parts() -> Vec<PartLimits> {
     vec![
         PartLimits {

@@ -41,9 +41,10 @@ lora = "/srv/models/qwen-image-2.1/Qwen-Image-2.1-Anime-Fusal/loras/fusal-qwen-i
 plan_dir = "/srv/nagaya/store"
 
 # The Qwen4-35B-A3B-FP8 engine (docs/engine-abi.md "Qwen4", milestone 38). Its model directory comes from
-# `QWEN4_MODEL_DIR` in the unit (or `model_dir` here). Default slot pool is 2x32K + 2x256K (~61.9 GiB mandatory total
-# including 35.28 GiB weights, 26.26 GiB slots, 296 MiB scratch, 10 MiB control table), which fits alongside
-# `qwen-image-fusal` (~34.8 GiB) and the 2 GiB host store inside the 112 GiB unified pool.
+# `QWEN4_MODEL_DIR` in the unit (or `model_dir` here). Default slot pool is 2x32K + 2x256K (~62.80 GiB mandatory total
+# including 35.28 GiB weights, 0.94 GiB vision tower + workspace, 26.28 GiB slots, 300 MiB scratch, 10 MiB control
+# table), which fits alongside `qwen-image-fusal` (~34.82 GiB) and the 2 GiB host store inside the 112 GiB unified
+# pool. Uncomment `mtp = true` (+~4.48 GiB) to enable bit-exact 1-layer MTP speculative drafting (~1.30x batch=1 speedup).
 [[engines]]
 name = "qwen4"
 kind = "mk-qwen4-gfx1151"
@@ -52,6 +53,7 @@ share = 1
 residency = "on_demand"
 
 [engines.config]
+# mtp = true
 slots = [
     { count = 2, capacity = 32768 },
     { count = 2, capacity = 262144 },

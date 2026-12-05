@@ -49,9 +49,13 @@ POST /nagaya/v1/lab/project
 
 - **Members.** `model`, `vector` and `through` are required. `layers` and `top_k` are optional. Another member is a
   400 that names it.
-- **Models.** The route serves a model whose engine kind is `mk-lfm3-bmg` or `mk-inkling2-bmg`: `lfm3`,
-  `lfm3-omni` and `inkling2-mini`. Another served model is a 400 that names `model`. A model of a peer is a 400 too:
-  the route does not forward.
+- **Models.** The route serves a model whose engine kind is `mk-lfm3-bmg`, `mk-inkling2-bmg`, or
+  `mk-qwen4-gfx1151`: `lfm3`, `lfm3-omni`, `inkling2-mini`, and `Qwen4-35B-A3B-FP8`. Another served model is a 400
+  that names `model`. A model of a peer is a 400 too: the route does not forward.
+- **Qwen4.** The head is `model.language_model.lm_head.weight` (`[248_320, 2048]` BF16), and a residual vector has
+  width `8192` (4 hyper-connection streams). Projection collapses the 4 streams through
+  `hyper_connection_mixer` (`out_hc_norm` with `+1` convention, element-wise, no RMS division) to width `2048` and then
+  multiplies by `lm_head`. The end token is `eos_token_id` (`248_044`). The profile names no J-Lens of Qwen4. **Proposed**.
 - **Inkling 2.** The head is the first 200,058 rows of `model.llm.unembed.weight`, and the final norm is
   `model.llm.norm.weight`. A score has no softcap, because a vector has no scale. The end token is `eos_token_id` of
   `generation_config.json`. The profile names no J-Lens of Inkling 2. **Proposed**.
@@ -125,11 +129,11 @@ For a loop, the trace shows which number collapses first. The entropy can fall, 
 - **Members.** The request is a generation request (gogi "Generations") and the member `trace`, which is required. The
   members of `trace` are `layers`, `vectors`, `top_k`, `lens` and `rows`, and each one is optional. Another member of
   `trace` is a 400 that names it, such as `trace.layer`.
-- **Models.** The route serves a model of the engine kind `mk-lfm3-bmg` or `mk-inkling2-bmg` whose engine declares
-  the tap `residual`. A trace of Inkling 2 reads the row of each layer after its last run (spec 11.17). Its engine has
-  no tap `lens`, so `lens: "logit"` is a 400 that names `trace.lens`. The kind of LFM3 serves `lfm3`, and the text
-  passes of `lfm3-omni`. Another served model is a 400 that names `model`. A model of a peer is a 400 too: the route
-  does not forward.
+- **Models.** The route serves a model of the engine kind `mk-lfm3-bmg`, `mk-inkling2-bmg`, or `mk-qwen4-gfx1151`
+  whose engine declares the tap `residual`. A trace of Inkling 2 reads the row of each layer after its last run (spec
+  11.17). Inkling 2 and Qwen4 have no tap `lens`, so `lens: "logit"` is a 400 that names `trace.lens`. The kind of
+  LFM3 serves `lfm3`, and the text passes of `lfm3-omni`. Another served model is a 400 that names `model`. A model of
+  a peer is a 400 too: the route does not forward.
 - **The engine.** A trace is a job of the engine, so a model that is not `ready` is a 503 `model_unavailable`.
 - **No stream.** `stream: true` is a 400 that names `stream`. The object is complete only at the end of the reply.
 - **The response.** It is the generation response, with each member and value as the same generation with no trace
@@ -279,10 +283,12 @@ generation of the lab can think in latent steps first.
 
 - **Where.** Each context takes its steps after its last token, before the first token of the reply. A context with
   a prefill takes them after the prefill.
-- **A step.** The pass of the last input gives the residual after the last layer, through the residual tap (spec
-  13.1). The host applies the final norm, and it scales the row to the mean norm of the embedding rows. The next pass
-  feeds that row at the next position, with a latent span (engine-abi "Latent rows of LFM3"). The logit row of the last
-  step gives the first token of the reply.
+- **A step.** The pass of the last input gives the residual after the last layer, through the `residual` tap (spec
+  13.1), or through the `fold` tap on engines whose residual streams collapse before `lm_head` (such as Qwen4's
+  4-stream hyper-connections collapsing from `8192` to `2048`). The host applies the final norm (or uses the already
+  folded row on `fold`-tap engines), and it scales the row to the mean norm of the embedding rows. The next pass feeds
+  that row at the next position, with a latent span (engine-abi "Latent rows of LFM3", "Qwen4"). The logit row of the
+  last step gives the first token of the reply.
 - **`steps`.** 0 to 256. With 0, or with no `latent`, the request gives the bits of the same request with no member.
 - **`read`.** With `true`, the response gives the top token of the logit row of each step of context 0. The token
   does not go into the context.

@@ -250,26 +250,33 @@ A mismatch at a swap after the start stops the process, as each failed open of a
 
 ## The Qwen4 engine (`mk-qwen4-gfx1151`)
 
-The Qwen4 engine serves `Qwen/Qwen4-35B-A3B-FP8` from a sharded safetensors directory. Set `QWEN4_MODEL_DIR` in the
-unit environment (required when `qwen4` is `on_demand`, since an on-demand text engine has no `[engines.family]` table),
-or set `model_dir` in both `[engines.config]` and `[engines.family]` for a resident engine. Its served model name is the
-final component of the model folder path (for example `Qwen4-35B-A3B-FP8`). `[engines.config]` accepts optional
-`model_dir`, `weights_bytes` (defaults to the exact deterministic arena size `37,876,834,304` bytes / `35.28 GiB`), and
-`slots` (defaults to `2 x 32,768 + 2 x 262,144`, `26.26 GiB`).
+The Qwen4 engine serves `Qwen/Qwen4-35B-A3B-FP8` (text + 27-layer ViT vision + optional 1-layer MTP speculative
+drafting) from a sharded safetensors directory. Set `QWEN4_MODEL_DIR` in the unit environment (required when `qwen4` is
+`on_demand`, since an on-demand text engine has no `[engines.family]` table), or set `model_dir` in both
+`[engines.config]` and `[engines.family]` for a resident engine. Its served model name is the final component of the
+model folder path (for example `Qwen4-35B-A3B-FP8`). `[engines.config]` accepts optional `model_dir`, `weights_bytes`
+(defaults to the exact deterministic arena size `37,876,834,304` bytes / `35.28 GiB`), `slots` (defaults to
+`2 x 32,768 + 2 x 262,144`, `26.28 GiB`), and `mtp` (boolean, defaults to `false`).
 
-- **Memory budget:** With the default `2 x 32K + 2 x 256K` slot pool, Qwen4 declares `35.28 GiB` of locked weights,
-  `26.26 GiB` of slots, `296 MiB` of pass scratch, and `10 MiB` of control table (`~61.86 GiB` total). Together with
-  `qwen-image-fusal` (`~34.82 GiB`) and the `2 GiB` host store (`~98.68 GiB` total), both fit inside the `112 GiB`
-  Strix Halo pool with ~13.3 GiB free. Qwen3.8 (`78.0 GB`) and Qwen4 (`66.4 GB`) cannot be co-loaded in the `112 GiB`
-  pool; unload one before loading the other.
+- **Memory budget:** With the default `2 x 32K + 2 x 256K` slot pool, Qwen4 declares `35.28 GiB` of locked text weights,
+  `0.94 GiB` of resident vision tower + workspace (`model.visual.*`, up to `1024 x 1024` px / 1,024 image tokens),
+  `26.28 GiB` of slots, `300 MiB` of pass scratch, and `10 MiB` of control table (`~62.80 GiB` total). Together with
+  `qwen-image-fusal` (`~34.82 GiB`) and the `2 GiB` host store (`~99.62 GiB` total), both fit inside the `112 GiB`
+  Strix Halo pool with `~12.4 GiB` free. Setting `mtp = true` adds the mandatory `"mtp"` term (`~4.48 GiB`: `0.85 GiB`
+  drafter arena + per-slot 1-layer KV and 4-slot recurrent rewind buffers + scratch), bringing Qwen4 to `~67.28 GiB`
+  (still fitting alongside `qwen-image-fusal` and the `2 GiB` store with `~7.9 GiB` free). Qwen3.8 (`78.0 GB`) and Qwen4
+  cannot be co-loaded in the `112 GiB` pool; unload one before loading the other.
 - **Canary:** Like Qwen3.8, Qwen4 runs a fixed-token canary at each open (`crates/nagaya-mk-qwen4-gfx1151/src/canary.rs`,
-  ~1.5 s with `QWEN4_FAST_MM=1` or ~2.4 s with `QWEN4_FAST_MM=0`) and refuses to start (exit 3) on mismatch or when a
+  ~1.1 s with `QWEN4_FAST_MM=1` or ~2.4 s with `QWEN4_FAST_MM=0`) and refuses to start (exit 3) on mismatch or when a
   checkpoint has no recorded canary (including `describe` for an unloaded engine). Measure a new checkpoint or setting
   with `cargo test -p nagaya-mk-qwen4-gfx1151 --features hip --test hip_canary -- --nocapture`.
-- **Precision vs prefill setting (`QWEN4_FAST_MM`):** Unset (`1`, default) uses WMMA F16/BF16 matmuls (~554 tok/s
-  prefill, ~13.4 tok/s batch=1 decode, ~23.8 tok/s batch=2 decode). `QWEN4_FAST_MM=0` uses exact F32 matmuls (~197 tok/s
-  prefill, ~18.0 tok/s batch=1 decode, ~28.7 tok/s batch=2 decode, `<= 2.5e-5` top-64 logit diff against CPU F32). The
-  setting is part of the engine identity, and both modes have recorded canaries.
+- **Precision vs speed (`QWEN4_FAST_MM` and `mtp`):** Unset (`1`, default) uses load-time 16-row tiled weights and
+  8-wave WMMA matmuls (`778.5 tok/s` prefill, `20.4 tok/s` batch=1 decode, `34.1 tok/s` batch=2 decode, `655 ms` for a
+  `512 x 512` image ViT + prefill; with `mtp = true`, `~25.9 tok/s` batch=1 decode at 1.30x speedup with bit-exact
+  verify/rewind). `QWEN4_FAST_MM=0` uses exact F32 matmuls (`~197 tok/s` prefill, `~18.0 tok/s` batch=1 decode,
+  `<= 2.5e-5` top-64 logit diff against CPU F32, `7.4e-6` GPU ViT max diff vs PyTorch). `QWEN4_FAST_MM` is part of the
+  engine identity (both modes have recorded canaries); `mtp` changes zero output bits (`rows_exact = true`) and lives
+  only in `Identity::build`.
 
 ## The kaijutsu gate
 
