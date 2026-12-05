@@ -24,10 +24,12 @@ pub(crate) struct Qwen4Context {
     pub pooled_n: u32,
     pub ple_hist: [i32; 2],
     pub poisoned: bool,
+    pub mrope_pos: *mut u32,
+    pub mrope_cursor: u32,
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<Qwen4Context>() == 72);
+    assert!(core::mem::size_of::<Qwen4Context>() == 88);
     assert!(core::mem::offset_of!(Qwen4Context, n) == 0);
     assert!(core::mem::offset_of!(Qwen4Context, max) == 4);
     assert!(core::mem::offset_of!(Qwen4Context, gdn_state) == 8);
@@ -39,6 +41,8 @@ const _: () = {
     assert!(core::mem::offset_of!(Qwen4Context, pooled_n) == 56);
     assert!(core::mem::offset_of!(Qwen4Context, ple_hist) == 60);
     assert!(core::mem::offset_of!(Qwen4Context, poisoned) == 68);
+    assert!(core::mem::offset_of!(Qwen4Context, mrope_pos) == 72);
+    assert!(core::mem::offset_of!(Qwen4Context, mrope_cursor) == 80);
 };
 
 #[derive(Clone, Copy)]
@@ -72,15 +76,18 @@ fn bytes_of(part: u32, n: u32) -> u64 {
         2 => spec::PLE_CONV_BYTES,
         3 | 4 => ATTENTION_LAYERS * u64::from(n) * cell_bytes(part),
         5 => spec::PLE_HIST_BYTES,
+        6 => u64::from(n) * spec::MROPE_POS_ROW_BYTES,
+        7 => spec::MROPE_CURSOR_BYTES,
         other => panic!(
-            "context state part {other}: want 0 (gdn_state), 1 (gdn_conv), 2 (ple_conv), 3 (kv), 4 (idx_keys) or 5 (ple_hist)"
+            "context state part {other}: want 0 (gdn_state), 1 (gdn_conv), 2 (ple_conv), 3 (kv), 4 (idx_keys), \
+             5 (ple_hist), 6 (mrope_pos) or 7 (mrope_cursor)"
         ),
     }
 }
 
 fn fixed_bytes_of(part: u32) -> u64 {
     assert!(
-        part != 3 && part != 4,
+        part != 3 && part != 4 && part != 6,
         "context state part {part}: its size depends on the token count"
     );
     bytes_of(part, 0)
@@ -134,6 +141,7 @@ mod linked {
         );
         let max = u64::from(max_tokens);
         let pooled_bytes = u64::from(max_tokens / IDX_RATIO) * spec::IDX_ROW_BYTES;
+        let mrope_bytes = max * spec::MROPE_POS_ROW_BYTES;
         let c = unsafe {
             Qwen4Context {
                 n: 0,
@@ -147,6 +155,8 @@ mod linked {
                 pooled_n: 0,
                 ple_hist: [PLE_EOS as i32; 2],
                 poisoned: false,
+                mrope_pos: device(mrope_bytes) as *mut u32,
+                mrope_cursor: 0,
             }
         };
         unsafe {
@@ -154,6 +164,7 @@ mod linked {
             rt::qwen4_rt_memset(c.gdn_state.cast(), 0, spec::GDN_STATE_BYTES);
             rt::qwen4_rt_memset(c.gdn_conv.cast(), 0, spec::GDN_CONV_BYTES);
             rt::qwen4_rt_memset(c.ple_conv.cast(), 0, spec::PLE_CONV_BYTES);
+            rt::qwen4_rt_memset(c.mrope_pos.cast(), 0, mrope_bytes);
         }
         Box::into_raw(Box::new(c)) as *mut c_void
     }
@@ -166,6 +177,7 @@ mod linked {
         for p in [c.gdn_state, c.gdn_conv, c.ple_conv, c.kv, c.idx_keys, c.idx_pooled] {
             unsafe { rt::qwen4_rt_free(p.cast()) };
         }
+        unsafe { rt::qwen4_rt_free(c.mrope_pos.cast()) };
     }
 
     fn fixed(c: &Qwen4Context, part: u32) -> *mut f32 {
@@ -201,6 +213,20 @@ mod linked {
                 };
             }
             5 => unsafe { std::ptr::copy_nonoverlapping(c.ple_hist.as_ptr(), dst as *mut i32, 2) },
+            6 => {
+                if c.n == 0 {
+                    return;
+                }
+                unsafe {
+                    rt::qwen4_rt_memcpy(
+                        dst,
+                        c.mrope_pos.cast(),
+                        u64::from(c.n) * spec::MROPE_POS_ROW_BYTES,
+                        Copy::DeviceToHost as u32,
+                    )
+                };
+            }
+            7 => unsafe { std::ptr::copy_nonoverlapping(&c.mrope_cursor as *const u32, dst as *mut u32, 1) },
             _ => unsafe {
                 rt::qwen4_rt_memcpy(
                     dst,
@@ -216,10 +242,14 @@ mod linked {
         let c = unsafe { context(c) };
         assert!(!c.poisoned, "state write into a poisoned context ({} tokens)", c.n);
         match part {
-            3 | 4 => panic!("state write of part {part} (cells): use cells_write"),
+            3 | 4 | 6 => panic!("state write of part {part} (cells): use cells_write"),
             5 => {
                 assert_eq!(c.n, 0, "a ple_hist write into a context of {} tokens", c.n);
                 unsafe { std::ptr::copy_nonoverlapping(src as *const i32, c.ple_hist.as_mut_ptr(), 2) };
+            }
+            7 => {
+                assert_eq!(c.n, 0, "a mrope_cursor write into a context of {} tokens", c.n);
+                unsafe { std::ptr::copy_nonoverlapping(src as *const u32, &mut c.mrope_cursor as *mut u32, 1) };
             }
             _ => unsafe {
                 rt::qwen4_rt_memcpy(
@@ -247,6 +277,17 @@ mod linked {
             "a cells write of {n} cells into a context of capacity {}",
             c.max
         );
+        if part == 6 {
+            unsafe {
+                rt::qwen4_rt_memcpy(
+                    c.mrope_pos.cast(),
+                    src,
+                    u64::from(n) * spec::MROPE_POS_ROW_BYTES,
+                    Copy::HostToDevice as u32,
+                )
+            };
+            return;
+        }
         let cell = cell_bytes(part);
         let dst = if part == 3 { c.kv } else { c.idx_keys };
         let (n, max) = (u64::from(n), u64::from(c.max));

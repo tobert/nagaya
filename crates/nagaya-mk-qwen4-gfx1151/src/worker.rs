@@ -15,11 +15,12 @@ use crate::context::Qwen4Context;
 use crate::control::{SegmentShape, TapSet};
 use crate::cuts::{ControlTable, Cuts};
 use crate::gpu_host::{self, Host, LaunchKnobs, PassIn};
-use crate::media::LatentOverride;
+use crate::media::{self, DeviceRowSlice, HeldRows, ImageUse, LatentOverride};
 use crate::mtp::MtpSlotState;
 use crate::pass::{Knobs, MtpWeights, Weights};
 use crate::safetensors::ShardedSafetensors;
 use crate::spec::{self, SlotClass};
+use crate::vision::{VisionWeights, VisionWorkspace};
 
 /// Failure kind of `Qwen4Error` (spec 10.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,6 +175,7 @@ pub(crate) struct PassRequest {
     pub control: Vec<Vec<ControlItem>>,
     pub taps: TapSet,
     pub latent_rows: Vec<LatentOverride>,
+    pub images: Vec<ImageUse>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -195,6 +197,8 @@ struct Context {
     restored_kv: u32,
     restored_idx: u32,
     restored_ple: bool,
+    restored_mrope: u32,
+    restored_mrope_cursor: bool,
     mtp: Option<MtpSlotState>,
 }
 
@@ -223,6 +227,10 @@ struct ThreadState {
     _mtp_arena: Option<Arena>,
     mtp_weights: Option<MtpWeights>,
     mtp: bool,
+    _vision_arena: Option<Arena>,
+    vision_weights: Option<VisionWeights>,
+    vision_ws: Option<VisionWorkspace>,
+    held_rows: HeldRows,
     host: Option<Host>,
     contexts: HashMap<u64, Context>,
     next_id: u64,
@@ -323,6 +331,12 @@ enum Command {
         id: u64,
         to: u32,
         reply: mpsc::Sender<Call>,
+    },
+    EncodeImage {
+        grid_h: u32,
+        grid_w: u32,
+        patches: Vec<f32>,
+        reply: mpsc::Sender<Result<Vec<f32>, String>>,
     },
 }
 
@@ -525,6 +539,17 @@ impl Worker {
     pub fn rewind(&self, id: u64, to: u32) -> Call {
         self.ask(|reply| Command::Rewind { id, to, reply })
             .unwrap_or_else(|| Call::Failed("the Qwen4 engine worker stopped; restart the process".to_owned()))
+    }
+
+    pub fn encode_image(&self, grid_h: u32, grid_w: u32, patches: Vec<f32>) -> Result<Vec<f32>, Qwen4Error> {
+        self.ask(|reply| Command::EncodeImage {
+            grid_h,
+            grid_w,
+            patches,
+            reply,
+        })
+        .unwrap_or_else(|| Err("the Qwen4 engine worker stopped; restart the process".to_owned()))
+        .map_err(Qwen4Error::from)
     }
 }
 
@@ -771,6 +796,9 @@ impl ThreadState {
         let text = spec::text_facts(&paths.model_dir).map_err(Qwen4Error::new)?;
         let (arena, ple, weights, arena_bytes) =
             arena::load(&paths.model_dir, &binding, fast_mm).map_err(Qwen4Error::new)?;
+        let (vision_arena, vision_weights, _) =
+            arena::load_vision(&paths.model_dir, &binding).map_err(Qwen4Error::new)?;
+        let vision_ws = unsafe { VisionWorkspace::new(&binding) }.map_err(Qwen4Error::new)?;
         let (mtp_arena, mtp_weights) = if mtp {
             let (ma, mw, _) = arena::load_mtp(&paths.model_dir, &binding, fast_mm).map_err(Qwen4Error::new)?;
             (Some(ma), Some(mw))
@@ -780,6 +808,7 @@ impl ThreadState {
         let deadline = watchdog_deadline(env_text("QWEN4_WATCHDOG_DEADLINE_S").as_deref())?;
         let engine = unsafe { (binding.engine_open)(deadline) };
         if engine.is_null() {
+            unsafe { vision_ws.free(&binding) };
             return Err(Qwen4Error::new("qwen4_engine_open returned no engine"));
         }
         let max_slot_tokens = spec::max_slot_tokens(classes);
@@ -794,6 +823,10 @@ impl ThreadState {
             _mtp_arena: mtp_arena,
             mtp_weights,
             mtp,
+            _vision_arena: Some(vision_arena),
+            vision_weights: Some(vision_weights),
+            vision_ws: Some(vision_ws),
+            held_rows: HeldRows::default(),
             host: Some(host),
             contexts: HashMap::new(),
             next_id: 0,
@@ -846,7 +879,9 @@ impl ThreadState {
             return Err("this engine has no checkpoint to reload".to_owned());
         };
         reload.paths.validate().map_err(|e| e.to_string())?;
-        let need = reload.arena_bytes + if self.mtp { arena::planned_mtp_arena_bytes() } else { 0 };
+        let need = reload.arena_bytes
+            + crate::vision::vision_declared_bytes()
+            + if self.mtp { arena::planned_mtp_arena_bytes() } else { 0 };
         check_memory(need).map_err(|e| e.to_string())?;
         let digest = arena::spot_digest(&reload.paths.model_dir)?;
         if digest != reload.digest {
@@ -863,6 +898,8 @@ impl ThreadState {
                 reload.arena_bytes
             ));
         }
+        let (vision_arena, vision_weights, _) = arena::load_vision(&reload.paths.model_dir, &self.binding)?;
+        let vision_ws = unsafe { VisionWorkspace::new(&self.binding) }?;
         let (mtp_arena, mtp_weights) = if self.mtp {
             let (ma, mw, _) = arena::load_mtp(&reload.paths.model_dir, &self.binding, self.fast_mm)?;
             (Some(ma), Some(mw))
@@ -872,6 +909,10 @@ impl ThreadState {
         self.ple = Some(ple);
         self._arena = Some(arena);
         self.weights = Some(weights);
+        self._vision_arena = Some(vision_arena);
+        self.vision_weights = Some(vision_weights);
+        self.vision_ws = Some(vision_ws);
+        self.held_rows.forget();
         self._mtp_arena = mtp_arena;
         self.mtp_weights = mtp_weights;
         self.run_load_canary();
@@ -890,6 +931,12 @@ impl ThreadState {
                 self.contexts.len()
             ));
         }
+        if let Some(ws) = self.vision_ws.take() {
+            unsafe { ws.free(&self.binding) };
+        }
+        self.vision_weights = None;
+        self._vision_arena = None;
+        self.held_rows.forget();
         self.mtp_weights = None;
         self._mtp_arena = None;
         self.weights = None;
@@ -1031,6 +1078,14 @@ impl ThreadState {
             Command::Rewind { id, to, reply } => {
                 let _ = reply.send(self.rewind(id, to));
             }
+            Command::EncodeImage {
+                grid_h,
+                grid_w,
+                patches,
+                reply,
+            } => {
+                let _ = reply.send(self.encode_image(grid_h, grid_w, &patches));
+            }
         }
     }
 
@@ -1154,6 +1209,7 @@ impl ThreadState {
                 control: vec![Vec::new(); call.lens.len()],
                 taps: TapSet::default(),
                 latent_rows: Vec::new(),
+                images: Vec::new(),
             };
             let reply = self.pass(request).map_err(|problem| {
                 format!(
@@ -1222,6 +1278,8 @@ impl ThreadState {
                     restored_kv: 0,
                     restored_idx: 0,
                     restored_ple: false,
+                    restored_mrope: 0,
+                    restored_mrope_cursor: false,
                     mtp: None,
                 },
             );
@@ -1251,9 +1309,11 @@ impl ThreadState {
             3 => u64::from(n) * spec::KV_ROW_BYTES,
             4 => u64::from(n) * spec::IDX_ROW_BYTES,
             5 => spec::PLE_HIST_BYTES,
+            6 => u64::from(n) * spec::MROPE_POS_ROW_BYTES,
+            7 => spec::MROPE_CURSOR_BYTES,
             other => {
                 return Err(Call::Refused(format!(
-                    "the Qwen4 engine has no part {other}; use a part from 0 to 5"
+                    "the Qwen4 engine has no part {other}; use a part from 0 to 7"
                 )));
             }
         };
@@ -1304,7 +1364,7 @@ impl ThreadState {
                 }
                 Call::Ok
             }
-            3 | 4 => Call::Refused(format!("part {part} is cells; use cells_write with the row count")),
+            3 | 4 | 6 => Call::Refused(format!("part {part} is cells; use cells_write with the row count")),
             5 => {
                 if poisoned {
                     return Call::Refused(POISONED.to_owned());
@@ -1344,7 +1404,35 @@ impl ThreadState {
                 }
                 Call::Ok
             }
-            other => Call::Refused(format!("the Qwen4 engine has no part {other}; use a part from 0 to 5")),
+            7 => {
+                if poisoned {
+                    return Call::Refused(POISONED.to_owned());
+                }
+                if n != 0 || !owns_kv {
+                    return Call::Refused(format!(
+                        "mrope_cursor needs an empty context that owns its K/V; this one has {n} tokens and owns_kv={owns_kv}"
+                    ));
+                }
+                if bytes.len() as u64 != spec::MROPE_CURSOR_BYTES {
+                    return Call::Refused(format!(
+                        "mrope_cursor holds {} bytes; the write has {}",
+                        spec::MROPE_CURSOR_BYTES,
+                        bytes.len()
+                    ));
+                }
+                unsafe { (self.binding.state_write)(self.engine, ptr, part, bytes.as_ptr()) };
+                if unsafe { (self.binding.ctx_poisoned)(ptr) } {
+                    return Call::Failed("the write poisoned the context".to_owned());
+                }
+                if let Some(context) = self.contexts.get_mut(&id) {
+                    context.restored_mrope_cursor = true;
+                    if let Some(mtp) = context.mtp.as_mut() {
+                        mtp.window = None;
+                    }
+                }
+                Call::Ok
+            }
+            other => Call::Refused(format!("the Qwen4 engine has no part {other}; use a part from 0 to 7")),
         }
     }
 
@@ -1365,9 +1453,10 @@ impl ThreadState {
         let row = match part {
             3 => spec::KV_ROW_BYTES,
             4 => spec::IDX_ROW_BYTES,
+            6 => spec::MROPE_POS_ROW_BYTES,
             other => {
                 return Call::Refused(format!(
-                    "the Qwen4 engine has cells only in parts 3 and 4, not {other}; use part 3 or 4"
+                    "the Qwen4 engine has cells only in parts 3, 4, and 6, not {other}; use part 3, 4, or 6"
                 ));
             }
         };
@@ -1391,10 +1480,11 @@ impl ThreadState {
             return Call::Failed("the cells write poisoned the context".to_owned());
         }
         if let Some(context) = self.contexts.get_mut(&id) {
-            if part == 3 {
-                context.restored_kv = n;
-            } else {
-                context.restored_idx = n;
+            match part {
+                3 => context.restored_kv = n,
+                4 => context.restored_idx = n,
+                6 => context.restored_mrope = n,
+                _ => {}
             }
             if let Some(mtp) = context.mtp.as_mut() {
                 mtp.window = None;
@@ -1413,7 +1503,13 @@ impl ThreadState {
         let poisoned = unsafe { (self.binding.ctx_poisoned)(ptr) };
         let current = unsafe { (self.binding.ctx_n)(ptr) };
         let owns_kv = unsafe { (self.binding.ctx_owns_kv)(ptr) };
-        let restored = (context.restored_kv, context.restored_idx, context.restored_ple);
+        let restored = (
+            context.restored_kv,
+            context.restored_idx,
+            context.restored_ple,
+            context.restored_mrope,
+            context.restored_mrope_cursor,
+        );
         if poisoned {
             return Call::Refused(POISONED.to_owned());
         }
@@ -1425,10 +1521,10 @@ impl ThreadState {
         if n == 0 || n > capacity {
             return Call::Refused(format!("set_n({n}) is not in 1..=the capacity {capacity}"));
         }
-        if restored != (n, n, true) {
+        if restored != (n, n, true, n, true) {
             return Call::Refused(format!(
-                "set_n({n}): K/V written for {} cells, index keys for {}, PLE history written={}",
-                restored.0, restored.1, restored.2
+                "set_n({n}): K/V={}, idx_keys={}, ple_hist={}, mrope_pos={}, mrope_cursor={}",
+                restored.0, restored.1, restored.2, restored.3, restored.4
             ));
         }
         unsafe { (self.binding.set_n)(self.engine, ptr, n) };
@@ -1446,6 +1542,8 @@ impl ThreadState {
             context.restored_kv = 0;
             context.restored_idx = 0;
             context.restored_ple = false;
+            context.restored_mrope = 0;
+            context.restored_mrope_cursor = false;
             if let Some(mtp) = context.mtp.as_mut() {
                 mtp.reset(n);
             }
@@ -1479,6 +1577,8 @@ impl ThreadState {
                         restored_kv: 0,
                         restored_idx: 0,
                         restored_ple: false,
+                        restored_mrope: 0,
+                        restored_mrope_cursor: false,
                         mtp,
                     },
                 );
@@ -1590,10 +1690,80 @@ impl ThreadState {
             let context = self.contexts.get_mut(&id).expect("checked above");
             let main_ctx = unsafe { &*(context.ptr as *const Qwen4Context) };
             let mtp = context.mtp.as_mut().expect("checked above");
-            verify_meta = Some((main_ctx.n, main_ctx.ple_hist, mtp.has_last_h, mtp.ctx.n, mtp.base));
+            verify_meta = Some((
+                main_ctx.n,
+                main_ctx.ple_hist,
+                main_ctx.mrope_cursor,
+                mtp.has_last_h,
+                mtp.ctx.n,
+                mtp.base,
+            ));
             unsafe { mtp.save_pre_verify(&self.binding, main_ctx) };
             if total > 1 {
                 rewind = Some(mtp.mid_targets());
+            }
+        }
+
+        // Run the 27-layer ViT for any image spans (with HeldRows cache) and stage slices into `"vis_rows"`.
+        let mut device_rows: Vec<DeviceRowSlice> = Vec::with_capacity(request.images.len());
+        let mut mrope: Vec<(Vec<[u32; 3]>, u32)> = Vec::new();
+        if !request.images.is_empty() {
+            let (Some(host), Some(vis_w), Some(vis_ws)) = (
+                self.host.as_mut(),
+                self.vision_weights.as_ref(),
+                self.vision_ws.as_mut(),
+            ) else {
+                return Err(problem(
+                    "this Qwen4 engine has no loaded vision tower; open a handle first".to_owned(),
+                ));
+            };
+            let vis_rows_buf = host.scratch(
+                &self.binding,
+                "vis_rows",
+                spec::MAX_PASS_TOKENS as usize * spec::EMBD as usize,
+            );
+            for img in &request.images {
+                if !self.held_rows.holds(img.grid, img.hash)
+                    && let Err(e) = unsafe {
+                        vis_ws.run(
+                            &self.binding,
+                            vis_w,
+                            img.grid.patch_h(),
+                            img.grid.patch_w(),
+                            &img.patches,
+                            self.fast_mm,
+                        )
+                    }
+                {
+                    self.held_rows.forget();
+                    return Err(problem(e));
+                }
+                let count = img.take_end - img.take_start;
+                let embd = spec::EMBD as usize;
+                unsafe {
+                    let src = vis_ws.held_out.add(img.take_start as usize * embd);
+                    let dst = vis_rows_buf.add(img.pass_row_start as usize * embd);
+                    (self.binding.rt_memcpy)(
+                        dst.cast(),
+                        src.cast(),
+                        (count as u64) * (embd as u64) * 4,
+                        crate::context::Copy::DeviceToDevice as u32,
+                    );
+                }
+                device_rows.push(DeviceRowSlice {
+                    pass_row_start: img.pass_row_start,
+                    count,
+                });
+            }
+            mrope.reserve(count);
+            for i in 0..count {
+                let seg_imgs: Vec<&ImageUse> = request.images.iter().filter(|im| im.segment == i).collect();
+                let start_cursor = unsafe { (*(pointers[i] as *const Qwen4Context)).mrope_cursor };
+                mrope.push(media::compute_mrope_positions(
+                    request.lens[i] as usize,
+                    start_cursor,
+                    &seg_imgs,
+                ));
             }
         }
 
@@ -1611,6 +1781,8 @@ impl ThreadState {
             buffer,
             cuts.as_mut(),
             &request.latent_rows,
+            &device_rows,
+            &mrope,
             request.all_logit_rows,
             rewind,
         ) {
@@ -1681,12 +1853,20 @@ impl ThreadState {
                     }
                     mtp.has_last_h = true;
                     if is_verify
-                        && let Some((base, prev_ple_hist, prev_has_last_h, prev_mtp_n, prev_mtp_base)) = verify_meta
+                        && let Some((
+                            base,
+                            prev_ple_hist,
+                            prev_mrope_cursor,
+                            prev_has_last_h,
+                            prev_mtp_n,
+                            prev_mtp_base,
+                        )) = verify_meta
                     {
                         mtp.window = Some(crate::mtp::VerifyWindow {
                             base,
                             end: base + total,
                             prev_ple_hist,
+                            prev_mrope_cursor,
                             tokens: request.tokens.clone(),
                             prev_has_last_h,
                             prev_mtp_n,
@@ -1971,6 +2151,7 @@ impl ThreadState {
             main_ctx.n = to;
             main_ctx.pooled_n = to / spec::IDX_COMPRESS_RATIO;
             main_ctx.ple_hist = win.ple_hist_at(to);
+            main_ctx.mrope_cursor = win.prev_mrope_cursor + (to - win.base);
             if kept == 0 {
                 mtp.has_last_h = win.prev_has_last_h;
                 mtp.base = win.prev_mtp_base;
@@ -2003,6 +2184,25 @@ impl ThreadState {
             }
         }
         Call::Ok
+    }
+
+    fn encode_image(&mut self, grid_h: u32, grid_w: u32, patches: &[f32]) -> Result<Vec<f32>, String> {
+        let (Some(vis_w), Some(vis_ws)) = (self.vision_weights.as_ref(), self.vision_ws.as_mut()) else {
+            return Err("vision tower is not loaded".to_owned());
+        };
+        self.held_rows.forget();
+        let out_ptr = unsafe { vis_ws.run(&self.binding, vis_w, grid_h, grid_w, patches, self.fast_mm) }?;
+        let t_img = (grid_h as usize * grid_w as usize) / 4;
+        let mut out = vec![0.0f32; t_img * spec::EMBD as usize];
+        unsafe {
+            (self.binding.rt_memcpy)(
+                out.as_mut_ptr().cast(),
+                out_ptr.cast(),
+                std::mem::size_of_val(out.as_slice()) as u64,
+                crate::context::Copy::DeviceToHost as u32,
+            );
+        }
+        Ok(out)
     }
 
     fn plan_cuts(&self, request: &PassRequest) -> Result<Option<Cuts>, String> {
@@ -2053,15 +2253,18 @@ impl ThreadState {
     }
 
     fn run_pass(&mut self, segments: &[Qwen4Segment], logits: Option<&mut [f32]>) -> Result<f64, PassStop> {
-        self.run_pass_cut(segments, logits, None, &[], false, None)
+        self.run_pass_cut(segments, logits, None, &[], &[], &[], false, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_pass_cut(
         &mut self,
         segments: &[Qwen4Segment],
         logits: Option<&mut [f32]>,
         cuts: Option<&mut Cuts>,
         latent_rows: &[LatentOverride],
+        device_rows: &[DeviceRowSlice],
+        mrope: &[(Vec<[u32; 3]>, u32)],
         all_logit_rows: bool,
         rewind: Option<crate::pass::RewindTargets>,
     ) -> Result<f64, PassStop> {
@@ -2100,6 +2303,8 @@ impl ThreadState {
             launch,
             cuts,
             latent_rows,
+            device_rows,
+            mrope,
             all_logit_rows,
             rewind,
         };

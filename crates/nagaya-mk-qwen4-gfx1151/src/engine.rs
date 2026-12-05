@@ -10,7 +10,7 @@ use nagaya_abi::{
 
 use crate::canary::CanaryCheck;
 use crate::control::{self, TapSet};
-use crate::media::{self, LatentOverride};
+use crate::media::{self, ImageUse, LatentOverride};
 use crate::spec::{self, SlotClass};
 use crate::worker::{Call, ClassReading, PassProblem, PassRequest, Qwen4Error, Qwen4Paths, Worker, start};
 
@@ -191,6 +191,12 @@ impl Qwen4Engine {
         &self.readings
     }
 
+    /// Run the 27-layer GPU vision tower (`model.visual.*`) on `[grid_h * grid_w, 1536]` f32 patch rows,
+    /// returning `[grid_h * grid_w / 4, 2048]` f32 merged image embeddings (for tests and oracle gating).
+    pub fn encode_image(&self, grid_h: u32, grid_w: u32, patches: Vec<f32>) -> Result<Vec<f32>, Qwen4Error> {
+        self.worker.encode_image(grid_h, grid_w, patches)
+    }
+
     fn failed(&mut self, message: String) -> PassError {
         self.last_error = Some(message.clone());
         refused(message)
@@ -360,6 +366,7 @@ struct PassPlan {
     control: Vec<Vec<ControlItem>>,
     taps: TapSet,
     latent_rows: Vec<LatentOverride>,
+    images: Vec<ImageUse>,
 }
 
 impl PassPlan {
@@ -433,16 +440,24 @@ fn plan_pass(
             None => {
                 if !segment.meta.is_empty() {
                     return Err(refused(format!(
-                        "segment {index} has {} metadata bytes with Tokens input; send TokensAndRows with latent rows or empty metadata",
+                        "segment {index} has {} metadata bytes with Tokens input; send TokensAndRows with image/latent rows or empty metadata",
                         segment.meta.len()
+                    )));
+                }
+                if let Some(pos) = segment_tokens.iter().position(|&t| t == media::IMAGE_PLACEHOLDER) {
+                    return Err(refused(format!(
+                        "segment {index} position {} holds image placeholder {} with no image rows; send TokensAndRows",
+                        context.n + pos as u64,
+                        media::IMAGE_PLACEHOLDER
                     )));
                 }
             }
             Some(rows) => {
-                let overrides =
-                    media::parse_latent_segment(index, context.n, segment_tokens, &segment.meta, rows, pass_row_base)
+                let parsed =
+                    media::parse_segment_media(index, context.n, segment_tokens, &segment.meta, rows, pass_row_base)
                         .map_err(refused)?;
-                plan.latent_rows.extend(overrides);
+                plan.latent_rows.extend(parsed.latent_rows);
+                plan.images.extend(parsed.images);
             }
         }
         for token in segment_tokens {
@@ -550,6 +565,7 @@ impl Engine for Qwen4Engine {
             control: plan.control,
             taps: plan.taps,
             latent_rows: plan.latent_rows,
+            images: plan.images,
         }) {
             Ok(reply) => reply,
             Err(PassProblem { message, poison }) => {

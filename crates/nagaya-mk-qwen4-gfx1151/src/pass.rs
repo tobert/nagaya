@@ -1125,6 +1125,7 @@ impl Builder<'_> {
                 iq_out: iqo.wrapping_add(r * (IDX_HEADS * IDX_DIM) as usize),
                 kv_cache: kv,
                 ik_cache: ikc,
+                mrope_pos: c.mrope_pos,
             };
             prep.push(pr);
 
@@ -1146,6 +1147,7 @@ impl Builder<'_> {
                 block_topk_max: topk,
                 pooled: pkc,
                 pool_b0: c.pooled_n,
+                mrope_pos: c.mrope_pos,
             };
             let new_blocks = (p0 + ti) / IDX_RATIO > c.pooled_n;
             if new_blocks {
@@ -1221,6 +1223,7 @@ pub(crate) fn pool_stages(w: &Weights, c: &Qwen4Context, inv_freq: *const f32) -
             block_topk_max: 0,
             pooled: c.idx_pooled.wrapping_add(ai * max_nb as usize * IDX_DIM as usize),
             pool_b0: 0,
+            mrope_pos: c.mrope_pos,
         };
         stages.push(pl);
     }

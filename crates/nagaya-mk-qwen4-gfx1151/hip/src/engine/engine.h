@@ -25,6 +25,8 @@ struct Context {
   uint32_t pooled_n = 0;
   int32_t ple_hist[2] = {int32_t(model::kPleEos), int32_t(model::kPleEos)};
   bool poisoned = false;
+  uint32_t *mrope_pos = nullptr;  // [max][3] (T, H, W)
+  uint32_t mrope_cursor = 0;
 };
 
 const void *mega_kernel();

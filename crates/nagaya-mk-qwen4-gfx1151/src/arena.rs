@@ -93,6 +93,8 @@ enum LoadSource {
         rows: usize,
         cols: usize,
     },
+    /// Raw BF16 bytes copied verbatim without 2D shape restriction (1D biases/norms, 5D patch_embed).
+    Bf16Bytes(String),
     /// BF16 tensor converted to F32 with `+1.0` baked in (norms).
     Bf16PlusOneF32(String),
     /// BF16 tensor converted to F32 verbatim (conv1d, dt_bias, linear_attn.norm).
@@ -570,6 +572,99 @@ fn build_plan() -> (Vec<EntryPlan>, u64) {
 /// Deterministic byte size of the sealed Qwen4 weight arena (no I/O or GPU required).
 pub fn planned_arena_bytes() -> u64 {
     build_plan().1
+}
+
+fn build_vision_plan() -> (Vec<EntryPlan>, u64) {
+    use crate::vision::{VIS_DEPTH, VIS_DIM, VIS_MERGER_DIM, VIS_MLP, VIS_OUT_DIM, VIS_PATCH_DIM, VIS_POS_ENTRIES};
+    let mut entries = Vec::with_capacity(340);
+    let mut push_bf16 = |key: String, src_name: String, elems: usize| {
+        let bytes = (elems * 2) as u64;
+        entries.push(EntryPlan {
+            name: key,
+            kind: WTYPE_BF16,
+            ne: [elems as u64, 1, 1],
+            row_bytes: bytes,
+            bytes,
+            offset: 0,
+            src: LoadSource::Bf16Bytes(src_name),
+        });
+    };
+    push_bf16(
+        "patch_w".to_owned(),
+        "model.visual.patch_embed.proj.weight".to_owned(),
+        VIS_DIM * VIS_PATCH_DIM,
+    );
+    push_bf16(
+        "patch_b".to_owned(),
+        "model.visual.patch_embed.proj.bias".to_owned(),
+        VIS_DIM,
+    );
+    push_bf16(
+        "pos_embed".to_owned(),
+        "model.visual.pos_embed.weight".to_owned(),
+        VIS_POS_ENTRIES * VIS_DIM,
+    );
+    for l in 0..VIS_DEPTH {
+        let lp = format!("model.visual.blocks.{l}.");
+        for (short, suffix, elems) in [
+            ("norm1_w", "norm1.weight", VIS_DIM),
+            ("norm1_b", "norm1.bias", VIS_DIM),
+            ("qkv_w", "attn.qkv.weight", 3 * VIS_DIM * VIS_DIM),
+            ("qkv_b", "attn.qkv.bias", 3 * VIS_DIM),
+            ("proj_w", "attn.proj.weight", VIS_DIM * VIS_DIM),
+            ("proj_b", "attn.proj.bias", VIS_DIM),
+            ("norm2_w", "norm2.weight", VIS_DIM),
+            ("norm2_b", "norm2.bias", VIS_DIM),
+            ("fc1_w", "mlp.linear_fc1.weight", VIS_MLP * VIS_DIM),
+            ("fc1_b", "mlp.linear_fc1.bias", VIS_MLP),
+            ("fc2_w", "mlp.linear_fc2.weight", VIS_DIM * VIS_MLP),
+            ("fc2_b", "mlp.linear_fc2.bias", VIS_DIM),
+        ] {
+            push_bf16(format!("b{l}.{short}"), format!("{lp}{suffix}"), elems);
+        }
+    }
+    push_bf16(
+        "merger_norm_w".to_owned(),
+        "model.visual.merger.norm.weight".to_owned(),
+        VIS_DIM,
+    );
+    push_bf16(
+        "merger_norm_b".to_owned(),
+        "model.visual.merger.norm.bias".to_owned(),
+        VIS_DIM,
+    );
+    push_bf16(
+        "merger_fc1_w".to_owned(),
+        "model.visual.merger.linear_fc1.weight".to_owned(),
+        VIS_MERGER_DIM * VIS_MERGER_DIM,
+    );
+    push_bf16(
+        "merger_fc1_b".to_owned(),
+        "model.visual.merger.linear_fc1.bias".to_owned(),
+        VIS_MERGER_DIM,
+    );
+    push_bf16(
+        "merger_fc2_w".to_owned(),
+        "model.visual.merger.linear_fc2.weight".to_owned(),
+        VIS_OUT_DIM * VIS_MERGER_DIM,
+    );
+    push_bf16(
+        "merger_fc2_b".to_owned(),
+        "model.visual.merger.linear_fc2.bias".to_owned(),
+        VIS_OUT_DIM,
+    );
+
+    let mut offset = DATA_ALIGN;
+    for e in &mut entries {
+        e.offset = offset;
+        offset = round_up(offset + e.bytes, ALIGN);
+    }
+    (entries, offset)
+}
+
+/// Deterministic byte size of the sealed Qwen4 vision weight arena (`model.visual.*`, ~0.83 GiB).
+pub fn planned_vision_arena_bytes() -> u64 {
+    build_vision_plan().1
 }
 
 fn build_mtp_plan() -> (Vec<EntryPlan>, u64) {
@@ -1292,6 +1387,57 @@ pub(crate) fn load_mtp(dir: &Path, binding: &Binding, fast_mm: bool) -> Result<(
     Ok((arena, weights, total_bytes))
 }
 
+/// Load `model.visual.*` weights (~0.83 GiB raw BF16) into their own sealed memfd arena.
+pub(crate) fn load_vision(dir: &Path, binding: &Binding) -> Result<(Arena, crate::vision::VisionWeights, u64), String> {
+    use crate::vision::{VIS_DEPTH, VisionBlockWeights, VisionWeights};
+    let st = ShardedSafetensors::open_dir(dir).map_err(|e| e.to_string())?;
+    let (entries, total_bytes) = build_vision_plan();
+    let (arena, map) = load_entries_into_arena(
+        &st,
+        binding,
+        "qwen4-vision-weights",
+        "vision weights",
+        entries,
+        total_bytes,
+        false,
+    )?;
+    let get = |k: &str| -> Result<*const u16, String> {
+        map.get(k)
+            .map(|t| t.d as *const u16)
+            .ok_or_else(|| format!("missing vision arena entry `{k}`"))
+    };
+    let mut blocks = Vec::with_capacity(VIS_DEPTH);
+    for l in 0..VIS_DEPTH {
+        blocks.push(VisionBlockWeights {
+            norm1_w: get(&format!("b{l}.norm1_w"))?,
+            norm1_b: get(&format!("b{l}.norm1_b"))?,
+            qkv_w: get(&format!("b{l}.qkv_w"))?,
+            qkv_b: get(&format!("b{l}.qkv_b"))?,
+            proj_w: get(&format!("b{l}.proj_w"))?,
+            proj_b: get(&format!("b{l}.proj_b"))?,
+            norm2_w: get(&format!("b{l}.norm2_w"))?,
+            norm2_b: get(&format!("b{l}.norm2_b"))?,
+            fc1_w: get(&format!("b{l}.fc1_w"))?,
+            fc1_b: get(&format!("b{l}.fc1_b"))?,
+            fc2_w: get(&format!("b{l}.fc2_w"))?,
+            fc2_b: get(&format!("b{l}.fc2_b"))?,
+        });
+    }
+    let weights = VisionWeights {
+        patch_w: get("patch_w")?,
+        patch_b: get("patch_b")?,
+        pos_embed: get("pos_embed")?,
+        blocks,
+        merger_norm_w: get("merger_norm_w")?,
+        merger_norm_b: get("merger_norm_b")?,
+        merger_fc1_w: get("merger_fc1_w")?,
+        merger_fc1_b: get("merger_fc1_b")?,
+        merger_fc2_w: get("merger_fc2_w")?,
+        merger_fc2_b: get("merger_fc2_b")?,
+    };
+    Ok((arena, weights, total_bytes))
+}
+
 fn fill_entry(
     st: &ShardedSafetensors,
     src: &LoadSource,
@@ -1361,6 +1507,18 @@ fn fill_entry(
             } else {
                 f.read_exact_at(dst, byte_off).map_err(|e| format!("read {name}: {e}"))
             }
+        }
+        LoadSource::Bf16Bytes(name) => {
+            let info = st.get(name).ok_or_else(|| format!("missing tensor {name}"))?;
+            if info.dtype != TensorDtype::Bf16 || info.n_bytes() as usize != dst.len() {
+                return Err(format!(
+                    "{name}: expected BF16 ({} B), got {:?} ({} B)",
+                    dst.len(),
+                    info.dtype,
+                    info.n_bytes()
+                ));
+            }
+            st.read_tensor_into(name, dst).map_err(|e| e.to_string())
         }
         LoadSource::Bf16PlusOneF32(name) => {
             let info = st.get(name).ok_or_else(|| format!("missing tensor {name}"))?;

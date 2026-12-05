@@ -152,7 +152,7 @@ impl FamilyRegistry {
         });
         #[cfg(feature = "hip")]
         registry.register("qwen38", open_qwen38);
-        registry.register(nagaya_mk_qwen4_gfx1151::spec::FAMILY, crate::qwen4::open_family);
+        registry.register_with_objects(nagaya_mk_qwen4_gfx1151::spec::FAMILY, crate::qwen4::open_family_with);
         #[cfg(feature = "xe")]
         registry.register(nagaya_mk_gemma4_bmg::spec::FAMILY, crate::gemma4::open_family);
         #[cfg(feature = "xe")]

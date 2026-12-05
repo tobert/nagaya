@@ -281,10 +281,18 @@ fn context_tokens<'a>(input: &DecisionInput<'a>) -> &'a [u32] {
     }
 }
 
-fn context_messages(input: &DecisionInput<'_>) -> (Vec<Value>, Option<Vec<Value>>) {
+fn context_messages(input: &DecisionInput<'_>) -> Result<(Vec<Value>, Option<Vec<Value>>), FamilyError> {
     match input.context {
-        Some((c, _)) => (c.messages.iter().map(message_value).collect(), tools_value(&c.tools)),
-        None => (Vec::new(), None),
+        Some((c, _)) => {
+            let msgs = c
+                .messages
+                .iter()
+                .enumerate()
+                .map(|(i, m)| message_value(m, i))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((msgs, tools_value(&c.tools)))
+        }
+        None => Ok((Vec::new(), None)),
     }
 }
 
@@ -308,7 +316,7 @@ fn plain_plan(family: &Qwen4Family, input: &DecisionInput<'_>) -> Result<Box<dyn
     // Match the context's own thinking effort so the prepended system instruction stays identical and the read
     // extends the context's tokens; then append a closed-thinking assistant turn (`<think></think>`) for the read.
     let context_thinking = input.context.is_some_and(|(c, _)| c.thinking);
-    let (mut messages, tools) = context_messages(input);
+    let (mut messages, tools) = context_messages(input)?;
     messages.push(turn_value("user", &spec.text));
     messages.push(turn_value("user", &case_turn));
     let mut segs = Qwen4ChatEncoder::encode(&messages, tools.as_deref(), encode_options(context_thinking, false))
@@ -442,7 +450,7 @@ fn queue_plan(
             .expect("check_queue_schema found the property")
     });
 
-    let (mut messages, tools) = context_messages(input);
+    let (mut messages, tools) = context_messages(input)?;
     messages.push(turn_value("tool", input.case));
     let mut segs =
         Qwen4ChatEncoder::encode(&messages, tools.as_deref(), encode_options(c.thinking, false)).map_err(refusal)?;

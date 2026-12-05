@@ -19,9 +19,18 @@ __device__ inline void rope_pair(float &a, float &b, float c, float s) {
   b = nb;
 }
 
+__device__ inline int mrope_coord(const uint32_t *mrope_pos, uint32_t pos, uint32_t lane) {
+  if (!mrope_pos) return int(pos);
+  // Interleaved mrope_section = [11, 11, 10] across 32 rotary pairs:
+  // H: lane % 3 == 1 (11 lanes), W: lane % 3 == 2 && lane < 30 (10 lanes), T: remaining 11 lanes.
+  const uint32_t rem = lane % 3u;
+  const uint32_t ax = (rem == 1u) ? 1u : ((rem == 2u && lane < 30u) ? 2u : 0u);
+  return int(mrope_pos[uint64_t(pos) * 3u + ax]);
+}
+
 template <uint32_t D>
-__device__ inline void norm_rope_lane(const float *in, float *out, const float *gamma, uint32_t lane, int pos,
-                                      const float *inv_freq) {
+__device__ inline void norm_rope_lane(const float *in, float *out, const float *gamma, uint32_t lane, uint32_t pos,
+                                      const float *inv_freq, const uint32_t *mrope_pos) {
   static_assert(D % kWave == 0 && D >= model::kRopeDims, "D must be a multiple of kWave and cover the rope dims");
   constexpr uint32_t kPl = D / kWave;
   float local[kPl];
@@ -34,7 +43,7 @@ __device__ inline void norm_rope_lane(const float *in, float *out, const float *
   const float r = 1.0f / sqrtf(ss / float(D) + model::kRmsEps);
 #pragma unroll
   for (uint32_t j = 0; j < kPl; ++j) local[j] *= r * gamma[lane + kWave * j];
-  const float freq = float(pos) * inv_freq[lane];
+  const float freq = float(mrope_coord(mrope_pos, pos, lane)) * inv_freq[lane];
   rope_pair(local[0], local[1], cosf(freq), sinf(freq));
 #pragma unroll
   for (uint32_t j = 0; j < kPl; ++j) out[lane + kWave * j] = local[j];
@@ -57,6 +66,7 @@ struct AttnPrepArgs {
   float *iq_out;           // [T, 4*128]
   float *kv_cache;         // [(p0+T)][2][2][256]
   float *ik_cache;         // [(p0+T)][128]
+  const uint32_t *mrope_pos;  // [max][3] or null (1D fallback)
 };
 
 // 16 Q + 2 K + 2 V + 4 index-Q + 1 raw index-K = 25 units per token.
@@ -66,13 +76,13 @@ __device__ inline void attn_prep_item(const AttnPrepArgs &a, uint32_t linear) {
   const uint32_t tok = linear / kAttnPrepUnits, unit = linear % kAttnPrepUnits;
   if (tok >= a.t) return;
   const uint32_t lane = thread_id() % kWave;
-  const int pos = int(a.p0 + tok);
+  const uint32_t pos = a.p0 + tok;
   constexpr uint32_t kHd = model::kHeadDim, kId = model::kIdxDim;
   if (unit < model::kHeads) {
     const uint32_t h = unit;
     const float *qin = a.q_raw + (uint64_t(tok) * model::kHeads + h) * 2 * kHd;
     float *qout = a.q_out + (uint64_t(tok) * model::kHeads + h) * kHd;
-    norm_rope_lane<kHd>(qin, qout, a.q_gamma, lane, pos, a.inv_freq);
+    norm_rope_lane<kHd>(qin, qout, a.q_gamma, lane, pos, a.inv_freq, a.mrope_pos);
     float *gout = a.gate_out + (uint64_t(tok) * model::kHeads + h) * kHd;
 #pragma unroll
     for (uint32_t j = 0; j < kHd / kWave; ++j) gout[lane + kWave * j] = qin[kHd + lane + kWave * j];
@@ -80,7 +90,7 @@ __device__ inline void attn_prep_item(const AttnPrepArgs &a, uint32_t linear) {
     const uint32_t kh = unit - model::kHeads;
     const float *kin = a.k_raw + (uint64_t(tok) * model::kKvHeads + kh) * kHd;
     float *kcache = a.kv_cache + ((uint64_t(pos) * 2 + 0) * model::kKvHeads + kh) * kHd;
-    norm_rope_lane<kHd>(kin, kcache, a.k_gamma, lane, pos, a.inv_freq);
+    norm_rope_lane<kHd>(kin, kcache, a.k_gamma, lane, pos, a.inv_freq, a.mrope_pos);
   } else if (unit < model::kHeads + 2 * model::kKvHeads) {
     const uint32_t vh = unit - (model::kHeads + model::kKvHeads);
     const float *vin = a.v_raw + (uint64_t(tok) * model::kKvHeads + vh) * kHd;
@@ -91,7 +101,7 @@ __device__ inline void attn_prep_item(const AttnPrepArgs &a, uint32_t linear) {
     const uint32_t ih = unit - (model::kHeads + 2 * model::kKvHeads);
     const float *iqin = a.iq_raw + (uint64_t(tok) * model::kIdxHeads + ih) * kId;
     float *iqout = a.iq_out + (uint64_t(tok) * model::kIdxHeads + ih) * kId;
-    norm_rope_lane<kId>(iqin, iqout, a.idxq_gamma, lane, pos, a.inv_freq);
+    norm_rope_lane<kId>(iqin, iqout, a.idxq_gamma, lane, pos, a.inv_freq, a.mrope_pos);
   } else {
     const float *ikin = a.ik_raw + uint64_t(tok) * kId;
     float *ikcache = a.ik_cache + uint64_t(pos) * kId;
@@ -125,6 +135,7 @@ struct AttnSelectArgs {
   uint32_t max_nb, max_sel, block_topk_max;
   float *pooled;            // [max_nb][128] or null
   uint32_t pool_b0;
+  const uint32_t *mrope_pos;  // [max][3] or null (1D fallback)
 };
 
 __device__ __attribute__((always_inline)) inline uint32_t attn_score_key(float s) {
@@ -248,7 +259,7 @@ __device__ __attribute__((always_inline)) inline void attn_pool_block(const Attn
   const float r = 1.0f / sqrtf(ss / float(kId) + model::kRmsEps);
 #pragma unroll
   for (uint32_t j = 0; j < kPoolPl; ++j) pooled[j] *= r * a.idxk_gamma[lane + kWave * j];
-  const float freq = float(base) * a.inv_freq[lane];
+  const float freq = float(mrope_coord(a.mrope_pos, base, lane)) * a.inv_freq[lane];
   rope_pair(pooled[0], pooled[1], cosf(freq), sinf(freq));
 }
 

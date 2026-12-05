@@ -19,7 +19,14 @@ const WARNINGS_AND_FLOATS: &[&str] = &[
 ];
 const HIP_DEFINES: &[&str] = &["-DUSE_PROF_API=1", "-D__HIP_PLATFORM_AMD__=1", "-D__HIP_ROCclr__=1"];
 
-const ENGINE_UNITS: &[&str] = &["engine.hip", "mega.hip", "extern.hip", "round.hip", "control.hip"];
+const ENGINE_UNITS: &[&str] = &[
+    "engine.hip",
+    "mega.hip",
+    "extern.hip",
+    "round.hip",
+    "control.hip",
+    "vision.hip",
+];
 const OBJECT_TO_STDOUT: &[&str] = &["-o", "-"];
 
 struct Unit {

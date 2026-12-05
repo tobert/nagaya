@@ -65,6 +65,8 @@ pub(crate) struct VerifyWindow {
     pub end: u32,
     /// `ple_hist` immediately before the verify pass.
     pub prev_ple_hist: [i32; 2],
+    /// `mrope_cursor` immediately before the verify pass.
+    pub prev_mrope_cursor: u32,
     /// Tokens fed by the verify pass (`1..=MAX_VERIFY_ROWS`).
     pub tokens: Vec<i32>,
     /// MTP state immediately before the verify pass (for `to == base`).
@@ -235,6 +237,8 @@ impl MtpSlotState {
             pooled_n: 0,
             ple_hist: [crate::ple::PLE_EOS as i32; 2],
             poisoned: false,
+            mrope_pos: std::ptr::null_mut(),
+            mrope_cursor: 0,
         });
 
         Ok(Self {
@@ -400,6 +404,7 @@ mod tests {
             base: 10,
             end: 14,
             prev_ple_hist: [100, 101],
+            prev_mrope_cursor: 10,
             tokens: vec![200, 201, 202, 203],
             prev_has_last_h: true,
             prev_mtp_n: 9,

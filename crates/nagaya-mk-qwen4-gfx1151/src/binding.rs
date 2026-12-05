@@ -51,6 +51,13 @@ pub(crate) type CellsWrite = unsafe extern "C" fn(*mut c_void, *mut c_void, u32,
 pub(crate) type SetN = unsafe extern "C" fn(*mut c_void, *mut c_void, u32);
 pub(crate) type RoundGdn = unsafe extern "C" fn(*mut c_void, *mut c_void);
 pub(crate) type MemGetInfo = unsafe extern "C" fn(*mut usize, *mut usize) -> c_int;
+pub(crate) type VisGemmBf16 =
+    unsafe extern "C" fn(*const u16, *const u16, *const f32, *mut f32, u32, u32, u32, u32, u32);
+pub(crate) type VisPosEmbedAdd = unsafe extern "C" fn(*mut f32, *const u16, u32, u32);
+pub(crate) type VisLayerNorm = unsafe extern "C" fn(*const f32, *mut f32, *const u16, *const u16, u32, u32);
+pub(crate) type VisRopeQkv = unsafe extern "C" fn(*mut f32, u32, u32);
+pub(crate) type VisAttn = unsafe extern "C" fn(*const f32, *mut f32, u32);
+pub(crate) type VisSync = unsafe extern "C" fn();
 
 pub(crate) struct Binding {
     pub engine_open: EngineOpen,
@@ -81,6 +88,12 @@ pub(crate) struct Binding {
     pub max_coop_grid: MaxCoopGrid,
     pub status_name: StatusName,
     pub mem_get_info: MemGetInfo,
+    pub vis_gemm_bf16: VisGemmBf16,
+    pub vis_pos_embed_add: VisPosEmbedAdd,
+    pub vis_layernorm: VisLayerNorm,
+    pub vis_rope_qkv: VisRopeQkv,
+    pub vis_attn: VisAttn,
+    pub vis_sync: VisSync,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,6 +183,29 @@ mod linked {
             kind: u32,
         );
         pub(super) fn hipMemGetInfo(free: *mut usize, total: *mut usize) -> c_int;
+        pub(super) fn qwen4_vis_gemm_bf16(
+            w: *const u16,
+            bias: *const u16,
+            x: *const f32,
+            y: *mut f32,
+            m: u32,
+            n: u32,
+            k: u32,
+            act_mode: u32,
+            fast: u32,
+        );
+        pub(super) fn qwen4_vis_pos_embed_add(h: *mut f32, pos_embed: *const u16, grid_h: u32, grid_w: u32);
+        pub(super) fn qwen4_vis_layernorm(
+            x: *const f32,
+            y: *mut f32,
+            w: *const u16,
+            b: *const u16,
+            rows: u32,
+            dim: u32,
+        );
+        pub(super) fn qwen4_vis_rope_qkv(qkv: *mut f32, grid_h: u32, grid_w: u32);
+        pub(super) fn qwen4_vis_attn(qkv: *const f32, out: *mut f32, p: u32);
+        pub(super) fn qwen4_vis_sync();
     }
 
     pub(super) const BUILD: super::Build = super::Build {
@@ -213,6 +249,12 @@ pub(crate) fn linked() -> Result<(Binding, Build), String> {
             max_coop_grid: qwen4_max_coop_grid,
             status_name: qwen4_status_name,
             mem_get_info: hipMemGetInfo,
+            vis_gemm_bf16: qwen4_vis_gemm_bf16,
+            vis_pos_embed_add: qwen4_vis_pos_embed_add,
+            vis_layernorm: qwen4_vis_layernorm,
+            vis_rope_qkv: qwen4_vis_rope_qkv,
+            vis_attn: qwen4_vis_attn,
+            vis_sync: qwen4_vis_sync,
         },
         BUILD,
     ))

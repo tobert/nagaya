@@ -78,6 +78,8 @@ pub const MAX_VERIFY_ROWS: u32 = DRAFT_MAX_K + 1;
 pub const MTP_MAX_CHUNK: u32 = 64;
 /// Mandatory device memory term name for the optional MTP drafter (`docs/engine-abi.md` "Qwen4").
 pub const MTP_TERM: &str = "mtp";
+/// Mandatory device memory term name for the resident 27-layer vision tower (`model.visual.*` + workspace).
+pub const VISION_TERM: &str = "vision";
 /// Cost of a verify pass of `1..=4` rows in decode steps (measured on `gfx1151` in `hip_drafts`:
 /// `[50.39, 59.29, 61.41, 64.24]` ms vs `50.40` ms plain decode).
 pub const DRAFT_BLOCK_COST: [f32; MAX_VERIFY_ROWS as usize] = [1.0, 1.18, 1.22, 1.28];
@@ -104,8 +106,8 @@ pub const CONTEXT_ALLOCATION_BYTES: u64 = 4 << 20;
 
 /// Base pass scratch declared excluding the dynamic `att_scores` buffer.
 /// Measured on gfx1151 (2026-12-04): 306,184,192 B (292.00 MiB) at max_slot_tokens=262,144
-/// (= 228.00 MiB base + 64.00 MiB att_scores). Declared base is 232 MiB (+4 MiB allocator headroom).
-pub const PASS_SCRATCH_BASE_BYTES: u64 = 232 << 20;
+/// (= 228.00 MiB base + 64.00 MiB att_scores). Declared base is 236 MiB (+2 MiB `vis_rows` +6 MiB headroom).
+pub const PASS_SCRATCH_BASE_BYTES: u64 = 236 << 20;
 
 /// Longest declared quantum in milliseconds (provisional until measured on gfx1151).
 pub const MAX_QUANTUM_MS: u32 = 10_000;
@@ -116,17 +118,20 @@ pub const GDN_STATE_BYTES: u64 =
 pub const GDN_CONV_BYTES: u64 = 4 * (GDN_LAYERS as u64) * ((GDN_CONV_KERNEL - 1) as u64) * (GDN_CONV_DIM as u64);
 pub const PLE_CONV_BYTES: u64 = 4 * (PLE_CONV_STATE_LEN as u64) * (HC_DIM as u64);
 pub const PLE_HIST_BYTES: u64 = 8;
+pub const MROPE_CURSOR_BYTES: u64 = 4;
 
 /// Per-token cells/derived bytes per slot.
 pub const KV_ROW_BYTES: u64 = 4 * (QSA_LAYERS as u64) * 2 * (QSA_KV_HEADS as u64) * (QSA_HEAD_DIM as u64); // 40_960
 pub const IDX_ROW_BYTES: u64 = 4 * (QSA_LAYERS as u64) * (IDX_HEAD_DIM as u64); // 5_120
+pub const MROPE_POS_ROW_BYTES: u64 = 12; // 3 * u32: [T, H, W]
 pub const IDX_POOLED_PER_TOKEN_BYTES: u64 = IDX_ROW_BYTES / (IDX_COMPRESS_RATIO as u64); // 1_280
 
-/// Total fixed state bytes per slot (66,158,600 bytes ~= 63.1 MiB).
-pub const FIXED_STATE_BYTES: u64 = GDN_STATE_BYTES + GDN_CONV_BYTES + PLE_CONV_BYTES + PLE_HIST_BYTES;
+/// Total fixed state bytes per slot (66,158,604 bytes ~= 63.1 MiB).
+pub const FIXED_STATE_BYTES: u64 =
+    GDN_STATE_BYTES + GDN_CONV_BYTES + PLE_CONV_BYTES + PLE_HIST_BYTES + MROPE_CURSOR_BYTES;
 
-/// Per-token state bytes per slot (47,360 bytes = 46.25 KiB).
-pub const PER_TOKEN_STATE_BYTES: u64 = KV_ROW_BYTES + IDX_ROW_BYTES + IDX_POOLED_PER_TOKEN_BYTES;
+/// Per-token state bytes per slot (47,372 bytes = 46.26 KiB).
+pub const PER_TOKEN_STATE_BYTES: u64 = KV_ROW_BYTES + IDX_ROW_BYTES + MROPE_POS_ROW_BYTES + IDX_POOLED_PER_TOKEN_BYTES;
 
 /// One slot class in a placement plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,6 +266,22 @@ pub fn parts() -> Vec<PartLimits> {
             stage: 0,
         },
         PartLimits {
+            name: "mrope_pos".to_owned(),
+            kind: PartKind::Cells,
+            dtype: Dtype::U32,
+            shape: vec![3],
+            block_format: None,
+            stage: 0,
+        },
+        PartLimits {
+            name: "mrope_cursor".to_owned(),
+            kind: PartKind::Fixed,
+            dtype: Dtype::U32,
+            shape: vec![1],
+            block_format: None,
+            stage: 0,
+        },
+        PartLimits {
             name: "idx_pooled".to_owned(),
             kind: PartKind::Derived,
             dtype: Dtype::F32,
@@ -271,13 +292,13 @@ pub fn parts() -> Vec<PartLimits> {
     ]
 }
 
-/// Validate that `part` is one of the 6 stored parts (0..=5; part 6 `idx_pooled` is derived).
+/// Validate that `part` is one of the 8 stored parts (0..=7; part 8 `idx_pooled` is derived).
 pub fn stored_part(part: u32) -> Result<u32, String> {
-    if part < 6 {
+    if part < 8 {
         Ok(part)
     } else {
         Err(format!(
-            "the Qwen4 engine has no stored part {part}; parts 0-5 are stored and part 6 is derived; use a part from 0 to 5"
+            "the Qwen4 engine has no stored part {part}; parts 0-7 are stored and part 8 is derived; use a part from 0 to 7"
         ))
     }
 }
@@ -294,11 +315,12 @@ pub fn slot_capacity(slot: u32, classes: &[SlotClass]) -> Option<u32> {
     None
 }
 
-/// Bytes of one row of a cells part (`kv` = part 3, `idx_keys` = part 4).
+/// Bytes of one row of a cells part (`kv` = part 3, `idx_keys` = part 4, `mrope_pos` = part 6).
 pub fn row_bytes(part: usize) -> Option<u64> {
     match part {
         3 => Some(KV_ROW_BYTES),
         4 => Some(IDX_ROW_BYTES),
+        6 => Some(MROPE_POS_ROW_BYTES),
         _ => None,
     }
 }
@@ -324,7 +346,7 @@ pub fn coverage_of(part: usize, len: usize) -> CoverageSpan {
 pub fn fits_in(span: &CoverageSpan, slot: u32, classes: &[SlotClass]) -> Result<(), String> {
     if row_bytes(span.part).is_none() {
         return Err(format!(
-            "part {} is not a cells part; only parts 3 and 4 hold rows",
+            "part {} is not a cells part; only parts 3, 4, and 6 hold rows",
             span.part
         ));
     }
@@ -346,8 +368,8 @@ pub fn fits_in(span: &CoverageSpan, slot: u32, classes: &[SlotClass]) -> Result<
 
 /// Check that a `cells_read` asks for a whole cells part from position 0.
 pub fn whole_read_problem(part: usize, from: u64, n: u64, len: usize) -> Result<(), String> {
-    if part == 6 {
-        return Err("part 6 (idx_pooled) is derived state and is not readable".to_owned());
+    if part == 8 {
+        return Err("part 8 (idx_pooled) is derived state and is not readable".to_owned());
     }
     let row = row_bytes(part).ok_or_else(|| format!("part {part} is not a cells part; read it with part_read"))?;
     if from != 0 {
@@ -822,6 +844,13 @@ pub fn plan_with_mtp(
             kinds: vec![Kind::Read, Kind::Prefill, Kind::Decode],
         },
         MandatoryTerm {
+            name: VISION_TERM.to_owned(),
+            tier: Tier::Device(0),
+            bytes: crate::vision::vision_declared_bytes(),
+            lifetime: Lifetime::Engine,
+            kinds: vec![Kind::Prefill],
+        },
+        MandatoryTerm {
             name: "pass_scratch".to_owned(),
             tier: Tier::Device(0),
             bytes: pass_scratch_bytes,
@@ -914,13 +943,15 @@ mod tests {
         assert_eq!(GDN_CONV_BYTES, 2_949_120);
         assert_eq!(PLE_CONV_BYTES, 294_912);
         assert_eq!(PLE_HIST_BYTES, 8);
-        assert_eq!(FIXED_STATE_BYTES, 66_158_600);
+        assert_eq!(MROPE_CURSOR_BYTES, 4);
+        assert_eq!(FIXED_STATE_BYTES, 66_158_604);
         assert_eq!(KV_ROW_BYTES, 40_960);
         assert_eq!(IDX_ROW_BYTES, 5_120);
+        assert_eq!(MROPE_POS_ROW_BYTES, 12);
         assert_eq!(IDX_POOLED_PER_TOKEN_BYTES, 1_280);
-        assert_eq!(PER_TOKEN_STATE_BYTES, 47_360);
-        assert_eq!(context_bytes(32_768), 66_158_600 + 47_360 * 32_768);
-        assert_eq!(context_bytes(262_144), 66_158_600 + 47_360 * 262_144);
+        assert_eq!(PER_TOKEN_STATE_BYTES, 47_372);
+        assert_eq!(context_bytes(32_768), 66_158_604 + 47_372 * 32_768);
+        assert_eq!(context_bytes(262_144), 66_158_604 + 47_372 * 262_144);
     }
 
     #[test]

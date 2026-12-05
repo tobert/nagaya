@@ -8,7 +8,7 @@
 using namespace qwen4;
 
 static_assert(sizeof(bool) == 1, "bool, which Rust's bool is");
-static_assert(sizeof(Context) == 72, "Context, Qwen4Context in Rust");
+static_assert(sizeof(Context) == 88, "Context, Qwen4Context in Rust");
 static_assert(offsetof(Context, n) == 0, "Context.n");
 static_assert(offsetof(Context, max) == 4, "Context.max");
 static_assert(offsetof(Context, gdn_state) == 8, "Context.gdn_state");
@@ -20,6 +20,8 @@ static_assert(offsetof(Context, idx_pooled) == 48, "Context.idx_pooled");
 static_assert(offsetof(Context, pooled_n) == 56, "Context.pooled_n");
 static_assert(offsetof(Context, ple_hist) == 60, "Context.ple_hist");
 static_assert(offsetof(Context, poisoned) == 68, "Context.poisoned");
+static_assert(offsetof(Context, mrope_pos) == 72, "Context.mrope_pos");
+static_assert(offsetof(Context, mrope_cursor) == 80, "Context.mrope_cursor");
 static_assert(model::kVocab == 248320, "spec.rs VOCAB");
 static_assert(model::kMaxPassTokens == 256, "spec.rs MAX_PASS_TOKENS");
 static_assert(model::kMaxContext == 1048576, "spec.rs MAX_CONTEXT");

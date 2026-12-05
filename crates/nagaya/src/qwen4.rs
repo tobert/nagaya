@@ -280,8 +280,44 @@ impl Factory for Qwen4Factory {
     }
 }
 
+struct StoreObjects {
+    reader: crate::serving::ObjectReader,
+}
+
+impl nagaya_family_qwen4::Objects for StoreObjects {
+    fn bytes(&self, id: &str) -> Option<Vec<u8>> {
+        let content_id = nagaya_store::ContentId::from_hex(id.strip_prefix("blake3:")?).ok()?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before unix epoch")
+            .as_millis() as u64;
+        let found = match self
+            .reader
+            .lock()
+            .expect("object store lock poisoned")
+            .get(&content_id, now)
+        {
+            Ok(found) => found?,
+            Err(error) => {
+                tracing::warn!("cannot read object {}: {error}", content_id.hex());
+                return None;
+            }
+        };
+        std::fs::read(&found.path).ok()
+    }
+}
+
 /// Open the `qwen4` family library from `[engines.family].model_dir` or `QWEN4_MODEL_DIR`.
 pub fn open_family(identity: &Identity, table: &toml::Table) -> Result<OpenedFamily, String> {
+    open_family_with(identity, table, None)
+}
+
+/// Open the `qwen4` family library with an optional object store reader for image parts.
+pub fn open_family_with(
+    identity: &Identity,
+    table: &toml::Table,
+    objects: Option<&crate::serving::ObjectReader>,
+) -> Result<OpenedFamily, String> {
     let _ = identity;
     for key in table.keys() {
         if key != MODEL_DIR_KEY {
@@ -314,8 +350,13 @@ pub fn open_family(identity: &Identity, table: &toml::Table) -> Result<OpenedFam
     let tokenizer = nagaya_family_qwen4::Tokenizer::from_dir(&dir)
         .map_err(|e| format!("cannot load Qwen4 tokenizer from `{}`: {e}", dir.display()))?;
     let hash = tokenizer.hash().to_owned();
-    let family = nagaya_family_qwen4::Qwen4Family::new(tokenizer)
+    let mut family = nagaya_family_qwen4::Qwen4Family::new(tokenizer)
         .map_err(|e| format!("cannot build Qwen4 family from `{}`: {e}", dir.display()))?;
+    if let Some(objects) = objects {
+        family = family.with_objects(Arc::new(StoreObjects {
+            reader: Arc::clone(objects),
+        }));
+    }
     Ok(OpenedFamily {
         family: Arc::new(family),
         tokenizer_hash: Some(hash),

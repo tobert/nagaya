@@ -2,7 +2,8 @@
 //! [`ReplyParser`](crate::reply::ReplyParser).
 
 use gogi_proto::context::Tool;
-use gogi_proto::message::{Message, Role};
+use gogi_proto::message::{Content, Message, Part, Role};
+use nagaya_council::family::FamilyError;
 use nagaya_jinja::Json;
 use serde_json::{Map, Value};
 
@@ -81,22 +82,144 @@ pub(crate) fn tools_json(tools: &[Tool]) -> Option<Json> {
     ))
 }
 
+/// Request parameter path of a message content part, for client errors.
+pub(crate) fn part_param(message: usize, part: usize) -> String {
+    format!("messages[{message}].content[{part}]")
+}
+
+/// An image part of a context: its message/part indices, object ID, and media type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImagePart {
+    pub message: usize,
+    pub part: usize,
+    pub id: String,
+    pub mime: String,
+}
+
+impl ImagePart {
+    pub fn param(&self) -> String {
+        part_param(self.message, self.part)
+    }
+}
+
+fn check_image(role: Role, message: usize, part: usize, mime: &str) -> Result<(), FamilyError> {
+    let param = part_param(message, part);
+    if !crate::media::MEDIA_INPUTS.contains(&mime) {
+        return Err(FamilyError::client_param(
+            param,
+            format!(
+                "nothing ran: Qwen4 reads {}, not {mime}. Send one of those.",
+                crate::media::MEDIA_INPUTS.join(" and ")
+            ),
+        ));
+    }
+    if !matches!(role, Role::User | Role::Tool) {
+        return Err(FamilyError::client_param(
+            param,
+            format!(
+                "nothing ran: Qwen4 reads an image in a user or tool message, not in a {} message. \
+                 Move the part to a user message.",
+                role.as_str()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Collect all image parts in message order, validating role and media type.
+pub(crate) fn image_parts(messages: &[Message]) -> Result<Vec<ImagePart>, FamilyError> {
+    let mut out = Vec::new();
+    for (mi, m) in messages.iter().enumerate() {
+        let Some(Content::Parts(parts)) = &m.content else {
+            continue;
+        };
+        for (pi, p) in parts.iter().enumerate() {
+            match p {
+                Part::Text { .. } => {}
+                Part::Object { id, mime } => {
+                    check_image(m.role, mi, pi, mime)?;
+                    out.push(ImagePart {
+                        message: mi,
+                        part: pi,
+                        id: id.clone(),
+                        mime: mime.clone(),
+                    });
+                }
+                Part::Cartridge { .. } => {
+                    return Err(FamilyError::client_param(
+                        part_param(mi, pi),
+                        "nothing ran: Qwen4 does not support cartridge parts".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// A gogi message as `serde_json::Value` for [`Qwen4ChatEncoder`](crate::Qwen4ChatEncoder).
-pub(crate) fn message_value(m: &Message) -> Value {
+pub(crate) fn message_value(m: &Message, index: usize) -> Result<Value, FamilyError> {
     let mut obj = Map::new();
     obj.insert("role".to_owned(), Value::String(m.role.as_str().to_owned()));
     let failed = m.is_error && m.role == Role::Tool;
-    match (nagaya_council::family::content_text(m), failed) {
-        (Some(c), true) => {
-            obj.insert("content".to_owned(), Value::String(format!("{ERROR_PREFIX}{c}")));
-        }
-        (None, true) => {
+    match &m.content {
+        None if failed => {
             obj.insert("content".to_owned(), Value::String(ERROR_PREFIX.to_owned()));
         }
-        (Some(c), false) => {
-            obj.insert("content".to_owned(), Value::String(c.into_owned()));
+        None => {}
+        Some(Content::Text(s)) => {
+            let text = if failed {
+                format!("{ERROR_PREFIX}{s}")
+            } else {
+                s.clone()
+            };
+            obj.insert("content".to_owned(), Value::String(text));
         }
-        (None, false) => {}
+        Some(Content::Parts(parts)) if parts.iter().all(|p| matches!(p, Part::Text { .. })) => {
+            let joined: String = parts
+                .iter()
+                .map(|p| match p {
+                    Part::Text { text } => text.as_str(),
+                    Part::Object { .. } | Part::Cartridge { .. } => unreachable!("guard checks text only"),
+                })
+                .collect();
+            let text = if failed {
+                format!("{ERROR_PREFIX}{joined}")
+            } else {
+                joined
+            };
+            obj.insert("content".to_owned(), Value::String(text));
+        }
+        Some(Content::Parts(parts)) => {
+            let mut list = Vec::with_capacity(parts.len() + usize::from(failed));
+            if failed {
+                let mut err_part = Map::new();
+                err_part.insert("type".to_owned(), Value::String("text".to_owned()));
+                err_part.insert("text".to_owned(), Value::String(ERROR_PREFIX.to_owned()));
+                list.push(Value::Object(err_part));
+            }
+            for (pi, p) in parts.iter().enumerate() {
+                let mut item = Map::new();
+                match p {
+                    Part::Text { text } => {
+                        item.insert("type".to_owned(), Value::String("text".to_owned()));
+                        item.insert("text".to_owned(), Value::String(text.clone()));
+                    }
+                    Part::Object { mime, .. } => {
+                        check_image(m.role, index, pi, mime)?;
+                        item.insert("type".to_owned(), Value::String("image".to_owned()));
+                    }
+                    Part::Cartridge { .. } => {
+                        return Err(FamilyError::client_param(
+                            part_param(index, pi),
+                            "nothing ran: Qwen4 does not support cartridge parts".to_owned(),
+                        ));
+                    }
+                }
+                list.push(Value::Object(item));
+            }
+            obj.insert("content".to_owned(), Value::Array(list));
+        }
     }
     if let Some(r) = &m.reasoning {
         obj.insert("reasoning_content".to_owned(), Value::String(r.clone()));
@@ -121,7 +244,7 @@ pub(crate) fn message_value(m: &Message) -> Value {
     if let Some(id) = &m.tool_call_id {
         obj.insert("tool_call_id".to_owned(), Value::String(id.clone()));
     }
-    Value::Object(obj)
+    Ok(Value::Object(obj))
 }
 
 /// A plain message with a role and string content.

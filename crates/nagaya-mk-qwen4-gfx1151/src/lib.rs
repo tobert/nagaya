@@ -23,6 +23,7 @@ pub mod safetensors;
 mod schedule;
 pub mod spec;
 mod stage;
+pub mod vision;
 mod worker;
 
 pub use canary::CanaryCheck;
@@ -74,4 +75,9 @@ pub fn planned_arena_bytes() -> u64 {
 /// Exact deterministic byte size of the sealed Qwen4 MTP weight arena.
 pub fn planned_mtp_arena_bytes() -> u64 {
     arena::planned_mtp_arena_bytes()
+}
+
+/// Exact deterministic byte size of the sealed Qwen4 vision weight arena (`model.visual.*`).
+pub fn planned_vision_arena_bytes() -> u64 {
+    arena::planned_vision_arena_bytes()
 }

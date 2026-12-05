@@ -6,10 +6,12 @@ pub mod council;
 pub mod detok;
 pub mod encoding;
 mod error;
+pub mod media;
+pub mod processor;
 pub mod reply;
 pub mod tokenizer;
 
-pub use council::Qwen4Family;
+pub use council::{ImagePart, Objects, Qwen4Family};
 pub use encoding::{
     EncodeOptions, EncodeSegment, ParsedAssistantResponse, ParsedToolCall, Qwen4ChatEncoder, ReasoningEffort,
     parse_assistant_response_ids,

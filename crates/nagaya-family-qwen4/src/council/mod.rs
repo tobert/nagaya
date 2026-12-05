@@ -22,7 +22,8 @@ use std::sync::Arc;
 use gogi_proto::context::{Context, Tool};
 use gogi_proto::message::Message;
 use nagaya_council::family::{
-    Boundary, ControlHit, DecisionInput, Family, FamilyError, RawRead, ReadPlan, Rendering, ReplyParser, ReplyStart,
+    Boundary, ControlHit, DecisionInput, Family, FamilyError, MediaInput, MediaSpan, RawRead, ReadPlan, Rendering,
+    ReplyParser, ReplyStart,
 };
 use nagaya_council::template_id::{council_hash, hash16, template_id};
 use serde_json::Value;
@@ -35,6 +36,13 @@ use crate::{Error, Tokenizer};
 
 /// The name of the family in the identity and in the template id.
 pub const FAMILY: &str = "qwen4";
+
+pub use messages::ImagePart;
+
+/// Reader for content-addressed objects held on this host, used to resolve image parts in contexts (spec 6.15, 11.11).
+pub trait Objects: Send + Sync {
+    fn bytes(&self, id: &str) -> Option<Vec<u8>>;
+}
 
 /// Where in the library the test hook mutates tokens. Test builds only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +75,7 @@ pub struct Qwen4Family {
     /// Stop token ids (`<|im_end|>` and `<|endoftext|>`).
     stop: Vec<u32>,
     template_id: String,
+    objects: Option<Arc<dyn Objects>>,
     #[cfg(test)]
     pub(crate) hook: Option<HookFn>,
 }
@@ -152,6 +161,7 @@ impl Qwen4Family {
             bare_letters,
             stop,
             template_id: String::new(),
+            objects: None,
             #[cfg(test)]
             hook,
         };
@@ -305,6 +315,58 @@ impl Qwen4Family {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
+    /// Attach an object store reader so the family can resolve image parts in contexts.
+    pub fn with_objects(mut self, objects: Arc<dyn Objects>) -> Qwen4Family {
+        self.objects = Some(objects);
+        self
+    }
+
+    /// The image parts of a context, in message/part order.
+    pub fn image_parts(&self, context: &Context) -> Result<Vec<ImagePart>, FamilyError> {
+        messages::image_parts(&context.messages)
+    }
+
+    fn object_bytes(&self, id: &str, param: &str) -> Result<Vec<u8>, FamilyError> {
+        let Some(objects) = &self.objects else {
+            return Err(FamilyError::client_param(
+                param,
+                "nothing ran: this server gives the Qwen4 family no object reader, so it cannot read an image part. \
+                 Send text only.",
+            ));
+        };
+        objects.bytes(id).ok_or_else(|| {
+            FamilyError::client_param(
+                param,
+                format!("nothing ran: the object {id} is not on this server. Upload it, then send the request again."),
+            )
+        })
+    }
+
+    fn part_grid(&self, part: &ImagePart) -> Result<crate::media::Grid, FamilyError> {
+        let param = part.param();
+        let bytes = self.object_bytes(&part.id, &param)?;
+        crate::media::grid(&bytes, &part.mime).map_err(|e| media_error(&param, e))
+    }
+
+    fn media_input(&self, span: &MediaSpan) -> Result<MediaInput, FamilyError> {
+        let param = format!("the object {}", span.id);
+        let bytes = self.object_bytes(&span.id, &param)?;
+        let rows = crate::media::prepare(&bytes, &span.mime).map_err(|e| media_error(&param, e))?;
+        if rows.positions() != span.count {
+            return Err(FamilyError::internal(format!(
+                "the span of {} has {} positions, and its prepared image rows give {}",
+                span.id,
+                span.count,
+                rows.positions()
+            )));
+        }
+        Ok(MediaInput {
+            span: span.clone(),
+            meta: rows.record(span.first),
+            rows: rows.bytes().into(),
+        })
+    }
+
     /// The control text hits in `text`, labeled with `place`.
     pub(crate) fn hits(&self, place: &str, text: &str) -> Vec<ControlHit> {
         self.tokenizer
@@ -351,7 +413,12 @@ impl Family for Qwen4Family {
     fn render(&self, context: &Context, generation_prompt: bool) -> Result<Rendering, FamilyError> {
         context.check()?;
         let tools = messages::tools_value(&context.tools);
-        let messages: Vec<Value> = context.messages.iter().map(messages::message_value).collect();
+        let messages: Vec<Value> = context
+            .messages
+            .iter()
+            .enumerate()
+            .map(|(i, m)| messages::message_value(m, i))
+            .collect::<Result<Vec<_>, _>>()?;
         let thinking = context.thinking;
         let open = context.open();
         let base = match open {
@@ -408,13 +475,22 @@ impl Family for Qwen4Family {
                     .collect::<Vec<_>>()
             })
             .collect();
-        Ok(Rendering {
+        let rendering = Rendering {
             tokens,
             end,
             boundaries,
             control_text,
             media: Vec::new(),
-        })
+        };
+        let parts = self.image_parts(context)?;
+        if parts.is_empty() {
+            return Ok(rendering);
+        }
+        let counts = parts
+            .iter()
+            .map(|part| Ok(self.part_grid(part)?.tokens()))
+            .collect::<Result<Vec<_>, FamilyError>>()?;
+        expand_image_placeholders(rendering, &parts, &counts)
     }
 
     fn decision_read(&self, input: &DecisionInput<'_>) -> Result<Box<dyn ReadPlan>, FamilyError> {
@@ -466,6 +542,14 @@ impl Family for Qwen4Family {
         true
     }
 
+    fn media_inputs(&self) -> Vec<String> {
+        crate::media::MEDIA_INPUTS.iter().map(|m| (*m).to_owned()).collect()
+    }
+
+    fn media_rows(&self, rendering: &Rendering) -> Result<Vec<MediaInput>, FamilyError> {
+        rendering.media.iter().map(|span| self.media_input(span)).collect()
+    }
+
     fn latent_record(&self, first: usize, count: usize, width: usize) -> Option<(u32, Vec<u8>)> {
         let pad = self.tokenizer.special_id("<|endoftext|>")?;
         let word = |value: usize| u32::try_from(value).expect("a latent span fits in 32 bits");
@@ -478,4 +562,68 @@ impl Family for Qwen4Family {
         }
         Some((pad, record))
     }
+}
+
+fn media_error(param: &str, e: crate::media::MediaError) -> FamilyError {
+    match e {
+        crate::media::MediaError::Mime(_) => FamilyError::internal(format!("{param} {e}")),
+        other => FamilyError::client_param(param, format!("nothing ran: {param} {other}.")),
+    }
+}
+
+/// Expand each `<|image_pad|>` placeholder token to `count` copies and shift `end` and `boundaries`.
+fn expand_image_placeholders(
+    rendering: Rendering,
+    parts: &[ImagePart],
+    counts: &[usize],
+) -> Result<Rendering, FamilyError> {
+    let placeholder = crate::media::IMAGE_TOKEN;
+    let mut tokens = Vec::with_capacity(rendering.tokens.len());
+    let mut moved = Vec::with_capacity(rendering.tokens.len() + 1);
+    let mut media = Vec::with_capacity(parts.len());
+    for &token in &rendering.tokens {
+        moved.push(tokens.len());
+        if token != placeholder {
+            tokens.push(token);
+            continue;
+        }
+        let n = media.len();
+        let (Some(part), Some(&count)) = (parts.get(n), counts.get(n)) else {
+            return Err(FamilyError::internal(
+                "the rendering holds more image placeholders than the context has image parts",
+            ));
+        };
+        let first = tokens.len();
+        tokens.extend(std::iter::repeat_n(placeholder, count));
+        media.push(MediaSpan {
+            id: part.id.clone(),
+            mime: part.mime.clone(),
+            first,
+            count,
+        });
+    }
+    moved.push(tokens.len());
+    if media.len() != parts.len() {
+        return Err(FamilyError::internal(format!(
+            "the rendering expanded {} image parts, but the context has {}",
+            media.len(),
+            parts.len()
+        )));
+    }
+    let end = moved[rendering.end];
+    let boundaries = rendering
+        .boundaries
+        .into_iter()
+        .map(|b| Boundary {
+            message: b.message,
+            tokens: moved[b.tokens],
+        })
+        .collect();
+    Ok(Rendering {
+        tokens,
+        end,
+        boundaries,
+        control_text: rendering.control_text,
+        media,
+    })
 }

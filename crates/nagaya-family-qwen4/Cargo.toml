@@ -8,6 +8,8 @@ base64 = "0.22.1"
 gogi-proto.workspace = true
 nagaya-council = { version = "0.1.0", path = "../nagaya-council" }
 nagaya-jinja = { version = "0.1.0", path = "../nagaya-jinja" }
+png = "0.18"
 # `preserve_order` preserves tool schema key order; `float_roundtrip` preserves numeric formatting (spec 11.3a).
 serde_json = { version = "1.0.154", features = ["float_roundtrip", "preserve_order"] }
 sha2 = "0.10.9"
+zune-jpeg = "0.5.15"

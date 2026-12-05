@@ -10,7 +10,7 @@ use std::time::Instant;
 use crate::binding::{Binding, PassStop, Qwen4Launch, Qwen4Segment};
 use crate::context::{Copy, Qwen4Context};
 use crate::cuts::{ControlTable, CutDevice, Cuts};
-use crate::media::LatentOverride;
+use crate::media::{DeviceRowSlice, LatentOverride};
 use crate::pass::{self, Builder, Knobs, MtpWeights, PassBuffers, RewindTargets, Scratch, Seg, Weights};
 use crate::ple::{PLE_HEAD_DIM, PLE_HEADS};
 use crate::stage::{ST_EMBED, Stage};
@@ -234,6 +234,10 @@ pub(crate) struct PassIn<'a> {
     pub launch: LaunchKnobs,
     pub cuts: Option<&'a mut Cuts>,
     pub latent_rows: &'a [LatentOverride],
+    pub device_rows: &'a [DeviceRowSlice],
+    /// Optional per-segment `(mrope_coords, next_cursor)` uploaded to `c.mrope_pos + c.n * 3`.
+    /// When empty, defaults to 1D text positions starting at `c.mrope_cursor`.
+    pub mrope: &'a [(Vec<[u32; 3]>, u32)],
     pub all_logit_rows: bool,
     pub rewind: Option<RewindTargets>,
 }
@@ -308,6 +312,40 @@ pub(crate) unsafe fn run_pass(
         );
     }
 
+    // Upload 3D M-RoPE coordinates `[s.t, 3]` into each segment's `c.mrope_pos + c.n * 3` before launch.
+    let mut next_cursors = Vec::with_capacity(ns);
+    for (idx, s) in segments.iter().enumerate() {
+        let c = unsafe { &*(s.context as *const Qwen4Context) };
+        let (coords_buf, next_cursor) = if let Some((coords, next_cur)) = input.mrope.get(idx) {
+            assert_eq!(coords.len(), s.t as usize);
+            (None, (coords.as_slice(), *next_cur))
+        } else {
+            let mut coords = Vec::with_capacity(s.t as usize);
+            let mut cur = c.mrope_cursor;
+            for _ in 0..s.t {
+                coords.push([cur, cur, cur]);
+                cur += 1;
+            }
+            (Some(coords), (&[][..], cur))
+        };
+        let slice: &[[u32; 3]] = match &coords_buf {
+            Some(v) => v.as_slice(),
+            None => next_cursor.0,
+        };
+        if !c.mrope_pos.is_null() {
+            unsafe {
+                let dst = c.mrope_pos.add(c.n as usize * 3);
+                (binding.rt_memcpy)(
+                    dst.cast(),
+                    slice.as_ptr().cast(),
+                    std::mem::size_of_val(slice) as u64,
+                    Copy::HostToDevice as u32,
+                );
+            }
+        }
+        next_cursors.push(next_cursor.1);
+    }
+
     let inv_freq = host.inv_freq(binding);
     let max_slot_tokens = host.max_slot_tokens;
     let segs: Vec<Seg> = segments
@@ -345,37 +383,63 @@ pub(crate) unsafe fn run_pass(
         .collect();
 
     let e_buf = host.scratch(binding, "e", pass::MAX_PASS_TOKENS as usize * pass::EMBD as usize);
-    let all_latent = !input.latent_rows.is_empty() && input.latent_rows.len() == t as usize;
-    let embed_cut = !input.latent_rows.is_empty() && !all_latent;
-    if !input.latent_rows.is_empty() {
+    let vis_rows_buf = if !input.device_rows.is_empty() {
+        host.scratch(
+            binding,
+            "vis_rows",
+            pass::MAX_PASS_TOKENS as usize * pass::EMBD as usize,
+        )
+    } else {
+        std::ptr::null_mut()
+    };
+    let device_row_count: usize = input.device_rows.iter().map(|s| s.count as usize).sum();
+    let overridden_rows = input.latent_rows.len() + device_row_count;
+    let has_overrides = overridden_rows > 0;
+    let all_overridden = has_overrides && overridden_rows == t as usize;
+    let embed_cut = has_overrides && !all_overridden;
+    if has_overrides {
         assert_eq!(
             built.stages.first().map(|st| st.op),
             Some(ST_EMBED),
-            "latent row injection expects stage 0 to be ST_EMBED"
+            "row injection expects stage 0 to be ST_EMBED"
         );
     }
-    if all_latent {
+    let apply_overrides = |e_buf: *mut f32| {
         let embd = pass::EMBD as usize;
-        let mut packed = vec![0.0f32; t as usize * embd];
         for ov in input.latent_rows {
-            let row = ov.pass_row as usize;
-            packed[row * embd..(row + 1) * embd].copy_from_slice(&ov.values);
+            unsafe {
+                let dst = e_buf.add(ov.pass_row as usize * embd);
+                (binding.rt_memcpy)(
+                    dst.cast(),
+                    ov.values.as_ptr().cast(),
+                    (embd * 4) as u64,
+                    Copy::HostToDevice as u32,
+                );
+            }
         }
-        unsafe {
-            (binding.rt_memcpy)(
-                e_buf.cast(),
-                packed.as_ptr().cast(),
-                std::mem::size_of_val(packed.as_slice()) as u64,
-                Copy::HostToDevice as u32,
-            );
+        for sl in input.device_rows {
+            unsafe {
+                let off = sl.pass_row_start as usize * embd;
+                let dst = e_buf.add(off);
+                let src = vis_rows_buf.add(off);
+                (binding.rt_memcpy)(
+                    dst.cast(),
+                    src.cast(),
+                    (sl.count as u64) * (embd as u64) * 4,
+                    Copy::DeviceToDevice as u32,
+                );
+            }
         }
+    };
+    if all_overridden {
+        apply_overrides(e_buf);
     } else if embed_cut {
         cut_stages.insert(0, 1);
     }
 
     let mut ranges = launch_ranges(built.stages.len(), &cut_stages).map_err(PassStop::Refused)?;
-    if all_latent {
-        // Stage 0 (ST_EMBED) was replaced by direct H2D copy into `e_buf`; start fused execution at ST_REPEAT4.
+    if all_overridden {
+        // Stage 0 (ST_EMBED) was replaced by direct row copies into `e_buf`; start fused execution at ST_REPEAT4.
         ranges[0].start = 1;
     }
 
@@ -441,18 +505,7 @@ pub(crate) unsafe fn run_pass(
             }
         }
         if embed_cut && idx == 0 {
-            let embd = pass::EMBD as usize;
-            for ov in input.latent_rows {
-                unsafe {
-                    let dst = e_buf.add(ov.pass_row as usize * embd);
-                    (binding.rt_memcpy)(
-                        dst.cast(),
-                        ov.values.as_ptr().cast(),
-                        (embd * 4) as u64,
-                        Copy::HostToDevice as u32,
-                    );
-                }
-            }
+            apply_overrides(e_buf);
             continue;
         }
         let layer_cut_idx = if embed_cut { idx - 1 } else { idx };
@@ -488,7 +541,7 @@ pub(crate) unsafe fn run_pass(
     }
 
     // Advance context state ONLY after all launches succeeded.
-    for s in segments {
+    for (idx, s) in segments.iter().enumerate() {
         let c = unsafe { &mut *(s.context as *mut Qwen4Context) };
         let seg_toks = unsafe { std::slice::from_raw_parts(s.tokens, s.t as usize) };
         match seg_toks.len() {
@@ -504,6 +557,7 @@ pub(crate) unsafe fn run_pass(
         }
         c.n += s.t;
         c.pooled_n = c.n / crate::spec::IDX_COMPRESS_RATIO;
+        c.mrope_cursor = next_cursors[idx];
     }
 
     if let Some(dst) = logits {

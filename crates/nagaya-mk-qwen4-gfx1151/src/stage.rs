@@ -276,6 +276,7 @@ pub(crate) struct AttnPrepArgs {
     pub iq_out: *mut f32,
     pub kv_cache: *mut f32,
     pub ik_cache: *mut f32,
+    pub mrope_pos: *const u32,
 }
 
 #[repr(C)]
@@ -298,6 +299,7 @@ pub(crate) struct AttnSelectArgs {
     pub block_topk_max: u32,
     pub pooled: *mut f32,
     pub pool_b0: u32,
+    pub mrope_pos: *const u32,
 }
 
 #[repr(C)]

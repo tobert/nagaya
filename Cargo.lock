@@ -1387,8 +1387,10 @@ dependencies = [
  "gogi-proto",
  "nagaya-council",
  "nagaya-jinja",
+ "png",
  "serde_json",
  "sha2",
+ "zune-jpeg",
 ]
 
 [[package]]
