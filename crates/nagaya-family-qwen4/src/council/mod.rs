@@ -490,7 +490,11 @@ impl Family for Qwen4Family {
             .iter()
             .map(|part| Ok(self.part_grid(part)?.tokens()))
             .collect::<Result<Vec<_>, FamilyError>>()?;
-        expand_image_placeholders(rendering, &parts, &counts)
+        let placeholder = self
+            .tokenizer
+            .special_id(crate::encoding::IMAGE_PAD)
+            .ok_or_else(|| FamilyError::internal("Qwen4 tokenizer is missing `<|image_pad|>` special token"))?;
+        expand_image_placeholders(rendering, placeholder, &parts, &counts)
     }
 
     fn decision_read(&self, input: &DecisionInput<'_>) -> Result<Box<dyn ReadPlan>, FamilyError> {
@@ -574,10 +578,10 @@ fn media_error(param: &str, e: crate::media::MediaError) -> FamilyError {
 /// Expand each `<|image_pad|>` placeholder token to `count` copies and shift `end` and `boundaries`.
 fn expand_image_placeholders(
     rendering: Rendering,
+    placeholder: u32,
     parts: &[ImagePart],
     counts: &[usize],
 ) -> Result<Rendering, FamilyError> {
-    let placeholder = crate::media::IMAGE_TOKEN;
     let mut tokens = Vec::with_capacity(rendering.tokens.len());
     let mut moved = Vec::with_capacity(rendering.tokens.len() + 1);
     let mut media = Vec::with_capacity(parts.len());

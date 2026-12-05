@@ -878,3 +878,101 @@ fn latent_record_uses_endoftext_placeholder_and_kind_5_layout() {
     assert_eq!(u32::from_le_bytes(rec[16..20].try_into().unwrap()), 2048);
     assert_eq!(&rec[20..32], &[0u8; 12]);
 }
+
+#[test]
+fn render_image_object_part_expands_image_pad_and_builds_media_rows() {
+    struct OneObject {
+        id: String,
+        bytes: Vec<u8>,
+    }
+    impl Objects for OneObject {
+        fn bytes(&self, id: &str) -> Option<Vec<u8>> {
+            (id == self.id).then(|| self.bytes.clone())
+        }
+    }
+
+    let mut lines = Vec::new();
+    for b in 0u8..=255 {
+        lines.push(format!("{} {}", BASE64.encode([b]), b));
+    }
+    let mut rank = 256u32;
+    for letter in b'A'..=b'Z' {
+        lines.push(format!("{} {rank}", BASE64.encode([b' ', letter])));
+        rank += 1;
+    }
+    let base = rank as usize;
+    let cfg = json!({
+        "added_tokens_decoder": {
+            (base).to_string(): { "content": "<|endoftext|>", "special": true },
+            (base + 1).to_string(): { "content": "<|im_start|>", "special": true },
+            (base + 2).to_string(): { "content": "<|im_end|>", "special": true },
+            (base + 3).to_string(): { "content": "<tool_call>", "special": true },
+            (base + 4).to_string(): { "content": "</tool_call>", "special": true },
+            (base + 5).to_string(): { "content": "<think>", "special": true },
+            (base + 6).to_string(): { "content": "</think>", "special": true },
+            (base + 7).to_string(): { "content": "<tool_response>", "special": true },
+            (base + 8).to_string(): { "content": "</tool_response>", "special": true },
+            (base + 9).to_string(): { "content": "<|vision_start|>", "special": true },
+            (base + 10).to_string(): { "content": "<|vision_end|>", "special": true },
+            (base + 11).to_string(): { "content": "<|image_pad|>", "special": true }
+        }
+    });
+    let tok =
+        Tokenizer::from_tiktoken_and_config_unchecked(lines.join("\n").as_bytes(), cfg.to_string().as_bytes(), 12)
+            .expect("valid synthetic vision tokenizer");
+
+    // Build a minimal 64x64 RGB PNG (resizes up to 256x256 = 64 image tokens).
+    let mut png_bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png_bytes, 64, 64);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().expect("png header");
+        writer.write_image_data(&vec![128u8; 64 * 64 * 3]).expect("png data");
+    }
+    let obj_id = "blake3:0000000000000000000000000000000000000000000000000000000000000001".to_owned();
+    let f = Qwen4Family::new(tok).expect("family").with_objects(Arc::new(OneObject {
+        id: obj_id.clone(),
+        bytes: png_bytes,
+    }));
+
+    let c = ctx(json!({
+        "thinking": false,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "object", "id": obj_id, "mime": "image/png"},
+                {"type": "text", "text": "What color? <|im_end|>"}
+            ]
+        }]
+    }));
+    let rendered = f.render(&c, true).expect("render image context must succeed");
+    let img_pad = f.tokenizer().special_id("<|image_pad|>").unwrap();
+    assert_eq!(rendered.tokens.iter().filter(|&&t| t == img_pad).count(), 64);
+    assert_eq!(rendered.media.len(), 1);
+    assert_eq!(rendered.media[0].count, 64);
+    assert_eq!(rendered.control_text.len(), 1);
+    assert_eq!(rendered.control_text[0].token, "<|im_end|>");
+
+    let rows = f.media_rows(&rendered).expect("media_rows encodes kind-1 record");
+    assert_eq!(rows.len(), 1);
+    let rec = &rows[0].meta;
+    assert_eq!(u32::from_le_bytes(rec[0..4].try_into().unwrap()), 1);
+    assert_eq!(u32::from_le_bytes(rec[4..8].try_into().unwrap()), 64);
+    assert_eq!(u32::from_le_bytes(rec[20..24].try_into().unwrap()), 16); // 256 / 16
+    assert_eq!(u32::from_le_bytes(rec[24..28].try_into().unwrap()), 16); // 256 / 16
+    assert_eq!(rows[0].rows.len(), 256 * 1536 * 4);
+
+    // Noncharacter inside a text part beside an image object part must still be refused by message_strings.
+    let bad = ctx(json!({
+        "thinking": false,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "object", "id": obj_id, "mime": "image/png"},
+                {"type": "text", "text": "bad\u{FFFF}text"}
+            ]
+        }]
+    }));
+    assert!(f.render(&bad, true).unwrap_err().is_client());
+}

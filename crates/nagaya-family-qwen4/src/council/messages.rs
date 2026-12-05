@@ -269,7 +269,17 @@ pub(crate) fn message_strings(m: &Message) -> Vec<&str> {
         }
     }
     let mut out: Vec<&str> = Vec::new();
-    out.extend(nagaya_council::family::text_pieces(m));
+    match &m.content {
+        None => {}
+        Some(Content::Text(s)) => out.push(s),
+        Some(Content::Parts(parts)) => {
+            for p in parts {
+                if let Part::Text { text } = p {
+                    out.push(text);
+                }
+            }
+        }
+    }
     out.extend(m.reasoning.as_deref());
     for call in &m.tool_calls {
         out.push(&call.name);
