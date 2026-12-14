@@ -607,13 +607,19 @@ __device__ __attribute__((always_inline)) inline void mm_wmma_bf16_load_b(const 
   b_hi = hi.v;
 }
 
+// Lane l gets lane l ^ 16 (the other wave half): one VALU op, bit-equal to __shfl_xor(x, 16, 32) (an LDS
+// ds_bpermute_b32) as measured by the standalone probe.
+__device__ __attribute__((always_inline)) inline uint32_t permlane_xor16(uint32_t x) {
+  return __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false);
+}
+
 // Load 16 FP8 weights (1 x uint4) for 16-row group `g`, K-unit `u`, wave lane `lane`.
 // FP8_TILED layout: tile (g, u) is 512 B = [32 x uint4] -> 100% coalesced 512 B wave load.
 __device__ __attribute__((always_inline)) inline uint4 mm_wmma_fp8_load_unit(const MmArgs &a, uint32_t g, uint32_t u,
                                                                              uint32_t units, uint32_t lane) {
   if (a.type == wtype::FP8_TILED) {
     const uint8_t *tile = a.w + (uint64_t(g) * units + u) * 512;
-    return *reinterpret_cast<const uint4 *>(tile + lane * 16);
+    return load_global_u4(tile + lane * 16);
   }
   const uint32_t r = lane % 16, h = lane / 16;
   const uint32_t row = g * 16 + r;
@@ -1022,7 +1028,7 @@ __device__ __attribute__((always_inline)) inline void mm_wmma_fp8_moe_item(const
 #pragma unroll
       for (int j = 0; j < 4; ++j) fp8x4_to_f16x4_weight(words[j], mine.w[2 * j], mine.w[2 * j + 1]);
 #pragma unroll
-      for (int j = 0; j < 8; ++j) other.w[j] = __shfl_xor(mine.w[j], 16, kWave);
+      for (int j = 0; j < 8; ++j) other.w[j] = int32_t(permlane_xor16(uint32_t(mine.w[j])));
       const v16h b_lo = h == 0 ? mine.v : other.v;
       const v16h b_hi = h == 0 ? other.v : mine.v;
       const _Float16 *ap = xs + a_base + uu * a_step;
