@@ -563,23 +563,48 @@ __device__ __attribute__((always_inline)) inline float4 mm_wmma_x4(const MmArgs 
   QWEN4_HIP_TRAP(kTrapBadArgs, kTrapFileMm);
 }
 
-// Load 16 bf16 weights (2 x uint4) for 16-row group `g`, K-unit `u`, wave lane `lane`.
-// BF16_TILED layout: tile (g, u) is 1024 B = [32 x uint4 (w0)] [32 x uint4 (w1)] -> 100% coalesced 512 B wave loads.
-__device__ __attribute__((always_inline)) inline void mm_wmma_bf16_load_unit(const MmArgs &a, uint32_t g, uint32_t u,
-                                                                             uint32_t units, uint32_t lane, uint4 &w0,
-                                                                             uint4 &w1) {
+// WMMA operand lanes on gfx1151 (measured by a standalone probe, all 16x16x16 bf16/f16 wave32 forms): output lane
+// (r, h = lane / 16) element i is D[m = 2i + h][n = r], and each 16-lane half computes its own 8 rows from its own
+// lanes only. B column n for half h is read from lane n + 16h, so B must be replicated in both halves.
+//
+// B operands for 16-row group `g`, K-unit `u` (32 K): lane (r, either half) gets row r, K 0..15 in `b_lo` and
+// K 16..31 in `b_hi`. Lanes r and r + 16 load the same 16 B, so each load instruction reads 256 distinct bytes and
+// each weight byte is read once per wave; no cross-lane move is needed.
+// BF16_TILED tile (g, u) is 1024 B = four 256 B blocks of [16 rows x 16 B]: K 0..7, K 16..23, K 8..15, K 24..31.
+// Weight loads go through the global address space (global_load, not flat_load): a flat load also counts in lgkmcnt,
+// so each LDS wait in the loop would also wait for the weight lookahead. The load uses a plain vector type, because a
+// uint4 copy reads through a generic `this` and drops the address space.
+typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
+typedef __attribute__((address_space(1))) const u32x4 global_u32x4;
+
+__device__ __attribute__((always_inline)) inline uint4 load_global_u4(const uint8_t *p) {
+  const u32x4 v = *(const global_u32x4 *)(p);  // C-style cast: generic to global address space
+  return make_uint4(v.x, v.y, v.z, v.w);
+}
+
+__device__ __attribute__((always_inline)) inline void mm_wmma_bf16_load_b(const MmArgs &a, uint32_t g, uint32_t u,
+                                                                          uint32_t units, uint32_t r, v16s &b_lo,
+                                                                          v16s &b_hi) {
+  union {
+    v16s v;
+    uint4 q[2];
+  } lo, hi;
   if (a.type == wtype::BF16_TILED) {
-    const uint8_t *tile = a.w + (uint64_t(g) * units + u) * 1024;
-    w0 = *reinterpret_cast<const uint4 *>(tile + lane * 16);
-    w1 = *reinterpret_cast<const uint4 *>(tile + 512 + lane * 16);
+    const uint8_t *tile = a.w + (uint64_t(g) * units + u) * 1024 + r * 16;
+    lo.q[0] = load_global_u4(tile);
+    lo.q[1] = load_global_u4(tile + 512);
+    hi.q[0] = load_global_u4(tile + 256);
+    hi.q[1] = load_global_u4(tile + 768);
   } else {
-    const uint32_t r = lane % 16, h = lane / 16;
     const uint32_t row = g * 16 + r;
-    const uint4 *p = reinterpret_cast<const uint4 *>(
-        a.w + uint64_t(row < a.n ? row : 0) * a.ldw + uint64_t(u) * 64 + uint64_t(h) * 32);
-    w0 = p[0];
-    w1 = p[1];
+    const uint8_t *p = a.w + uint64_t(row < a.n ? row : 0) * a.ldw + uint64_t(u) * 64;
+    lo.q[0] = load_global_u4(p);
+    lo.q[1] = load_global_u4(p + 16);
+    hi.q[0] = load_global_u4(p + 32);
+    hi.q[1] = load_global_u4(p + 48);
   }
+  b_lo = lo.v;
+  b_hi = hi.v;
 }
 
 // Load 16 FP8 weights (1 x uint4) for 16-row group `g`, K-unit `u`, wave lane `lane`.
@@ -699,30 +724,19 @@ __device__ __attribute__((always_inline)) inline void mm_wmma_bf16_decode(const 
     if (!active) continue;
     const uint32_t a_base = r < nt ? (32u + r * stride_k) : 0u;
     const uint32_t a_step = r < nt ? 32u : 0u;
-    uint4 w0, w1;
-    mm_wmma_bf16_load_unit(a, g, cu0, units, lane, w0, w1);
+    v16s b_lo, b_hi;
+    mm_wmma_bf16_load_b(a, g, cu0, units, r, b_lo, b_hi);
 #pragma unroll 1
     for (uint32_t uu = 0; uu < cn; ++uu) {
-      uint4 nw0 = w0, nw1 = w1;
-      if (uu + 1 < cn) mm_wmma_bf16_load_unit(a, g, cu0 + uu + 1, units, lane, nw0, nw1);
-      union {
-        v16s v;
-        uint4 q[2];
-        int32_t w[8];
-      } mine, other;
-      mine.q[0] = w0;
-      mine.q[1] = w1;
-#pragma unroll
-      for (int j = 0; j < 8; ++j) other.w[j] = __shfl_xor(mine.w[j], 16, kWave);
-      const v16s b_lo = h == 0 ? mine.v : other.v;
-      const v16s b_hi = h == 0 ? other.v : mine.v;
+      v16s nb_lo = b_lo, nb_hi = b_hi;
+      if (uu + 1 < cn) mm_wmma_bf16_load_b(a, g, cu0 + uu + 1, units, r, nb_lo, nb_hi);
       const short *ap = xs + a_base + uu * a_step;
       const v16s a_lo = *reinterpret_cast<const v16s *>(ap);
       const v16s a_hi = *reinterpret_cast<const v16s *>(ap + 16);
       acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
           a_hi, b_hi, __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_lo, b_lo, acc));
-      w0 = nw0;
-      w1 = nw1;
+      b_lo = nb_lo;
+      b_hi = nb_hi;
       __builtin_amdgcn_sched_barrier(0);
     }
   }
@@ -823,16 +837,8 @@ __device__ __attribute__((always_inline)) inline void mm_wmma_bf16_item(const Mm
     lds_sync();
     for (uint32_t uu = 0; uu < cn; ++uu) {
       const uint32_t u = cu0 + uu;
-      union {
-        v16s v;
-        uint4 q[2];
-        int32_t w[8];
-      } mine, other;
-      mm_wmma_bf16_load_unit(a, g, u, units, lane, mine.q[0], mine.q[1]);
-#pragma unroll
-      for (int j = 0; j < 8; ++j) other.w[j] = __shfl_xor(mine.w[j], 16, kWave);
-      const v16s b_lo = h == 0 ? mine.v : other.v;
-      const v16s b_hi = h == 0 ? other.v : mine.v;
+      v16s b_lo, b_hi;
+      mm_wmma_bf16_load_b(a, g, u, units, r, b_lo, b_hi);
 #pragma unroll
       for (uint32_t tb = 0; tb < Sh::kWaveBlocks; ++tb) {
         const uint32_t gtb = wm * Sh::kWaveBlocks + tb;

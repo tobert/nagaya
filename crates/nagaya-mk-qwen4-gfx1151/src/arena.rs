@@ -1213,6 +1213,8 @@ impl PleMmap {
 /// Validate `config.json` + shard headers, fill the sealed memfd arena in parallel, register it
 /// Re-layout one 16-row group (`16 x cols` BF16 = `16 * cols * 2` bytes) into read-once 1024-byte tiles:
 /// tile `u` holds `[32 x uint4 (w0)] [32 x uint4 (w1)]` where `lane = h * 16 + r` reads `src[r, u*64 + h*32 .. +32]`.
+/// Seen as four 256-byte `[16 rows x 16 B]` blocks, the tile holds K 0..7, K 16..23, K 8..15, K 24..31 of each row
+/// (the WMMA reader in `mm.h` loads these blocks into both wave halves).
 pub(crate) fn tile_bf16_group16(src_group: &[u8], dst_group: &mut [u8], cols: usize) {
     debug_assert_eq!(cols % 32, 0);
     let row_bytes = cols * 2;
@@ -1775,6 +1777,34 @@ mod tests {
                 let s = r * row_bytes + u * 64 + h * 32;
                 assert_eq!(&tile[lane * 16..lane * 16 + 16], &src[s..s + 16]);
                 assert_eq!(&tile[512 + lane * 16..512 + lane * 16 + 16], &src[s + 16..s + 32]);
+            }
+        }
+    }
+
+    /// The BF16 WMMA reader (`mm_wmma_bf16_load_b` in `hip/src/ops/mm.h`) loads row `r` of a tile from the four
+    /// 256-byte blocks at `r * 16 + {0, 512}` (K 0..15, operand `b_lo`) and `r * 16 + {256, 768}` (K 16..31,
+    /// operand `b_hi`). Check that view of the writer.
+    #[test]
+    fn tile_bf16_group16_block_view_matches_wmma_reader() {
+        let cols = 96usize;
+        let row_bytes = cols * 2;
+        let mut src = vec![0u8; 16 * row_bytes];
+        for r in 0..16 {
+            for b in 0..row_bytes {
+                src[r * row_bytes + b] = ((r * 37 + b * 11 + 5) & 0xff) as u8;
+            }
+        }
+        let mut dst = vec![0u8; src.len()];
+        tile_bf16_group16(&src, &mut dst, cols);
+        for u in 0..(cols / 32) {
+            let tile = &dst[u * 1024..(u + 1) * 1024];
+            for r in 0..16usize {
+                let row = &src[r * row_bytes + u * 64..r * row_bytes + u * 64 + 64];
+                let read = |offset: usize| &tile[offset + r * 16..offset + r * 16 + 16];
+                let b_lo = [read(0), read(512)].concat();
+                let b_hi = [read(256), read(768)].concat();
+                assert_eq!(b_lo, &row[..32], "unit {u} row {r}: b_lo must be K 0..15");
+                assert_eq!(b_hi, &row[32..], "unit {u} row {r}: b_hi must be K 16..31");
             }
         }
     }
