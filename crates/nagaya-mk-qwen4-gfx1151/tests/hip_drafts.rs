@@ -166,6 +166,14 @@ fn mtp_drafted_generation_matches_undrafted_and_measures_costs() {
         .map(|v| v.parse::<usize>().expect("QWEN4_DRAFT_BENCH_STEPS: want a token count"))
         .unwrap_or(64);
     assert!(steps >= 2, "QWEN4_DRAFT_BENCH_STEPS: want at least 2 tokens");
+    // `QWEN4_DRAFT_BENCH_SEED` sets the sampling seed, for acceptance figures over more than one sampled text.
+    let seed = std::env::var("QWEN4_DRAFT_BENCH_SEED")
+        .ok()
+        .map(|v| {
+            v.parse::<u64>()
+                .expect("QWEN4_DRAFT_BENCH_SEED: want an unsigned integer")
+        })
+        .unwrap_or(0x1234_5678_9abc_def0);
 
     // 1. Greedy (T = 0.0) and sampled (T = 0.7) exact token equivalence.
     for (label, temp) in [("greedy", 0.0f64), ("temp=0.7", 0.7f64)] {
@@ -173,7 +181,7 @@ fn mtp_drafted_generation_matches_undrafted_and_measures_costs() {
         assert_eq!(engine.slots().unwrap().slot_clear(1), WriteResult::Ok);
 
         // Undrafted reference on slot 0.
-        let mut ref_rng = Rng(0x1234_5678_9abc_def0);
+        let mut ref_rng = Rng(seed);
         let out0 = engine
             .pass(&[plain_seg(0, 0, &prompt, true)], &[])
             .expect("prefill ref");
@@ -190,10 +198,12 @@ fn mtp_drafted_generation_matches_undrafted_and_measures_costs() {
             ref_toks.push(next_tok);
         }
         let ref_ms = t_ref_start.elapsed().as_secs_f64() * 1000.0;
+        // The token stream, to compare generations across settings (for example QWEN4_HEAD8=0 against 1).
+        eprintln!("MTP [{label}] undrafted tokens: {ref_toks:?}");
 
         // Drafted on slot 1 using exact same PRNG sequence (since `rows_exact == true`, each accepted position draws
         // the exact same RNG sample from the exact same logit bits!).
-        let mut dr_rng = Rng(0x1234_5678_9abc_def0);
+        let mut dr_rng = Rng(seed);
         let out1 = engine
             .pass(&[plain_seg(1, 0, &prompt, true)], &[])
             .expect("prefill drafted");

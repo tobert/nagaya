@@ -277,13 +277,17 @@ fn all_five_oracle_prompts_match_reference_and_measure_throughput() {
     let mut tok0 = argmax_id(&bytes_to_f32(&out0.outputs[0].bytes));
     let mut pos0 = seed.len() as u64;
     let steps = 32usize;
+    // Greedy token streams, to compare generations across settings (for example QWEN4_HEAD8=0 against 1).
+    let mut toks_b1 = Vec::with_capacity(steps);
     let t_b1 = Instant::now();
     for _ in 0..steps {
         let out = engine.pass(&[seg(0, pos0, &[tok0], true)], &[]).expect("b1 decode");
         tok0 = argmax_id(&bytes_to_f32(&out.outputs[0].bytes));
+        toks_b1.push(tok0);
         pos0 += 1;
     }
     let dt_b1 = t_b1.elapsed().as_secs_f64();
+    eprintln!("decode batch=1 tokens: {toks_b1:?}");
     eprintln!(
         "decode batch=1 (fast_mm={fast_mm}): {:.2} tok/s ({:.2} ms/tok over {steps} steps)",
         steps as f64 / dt_b1,
@@ -291,6 +295,7 @@ fn all_five_oracle_prompts_match_reference_and_measure_throughput() {
     );
 
     let mut tok2 = argmax_id(&bytes_to_f32(&out2.outputs[0].bytes));
+    let mut toks_b2 = Vec::with_capacity(2 * steps);
     let t_b2 = Instant::now();
     for pos2 in (seed.len() as u64..).take(steps) {
         let out = engine
@@ -298,9 +303,11 @@ fn all_five_oracle_prompts_match_reference_and_measure_throughput() {
             .expect("b2 decode");
         tok0 = argmax_id(&bytes_to_f32(&out.outputs[0].bytes));
         tok2 = argmax_id(&bytes_to_f32(&out.outputs[1].bytes));
+        toks_b2.push((tok0, tok2));
         pos0 += 1;
     }
     let dt_b2 = t_b2.elapsed().as_secs_f64();
+    eprintln!("decode batch=2 tokens: {toks_b2:?}");
     eprintln!(
         "decode batch=2 (fast_mm={fast_mm}, 32K+256K): {:.2} total tok/s ({:.2} tok/s/stream, {:.2} ms/step)",
         (2 * steps) as f64 / dt_b2,
