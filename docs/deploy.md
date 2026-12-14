@@ -262,9 +262,10 @@ model folder path (for example `Qwen4-35B-A3B-FP8`). `[engines.config]` accepts 
   `0.94 GiB` of resident vision tower + workspace (`model.visual.*`, up to `1024 x 1024` px / 1,024 image tokens),
   `26.28 GiB` of slots, `300 MiB` of pass scratch, and `10 MiB` of control table (`~62.80 GiB` total). Together with
   `qwen-image-fusal` (`~34.82 GiB`) and the `2 GiB` host store (`~99.62 GiB` total), both fit inside the `112 GiB`
-  Strix Halo pool with `~12.4 GiB` free. Setting `mtp = true` adds the mandatory `"mtp"` term (`~4.48 GiB`: `0.85 GiB`
-  drafter arena + per-slot 1-layer KV and 4-slot recurrent rewind buffers + scratch), bringing Qwen4 to `~67.28 GiB`
-  (still fitting alongside `qwen-image-fusal` and the `2 GiB` store with `~7.9 GiB` free). Qwen3.8 (`78.0 GB`) and Qwen4
+  Strix Halo pool with `~12.4 GiB` free. Setting `mtp = true` adds the mandatory `"mtp"` term (`~4.95 GiB`: `1.33 GiB`
+  drafter arena with its `0.47 GiB` E4M3 draft head + per-slot 1-layer KV and 4-slot recurrent rewind buffers +
+  scratch), bringing Qwen4 to `~67.75 GiB` (still fitting alongside `qwen-image-fusal` and the `2 GiB` store with
+  `~7.4 GiB` free). Qwen3.8 (`78.0 GB`) and Qwen4
   cannot be co-loaded in the `112 GiB` pool; unload one before loading the other.
 - **Canary:** Like Qwen3.8, Qwen4 runs a fixed-token canary at each open (`crates/nagaya-mk-qwen4-gfx1151/src/canary.rs`,
   ~1.1 s with `QWEN4_FAST_MM=1` or ~2.4 s with `QWEN4_FAST_MM=0`) and refuses to start (exit 3) on mismatch or when a
@@ -272,8 +273,9 @@ model folder path (for example `Qwen4-35B-A3B-FP8`). `[engines.config]` accepts 
   with `cargo test -p nagaya-mk-qwen4-gfx1151 --features hip --test hip_canary -- --nocapture`.
 - **Precision vs speed (`QWEN4_FAST_MM` and `mtp`):** Unset (`1`, default) uses load-time 16-row tiled weights and
   8-wave WMMA matmuls (`828.8 tok/s` prefill, `21.0 tok/s` batch=1 decode, `34.9 tok/s` batch=2 decode, `655 ms` for a
-  `512 x 512` image ViT + prefill; with `mtp = true`, `~27.2 tok/s` batch=1 decode at 1.31x speedup with bit-exact
-  verify/rewind). `QWEN4_FAST_MM=0` uses exact F32 matmuls (`~197 tok/s` prefill, `~18.0 tok/s` batch=1 decode,
+  `512 x 512` image ViT + prefill; with `mtp = true`, `~29.5 tok/s` batch=1 decode at 1.46x speedup with bit-exact
+  verify/rewind on the 64-token `hip_drafts` bench, `~38 tok/s` over 256 tokens). `QWEN4_FAST_MM=0` uses exact F32
+  matmuls (`~197 tok/s` prefill, `~18.0 tok/s` batch=1 decode,
   `<= 2.5e-5` top-64 logit diff against CPU F32, `7.4e-6` GPU ViT max diff vs PyTorch). `QWEN4_FAST_MM` is part of the
   engine identity (both modes have recorded canaries); `mtp` changes zero output bits (`rows_exact = true`) and lives
   only in `Identity::build`.
