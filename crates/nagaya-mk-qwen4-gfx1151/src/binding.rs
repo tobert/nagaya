@@ -169,6 +169,7 @@ mod linked {
             strength: f32,
         );
         pub(super) fn qwen4_max_coop_grid() -> i32;
+        pub(super) fn qwen4_fp8_expand_check(out: *mut u16) -> c_int;
         pub(super) fn qwen4_status_name(status: u32) -> *const c_char;
         pub(super) fn qwen4_rt_host_register(p: *mut c_void, n: u64);
         pub(super) fn qwen4_rt_host_unregister(p: *mut c_void);
@@ -276,6 +277,20 @@ pub(crate) fn linked() -> Result<(Binding, Build), String> {
 #[cfg(not(feature = "hip"))]
 pub(crate) fn linked() -> Result<(Binding, Build), String> {
     Err(NOT_LINKED.to_owned())
+}
+
+/// Runs the FP8 expansion check kernel on the GPU. Returns, for each of the 256 E4M3FN codes, the f16 bits of the
+/// per-byte reference conversion and of the packed conversion that the routed-expert matmul uses.
+#[cfg(feature = "hip")]
+pub(crate) fn fp8_expand_check() -> Result<Vec<[u16; 2]>, String> {
+    let mut out = vec![0u16; 512];
+    let rc = unsafe { linked::qwen4_fp8_expand_check(out.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(format!(
+            "qwen4_fp8_expand_check failed with HIP error {rc}; check that a gfx1151 GPU is free"
+        ));
+    }
+    Ok((0..256).map(|code| [out[code], out[256 + code]]).collect())
 }
 
 #[cfg(not(feature = "hip"))]

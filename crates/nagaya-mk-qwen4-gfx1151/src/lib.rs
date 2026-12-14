@@ -68,6 +68,14 @@ pub fn plan_with_mtp(weights_bytes: u64, classes: &[SlotClass], mtp: bool) -> Re
     spec::limits_with_mtp(weights_bytes, classes, mtp)
 }
 
+/// GPU check of the FP8 weight expansion of the routed-expert matmul: for each E4M3FN code 0..=255, the f16 bits
+/// of the per-byte reference conversion (`[0]`) and of the packed conversion (`[1]`). NaN codes 0x7f and 0xff have
+/// no defined result (the arena rejects them at load). Uses the GPU: run it only when the GPU is free.
+#[cfg(feature = "hip")]
+pub fn fp8_expand_device_check() -> Result<Vec<[u16; 2]>, String> {
+    binding::fp8_expand_check()
+}
+
 /// Exact deterministic byte size of the sealed Qwen4 weight arena.
 pub fn planned_arena_bytes() -> u64 {
     arena::planned_arena_bytes()

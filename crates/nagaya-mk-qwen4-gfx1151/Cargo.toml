@@ -31,6 +31,10 @@ required-features = ["hip"]
 name = "hip_vision"
 required-features = ["hip"]
 
+[[test]]
+name = "hip_fp8_expand"
+required-features = ["hip"]
+
 [dependencies]
 libc = "0.2.191"
 nagaya-abi = { version = "0.1.0", path = "../nagaya-abi" }

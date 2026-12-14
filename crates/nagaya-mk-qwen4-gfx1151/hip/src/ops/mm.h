@@ -67,6 +67,34 @@ __device__ __attribute__((always_inline)) inline _Float16 fp8_e4m3_to_f16_weight
   return v.h;
 }
 
+typedef _Float16 v2h __attribute__((ext_vector_type(2)));
+typedef short v2s __attribute__((ext_vector_type(2)));
+
+// Two E4M3FN weight bytes of `w` (picked by the perm selector `sel`) to two packed f16, 4 VALU for 2 values.
+// The perm puts each byte in the high byte of its 16-bit half. A 16-bit arithmetic shift right by 1 and a clear of
+// bit 14 give sign << 15 | (byte & 0x7f) << 7: the f16 bits of the E4M3 value times 2^-8 (E4M3 exponent bias 7,
+// f16 bias 15; an E4M3 subnormal becomes an f16 subnormal). One f16 multiply by 2^8 is exact and gives the value.
+// Needs f16 denormals (the gfx1151 default; tests/hip_fp8_expand.rs checks all codes). NaN codes 0x7f/0xff have no
+// defined result: the arena rejects them at load.
+__device__ __attribute__((always_inline)) inline uint32_t fp8x2_to_f16x2_weight(uint32_t w, uint32_t sel) {
+  union {
+    uint32_t u;
+    v2s s;
+    v2h h;
+  } v{__builtin_amdgcn_perm(0u, w, sel)};
+  v.s = v.s >> 1;
+  v.u &= 0xbfffbfffu;
+  v.h = v.h * v2h{_Float16(256.f), _Float16(256.f)};
+  return v.u;
+}
+
+// Four E4M3FN weight bytes (little-endian in `w`) to four f16: `lo` = bytes 0, 1 and `hi` = bytes 2, 3, low half
+// first. Bit-identical to fp8_e4m3_to_f16_weight for every non-NaN code (tests/hip_fp8_expand.rs).
+__device__ __attribute__((always_inline)) inline void fp8x4_to_f16x4_weight(uint32_t w, uint32_t &lo, uint32_t &hi) {
+  lo = fp8x2_to_f16x2_weight(w, 0x010c000cu);
+  hi = fp8x2_to_f16x2_weight(w, 0x030c020cu);
+}
+
 __device__ __attribute__((always_inline)) inline float fp8_e4m3_to_f32(uint8_t b) {
   return float(fp8_e4m3_to_f16(b));
 }
