@@ -35,8 +35,10 @@ static_assert(offsetof(LaunchResult, watchdog_stopped) == 12, "LaunchResult.watc
 extern "C" {
 void *qwen4_engine_open(double watchdog_deadline_s) { return new Engine(watchdog_deadline_s); }
 void qwen4_ctx_round_gdn_bf16(void *e, void *c) { static_cast<Engine *>(e)->round_gdn_bf16(static_cast<Context *>(c)); }
-void qwen4_launch_fused(void *e, const Stage *ds, uint32_t n, int grid, uint32_t skip, LaunchResult *out) {
-  *out = static_cast<Engine *>(e)->launch_fused(ds, n, grid, skip);
+// `bytes` is null, or one StageBytes for each stage of `ds` for the QWEN4_PROFILE=1 profile.
+void qwen4_launch_fused(void *e, const Stage *ds, uint32_t n, int grid, uint32_t skip, LaunchResult *out,
+                        const StageBytes *bytes) {
+  *out = static_cast<Engine *>(e)->launch_fused(ds, n, grid, skip, bytes);
 }
 void qwen4_launch_each(void *e, const Stage *ds, uint32_t n, LaunchResult *out) {
   *out = static_cast<Engine *>(e)->launch_each(ds, n);

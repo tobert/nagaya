@@ -4,7 +4,7 @@
 
 use std::ffi::{c_char, c_int, c_void};
 
-use crate::stage::Stage;
+use crate::stage::{Stage, StageBytes};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,7 +32,9 @@ pub(crate) type RtMalloc = unsafe extern "C" fn(u64) -> *mut c_void;
 pub(crate) type RtFree = unsafe extern "C" fn(*mut c_void);
 pub(crate) type RtMemset = unsafe extern "C" fn(*mut c_void, i32, u64);
 pub(crate) type RtMemcpy = unsafe extern "C" fn(*mut c_void, *const c_void, u64, u32);
-pub(crate) type LaunchFused = unsafe extern "C" fn(*mut c_void, *const Stage, u32, i32, u32, *mut Qwen4Launch);
+/// The last argument is null, or one `StageBytes` for each stage, for the `QWEN4_PROFILE=1` profile.
+pub(crate) type LaunchFused =
+    unsafe extern "C" fn(*mut c_void, *const Stage, u32, i32, u32, *mut Qwen4Launch, *const StageBytes);
 pub(crate) type LaunchEach = unsafe extern "C" fn(*mut c_void, *const Stage, u32, *mut Qwen4Launch);
 pub(crate) type ControlApply = unsafe extern "C" fn(*mut f32, u32, *const f32, f32, u32, f32);
 pub(crate) type MaxCoopGrid = unsafe extern "C" fn() -> i32;
@@ -143,7 +145,7 @@ mod linked {
     use std::ffi::{c_char, c_int, c_void};
 
     use super::Qwen4Launch;
-    use crate::stage::Stage;
+    use crate::stage::{Stage, StageBytes};
 
     unsafe extern "C" {
         pub(super) fn qwen4_engine_open(watchdog_deadline_s: f64) -> *mut c_void;
@@ -155,6 +157,7 @@ mod linked {
             grid: i32,
             skip: u32,
             out: *mut Qwen4Launch,
+            bytes: *const StageBytes,
         );
         pub(super) fn qwen4_launch_each(e: *mut c_void, ds: *const Stage, n: u32, out: *mut Qwen4Launch);
         pub(super) fn qwen4_control_apply(

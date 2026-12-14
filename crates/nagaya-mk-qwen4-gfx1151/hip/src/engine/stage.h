@@ -78,6 +78,16 @@ struct Stage {
   };
 };
 
+// Bytes that one stage moves, for the QWEN4_PROFILE=1 stage profile. The host derives them from the stage list
+// (src/profile.rs). The profile adds per_expert times the count of experts with a nonzero count[] entry.
+struct StageBytes {
+  uint64_t weight;      // weight bytes read, each once (exact)
+  uint64_t other;       // activation, state, cache and table bytes read and written
+  uint64_t per_expert;  // weight bytes of one routed expert (moe_gu, moe_down), else 0
+  uint32_t estimate;    // 1 when `other` is a bound, not an exact count
+  uint32_t reserved;
+};
+
 // Always inlined so gfx1151 LDS lowering never places large LDS behind a non-inlined callee.
 __device__ __attribute__((always_inline)) inline void run_stage(const Stage &s, uint32_t wg, uint32_t nwg) {
   switch (s.op) {

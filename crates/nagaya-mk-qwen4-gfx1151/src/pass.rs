@@ -257,6 +257,10 @@ pub(crate) struct Knobs {
     pub fuse_hcmix: bool,
     pub elide: bool,
     pub tail: bool,
+    /// `QWEN4_PROFILE=1`: the engine prints a stage profile with the bytes of each stage. The builder then gives
+    /// each MoE layer its own `count` buffer, so the profile can read the routed experts of each layer after the
+    /// pass. The buffers hold the same values, so no output bit moves.
+    pub profile: bool,
 }
 
 pub(crate) fn switch(name: &str, value: Option<&str>) -> Result<bool, String> {
@@ -277,6 +281,8 @@ impl Knobs {
             fuse_hcmix: on("QWEN4_FUSE_HCMIX")?,
             elide: on("QWEN4_ELIDE")?,
             tail: on("QWEN4_TAIL")?,
+            // The same rule as `profile_enabled` in `hip/src/engine/engine.hip`: on only for exactly "1".
+            profile: var("QWEN4_PROFILE").as_deref() == Some("1"),
         })
     }
 }
@@ -931,7 +937,11 @@ impl Builder<'_> {
         let logits = self.scratch("moe_logits", MP * e);
         let tidx = self.scratch("moe_tidx", MP * tk) as *mut i32;
         let tw = self.scratch("moe_tw", MP * tk);
-        let cnt = self.scratch("moe_cnt", e) as *mut u32;
+        let cnt = if self.knobs.profile {
+            self.scratch(&format!("moe_cnt.{il}"), e)
+        } else {
+            self.scratch("moe_cnt", e)
+        } as *mut u32;
         let off = self.scratch("moe_off", e + 1) as *mut u32;
         let asg = self.scratch("moe_asg", MP * tk) as *mut u32;
         let tok = self.scratch("moe_tok", MP * tk) as *mut u32;

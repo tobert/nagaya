@@ -343,6 +343,23 @@ pub(crate) union StageArgs {
     pub raw: [u8; 512],
 }
 
+/// Bytes that one stage moves, for the `QWEN4_PROFILE=1` stage profile (`src/profile.rs`). The host fills one for
+/// each stage only when the profile is on; `qwen4_launch_fused` takes a null list when it is off.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StageBytes {
+    /// Weight bytes that the stage reads, each byte once. Exact.
+    pub weight: u64,
+    /// Activation, state, cache, and table bytes that the stage reads and writes, each buffer at its extent.
+    pub other: u64,
+    /// Weight bytes of one routed expert (`moe_gu`, `moe_down`). The profile multiplies it by the count of experts
+    /// that the pass routed to, which it reads from the stage's `count` buffer after the pass.
+    pub per_expert: u64,
+    /// 1 when `other` is a bound and not an exact count.
+    pub estimate: u32,
+    pub reserved: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct Stage {

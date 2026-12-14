@@ -13,7 +13,7 @@ use crate::cuts::{ControlTable, CutDevice, Cuts};
 use crate::media::{DeviceRowSlice, LatentOverride};
 use crate::pass::{self, Builder, Knobs, MtpWeights, PassBuffers, RewindTargets, Scratch, Seg, Weights};
 use crate::ple::{PLE_HEAD_DIM, PLE_HEADS};
-use crate::stage::{ST_EMBED, Stage};
+use crate::stage::{ST_EMBED, Stage, StageBytes};
 
 const SPIN_TIMEOUT: u32 = 2;
 const MAX_FUSED_GRID: i32 = 80;
@@ -264,6 +264,11 @@ fn status_name(binding: &Binding, status: u32) -> String {
     unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned()
 }
 
+/// The bytes of each stage for the `QWEN4_PROFILE=1` profile, or `None` when the profile is off (no cost).
+fn profile_bytes(profile: bool, stages: &[Stage]) -> Option<Vec<StageBytes>> {
+    profile.then(|| crate::profile::stage_bytes(stages))
+}
+
 fn die(why: &str) -> ! {
     eprintln!("qwen4 engine: {why}");
     std::process::abort();
@@ -455,6 +460,7 @@ pub(crate) unsafe fn run_pass(
         .map_err(PassStop::Refused)?;
 
     let ds = host.upload(binding, &built.stages);
+    let bytes = profile_bytes(knobs.profile, &built.stages);
     let max_grid = unsafe { (binding.max_coop_grid)() };
     let grid = match input.launch.grid {
         Some(g) => g.min(max_grid),
@@ -473,7 +479,8 @@ pub(crate) unsafe fn run_pass(
             unsafe { (binding.launch_each)(engine, slice_ptr, count, &mut res) };
         } else {
             let sw = if ranges.len() == 1 { skip_word } else { u32::MAX };
-            unsafe { (binding.launch_fused)(engine, slice_ptr, count, grid, sw, &mut res) };
+            let bp = bytes.as_ref().map_or(std::ptr::null(), |b| b[range.start..].as_ptr());
+            unsafe { (binding.launch_fused)(engine, slice_ptr, count, grid, sw, &mut res, bp) };
         }
         if res.status != 0 {
             if res.status == SPIN_TIMEOUT && res.watchdog_stopped == 0 {
@@ -642,6 +649,7 @@ pub(crate) unsafe fn run_mtp(
     .map_err(PassStop::Refused)?;
 
     let ds = host.upload(binding, &built.stages);
+    let bytes = profile_bytes(knobs.profile, &built.stages);
     let max_grid = unsafe { (binding.max_coop_grid)() };
     let grid = match launch.grid {
         Some(g) => g.min(max_grid),
@@ -652,7 +660,8 @@ pub(crate) unsafe fn run_mtp(
     if launch.unfused {
         unsafe { (binding.launch_each)(engine, ds, built.stages.len() as u32, &mut res) };
     } else {
-        unsafe { (binding.launch_fused)(engine, ds, built.stages.len() as u32, grid, u32::MAX, &mut res) };
+        let bp = bytes.as_ref().map_or(std::ptr::null(), |b| b.as_ptr());
+        unsafe { (binding.launch_fused)(engine, ds, built.stages.len() as u32, grid, u32::MAX, &mut res, bp) };
     }
     if res.status != 0 {
         if res.status == SPIN_TIMEOUT && res.watchdog_stopped == 0 {
@@ -722,7 +731,18 @@ pub(crate) unsafe fn pool_context(
     let max_grid = unsafe { (binding.max_coop_grid)() };
     let grid = max_grid.min(MAX_FUSED_GRID);
     let mut res = Qwen4Launch::default();
-    unsafe { (binding.launch_fused)(engine, ds, stages.len() as u32, grid, u32::MAX, &mut res) };
+    // A restore runs no knobs; its pool stages print in the profile without bytes.
+    unsafe {
+        (binding.launch_fused)(
+            engine,
+            ds,
+            stages.len() as u32,
+            grid,
+            u32::MAX,
+            &mut res,
+            std::ptr::null(),
+        )
+    };
     if res.status != 0 {
         let name = status_name(binding, res.status);
         die(&format!("pool_context failed with {name} at stage {}", res.site));

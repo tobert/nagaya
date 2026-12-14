@@ -41,7 +41,7 @@ class Engine {
  public:
   explicit Engine(double watchdog_deadline_s);
   ~Engine();
-  LaunchResult launch_fused(const Stage *ds, uint32_t n, int grid, uint32_t skip);
+  LaunchResult launch_fused(const Stage *ds, uint32_t n, int grid, uint32_t skip, const StageBytes *bytes);
   LaunchResult launch_each(const Stage *ds, uint32_t n);
   void round_gdn_bf16(Context *c);
 

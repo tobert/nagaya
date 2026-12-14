@@ -19,6 +19,7 @@ pub mod media;
 pub mod mtp;
 mod pass;
 pub mod ple;
+mod profile;
 pub mod safetensors;
 mod schedule;
 pub mod spec;
