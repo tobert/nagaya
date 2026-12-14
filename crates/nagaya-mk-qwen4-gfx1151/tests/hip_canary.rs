@@ -40,7 +40,12 @@ fn canary_measures_and_matches_load_canary_bit_exact() {
     };
     match canary::record(&key) {
         Some(recorded) if recorded == canary::hex(&report.canary_hash) => eprintln!("RECORDS holds this exact hash"),
-        Some(recorded) => eprintln!("RECORDS holds {recorded}, which DIFFERS from measured hash!"),
+        // A differing record means this build moved output bits: fail, so a bit-neutral change cannot pass silently.
+        Some(recorded) => panic!(
+            "RECORDS holds {recorded} for this key, but this build measured {}: output bits moved; find the \
+             change that moved them, or put it behind a knob that enters the engine identity",
+            canary::hex(&report.canary_hash)
+        ),
         None => eprintln!(
             "RECORDS has no line for this key; add:\n    {},",
             canary::table_line(&key, &report.canary_hash)
