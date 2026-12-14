@@ -22,6 +22,8 @@ pub enum FormatError {
     NonFiniteScale,
     /// Matrix dimensions overflow `usize`.
     DimensionOverflow,
+    /// A value to quantize is NaN or infinite.
+    NonFiniteValue,
     /// Slice length does not match matrix/block dimensions.
     Length {
         what: &'static str,
@@ -40,6 +42,10 @@ impl fmt::Display for FormatError {
             Self::NonFiniteScale => write!(
                 f,
                 "FP8 scale or expanded value is NaN or infinite; cannot expand weights deterministically."
+            ),
+            Self::NonFiniteValue => write!(
+                f,
+                "a weight to quantize to E4M3 is NaN or infinite; the checkpoint is damaged. Re-download the affected shard."
             ),
             Self::DimensionOverflow => write!(f, "FP8 matrix dimensions overflow usize; cannot compute element count."),
             Self::Length { what, got, want } => write!(f, "length of {what} is {got}, expected {want}."),
@@ -163,6 +169,91 @@ pub fn expand_ple_fp8_row_f32(codes: &[u8], weight_scale_bf16: u16, out: &mut [f
     Ok(())
 }
 
+/// Largest finite E4M3FN magnitude (code `0x7E`).
+pub const E4M3_MAX: f32 = 448.0;
+
+/// Round a finite `f32` to the nearest E4M3FN code, ties to the even code. Magnitudes at or above 448 saturate to
+/// `0x7E` (448); the sign bit is kept, so `-0.0` gives `0x80`. NaN and infinity return an error.
+pub fn encode_e4m3_rne(value: f32) -> Result<u8, FormatError> {
+    if !value.is_finite() {
+        return Err(FormatError::NonFiniteValue);
+    }
+    let sign = if value.is_sign_negative() { 0x80u8 } else { 0 };
+    let a = value.abs();
+    let mag = if a >= E4M3_MAX {
+        0x7E
+    } else if a < pow2(-6) {
+        // Subnormal range: a step of 2^-9. `a * 512` is exact; a result of 8 is the smallest normal code 0x08.
+        (a * 512.0).round_ties_even() as u8
+    } else {
+        // Normal range: round the 23-bit f32 mantissa to 3 bits, ties to even. A carry moves into the exponent.
+        let bits = a.to_bits();
+        let r = (bits + 0x7_FFFF + ((bits >> 20) & 1)) >> 20;
+        let exponent = (r >> 3) as i32 - 127;
+        let code = ((exponent + 7) << 3) as u32 | (r & 7);
+        code.min(0x7E) as u8
+    };
+    Ok(sign | mag)
+}
+
+/// Scale of one `[128, 128]` block for E4M3 quantization with largest magnitude `amax`: `amax / 448`, so the
+/// largest weight of the block encodes to `+/-448`. An all-zero block gets `1.0` (its codes are all zero).
+pub fn e4m3_block_scale(amax: f32) -> f32 {
+    if amax > 0.0 { amax / E4M3_MAX } else { 1.0 }
+}
+
+fn check_rows128(src: &[u8], cols: usize, scales: &[f32]) -> Result<(), FormatError> {
+    if !cols.is_multiple_of(FP8_BLOCK) {
+        return Err(FormatError::Length {
+            what: "BF16 columns (a multiple of 128)",
+            got: cols,
+            want: cols.next_multiple_of(FP8_BLOCK),
+        });
+    }
+    let elems = FP8_BLOCK.checked_mul(cols).ok_or(FormatError::DimensionOverflow)?;
+    check_len("BF16 rows128 bytes", src.len(), 2 * elems)?;
+    check_len("E4M3 block scales", scales.len(), cols / FP8_BLOCK)
+}
+
+/// Scales of 128 rows of a row-major BF16 matrix (`src` holds `[128, cols]` little-endian BF16, `cols % 128 == 0`):
+/// `scales[kb] = e4m3_block_scale(max |w|)` over the block of columns `kb * 128 .. kb * 128 + 128`.
+pub fn bf16_rows128_e4m3_scales(src: &[u8], cols: usize, scales: &mut [f32]) -> Result<(), FormatError> {
+    check_rows128(src, cols, scales)?;
+    let mut amax = vec![0.0f32; cols / FP8_BLOCK];
+    for row in src.chunks_exact(2 * cols) {
+        for (c, b) in row.as_chunks::<2>().0.iter().enumerate() {
+            let w = bf16_to_f32(u16::from_le_bytes(*b));
+            if !w.is_finite() {
+                return Err(FormatError::NonFiniteValue);
+            }
+            let m = &mut amax[c / FP8_BLOCK];
+            *m = m.max(w.abs());
+        }
+    }
+    for (s, m) in scales.iter_mut().zip(amax) {
+        *s = e4m3_block_scale(m);
+    }
+    Ok(())
+}
+
+/// Quantize 128 rows of a row-major BF16 matrix (`src` holds `[128, cols]` little-endian BF16, `cols % 128 == 0`)
+/// to row-major E4M3 `codes` (`[128, cols]`) and `scales` (`[cols / 128]`, from `bf16_rows128_e4m3_scales`):
+/// `codes[r, c] = encode_e4m3_rne(w[r, c] / scales[c / 128])`, so `w ~= decode_e4m3(code) * scale`.
+pub fn quantize_bf16_rows128_e4m3(
+    src: &[u8],
+    cols: usize,
+    codes: &mut [u8],
+    scales: &mut [f32],
+) -> Result<(), FormatError> {
+    bf16_rows128_e4m3_scales(src, cols, scales)?;
+    check_len("E4M3 codes", codes.len(), FP8_BLOCK * cols)?;
+    for (c, (b, code)) in src.as_chunks::<2>().0.iter().zip(codes.iter_mut()).enumerate() {
+        let w = bf16_to_f32(u16::from_le_bytes(*b));
+        *code = encode_e4m3_rne(w / scales[(c % cols) / FP8_BLOCK])?;
+    }
+    Ok(())
+}
+
 fn check_len(what: &'static str, got: usize, want: usize) -> Result<(), FormatError> {
     if got == want {
         Ok(())
@@ -233,6 +324,178 @@ mod tests {
         let mut out = [0.0f32; 3];
         expand_ple_fp8_row_f32(&codes, scale_bf16, &mut out).unwrap();
         assert_eq!(out, [0.25, -0.375, 0.0]);
+    }
+
+    /// Brute-force reference: the finite E4M3FN code nearest to `v`, ties to the even code, saturating at 448.
+    fn nearest_e4m3(v: f32) -> u8 {
+        let sign = if v.is_sign_negative() { 0x80u8 } else { 0 };
+        let a = f64::from(v.abs());
+        let mut best = 0u8;
+        let mut best_d = f64::INFINITY;
+        for c in 0u8..=0x7E {
+            let d = (f64::from(decode_e4m3(c).unwrap()) - a).abs();
+            if d < best_d || (d == best_d && c % 2 == 0) {
+                best = c;
+                best_d = d;
+            }
+        }
+        sign | best
+    }
+
+    /// Deterministic xorshift64* stream for property tests.
+    fn xorshift(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        *state = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    #[test]
+    fn encode_e4m3_rne_matches_nearest_even_reference_at_codes_midpoints_and_random_values() {
+        let mut probes = Vec::new();
+        for c in 0u8..=0x7E {
+            let v = decode_e4m3(c).unwrap();
+            probes.extend([v, v.next_up(), v.next_down()]);
+            if c < 0x7E {
+                // The midpoint to the next code is exact in f32 (E4M3 has 3 mantissa bits).
+                let mid = (v + decode_e4m3(c + 1).unwrap()) / 2.0;
+                probes.extend([mid, mid.next_up(), mid.next_down()]);
+            }
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..200_000 {
+            // Log-uniform magnitudes from 2^-14 to 2^10, both signs.
+            let r = xorshift(&mut state);
+            let e = (r % 24) as i32 - 14;
+            let m = 1.0 + ((r >> 8) % (1 << 23)) as f32 / (1u32 << 23) as f32;
+            probes.push(m * 2.0f32.powi(e));
+        }
+        probes.extend([0.0, 1e-30, 447.9, 448.0, 448.1, 464.0, 1e6, f32::MAX]);
+        for v in probes {
+            for x in [v, -v] {
+                assert_eq!(
+                    encode_e4m3_rne(x).unwrap(),
+                    nearest_e4m3(x),
+                    "value {x:e} (bits 0x{:08x})",
+                    x.to_bits()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn encode_e4m3_rne_round_trips_every_code_and_rejects_non_finite() {
+        for c in 0u8..=255 {
+            if c & 0x7F == 0x7F {
+                continue;
+            }
+            assert_eq!(encode_e4m3_rne(decode_e4m3(c).unwrap()).unwrap(), c, "code 0x{c:02x}");
+        }
+        // Ties go to the even code: 1.0625 lies halfway between 1.0 (0x38) and 1.125 (0x39).
+        assert_eq!(encode_e4m3_rne(1.0625).unwrap(), 0x38);
+        // 1.1875 lies halfway between 1.125 (0x39) and 1.25 (0x3A).
+        assert_eq!(encode_e4m3_rne(1.1875).unwrap(), 0x3A);
+        assert_eq!(encode_e4m3_rne(1e9).unwrap(), 0x7E);
+        assert_eq!(encode_e4m3_rne(-1e9).unwrap(), 0xFE);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(encode_e4m3_rne(bad), Err(FormatError::NonFiniteValue));
+        }
+    }
+
+    #[test]
+    fn e4m3_block_scale_maps_amax_to_448_and_zero_blocks_to_one() {
+        assert_eq!(e4m3_block_scale(448.0), 1.0);
+        assert_eq!(e4m3_block_scale(0.5), 0.5 / 448.0);
+        assert_eq!(e4m3_block_scale(0.0), 1.0);
+    }
+
+    /// `[128, cols]` BF16 test matrix with a different magnitude in each 128-column block and both signs.
+    fn test_rows128(cols: usize, seed: u64) -> (Vec<u8>, Vec<f32>) {
+        let mut state = seed;
+        let mut bytes = Vec::with_capacity(128 * cols * 2);
+        let mut vals = Vec::with_capacity(128 * cols);
+        for _ in 0..128 {
+            for c in 0..cols {
+                let r = xorshift(&mut state);
+                let mag = 2.0f32.powi((c / 128) as i32 * 3 - 6);
+                let u = ((r >> 11) as f64 / (1u64 << 53) as f64) as f32 * 2.0 - 1.0;
+                let bits = f32_to_bf16(u * mag);
+                bytes.extend_from_slice(&bits.to_le_bytes());
+                vals.push(bf16_to_f32(bits));
+            }
+        }
+        (bytes, vals)
+    }
+
+    #[test]
+    fn quantize_rows128_uses_one_amax_scale_per_block_and_nearest_codes() {
+        let cols = 384;
+        let (src, vals) = test_rows128(cols, 7);
+        let mut codes = vec![0u8; 128 * cols];
+        let mut scales = vec![0.0f32; cols / 128];
+        quantize_bf16_rows128_e4m3(&src, cols, &mut codes, &mut scales).unwrap();
+        let mut only = vec![0.0f32; cols / 128];
+        bf16_rows128_e4m3_scales(&src, cols, &mut only).unwrap();
+        for kb in 0..cols / 128 {
+            let amax = (0..128)
+                .flat_map(|r| (0..128).map(move |c| (r, kb * 128 + c)))
+                .map(|(r, c)| vals[r * cols + c].abs())
+                .fold(0.0f32, f32::max);
+            assert_eq!(scales[kb], amax / 448.0, "block {kb}");
+            assert_eq!(only[kb].to_bits(), scales[kb].to_bits(), "block {kb}");
+        }
+        let mut saturated = 0usize;
+        for r in 0..128 {
+            for c in 0..cols {
+                let w = vals[r * cols + c];
+                let s = scales[c / 128];
+                let code = codes[r * cols + c];
+                assert_eq!(code, nearest_e4m3(w / s), "row {r} col {c}");
+                // Error at most half a step: 1/16 of the value for normals, 2^-10 * s for subnormals.
+                let back = decode_e4m3(code).unwrap() * s;
+                let bound = (w.abs() / 16.0).max(2.0f32.powi(-10) * s) * 1.0001;
+                assert!((back - w).abs() <= bound, "row {r} col {c}: {w} -> {back}");
+                saturated += usize::from(code & 0x7F == 0x7E);
+            }
+        }
+        // The largest weight of each block encodes to +/-448.
+        assert!(saturated >= cols / 128, "only {saturated} codes at +/-448");
+    }
+
+    #[test]
+    fn quantize_rows128_zero_block_and_errors() {
+        let cols = 128;
+        let src = vec![0u8; 128 * cols * 2];
+        let mut codes = vec![0xAAu8; 128 * cols];
+        let mut scales = vec![0.0f32; 1];
+        quantize_bf16_rows128_e4m3(&src, cols, &mut codes, &mut scales).unwrap();
+        assert_eq!(scales, [1.0]);
+        assert!(codes.iter().all(|&c| c == 0));
+
+        let mut bad = src.clone();
+        bad[2 * 77..2 * 77 + 2].copy_from_slice(&0x7FC0u16.to_le_bytes()); // BF16 NaN
+        assert_eq!(
+            quantize_bf16_rows128_e4m3(&bad, cols, &mut codes, &mut scales),
+            Err(FormatError::NonFiniteValue)
+        );
+        assert_eq!(
+            bf16_rows128_e4m3_scales(&bad, cols, &mut scales),
+            Err(FormatError::NonFiniteValue)
+        );
+        assert!(matches!(
+            quantize_bf16_rows128_e4m3(&src[..100], cols, &mut codes, &mut scales),
+            Err(FormatError::Length { .. })
+        ));
+        assert!(matches!(
+            quantize_bf16_rows128_e4m3(&src, cols, &mut codes[..10], &mut scales),
+            Err(FormatError::Length { .. })
+        ));
+        assert!(matches!(
+            bf16_rows128_e4m3_scales(&src, cols, &mut [0.0f32; 2]),
+            Err(FormatError::Length { .. })
+        ));
     }
 
     #[test]
