@@ -890,9 +890,23 @@ __device__ __attribute__((always_inline)) inline void mm_wmma_bf16_item(const Mm
   }
 }
 
+// FP8_TILED unit load as a global (address space 1) load: unlike a flat load it does not count in lgkmcnt, so the
+// LDS waits of the WMMA loop do not also wait for it.
+__device__ __attribute__((always_inline)) inline uint4 mm_wmma_fp8_load_unit_global(const MmArgs &a, uint32_t g,
+                                                                                    uint32_t u, uint32_t units,
+                                                                                    uint32_t lane) {
+  typedef uint32_t v4u __attribute__((ext_vector_type(4)));
+  const v4u v = *(__attribute__((address_space(1))) const v4u *)(a.w + (uint64_t(g) * units + u) * 512 + lane * 16);
+  return make_uint4(v.x, v.y, v.z, v.w);
+}
+
 // FP8_BLOCK128 / FP8_TILED WMMA for MoE experts (128 rows x 16 tokens, 8 waves along N, 128 K values per chunk).
 // Stages activations first (zero vmcnt FIFO stall), optionally fusing SwiGLU from `gu` (`a.xin == 3`), then streams
 // 16-row tiled weights with 1-unit lookahead (8 VGPRs).
+// kBlockAhead (FP8_TILED only): global loads, and the 4 units of the next 128-K block load while the current block
+// computes (32 VGPRs); the first block loads before activation staging. Same arithmetic, same bits. It pays for the
+// short items of moe_down (K = 512) and costs moe_gu (K = 2048) time, by measurement (2026-12-13).
+template <bool kBlockAhead = false>
 __device__ __attribute__((always_inline)) inline void mm_wmma_fp8_moe_item(const MmArgs &a, uint32_t item) {
   using Sh = MmMoe;
   const uint32_t n_tt = (a.t + Sh::kToks - 1) / Sh::kToks;
@@ -908,9 +922,15 @@ __device__ __attribute__((always_inline)) inline void mm_wmma_fp8_moe_item(const
       a.scales == nullptr || (reinterpret_cast<uintptr_t>(a.x) & 15) || (a.ldx & 3) ||
       (reinterpret_cast<uintptr_t>(a.w) & 15) || (a.ldw & 15))
     QWEN4_HIP_TRAP(kTrapBadArgs, kTrapFileMm);
+  if (kBlockAhead && a.type != wtype::FP8_TILED) QWEN4_HIP_TRAP(kTrapBadArgs, kTrapFileMm);
   _Float16 *xs = reinterpret_cast<_Float16 *>(lds_arena());
   const uint32_t units = a.k / 32;
   const uint32_t k_blocks = a.k / 128;
+  uint4 blk[kFp8ChunkUnits], nblk[kFp8ChunkUnits];
+  if constexpr (kBlockAhead) {
+#pragma unroll
+    for (uint32_t uu = 0; uu < kFp8ChunkUnits; ++uu) blk[uu] = mm_wmma_fp8_load_unit_global(a, g, uu, units, lane);
+  }
   const float *srow = a.scales + uint64_t(rg) * k_blocks;  // all 128 rows of item share row block rg
   const bool stage_all = nt * a.k <= 4096u;
   const uint32_t row_stride = stage_all ? a.k : 128u;
@@ -974,12 +994,20 @@ __device__ __attribute__((always_inline)) inline void mm_wmma_fp8_moe_item(const
     }
     const uint32_t a_base = r < nt ? (32u + r * row_stride + (stage_all ? k0 : 0u)) : 0u;
     const uint32_t a_step = r < nt ? 32u : 0u;
-    uint4 cur = mm_wmma_fp8_load_unit(a, g, kb * 4, units, lane);
+    if constexpr (kBlockAhead) {
+      if (kb + 1 < k_blocks) {
+#pragma unroll
+        for (uint32_t uu = 0; uu < kFp8ChunkUnits; ++uu)
+          nblk[uu] = mm_wmma_fp8_load_unit_global(a, g, (kb + 1) * kFp8ChunkUnits + uu, units, lane);
+      }
+    }
+    uint4 cur = kBlockAhead ? blk[0] : mm_wmma_fp8_load_unit(a, g, kb * 4, units, lane);
     v8f partial = {};
 #pragma unroll
     for (uint32_t uu = 0; uu < kFp8ChunkUnits; ++uu) {
       uint4 nxt = cur;
-      if (uu + 1 < kFp8ChunkUnits) nxt = mm_wmma_fp8_load_unit(a, g, kb * 4 + uu + 1, units, lane);
+      if (uu + 1 < kFp8ChunkUnits)
+        nxt = kBlockAhead ? blk[uu + 1] : mm_wmma_fp8_load_unit(a, g, kb * 4 + uu + 1, units, lane);
       union {
         v16h v;
         uint32_t w[8];
@@ -998,6 +1026,10 @@ __device__ __attribute__((always_inline)) inline void mm_wmma_fp8_moe_item(const
           a_hi, b_hi, __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_lo, b_lo, partial));
       cur = nxt;
       __builtin_amdgcn_sched_barrier(0);
+    }
+    if constexpr (kBlockAhead) {
+#pragma unroll
+      for (uint32_t uu = 0; uu < kFp8ChunkUnits; ++uu) blk[uu] = nblk[uu];
     }
 #pragma unroll
     for (int i = 0; i < 8; ++i) acc[i] = fmaf(scale, partial[i], acc[i]);

@@ -254,7 +254,7 @@ __device__ __attribute__((always_inline)) inline void op_moe_down(const MoeFfnAr
     q.ldy = kMoeDnRows;
     q.y_row = a.assign + a.offset[e];
     const uint32_t item = i - a.item_dn[e];
-    if (a.fast) mm_wmma_fp8_moe_item(q, item);
+    if (a.fast) mm_wmma_fp8_moe_item<true>(q, item);
     else mm_item<wtype::FP8_BLOCK128>(q, item);
   }
 }
