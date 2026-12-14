@@ -982,12 +982,11 @@ __device__ __attribute__((always_inline)) inline void mm_wmma_fp8_moe_item(const
       if (uu + 1 < kFp8ChunkUnits) nxt = mm_wmma_fp8_load_unit(a, g, kb * 4 + uu + 1, units, lane);
       union {
         v16h v;
-        _Float16 e[16];
-        int32_t w[8];
+        uint32_t w[8];
       } mine, other;
       const uint32_t words[4] = {cur.x, cur.y, cur.z, cur.w};
 #pragma unroll
-      for (int j = 0; j < 16; ++j) mine.e[j] = fp8_e4m3_to_f16_weight(uint8_t(words[j / 4] >> (8 * (j % 4))));
+      for (int j = 0; j < 4; ++j) fp8x4_to_f16x4_weight(words[j], mine.w[2 * j], mine.w[2 * j + 1]);
 #pragma unroll
       for (int j = 0; j < 8; ++j) other.w[j] = __shfl_xor(mine.w[j], 16, kWave);
       const v16h b_lo = h == 0 ? mine.v : other.v;
