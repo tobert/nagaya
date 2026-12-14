@@ -3,7 +3,8 @@
 //! Qwen4-35B-A3B includes a 1-layer full-attention (QSA) + 256-expert FP8 MoE MTP module (`mtp.*`, ~0.91 GB) sharing
 //! `embed_tokens` and `lm_head`. Input fusion takes the 4-stream `L39.out` residual (`[S, 8192]`) normalized by a
 //! 1-group 8192-wide `+1` RMSNorm and projected per stream by shared `fc_hidden`, summed with broadcast
-//! `fc_embedding(rms_norm(embed_tokens[next_tok], 1 + pre_fc_norm_embedding))`.
+//! `fc_embedding(rms_norm(embed_tokens[next_tok], 1 + pre_fc_norm_embedding))`. Draft logits come from an E4M3 copy
+//! of `lm_head` made at load (0.51 GB, one f32 scale per `[128, 128]` block); verify passes use the BF16 head.
 
 #![allow(dead_code)]
 
@@ -422,10 +423,23 @@ mod tests {
     #[test]
     fn mtp_memory_plan_is_exact_and_fits_budget() {
         let weights = crate::arena::planned_mtp_arena_bytes();
-        // ~0.912 GB raw weights + 2 MiB header alignment.
-        assert!(weights > 900_000_000 && weights < 950_000_000, "mtp weights={weights}");
+        // ~0.912 GB raw weights + 0.509 GB E4M3 draft head + 2 MiB header alignment.
+        assert!(
+            weights > 1_400_000_000 && weights < 1_450_000_000,
+            "mtp weights={weights}"
+        );
         let total = mtp_declared_bytes(&spec::DEFAULT_SLOT_CLASSES);
-        // 0.91 GB weights + ~2.8 GB MTP KV + ~1.06 GB rewind + 39 MB scratch ~= 4.8 GB (~4.5 GiB).
+        // The declaration holds the whole MTP arena, draft head included, beside the slots and the scratch.
+        assert_eq!(
+            total,
+            weights
+                + spec::DEFAULT_SLOT_CLASSES
+                    .iter()
+                    .map(|c| u64::from(c.count) * mtp_slot_bytes(c.capacity))
+                    .sum::<u64>()
+                + MTP_SCRATCH_DECLARED_BYTES
+        );
+        // 1.42 GB weights + ~2.8 GB MTP KV + ~1.06 GB rewind + 39 MB scratch ~= 5.3 GB (~4.95 GiB).
         assert!(total < (6u64 << 30), "mtp total {total} should be < 6 GiB");
     }
 }

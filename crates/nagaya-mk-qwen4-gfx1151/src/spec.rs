@@ -84,8 +84,9 @@ pub const VISION_TERM: &str = "vision";
 /// `[48.60, 56.55, 59.31, 62.12]` ms vs `48.74` ms plain decode).
 pub const DRAFT_BLOCK_COST: [f32; MAX_VERIFY_ROWS as usize] = [1.0, 1.16, 1.22, 1.27];
 /// Cost of one `Drafts::draft` call (`DRAFT_MAX_K` MTP steps with device `argmax_conf`) in decode steps
-/// (measured on `gfx1151`: `19.53` ms vs `48.74` ms plain decode).
-pub const DRAFT_COST: f32 = 0.40;
+/// (measured on `gfx1151` with the E4M3 draft head, 2026-12-13: `10.9` ms vs `47.8` ms plain decode; `0.40` with
+/// the BF16 head).
+pub const DRAFT_COST: f32 = 0.23;
 
 /// `DraftLimits` declared when Qwen4 MTP speculative drafting is enabled (`rows_exact: true`).
 pub fn draft_limits() -> DraftLimits {
@@ -480,6 +481,7 @@ pub(crate) fn identity_with_mtp(
     if mtp {
         facts.insert("mtp".to_owned(), "1".to_owned());
         facts.insert("mtp_max_k".to_owned(), DRAFT_MAX_K.to_string());
+        facts.insert("mtp_draft_head".to_owned(), "e4m3-block128".to_owned());
     }
     numbers.insert("fast_mm".to_owned(), u8::from(fast_mm).to_string());
     numbers.insert("fused".to_owned(), "1".to_owned());

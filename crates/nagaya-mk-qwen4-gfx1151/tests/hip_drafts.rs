@@ -160,7 +160,12 @@ fn mtp_drafted_generation_matches_undrafted_and_measures_costs() {
         248045, 846, 198, 7985, 264, 2750, 14899, 718, 311, 10862, 62145, 5109, 86862, 13, 248046, 198, 248045, 74455,
         198, 248068, 198, 248069, 198,
     ];
-    let steps = 64usize;
+    // `QWEN4_DRAFT_BENCH_STEPS` sets a longer generation for a steadier acceptance figure (default 64).
+    let steps = std::env::var("QWEN4_DRAFT_BENCH_STEPS")
+        .ok()
+        .map(|v| v.parse::<usize>().expect("QWEN4_DRAFT_BENCH_STEPS: want a token count"))
+        .unwrap_or(64);
+    assert!(steps >= 2, "QWEN4_DRAFT_BENCH_STEPS: want at least 2 tokens");
 
     // 1. Greedy (T = 0.0) and sampled (T = 0.7) exact token equivalence.
     for (label, temp) in [("greedy", 0.0f64), ("temp=0.7", 0.7f64)] {

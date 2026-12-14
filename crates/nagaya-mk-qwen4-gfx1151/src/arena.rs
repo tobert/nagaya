@@ -115,6 +115,11 @@ enum LoadSource {
         s_rows: usize,
         s_cols: usize,
     },
+    /// `[rows, cols]` BF16 tensor quantized at load to row-major E4M3 codes with one scale per `[128, 128]` block
+    /// (`formats::quantize_bf16_rows128_e4m3`). It stays `FP8_BLOCK128` with `fast_mm` (see `fast_mm_kind`).
+    Bf16E4m3Codes { name: String, rows: usize, cols: usize },
+    /// The `[rows / 128, cols / 128]` f32 scales that go with `Bf16E4m3Codes` of the same tensor.
+    Bf16E4m3Scales { name: String, rows: usize, cols: usize },
 }
 
 struct EntryPlan {
@@ -984,6 +989,35 @@ fn build_mtp_plan() -> (Vec<EntryPlan>, u64) {
         );
     }
 
+    // 8-bit copy of the shared `lm_head` for draft logits only (E4M3, one f32 scale per [128, 128] block).
+    // A draft step reads 0.51 GB instead of the 1.02 GB BF16 head. Verify passes keep the BF16 head, so drafts are
+    // only proposals and no output bit moves (`rows_exact`).
+    let (vocab, embd) = (u64::from(VOCAB), u64::from(EMBD));
+    push(
+        "draft_head".to_owned(),
+        WTYPE_FP8_BLOCK128,
+        [embd, vocab, 1],
+        embd,
+        vocab * embd,
+        LoadSource::Bf16E4m3Codes {
+            name: "lm_head.weight".to_owned(),
+            rows: VOCAB as usize,
+            cols: EMBD as usize,
+        },
+    );
+    push(
+        "draft_head_s".to_owned(),
+        WTYPE_F32,
+        [embd / 128, vocab / 128, 1],
+        embd / 128 * 4,
+        vocab / 128 * (embd / 128) * 4,
+        LoadSource::Bf16E4m3Scales {
+            name: "lm_head.weight".to_owned(),
+            rows: VOCAB as usize,
+            cols: EMBD as usize,
+        },
+    );
+
     let mut offset = DATA_ALIGN;
     for e in &mut entries {
         e.offset = offset;
@@ -992,7 +1026,7 @@ fn build_mtp_plan() -> (Vec<EntryPlan>, u64) {
     (entries, offset)
 }
 
-/// Deterministic byte size of the sealed Qwen4 MTP weight arena (~0.91 GB, no I/O or GPU required).
+/// Deterministic byte size of the sealed Qwen4 MTP weight arena (~1.4 GB with the 8-bit draft head, no I/O or GPU).
 pub fn planned_mtp_arena_bytes() -> u64 {
     build_mtp_plan().1
 }
@@ -1219,6 +1253,33 @@ pub(crate) fn tile_fp8_16x32(src: &[u8], dst: &mut [u8], rows: usize, cols: usiz
     }
 }
 
+/// Weight type of a plan entry when `fast_mm` is on: large BF16 matrices take 16-row tiles and the routed expert
+/// FP8 matrices take 16x32 tiles. The E4M3 draft head stays row-major `FP8_BLOCK128`: its `t = 1` matmul runs on
+/// the exact `op_mm` FP8 K=2048 path, which read 237 GB/s against 202 GB/s for the tiled expert WMMA item
+/// (`QWEN4_PROFILE=1`, 2026-12-13).
+fn fast_mm_kind(e: &EntryPlan) -> u32 {
+    if e.kind == WTYPE_BF16 && should_tile_bf16(&e.name, e.ne[1], e.ne[0]) {
+        WTYPE_BF16_TILED
+    } else if e.kind == WTYPE_FP8_BLOCK128 && !matches!(e.src, LoadSource::Bf16E4m3Codes { .. }) {
+        WTYPE_FP8_TILED
+    } else {
+        e.kind
+    }
+}
+
+/// Open the shard of BF16 tensor `name` with shape `[rows, cols]` (`rows % 128 == 0`); return it and the data start.
+fn open_bf16_rows128(st: &ShardedSafetensors, name: &str, rows: usize, cols: usize) -> Result<(File, u64), String> {
+    let info = st.get(name).ok_or_else(|| format!("missing tensor {name}"))?;
+    if info.dtype != TensorDtype::Bf16 || info.shape != [rows, cols] || !rows.is_multiple_of(128) {
+        return Err(format!(
+            "{name}: expected BF16 [{rows}, {cols}] with rows a multiple of 128 for E4M3 quantization, got {:?} {:?}",
+            info.dtype, info.shape
+        ));
+    }
+    let f = File::open(&st.shard_paths()[info.shard]).map_err(|e| format!("open shard for {name}: {e}"))?;
+    Ok((f, info.start))
+}
+
 fn should_tile_bf16(name: &str, rows: u64, cols: u64) -> bool {
     name != "tok_embd"
         && (rows >= 512 || (rows >= 256 && cols >= 4096))
@@ -1238,11 +1299,7 @@ fn load_entries_into_arena(
 ) -> Result<(Arena, HashMap<String, Tensor>), String> {
     if fast_mm {
         for e in &mut entries {
-            if e.kind == WTYPE_BF16 && should_tile_bf16(&e.name, e.ne[1], e.ne[0]) {
-                e.kind = WTYPE_BF16_TILED;
-            } else if e.kind == WTYPE_FP8_BLOCK128 {
-                e.kind = WTYPE_FP8_TILED;
-            }
+            e.kind = fast_mm_kind(e);
         }
     }
 
@@ -1648,6 +1705,49 @@ fn fill_entry(
             }
             Ok(())
         }
+        LoadSource::Bf16E4m3Codes { name, rows, cols } => {
+            let (f, start) = open_bf16_rows128(st, name, *rows, *cols)?;
+            if dst.len() != rows * cols || kind != WTYPE_FP8_BLOCK128 {
+                return Err(format!(
+                    "{name}: E4M3 codes entry is {} B of type {kind}, want {} B of row-major FP8_BLOCK128",
+                    dst.len(),
+                    rows * cols
+                ));
+            }
+            let block = 128 * cols;
+            dst.par_chunks_mut(block).enumerate().try_for_each(|(b, out)| {
+                let mut buf = vec![0u8; 2 * block];
+                f.read_exact_at(&mut buf, start + (b * 2 * block) as u64)
+                    .map_err(|e| format!("read {name} rows {}..{}: {e}", b * 128, b * 128 + 128))?;
+                let mut scales = vec![0.0f32; cols / 128];
+                crate::formats::quantize_bf16_rows128_e4m3(&buf, *cols, out, &mut scales)
+                    .map_err(|e| format!("quantize {name} rows {}..{}: {e}", b * 128, b * 128 + 128))
+            })
+        }
+        LoadSource::Bf16E4m3Scales { name, rows, cols } => {
+            let (f, start) = open_bf16_rows128(st, name, *rows, *cols)?;
+            let per = cols / 128;
+            if dst.len() != rows / 128 * per * 4 {
+                return Err(format!(
+                    "{name}: E4M3 scales entry is {} B, want {} B",
+                    dst.len(),
+                    rows / 128 * per * 4
+                ));
+            }
+            let block = 128 * cols;
+            dst.par_chunks_mut(per * 4).enumerate().try_for_each(|(b, out)| {
+                let mut buf = vec![0u8; 2 * block];
+                f.read_exact_at(&mut buf, start + (b * 2 * block) as u64)
+                    .map_err(|e| format!("read {name} rows {}..{}: {e}", b * 128, b * 128 + 128))?;
+                let mut scales = vec![0.0f32; per];
+                crate::formats::bf16_rows128_e4m3_scales(&buf, *cols, &mut scales)
+                    .map_err(|e| format!("scale {name} rows {}..{}: {e}", b * 128, b * 128 + 128))?;
+                for (o, s) in out.as_chunks_mut::<4>().0.iter_mut().zip(scales) {
+                    *o = s.to_le_bytes();
+                }
+                Ok(())
+            })
+        }
     }
 }
 
@@ -1703,5 +1803,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mtp_plan_holds_an_e4m3_draft_head_quantized_from_lm_head() {
+        let (entries, total) = build_mtp_plan();
+        let get = |n: &str| {
+            entries
+                .iter()
+                .find(|e| e.name == n)
+                .unwrap_or_else(|| panic!("no entry {n}"))
+        };
+        let (vocab, embd) = (u64::from(VOCAB), u64::from(EMBD));
+        let head = get("draft_head");
+        assert_eq!(head.kind, WTYPE_FP8_BLOCK128);
+        assert_eq!(head.ne, [embd, vocab, 1]);
+        assert_eq!(head.row_bytes, embd);
+        assert_eq!(head.bytes, 508_559_360);
+        assert!(matches!(&head.src, LoadSource::Bf16E4m3Codes { name, rows, cols }
+            if name == "lm_head.weight" && *rows == VOCAB as usize && *cols == EMBD as usize));
+        let scales = get("draft_head_s");
+        assert_eq!(scales.kind, WTYPE_F32);
+        assert_eq!(scales.ne, [embd / 128, vocab / 128, 1]);
+        assert_eq!(scales.bytes, 1940 * 16 * 4);
+        assert!(matches!(&scales.src, LoadSource::Bf16E4m3Scales { name, rows, cols }
+            if name == "lm_head.weight" && *rows == VOCAB as usize && *cols == EMBD as usize));
+        // The arena holds every entry once, each 4 KiB aligned, after the 2 MiB header.
+        let packed: u64 = entries.iter().map(|e| round_up(e.bytes, ALIGN)).sum();
+        assert_eq!(total, DATA_ALIGN + packed);
+        assert_eq!(planned_mtp_arena_bytes(), total);
+    }
+
+    #[test]
+    fn fast_mm_tiles_expert_fp8_but_keeps_the_draft_head_row_major() {
+        let (entries, _) = build_mtp_plan();
+        let kind = |n: &str| fast_mm_kind(entries.iter().find(|e| e.name == n).unwrap());
+        assert_eq!(kind("draft_head"), WTYPE_FP8_BLOCK128);
+        assert_eq!(kind("draft_head_s"), WTYPE_F32);
+        assert_eq!(kind("mtp.0.gate_exps"), WTYPE_FP8_TILED);
+        assert_eq!(kind("mtp.0.q"), WTYPE_BF16_TILED);
     }
 }

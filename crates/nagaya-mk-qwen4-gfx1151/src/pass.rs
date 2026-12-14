@@ -74,6 +74,9 @@ pub(crate) struct MtpWeights {
     out_hc_norm: Tensor,
     out_hc_down: Tensor,
     out_hc_up: Tensor,
+    /// E4M3 copy of `lm_head` (`FP8_BLOCK128` or `FP8_TILED`) for draft logits, and its `[1940, 16]` block scales.
+    draft_head: Tensor,
+    draft_head_s: Tensor,
 }
 
 impl MtpWeights {
@@ -128,6 +131,8 @@ impl MtpWeights {
             out_hc_norm: get("out_hc_norm")?,
             out_hc_down: get("out_hc_down")?,
             out_hc_up: get("out_hc_up")?,
+            draft_head: get("draft_head")?,
+            draft_head_s: get("draft_head_s")?,
         })
     }
 }
@@ -261,6 +266,10 @@ pub(crate) struct Knobs {
     /// each MoE layer its own `count` buffer, so the profile can read the routed experts of each layer after the
     /// pass. The buffers hold the same values, so no output bit moves.
     pub profile: bool,
+    /// `QWEN4_DRAFT_HEAD8` (default on): MTP draft steps take their logits from the E4M3 copy of `lm_head` (half the
+    /// bytes of the BF16 head). `0` uses the BF16 head, for A/B measurement. Drafts are only proposals that the main
+    /// model verifies with its BF16 head, so no output bit moves either way; only the proposals can change.
+    pub draft_head8: bool,
 }
 
 pub(crate) fn switch(name: &str, value: Option<&str>) -> Result<bool, String> {
@@ -283,6 +292,7 @@ impl Knobs {
             tail: on("QWEN4_TAIL")?,
             // The same rule as `profile_enabled` in `hip/src/engine/engine.hip`: on only for exactly "1".
             profile: var("QWEN4_PROFILE").as_deref() == Some("1"),
+            draft_head8: on("QWEN4_DRAFT_HEAD8")?,
         })
     }
 }
@@ -639,7 +649,13 @@ impl Builder<'_> {
         if want_logits {
             hc_pre_tensors(&mut s, 1, mtp.out_hc_norm, mtp.out_hc_down, mtp.out_hc_up, None);
             let logits = self.scratch("logits", MAX_SEGMENTS as usize * VOCAB as usize);
-            s.push(mm_stage(1, &self.w.output, VOCAB, EMBD, mixed, EMBD, 1, logits, VOCAB));
+            if self.knobs.draft_head8 {
+                let mut head = mm_stage(1, &mtp.draft_head, VOCAB, EMBD, mixed, EMBD, 1, logits, VOCAB);
+                head.mm_mut().scales = mtp.draft_head_s.f32();
+                s.push(head);
+            } else {
+                s.push(mm_stage(1, &self.w.output, VOCAB, EMBD, mixed, EMBD, 1, logits, VOCAB));
+            }
         }
 
         self.optimize_and_schedule(s, ends, t)
@@ -1517,4 +1533,34 @@ fn fuse_hc_mix(stages: &mut Vec<Stage>, ends: &mut [u32]) {
         *e = map_end[*e as usize];
     }
     *stages = out;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draft_head8_knob_is_on_unless_set_to_zero() {
+        let knobs = |v: Option<&str>| {
+            Knobs::from(true, |name| {
+                if name == "QWEN4_DRAFT_HEAD8" {
+                    v.map(str::to_owned)
+                } else {
+                    None
+                }
+            })
+        };
+        assert!(knobs(None).unwrap().draft_head8);
+        assert!(knobs(Some("1")).unwrap().draft_head8);
+        assert!(!knobs(Some("0")).unwrap().draft_head8);
+        assert!(knobs(Some("2")).is_err());
+    }
+
+    #[test]
+    fn e4m3_draft_head_runs_on_the_exact_fp8_matmul() {
+        // Row-major E4M3 takes `op_mm` (FP8 K=2048 path) in both modes; only BF16 goes to WMMA.
+        assert_eq!(mm_op(WTYPE_FP8_BLOCK128, VOCAB, EMBD, true), ST_MM);
+        assert_eq!(mm_op(WTYPE_FP8_BLOCK128, VOCAB, EMBD, false), ST_MM);
+        assert_eq!(mm_op(WTYPE_BF16_TILED, VOCAB, EMBD, true), ST_MM_WMMA);
+    }
 }
