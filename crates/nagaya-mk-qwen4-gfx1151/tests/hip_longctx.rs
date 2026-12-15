@@ -14,6 +14,9 @@
 //!   The other steps run with the profile off and give the wall time.
 //! - `QWEN4_LONGCTX_DUMP`: optional folder. Each length writes `logits-<len>.f32`: the logit rows of its decode
 //!   steps, `steps x vocab` little-endian `f32`.
+//! - `QWEN4_LONGCTX_GREEDY`: greedy decode steps after the last length (default 0). Each step feeds the argmax of
+//!   the step before, from the end of the teacher-forced steps of the last length. The test prints the tokens, and
+//!   writes them to `greedy.u32` in the dump folder, so the tokens of two runs with different knobs compare.
 
 #![cfg(feature = "hip")]
 
@@ -110,7 +113,8 @@ fn long_context_decode_time() {
         );
     }
     // The last decode step reads one token past its position, to count next-token hits.
-    let need = (lens[lens.len() - 1] + steps + 1) as usize;
+    let greedy = parse_u32("QWEN4_LONGCTX_GREEDY", &env_or("QWEN4_LONGCTX_GREEDY", "0"));
+    let need = (lens[lens.len() - 1] + steps + 1 + greedy) as usize;
     let tokenizer = Tokenizer::from_dir(&paths.model_dir).expect("load tokenizer");
     let text = std::fs::read_to_string(&text_path).expect("read QWEN4_LONGCTX_TEXT");
     let t0 = Instant::now();
@@ -222,6 +226,38 @@ fn long_context_decode_time() {
         );
         if let Some(d) = &dump {
             std::fs::write(d.join(format!("logits-{len}.f32")), &rows).expect("write logit rows");
+        }
+    }
+
+    // Greedy decode from the end of the last length: each step feeds the argmax of the step before.
+    if greedy > 0 {
+        let mut next = tokens[pos as usize];
+        let mut chosen = Vec::with_capacity(greedy as usize);
+        for _ in 0..greedy {
+            let out = engine
+                .pass(&[seg(u64::from(pos), &[next], true)], &[])
+                .expect("greedy decode pass");
+            let bytes = &out.outputs[0].bytes;
+            assert_eq!(bytes.len(), vocab * 4);
+            next = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(i, _)| i as u32)
+                .unwrap();
+            chosen.push(next);
+            pos += 1;
+        }
+        eprintln!("longctx greedy from={} tokens={chosen:?}", pos - greedy);
+        if let Ok(text) = tokenizer.decode(&chosen) {
+            eprintln!("longctx greedy text={text:?}");
+        }
+        if let Some(d) = &dump {
+            let bytes: Vec<u8> = chosen.iter().flat_map(|t| t.to_le_bytes()).collect();
+            std::fs::write(d.join("greedy.u32"), bytes).expect("write greedy tokens");
         }
     }
 }
