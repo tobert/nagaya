@@ -303,12 +303,19 @@ pub fn f16_ceil(value: f32) -> Result<u16, FormatError> {
 }
 
 /// Scale of one int8 group with largest magnitude `amax`, as f16 bits: `amax / 127` rounded up to an f16 value, so
-/// that the largest weight encodes to `+/-127` and no code needs a clamp. An all-zero group gets `1.0`.
+/// that the largest weight encodes to `+/-127` and no code needs a clamp. An all-zero group gets `1.0`. An `amax`
+/// that is not a magnitude (NaN, infinite, negative), or one so small that `amax / 127` is zero in f32, returns
+/// `ScaleRange`: a zero scale would divide by zero in the quantizer.
 pub fn int8_g128_scale(amax: f32) -> Result<u16, FormatError> {
-    if amax > 0.0 {
-        f16_ceil(amax / INT8_MAX)
-    } else {
-        Ok(0x3C00)
+    if amax == 0.0 {
+        return Ok(0x3C00);
+    }
+    if !(amax > 0.0 && amax.is_finite()) {
+        return Err(FormatError::ScaleRange);
+    }
+    match f16_ceil(amax / INT8_MAX)? {
+        0 => Err(FormatError::ScaleRange),
+        bits => Ok(bits),
     }
 }
 
@@ -681,6 +688,12 @@ mod tests {
         }
         assert_eq!(f16_to_f32(int8_g128_scale(0.0).unwrap()), 1.0);
         assert_eq!(int8_g128_scale(1.0e7), Err(FormatError::ScaleRange));
+        // No silent scale for an input that is not a magnitude, or for one too small to give a scale above zero.
+        assert_eq!(int8_g128_scale(f32::NAN), Err(FormatError::ScaleRange));
+        assert_eq!(int8_g128_scale(f32::INFINITY), Err(FormatError::ScaleRange));
+        assert_eq!(int8_g128_scale(-1.0), Err(FormatError::ScaleRange));
+        assert_eq!(int8_g128_scale(1.0e-44), Err(FormatError::ScaleRange));
+        assert_eq!(int8_g128_scale(-0.0), Ok(0x3C00));
     }
 
     #[test]
