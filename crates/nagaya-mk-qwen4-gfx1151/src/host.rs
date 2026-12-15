@@ -1041,6 +1041,51 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     acc
 }
 
+/// Columns of `lm_head` (`EMBD`): the only `K` of the device `int8 g128` matmul.
+const INT8_K: usize = EMBD as usize;
+
+/// Bit-exact host model of one output of the device `int8 g128` matmul (`op_mm` with `INT8_G128`,
+/// `mm_int8_rows` in `hip/src/ops/mm.h`): row `codes` (`[2048]` i8 bits), its `[16]` f16 scales and one
+/// activation row `x` (`[2048]` f32). The device arithmetic, in order:
+/// 1. Lane `l` (`0..32`) of a wave owns the two 32-column units `u = l` and `u = l + 32`. Unit `u` lies in scale
+///    group `u / 4`.
+/// 2. For each unit: `p = +0`, then `p = fma(f32(code[32u + e]), x[32u + e], p)` for `e = 0..32` (the int8 to f32
+///    conversion is exact).
+/// 3. `acc = +0`, then `acc = fma(p_l, f32(scale[l / 4]), acc)`, then `acc = fma(p_{l+32}, f32(scale[(l+32) / 4]),
+///    acc)` (the f16 to f32 conversion is exact).
+/// 4. `wave_sum`: for `off` in `16, 8, 4, 2, 1`, every lane does `acc = acc + acc[lane ^ off]`; the result is lane 0.
+///
+/// Every step is one IEEE f32 rounding with a fixed order, so the device bits equal this function's bits for any
+/// token count `t` of the stage (`tests/hip_int8_head.rs` checks this on the GPU).
+pub fn int8_g128_dot(codes: &[u8], scales: &[u16], x: &[f32]) -> f32 {
+    assert!(
+        codes.len() == INT8_K && scales.len() == INT8_K / 128 && x.len() == INT8_K,
+        "int8_g128_dot: want 2048 codes, 16 scales and 2048 activations; got {}, {}, {}",
+        codes.len(),
+        scales.len(),
+        x.len()
+    );
+    let mut lanes = [0.0f32; 32];
+    for (l, lane) in lanes.iter_mut().enumerate() {
+        let mut acc = 0.0f32;
+        for u in [l, l + 32] {
+            let mut p = 0.0f32;
+            for k in 32 * u..32 * u + 32 {
+                p = f32::from(codes[k] as i8).mul_add(x[k], p);
+            }
+            acc = p.mul_add(crate::formats::f16_to_f32(scales[u / 4]), acc);
+        }
+        *lane = acc;
+    }
+    for off in [16, 8, 4, 2, 1] {
+        let prev = lanes;
+        for (l, lane) in lanes.iter_mut().enumerate() {
+            *lane = prev[l] + prev[l ^ off];
+        }
+    }
+    lanes[0]
+}
+
 #[inline]
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
@@ -1059,6 +1104,42 @@ fn softplus(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn int8_g128_dot_follows_the_device_unit_and_lane_order() {
+        // One nonzero unit u: the result is exactly round(p_u * scale), whatever the lane order.
+        let mut codes = vec![0u8; 2048];
+        let mut x = vec![0.0f32; 2048];
+        let scales: Vec<u16> = (0..16).map(|g| 0x3C00 + g as u16).collect(); // 1.0, 1.000977, ...
+        for e in 0..32 {
+            codes[32 * 37 + e] = (e as i8 - 16) as u8;
+            x[32 * 37 + e] = 0.1 * e as f32 + 0.013;
+        }
+        let mut p = 0.0f32;
+        for e in 0..32 {
+            p = f32::from(e as i8 - 16).mul_add(x[32 * 37 + e], p);
+        }
+        let want = p * crate::formats::f16_to_f32(scales[37 / 4]);
+        assert_eq!(int8_g128_dot(&codes, &scales, &x).to_bits(), want.to_bits());
+
+        // Values that round differently in another order: 1e8 in lane 0, -1e8 in lane 16 and +1 in the 30 other
+        // lanes. The butterfly adds lane 0 and lane 16 first (exactly 0), so every +1 survives: 30. A plain
+        // left-to-right sum over the columns loses the 15 terms between 1e8 and -1e8 (the f32 step at 1e8 is 8).
+        let mut codes = vec![0u8; 2048];
+        let mut x = vec![0.0f32; 2048];
+        let ones = vec![0x3C00u16; 16];
+        codes[0] = 1;
+        x[0] = 1.0e8;
+        codes[32 * 16] = 1;
+        x[32 * 16] = -1.0e8;
+        for l in (1..32).filter(|&l| l != 16) {
+            codes[32 * l] = 1;
+            x[32 * l] = 1.0;
+        }
+        assert_eq!(int8_g128_dot(&codes, &ones, &x), 30.0);
+        let naive: f32 = codes.iter().zip(&x).map(|(&c, &v)| f32::from(c as i8) * v).sum();
+        assert_eq!(naive, 15.0, "the test values must depend on the order");
+    }
 
     #[test]
     fn dilated_causal_conv1d_split_equals_full_sequence() {

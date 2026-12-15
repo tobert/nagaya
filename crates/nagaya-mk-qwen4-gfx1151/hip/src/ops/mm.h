@@ -5,6 +5,7 @@
 //   - F32:          [N, K] f32, row_bytes = 4 * K
 //   - BF16:         [N, K] bf16, row_bytes = 2 * K (all dense projections)
 //   - FP8_BLOCK128: [N, K] f8_e4m3fn + scales [N/128, K/128] f32, row_bytes = K (all routed MoE experts)
+//   - INT8_G128:    [N, 2048] int8 + scales [N, 16] f16, row_bytes = 2048 (8-bit lm_head; op_mm only, see below)
 //
 // Two paths with fixed, grid-independent reduction orders:
 //   - op_mm (exact f32): 8 rows x 8 tokens per item, 32-value K units in lane order then wave_sum.
@@ -26,6 +27,9 @@ constexpr uint32_t BF16 = 1;
 constexpr uint32_t FP8_BLOCK128 = 2;
 constexpr uint32_t BF16_TILED = 3;
 constexpr uint32_t FP8_TILED = 4;
+constexpr uint32_t INT8_G128 = 5;
+// Tag of the f16 scale tensor of an INT8_G128 matrix; never a matmul weight type.
+constexpr uint32_t F16 = 6;
 }  // namespace wtype
 
 typedef _Float16 v16h __attribute__((ext_vector_type(16)));
@@ -455,11 +459,161 @@ __device__ inline void op_mm_t(const MmArgs &a, uint32_t wg, uint32_t nwg) {
   for (uint32_t i = wg; i < items; i += nwg) mm_item<T>(a, i);
 }
 
+// Weight loads go through the global address space (global_load, not flat_load): a flat load also counts in lgkmcnt,
+// so each LDS wait in the loop would also wait for the weight lookahead. The load uses a plain vector type, because a
+// uint4 copy reads through a generic `this` and drops the address space.
+typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
+typedef __attribute__((address_space(1))) const u32x4 global_u32x4;
+
+__device__ __attribute__((always_inline)) inline uint4 load_global_u4(const uint8_t *p) {
+  const u32x4 v = *(const global_u32x4 *)(p);  // C-style cast: generic to global address space
+  return make_uint4(v.x, v.y, v.z, v.w);
+}
+
+__device__ __attribute__((always_inline)) inline uint32_t load_global_u32(const void *p) {
+  return *(__attribute__((address_space(1))) const uint32_t *)(p);
+}
+
+__device__ __attribute__((always_inline)) inline float4 load_global_f4(const float *p) {
+  const u32x4 v = *(const global_u32x4 *)(p);
+  return make_float4(__uint_as_float(v.x), __uint_as_float(v.y), __uint_as_float(v.z), __uint_as_float(v.w));
+}
+
+// ---- INT8_G128 path (op_mm, the 8-bit lm_head) ----
+//
+// Codes [N, 2048] int8 row-major (ldw = 2048); a.scales points to [N, 16] IEEE binary16 scales, row-major (one per
+// row and 128 columns; the pointer type of MmArgs is float, the data is f16). K must be 2048 and N a multiple of
+// kI8Rows. An item is kI8Rows rows (kI8RowsPerWave per wave) by up to kI8Toks tokens; the weights of an item are
+// read once for all its tokens, and each lane loads its activation units once per token for the rows of its wave.
+//
+// Arithmetic of one output (row n, token t), fixed for every t and every item shape (host model:
+// host::int8_g128_dot):
+//   lane l owns 32-column units u = l and u = l + 32 (unit u is in scale group u / 4);
+//   p_u = +0; p_u = fma(f32(code[32u + e]), x[32u + e], p_u) for e = 0..31   (int8 -> f32 is exact);
+//   acc = +0; acc = fma(p_l, f32(s[l / 4]), acc); acc = fma(p_{l+32}, f32(s[(l + 32) / 4]), acc)   (f16 -> f32 exact);
+//   y = wave_sum(acc) (xor butterfly 16, 8, 4, 2, 1), written by lane 0.
+constexpr uint32_t kI8K = 2048;
+// 2 rows per wave: in a standalone probe (grid 80, k_mega register budget) 1, 2 and 4 rows per wave read 223, 231 and
+// 217 GB/s at t = 1 and 210, 227 and 207 GB/s at t = 2 (2026-12-14); prefetching the next item did not help.
+constexpr uint32_t kI8RowsPerWave = 2;
+constexpr uint32_t kI8Rows = kMmRows * kI8RowsPerWave;  // 16
+constexpr uint32_t kI8Toks = 4;
+
+__device__ __attribute__((always_inline)) inline float i8_byte_to_f32(uint32_t w, uint32_t b) {
+  return float(int32_t(w << (24 - 8 * b)) >> 24);
+}
+
+// One wave: rows n0 .. n0 + R - 1 for tokens t0 .. t0 + nt - 1. The weights of the R rows load once into registers;
+// the tokens then run one after the other in a loop that is not unrolled, so only one token's activations are live
+// (64 floats per lane). Unrolled over tokens, the compiler hoists every activation load and spills (192 VGPRs and up
+// to 240 spills for 4 tokens, 2026-12-14). The int8 to f32 conversion repeats for each token (2 VALU per byte).
+template <uint32_t R = kI8RowsPerWave>
+__device__ inline void mm_int8_rows(const MmArgs &a, uint32_t n0, uint32_t t0, uint32_t nt, uint32_t lane) {
+  // The activation row of the first token before the weights: its x_row load issued after the weight loads made the
+  // wave wait for all of them before any activation load (the vmcnt counter is in order). Weights, scales and
+  // activations load through the global address space: a flat load also counts in lgkmcnt, so a wait for a scalar
+  // argument load would also wait for them.
+  const float *x_first = a.x + uint64_t(a.x_row ? a.x_row[t0] : t0) * a.ldx;
+  // Then all weight loads of the wave: R rows x 2 units x 32 bytes per lane (16 R VGPRs).
+  uint4 w[R][2][2];
+  float sc[R][2];
+#pragma unroll
+  for (uint32_t r = 0; r < R; ++r) {
+    const uint8_t *row = a.w + uint64_t(n0 + r) * kI8K;
+#pragma unroll
+    for (uint32_t j = 0; j < 2; ++j) {
+      const uint8_t *p = row + uint64_t(lane + kWave * j) * 32;
+      w[r][j][0] = load_global_u4(p);
+      w[r][j][1] = load_global_u4(p + 16);
+    }
+  }
+  // Scales: f16 groups lane / 4 and 8 + lane / 4 of each row, read as whole dwords (the 16-bit d16 loads into one
+  // register made the compiler wait for each load in turn). Both groups have the same parity, so the same half.
+  const uint32_t half = (lane / 4) & 1;
+#pragma unroll
+  for (uint32_t r = 0; r < R; ++r) {
+    const uint32_t *srow = reinterpret_cast<const uint32_t *>(a.scales) + uint64_t(n0 + r) * (kI8K / 256);
+    const uint32_t d0 = load_global_u32(srow + lane / 8), d1 = load_global_u32(srow + 4 + lane / 8);
+    sc[r][0] = float(__builtin_bit_cast(_Float16, uint16_t(half ? d0 >> 16 : d0)));
+    sc[r][1] = float(__builtin_bit_cast(_Float16, uint16_t(half ? d1 >> 16 : d1)));
+  }
+#pragma unroll 1
+  for (uint32_t t = 0; t < nt; ++t) {
+    const uint32_t tok = t0 + t;
+    const float *x = t == 0 ? x_first : a.x + uint64_t(a.x_row ? a.x_row[tok] : tok) * a.ldx;
+    // The 64 activations of the lane first, so their loads are in flight with the weight loads.
+    float4 xv[2][8];
+#pragma unroll
+    for (uint32_t j = 0; j < 2; ++j)
+#pragma unroll
+      for (uint32_t i = 0; i < 8; ++i) xv[j][i] = load_global_f4(x + uint64_t(lane + kWave * j) * 32 + 4 * i);
+    // Empty asm: the weight words count as changed in each token, so the compiler cannot hoist their conversions
+    // out of the loop (64 R floats; it spills them otherwise).
+#pragma unroll
+    for (uint32_t r = 0; r < R; ++r)
+#pragma unroll
+      for (uint32_t j = 0; j < 2; ++j)
+#pragma unroll
+        for (uint32_t k = 0; k < 2; ++k)
+          asm volatile("" : "+v"(w[r][j][k].x), "+v"(w[r][j][k].y), "+v"(w[r][j][k].z), "+v"(w[r][j][k].w));
+    float acc[R];
+#pragma unroll
+    for (uint32_t r = 0; r < R; ++r) acc[r] = 0.f;
+#pragma unroll
+    for (uint32_t j = 0; j < 2; ++j) {
+      float p[R];
+#pragma unroll
+      for (uint32_t r = 0; r < R; ++r) p[r] = 0.f;
+#pragma unroll
+      for (uint32_t i = 0; i < 8; ++i) {
+        const float4 v = xv[j][i];
+#pragma unroll
+        for (uint32_t r = 0; r < R; ++r) {
+          const uint4 q = w[r][j][i / 4];
+          const uint32_t wd = (i % 4 == 0) ? q.x : (i % 4 == 1) ? q.y : (i % 4 == 2) ? q.z : q.w;
+          p[r] = fmaf(i8_byte_to_f32(wd, 0), v.x, p[r]);
+          p[r] = fmaf(i8_byte_to_f32(wd, 1), v.y, p[r]);
+          p[r] = fmaf(i8_byte_to_f32(wd, 2), v.z, p[r]);
+          p[r] = fmaf(i8_byte_to_f32(wd, 3), v.w, p[r]);
+        }
+      }
+#pragma unroll
+      for (uint32_t r = 0; r < R; ++r) acc[r] = fmaf(p[r], sc[r][j], acc[r]);
+    }
+#pragma unroll
+    for (uint32_t r = 0; r < R; ++r) {
+      const float s = wave_sum(acc[r]);
+      if (lane == 0) a.y[uint64_t(a.y_row ? a.y_row[tok] : tok) * a.ldy + n0 + r] = s;
+    }
+  }
+}
+
+__device__ inline uint32_t mm_int8_items(const MmArgs &a) {
+  return (a.n / kI8Rows) * ((a.t + kI8Toks - 1) / kI8Toks);
+}
+
+__device__ inline void op_mm_int8(const MmArgs &a, uint32_t wg, uint32_t nwg) {
+  const bool aligned = ((reinterpret_cast<uintptr_t>(a.w) | reinterpret_cast<uintptr_t>(a.x)) & 15) == 0 &&
+                       (reinterpret_cast<uintptr_t>(a.scales) & 3) == 0 && (a.ldx & 3) == 0;
+  if (a.k != kI8K || a.ldw != kI8K || a.n % kI8Rows != 0 || a.t == 0 || !aligned || a.xin != kXinPlain ||
+      a.yout != kYoutPlain)
+    QWEN4_HIP_TRAP(kTrapBadArgs, kTrapFileMm);
+  const uint32_t n_rg = a.n / kI8Rows;
+  const uint32_t items = mm_int8_items(a);
+  const uint32_t wave = thread_id() / kWave, lane = thread_id() % kWave;
+  for (uint32_t i = wg; i < items; i += nwg) {
+    const uint32_t rg = i % n_rg, t0 = (i / n_rg) * kI8Toks;
+    const uint32_t n0 = rg * kI8Rows + wave * kI8RowsPerWave;
+    mm_int8_rows(a, n0, t0, min(kI8Toks, a.t - t0), lane);
+  }
+}
+
 __device__ inline void op_mm(const MmArgs &a, uint32_t wg, uint32_t nwg) {
   switch (a.type) {
     case wtype::F32: op_mm_t<wtype::F32>(a, wg, nwg); break;
     case wtype::BF16: op_mm_t<wtype::BF16>(a, wg, nwg); break;
     case wtype::FP8_BLOCK128: op_mm_t<wtype::FP8_BLOCK128>(a, wg, nwg); break;
+    case wtype::INT8_G128: op_mm_int8(a, wg, nwg); break;
     default: QWEN4_HIP_TRAP(kTrapBadOp, kTrapFileMm);
   }
 }
@@ -571,16 +725,7 @@ __device__ __attribute__((always_inline)) inline float4 mm_wmma_x4(const MmArgs 
 // K 16..31 in `b_hi`. Lanes r and r + 16 load the same 16 B, so each load instruction reads 256 distinct bytes and
 // each weight byte is read once per wave; no cross-lane move is needed.
 // BF16_TILED tile (g, u) is 1024 B = four 256 B blocks of [16 rows x 16 B]: K 0..7, K 16..23, K 8..15, K 24..31.
-// Weight loads go through the global address space (global_load, not flat_load): a flat load also counts in lgkmcnt,
-// so each LDS wait in the loop would also wait for the weight lookahead. The load uses a plain vector type, because a
-// uint4 copy reads through a generic `this` and drops the address space.
-typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
-typedef __attribute__((address_space(1))) const u32x4 global_u32x4;
-
-__device__ __attribute__((always_inline)) inline uint4 load_global_u4(const uint8_t *p) {
-  const u32x4 v = *(const global_u32x4 *)(p);  // C-style cast: generic to global address space
-  return make_uint4(v.x, v.y, v.z, v.w);
-}
+// Weight loads use load_global_u4 (defined before the INT8_G128 path).
 
 __device__ __attribute__((always_inline)) inline void mm_wmma_bf16_load_b(const MmArgs &a, uint32_t g, uint32_t u,
                                                                           uint32_t units, uint32_t r, v16s &b_lo,

@@ -483,6 +483,11 @@ pub(crate) fn stage_items(s: &Stage) -> u32 {
             };
             cdiv(q.n.into(), rows) * cdiv(q.t.into(), MM_WMMA_TOKS) * ks
         }
+        ST_MM if s.mm().r#type == WTYPE_INT8_G128 => {
+            // `mm_int8_items` in `hip/src/ops/mm.h`: whole groups of `MM_I8_ROWS` rows by `MM_I8_TOKS` tokens.
+            let q = s.mm();
+            (q.n / MM_I8_ROWS) * cdiv(q.t.into(), MM_I8_TOKS)
+        }
         ST_MM => {
             let q = s.mm();
             let rows = match q.k {
@@ -656,4 +661,31 @@ pub(crate) fn pass_plan(
         return Ok(plain(stages.len() as u32));
     }
     plan(stages, window_starts, enable_tail).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pass::st;
+
+    #[test]
+    fn int8_head_items_are_16_row_groups_by_4_tokens() {
+        let item = |kind: u32, t: u32| {
+            let mut s = st(ST_MM, 0);
+            let a = s.mm_mut();
+            a.r#type = kind;
+            a.n = 248_320;
+            a.k = 2048;
+            a.t = t;
+            stage_items(&s)
+        };
+        assert_eq!((MM_I8_ROWS, MM_I8_TOKS), (16, 4));
+        assert_eq!(item(WTYPE_INT8_G128, 1), 15_520);
+        assert_eq!(item(WTYPE_INT8_G128, 4), 15_520);
+        assert_eq!(item(WTYPE_INT8_G128, 5), 2 * 15_520);
+        assert_eq!(item(WTYPE_INT8_G128, 9), 3 * 15_520);
+        // The other row-major types keep 8 rows by 8 tokens.
+        assert_eq!(item(WTYPE_FP8_BLOCK128, 1), 31_040);
+        assert_eq!(item(WTYPE_BF16, 9), 2 * 31_040);
+    }
 }

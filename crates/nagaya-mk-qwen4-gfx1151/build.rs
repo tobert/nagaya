@@ -28,6 +28,7 @@ const ENGINE_UNITS: &[&str] = &[
     "vision.hip",
     "argmax.hip",
     "fp8check.hip",
+    "int8check.hip",
 ];
 const OBJECT_TO_STDOUT: &[&str] = &["-o", "-"];
 

@@ -76,6 +76,15 @@ pub fn fp8_expand_device_check() -> Result<Vec<[u16; 2]>, String> {
     binding::fp8_expand_check()
 }
 
+/// GPU check of the `INT8_G128` matmul of the 8-bit `lm_head`: returns `y[t, n]` (row-major `[t, n]`) that `op_mm`
+/// computes for int8 `codes` (`[n, 2048]`), f16 `scales` (`[n, 16]`, bits) and activations `x` (`[t, 2048]`) on
+/// `grid` workgroups. `n` must be a multiple of 16. Compare with `host::int8_g128_dot`. Uses the GPU: run it only
+/// when the GPU is free.
+#[cfg(feature = "hip")]
+pub fn mm_int8_device_check(codes: &[u8], scales: &[u16], x: &[f32], grid: u32) -> Result<Vec<f32>, String> {
+    binding::mm_int8_check(codes, scales, x, grid)
+}
+
 /// Exact deterministic byte size of the sealed Qwen4 weight arena.
 pub fn planned_arena_bytes() -> u64 {
     arena::planned_arena_bytes()

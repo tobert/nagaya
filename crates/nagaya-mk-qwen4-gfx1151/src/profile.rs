@@ -2,8 +2,9 @@
 //!
 //! The host derives the bytes from the stage list alone, so the profile costs nothing when it is off and moves no
 //! bit when it is on. The rules:
-//! - `weight` counts each weight byte once, at the size of its type: F32 4, BF16 2, FP8 1 byte for each element, and
-//!   one `f32` scale for each 128 x 128 block of FP8. It is exact. Norm vectors and conv taps count as weights.
+//! - `weight` counts each weight byte once, at the size of its type: F32 4, BF16 2, FP8 and int8 1 byte for each
+//!   element, one `f32` scale for each 128 x 128 block of FP8 and one `f16` scale for each row and 128 columns of
+//!   int8. It is exact. Norm vectors and conv taps count as weights.
 //! - `other` counts each activation, state, cache, and table buffer that the stage reads or writes once, at the
 //!   extent that the arguments give. A re-read from the cache does not count. It is exact except where `estimate`
 //!   is 1: the KV cells of a sparse attention over more than one token (the union of the selections is not known on
@@ -29,6 +30,8 @@ pub(crate) fn weight_bytes(kind: u32, n: u32, k: u32) -> u64 {
         WTYPE_F32 => 4 * n * k,
         WTYPE_BF16 | WTYPE_BF16_TILED => 2 * n * k,
         WTYPE_FP8_BLOCK128 | WTYPE_FP8_TILED => n * k + F * n.div_ceil(128) * k.div_ceil(128),
+        // int8 codes and one f16 scale for each row and 128 columns.
+        WTYPE_INT8_G128 => n * k + 2 * n * k.div_ceil(128),
         other => panic!("weight_bytes: weight type {other} has no byte rule; add one to src/profile.rs"),
     }
 }
@@ -346,6 +349,8 @@ mod tests {
         assert_eq!(weight_bytes(WTYPE_FP8_TILED, 2048, 512), 1_048_576 + 16 * 4 * 4);
         // A partial block still has its own scale.
         assert_eq!(weight_bytes(WTYPE_FP8_BLOCK128, 129, 128), 129 * 128 + 2 * 4);
+        // The 8-bit lm_head: 508.6 MB of codes and 7.9 MB of f16 scales.
+        assert_eq!(weight_bytes(WTYPE_INT8_G128, 248_320, 2048), 508_559_360 + 7_946_240);
     }
 
     #[test]

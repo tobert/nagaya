@@ -7,6 +7,10 @@
 //!    `weight_scale` tensor.
 //!
 //! Any E4M3 NaN code (`0x7F`, `0xFF`) or non-finite scale is refused (spec 8.5).
+//!
+//! The loader can also make 8-bit copies of the BF16 `lm_head`: E4M3 with one f32 scale per `[128, 128]` block for
+//! MTP draft logits (`quantize_bf16_rows128_e4m3`), and, with `QWEN4_HEAD8=1`, the `int8 g128` format for all logits:
+//! symmetric int8 codes with one f16 scale per row and per group of 128 columns (`quantize_bf16_int8_g128`).
 
 use std::fmt;
 
@@ -22,6 +26,8 @@ pub enum FormatError {
     NonFiniteScale,
     /// Matrix dimensions overflow `usize`.
     DimensionOverflow,
+    /// An int8 group scale is negative, NaN or above the largest finite f16 (65504).
+    ScaleRange,
     /// A value to quantize is NaN or infinite.
     NonFiniteValue,
     /// Slice length does not match matrix/block dimensions.
@@ -48,6 +54,11 @@ impl fmt::Display for FormatError {
                 "a weight to quantize to E4M3 is NaN or infinite; the checkpoint is damaged. Re-download the affected shard."
             ),
             Self::DimensionOverflow => write!(f, "FP8 matrix dimensions overflow usize; cannot compute element count."),
+            Self::ScaleRange => write!(
+                f,
+                "an int8 group scale is outside the f16 range 0..=65504; the weights are too large for the int8 g128 \
+                 format. Keep this tensor in BF16."
+            ),
             Self::Length { what, got, want } => write!(f, "length of {what} is {got}, expected {want}."),
         }
     }
@@ -250,6 +261,98 @@ pub fn quantize_bf16_rows128_e4m3(
     for (c, (b, code)) in src.as_chunks::<2>().0.iter().zip(codes.iter_mut()).enumerate() {
         let w = bf16_to_f32(u16::from_le_bytes(*b));
         *code = encode_e4m3_rne(w / scales[(c % cols) / FP8_BLOCK])?;
+    }
+    Ok(())
+}
+
+/// Columns of one int8 group: each row has one scale for each 128 columns.
+pub const INT8_GROUP: usize = 128;
+
+/// Largest int8 code magnitude of the symmetric int8 format (codes `-127..=127`; `-128` is never formed).
+pub const INT8_MAX: f32 = 127.0;
+
+/// Convert IEEE binary16 bits to the exact `f32` value (every f16 value, subnormals included, is an f32 value).
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let man = u32::from(bits & 0x3FF);
+    let mag = match exp {
+        // Subnormal: man * 2^-24, exact in f32.
+        0 => return f32::from_bits(sign | (man as f32 * pow2(-24)).to_bits()),
+        0x1F => 0x7F80_0000 | (man << 13),
+        _ => ((exp + 112) << 23) | (man << 13),
+    };
+    f32::from_bits(sign | mag)
+}
+
+/// Smallest IEEE binary16 value at or above the finite `value` (`0 <= value <= 65504`), as bits. A value beyond that
+/// range (negative, NaN, or above the largest finite f16) returns `ScaleRange`.
+pub fn f16_ceil(value: f32) -> Result<u16, FormatError> {
+    if !(0.0..=65504.0).contains(&value) {
+        return Err(FormatError::ScaleRange);
+    }
+    if value < pow2(-14) {
+        // Subnormal range: a step of 2^-24. `value * 2^24` is exact; a result of 1024 is the smallest normal 0x0400.
+        return Ok((value * pow2(24)).ceil() as u16);
+    }
+    // Normal range: round the 23-bit f32 mantissa up to 10 bits. A carry moves into the exponent.
+    let bits = value.to_bits();
+    let r = (bits + 0x1FFF) >> 13;
+    let exponent = (r >> 10) as i32 - 127;
+    Ok((((exponent + 15) as u32) << 10 | (r & 0x3FF)) as u16)
+}
+
+/// Scale of one int8 group with largest magnitude `amax`, as f16 bits: `amax / 127` rounded up to an f16 value, so
+/// that the largest weight encodes to `+/-127` and no code needs a clamp. An all-zero group gets `1.0`.
+pub fn int8_g128_scale(amax: f32) -> Result<u16, FormatError> {
+    if amax > 0.0 {
+        f16_ceil(amax / INT8_MAX)
+    } else {
+        Ok(0x3C00)
+    }
+}
+
+/// Quantize rows of a row-major BF16 matrix (`src` holds `[rows, cols]` little-endian BF16, `cols % 128 == 0`) to
+/// symmetric int8 with one f16 scale per row and per group of 128 columns (format `int8 g128`):
+/// `scales[r, g] = int8_g128_scale(max |w[r, g*128 .. g*128+128]|)` (`[rows, cols / 128]` f16 bits) and
+/// `codes[r, c] = round_ties_even(w[r, c] / f32(scales[r, c / 128]))` as `i8` bits (`[rows, cols]`), so
+/// `w ~= code * scale` with an error of at most half a scale.
+pub fn quantize_bf16_int8_g128(
+    src: &[u8],
+    cols: usize,
+    codes: &mut [u8],
+    scales: &mut [u16],
+) -> Result<(), FormatError> {
+    if cols == 0 || !cols.is_multiple_of(INT8_GROUP) {
+        return Err(FormatError::Length {
+            what: "BF16 columns (a multiple of 128)",
+            got: cols,
+            want: cols.next_multiple_of(INT8_GROUP),
+        });
+    }
+    let rows = src.len() / (2 * cols);
+    check_len("BF16 int8 source bytes", src.len(), 2 * rows * cols)?;
+    check_len("int8 codes", codes.len(), rows * cols)?;
+    check_len("int8 f16 scales", scales.len(), rows * cols / INT8_GROUP)?;
+    let groups = src
+        .chunks_exact(2 * INT8_GROUP)
+        .zip(codes.chunks_exact_mut(INT8_GROUP))
+        .zip(scales.iter_mut());
+    for ((group, out), scale) in groups {
+        let mut w = [0.0f32; INT8_GROUP];
+        for (v, b) in w.iter_mut().zip(group.as_chunks::<2>().0) {
+            *v = bf16_to_f32(u16::from_le_bytes(*b));
+            if !v.is_finite() {
+                return Err(FormatError::NonFiniteValue);
+            }
+        }
+        let amax = w.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        *scale = int8_g128_scale(amax)?;
+        let s = f16_to_f32(*scale);
+        for (code, v) in out.iter_mut().zip(w) {
+            // |v / s| <= 127 by the scale rule; the clamp only guards the f32 rounding of `amax / 127`.
+            *code = (v / s).round_ties_even().clamp(-INT8_MAX, INT8_MAX) as i8 as u8;
+        }
     }
     Ok(())
 }
@@ -494,6 +597,158 @@ mod tests {
         ));
         assert!(matches!(
             bf16_rows128_e4m3_scales(&src, cols, &mut [0.0f32; 2]),
+            Err(FormatError::Length { .. })
+        ));
+    }
+
+    /// Exact value of IEEE binary16 bits, from the definition (f64 holds every f16 value).
+    fn f16_reference(bits: u16) -> f64 {
+        let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+        let exp = i32::from((bits >> 10) & 0x1F);
+        let man = f64::from(bits & 0x3FF);
+        match exp {
+            0 => sign * man * 2f64.powi(-24),
+            0x1F if man == 0.0 => sign * f64::INFINITY,
+            0x1F => f64::NAN,
+            _ => sign * (1.0 + man / 1024.0) * 2f64.powi(exp - 15),
+        }
+    }
+
+    #[test]
+    fn f16_to_f32_is_exact_for_every_code() {
+        for bits in 0u16..=u16::MAX {
+            let want = f16_reference(bits);
+            let got = f16_to_f32(bits);
+            if want.is_nan() {
+                assert!(got.is_nan(), "f16 {bits:#06x}");
+            } else {
+                assert_eq!(f64::from(got), want, "f16 {bits:#06x}");
+                assert_eq!(got.is_sign_negative(), bits & 0x8000 != 0, "sign of f16 {bits:#06x}");
+            }
+        }
+    }
+
+    #[test]
+    fn f16_ceil_gives_the_smallest_f16_at_or_above_the_value() {
+        let mut probes = vec![0.0f32, f32::from_bits(1), 65504.0];
+        for bits in 1u16..0x7C00 {
+            let v = f16_to_f32(bits);
+            probes.extend([v, v.next_up(), v.next_down()].into_iter().filter(|&p| p <= 65504.0));
+        }
+        let mut state = 0x1234_5678_9abc_def0u64;
+        for _ in 0..100_000 {
+            let r = xorshift(&mut state);
+            // Uniform exponent in 2^-30 .. 2^16, uniform mantissa.
+            let v = f32::from_bits((((r >> 40) % 46 + 97) as u32) << 23 | (r as u32 & 0x7F_FFFF));
+            if v <= 65504.0 {
+                probes.push(v);
+            }
+        }
+        for v in probes {
+            let up = f16_ceil(v).unwrap_or_else(|e| panic!("{v:e}: {e}"));
+            assert!(up < 0x7C00, "{v:e} -> {up:#06x} is not finite");
+            assert!(f64::from(f16_to_f32(up)) >= f64::from(v), "{v:e} -> {up:#06x}");
+            if up > 0 {
+                assert!(
+                    f16_reference(up - 1) < f64::from(v),
+                    "{v:e} -> {up:#06x} is not the smallest"
+                );
+            } else {
+                assert_eq!(v, 0.0);
+            }
+        }
+        assert_eq!(f16_ceil(65504.5), Err(FormatError::ScaleRange));
+        assert_eq!(f16_ceil(-1.0), Err(FormatError::ScaleRange));
+        assert_eq!(f16_ceil(f32::NAN), Err(FormatError::ScaleRange));
+    }
+
+    #[test]
+    fn int8_g128_scale_is_amax_over_127_rounded_up_to_f16() {
+        // lm_head of the checkpoint: group amax from 1.575e-2 to 0.383 (scales in the f16 normal range).
+        for amax in [0.015_75f32, 0.051_27, 0.382_8, 1.0, 3.0e-6] {
+            let s = int8_g128_scale(amax).unwrap();
+            assert_eq!(s, f16_ceil(amax / 127.0).unwrap());
+            let q = (amax / f16_to_f32(s)).round_ties_even();
+            if s >= 0x0400 {
+                // The largest weight encodes to 127.
+                assert_eq!(q, 127.0, "amax {amax}");
+            } else {
+                // A subnormal scale is coarser, but the largest weight still never needs more than 127.
+                assert!(q > 0.0 && q <= 127.0, "amax {amax}: {q}");
+            }
+        }
+        assert_eq!(f16_to_f32(int8_g128_scale(0.0).unwrap()), 1.0);
+        assert_eq!(int8_g128_scale(1.0e7), Err(FormatError::ScaleRange));
+    }
+
+    #[test]
+    fn quantize_int8_g128_uses_one_f16_scale_per_row_and_128_columns() {
+        let (rows, cols) = (3usize, 384usize);
+        let mut state = 11u64;
+        let mut src = Vec::new();
+        let mut vals = Vec::new();
+        for r in 0..rows {
+            for c in 0..cols {
+                let u = ((xorshift(&mut state) >> 11) as f64 / (1u64 << 53) as f64) as f32 * 2.0 - 1.0;
+                // A different magnitude in each row and group; row 1 group 2 is all zero.
+                let mag = if r == 1 && c / 128 == 2 {
+                    0.0
+                } else {
+                    2.0f32.powi((c / 128) as i32 * 2 - r as i32 - 5)
+                };
+                let bits = f32_to_bf16(u * mag);
+                src.extend_from_slice(&bits.to_le_bytes());
+                vals.push(bf16_to_f32(bits));
+            }
+        }
+        let mut codes = vec![0xAAu8; rows * cols];
+        let mut scales = vec![0u16; rows * cols / 128];
+        quantize_bf16_int8_g128(&src, cols, &mut codes, &mut scales).unwrap();
+        for r in 0..rows {
+            for g in 0..cols / 128 {
+                let group = &vals[r * cols + g * 128..r * cols + g * 128 + 128];
+                let amax = group.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                let s16 = scales[r * (cols / 128) + g];
+                assert_eq!(s16, int8_g128_scale(amax).unwrap(), "row {r} group {g}");
+                let s = f16_to_f32(s16);
+                let mut peak = 0i32;
+                for (i, &w) in group.iter().enumerate() {
+                    let q = codes[r * cols + g * 128 + i] as i8;
+                    assert_eq!(f32::from(q), (w / s).round_ties_even(), "row {r} col {}", g * 128 + i);
+                    assert!(q != i8::MIN);
+                    // Error at most half a step.
+                    assert!(
+                        (f32::from(q) * s - w).abs() <= 0.5 * s * 1.0001,
+                        "row {r} col {}",
+                        g * 128 + i
+                    );
+                    peak = peak.max(i32::from(q).abs());
+                }
+                assert_eq!(peak, if amax > 0.0 { 127 } else { 0 }, "row {r} group {g}");
+            }
+        }
+        assert_eq!(f16_to_f32(scales[5]), 1.0, "the all-zero group gets scale 1");
+
+        let mut bad = src.clone();
+        bad[2 * 77..2 * 77 + 2].copy_from_slice(&0x7FC0u16.to_le_bytes()); // BF16 NaN
+        assert_eq!(
+            quantize_bf16_int8_g128(&bad, cols, &mut codes, &mut scales),
+            Err(FormatError::NonFiniteValue)
+        );
+        assert!(matches!(
+            quantize_bf16_int8_g128(&src[..100], cols, &mut codes, &mut scales),
+            Err(FormatError::Length { .. })
+        ));
+        assert!(matches!(
+            quantize_bf16_int8_g128(&src, cols, &mut codes[..10], &mut scales),
+            Err(FormatError::Length { .. })
+        ));
+        assert!(matches!(
+            quantize_bf16_int8_g128(&src, cols, &mut codes, &mut scales[..2]),
+            Err(FormatError::Length { .. })
+        ));
+        assert!(matches!(
+            quantize_bf16_int8_g128(&src[..2 * 100], 100, &mut codes[..100], &mut scales[..1]),
             Err(FormatError::Length { .. })
         ));
     }

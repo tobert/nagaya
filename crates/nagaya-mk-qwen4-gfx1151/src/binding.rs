@@ -170,6 +170,15 @@ mod linked {
         );
         pub(super) fn qwen4_max_coop_grid() -> i32;
         pub(super) fn qwen4_fp8_expand_check(out: *mut u16) -> c_int;
+        pub(super) fn qwen4_mm_int8_check(
+            codes: *const u8,
+            scales: *const u16,
+            n: u32,
+            x: *const f32,
+            t: u32,
+            y: *mut f32,
+            grid: u32,
+        ) -> c_int;
         pub(super) fn qwen4_status_name(status: u32) -> *const c_char;
         pub(super) fn qwen4_rt_host_register(p: *mut c_void, n: u64);
         pub(super) fn qwen4_rt_host_unregister(p: *mut c_void);
@@ -291,6 +300,41 @@ pub(crate) fn fp8_expand_check() -> Result<Vec<[u16; 2]>, String> {
         ));
     }
     Ok((0..256).map(|code| [out[code], out[256 + code]]).collect())
+}
+
+/// Runs the `INT8_G128` matmul check kernel on the GPU: `y[t, n]` for codes `[n, 2048]`, f16 scales `[n, 16]` and
+/// activations `[t, 2048]` on `grid` workgroups.
+#[cfg(feature = "hip")]
+pub(crate) fn mm_int8_check(codes: &[u8], scales: &[u16], x: &[f32], grid: u32) -> Result<Vec<f32>, String> {
+    let n = scales.len() / 16;
+    let t = x.len() / 2048;
+    if codes.len() != n * 2048 || scales.len() != n * 16 || x.len() != t * 2048 || n == 0 || t == 0 || grid == 0 {
+        return Err(format!(
+            "mm_int8_check: want codes [n, 2048], scales [n, 16], x [t, 2048] with n, t, grid > 0; got {}, {}, {}, \
+             grid {grid}",
+            codes.len(),
+            scales.len(),
+            x.len()
+        ));
+    }
+    let mut y = vec![0.0f32; n * t];
+    let rc = unsafe {
+        linked::qwen4_mm_int8_check(
+            codes.as_ptr(),
+            scales.as_ptr(),
+            n as u32,
+            x.as_ptr(),
+            t as u32,
+            y.as_mut_ptr(),
+            grid,
+        )
+    };
+    if rc != 0 {
+        return Err(format!(
+            "qwen4_mm_int8_check failed with HIP error {rc}; check that a gfx1151 GPU is free"
+        ));
+    }
+    Ok(y)
 }
 
 #[cfg(not(feature = "hip"))]
