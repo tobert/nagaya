@@ -256,7 +256,8 @@ drafting) from a sharded safetensors directory. Set `QWEN4_MODEL_DIR` in the uni
 `[engines.config]` and `[engines.family]` for a resident engine. Its served model name is the final component of the
 model folder path (for example `Qwen4-35B-A3B-FP8`). `[engines.config]` accepts optional `model_dir`, `weights_bytes`
 (defaults to the exact deterministic arena size of the selected head: `37,876,834,304` bytes / `35.28 GiB` with `QWEN4_HEAD8=0`, about `34.81 GiB` with `QWEN4_HEAD8=1`), `slots` (defaults to
-`2 x 32,768 + 2 x 262,144`, `26.28 GiB`), and `mtp` (boolean, defaults to `false`).
+`2 x 32,768 + 2 x 262,144`, `26.28 GiB`, or `15.03 GiB` with `QWEN4_KV_F16=1`), and `mtp` (boolean, defaults to
+`false`).
 
 - **Memory budget:** With the default `2 x 32K + 2 x 256K` slot pool, Qwen4 declares `35.28 GiB` of locked text weights,
   `0.94 GiB` of resident vision tower + workspace (`model.visual.*`, up to `1024 x 1024` px / 1,024 image tokens),
@@ -281,7 +282,11 @@ model folder path (for example `Qwen4-35B-A3B-FP8`). `[engines.config]` accepts 
   only in `Identity::build`. `QWEN4_HEAD8=1` (experiment, off by default) stores `lm_head` as `int8 g128`: `lm_head`
   2.2 ms instead of 4.9 ms per decode step, `0.47 GiB` less in the weight arena and, with `mtp = true`, in the
   `"mtp"` term; it moves output bits, so it is part of the identity and has its own canary record. The server plans
-  the head that the knob selects; set it in the unit environment of the process.
+  the head that the knob selects; set it in the unit environment of the process. `QWEN4_KV_F16=1` (experiment, off by
+  default) stores the attention K and V cells as f16: the default slot pool declares `15.03 GiB` instead of
+  `26.28 GiB`. It moves output bits, so it is part of the identity, has its own canary records (with either head),
+  and parked states of one setting do not restore under the other (the store quarantines them as another identity).
+  The server plans the slot bytes that the knob selects; set it in the unit environment of the process.
 
 ## The kaijutsu gate
 
