@@ -278,7 +278,10 @@ model folder path (for example `Qwen4-35B-A3B-FP8`). `[engines.config]` accepts 
   matmuls (`~197 tok/s` prefill, `~18.0 tok/s` batch=1 decode,
   `<= 2.5e-5` top-64 logit diff against CPU F32, `7.4e-6` GPU ViT max diff vs PyTorch). `QWEN4_FAST_MM` is part of the
   engine identity (both modes have recorded canaries); `mtp` changes zero output bits (`rows_exact = true`) and lives
-  only in `Identity::build`.
+  only in `Identity::build`. `QWEN4_HEAD8=1` (experiment, off by default) stores `lm_head` as `int8 g128`: `lm_head`
+  2.2 ms instead of 4.9 ms per decode step, `0.47 GiB` less in the weight arena and, with `mtp = true`, in the
+  `"mtp"` term; it moves output bits, so it is part of the identity and has its own canary record. The server plans
+  the head that the knob selects; set it in the unit environment of the process.
 
 ## The kaijutsu gate
 
