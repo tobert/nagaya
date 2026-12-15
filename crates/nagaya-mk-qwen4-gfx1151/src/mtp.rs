@@ -4,7 +4,8 @@
 //! `embed_tokens` and `lm_head`. Input fusion takes the 4-stream `L39.out` residual (`[S, 8192]`) normalized by a
 //! 1-group 8192-wide `+1` RMSNorm and projected per stream by shared `fc_hidden`, summed with broadcast
 //! `fc_embedding(rms_norm(embed_tokens[next_tok], 1 + pre_fc_norm_embedding))`. Draft logits come from an E4M3 copy
-//! of `lm_head` made at load (0.51 GB, one f32 scale per `[128, 128]` block); verify passes use the BF16 head.
+//! of `lm_head` made at load (0.51 GB, one f32 scale per `[128, 128]` block); verify passes use the BF16 head. With
+//! `QWEN4_HEAD8=1` the main head is int8 and drafts read it.
 
 #![allow(dead_code)]
 
@@ -48,9 +49,10 @@ pub fn mtp_slot_bytes(capacity: u32) -> u64 {
     align(cap * MTP_KV_PER_TOKEN_BYTES) + align(MTP_H_CACHE_BYTES) + align(REWIND_SLOT_BYTES)
 }
 
-/// Total mandatory `"mtp"` device bytes declared in `Limits::memory` for `classes`.
-pub fn mtp_declared_bytes(classes: &[SlotClass]) -> u64 {
-    let weights = crate::arena::planned_mtp_arena_bytes();
+/// Total mandatory `"mtp"` device bytes declared in `Limits::memory` for `classes`. `head` is the `lm_head` storage
+/// of the main arena: with `Int8G128` the MTP arena holds no draft head.
+pub fn mtp_declared_bytes(classes: &[SlotClass], head: crate::arena::HeadFormat) -> u64 {
+    let weights = crate::arena::planned_mtp_arena_bytes(head);
     let slots: u64 = classes
         .iter()
         .map(|c| u64::from(c.count) * mtp_slot_bytes(c.capacity))
@@ -422,13 +424,13 @@ mod tests {
 
     #[test]
     fn mtp_memory_plan_is_exact_and_fits_budget() {
-        let weights = crate::arena::planned_mtp_arena_bytes();
+        let weights = crate::arena::planned_mtp_arena_bytes(crate::arena::HeadFormat::Bf16);
         // ~0.912 GB raw weights + 0.509 GB E4M3 draft head + 2 MiB header alignment.
         assert!(
             weights > 1_400_000_000 && weights < 1_450_000_000,
             "mtp weights={weights}"
         );
-        let total = mtp_declared_bytes(&spec::DEFAULT_SLOT_CLASSES);
+        let total = mtp_declared_bytes(&spec::DEFAULT_SLOT_CLASSES, crate::arena::HeadFormat::Bf16);
         // The declaration holds the whole MTP arena, draft head included, beside the slots and the scratch.
         assert_eq!(
             total,
@@ -441,5 +443,10 @@ mod tests {
         );
         // 1.42 GB weights + ~2.8 GB MTP KV + ~1.06 GB rewind + 39 MB scratch ~= 5.3 GB (~4.95 GiB).
         assert!(total < (6u64 << 30), "mtp total {total} should be < 6 GiB");
+        // With the int8 main head (QWEN4_HEAD8=1) drafts share it: the term shrinks by the draft head arena bytes.
+        let head8 = crate::arena::HeadFormat::Int8G128;
+        let saved = weights - crate::arena::planned_mtp_arena_bytes(head8);
+        assert_eq!(total - mtp_declared_bytes(&spec::DEFAULT_SLOT_CLASSES, head8), saved);
+        assert!(saved > 508_000_000, "draft head arena bytes {saved}");
     }
 }

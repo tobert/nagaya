@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use nagaya_abi::{Engine, Identity, Limits};
-use nagaya_mk_qwen4_gfx1151::{DEFAULT_SLOT_CLASSES, Qwen4Error, Qwen4ErrorKind, Qwen4Paths, SlotClass};
+use nagaya_mk_qwen4_gfx1151::{DEFAULT_SLOT_CLASSES, HeadFormat, Qwen4Error, Qwen4ErrorKind, Qwen4Paths, SlotClass};
 
 use crate::admission::{Factory, GroupDevice, OpenError, OpenErrorKind, PlanError};
 use crate::serving::{OpenedFamily, ServedName};
@@ -15,7 +15,8 @@ use crate::serving::{OpenedFamily, ServedName};
 /// Engine kind registered in placement profiles (`docs/engine-abi.md` "Qwen4").
 pub const KIND: &str = nagaya_mk_qwen4_gfx1151::spec::KIND;
 
-/// Optional key in `[engines.config]` naming the weight arena size in bytes (defaults to `planned_arena_bytes()`).
+/// Optional key in `[engines.config]` naming the weight arena size in bytes (defaults to `planned_arena_bytes(head)`
+/// for the `lm_head` storage that `QWEN4_HEAD8` selects).
 pub const WEIGHTS_KEY: &str = "weights_bytes";
 
 /// Optional key in `[engines.config]` and `[engines.family]` naming the model folder (defaults to `QWEN4_MODEL_DIR`).
@@ -34,11 +35,23 @@ pub struct Qwen4Config {
     pub weights_bytes: u64,
     pub slots: Vec<SlotClass>,
     pub mtp: bool,
+    /// `lm_head` storage the engine opens with: `QWEN4_HEAD8` of this process (`nagaya_mk_qwen4_gfx1151::head_format`).
+    /// The weight arena and the `"mtp"` term depend on it.
+    pub head: HeadFormat,
 }
 
 impl Qwen4Config {
-    /// Parse `[engines.config]` for `mk-qwen4-gfx1151`, refusing unknown keys or invalid slot shapes.
+    /// Parse `[engines.config]` for `mk-qwen4-gfx1151`, refusing unknown keys or invalid slot shapes, with the
+    /// `lm_head` storage that `QWEN4_HEAD8` in the environment selects (refused when it is not `0` or `1`).
     pub fn parse(config: &toml::Table) -> Result<Self, PlanError> {
+        let head = nagaya_mk_qwen4_gfx1151::head_format().map_err(|e| PlanError {
+            message: e.message().to_owned(),
+        })?;
+        Self::parse_with_head(config, head)
+    }
+
+    /// `parse` with an explicit `lm_head` storage `head`.
+    pub fn parse_with_head(config: &toml::Table, head: HeadFormat) -> Result<Self, PlanError> {
         let fail = |message: String| PlanError { message };
         for key in config.keys() {
             if !matches!(key.as_str(), WEIGHTS_KEY | MODEL_DIR_KEY | SLOTS_KEY | MTP_KEY) {
@@ -65,7 +78,7 @@ impl Qwen4Config {
             }
         };
         let weights_bytes = match config.get(WEIGHTS_KEY) {
-            None => nagaya_mk_qwen4_gfx1151::planned_arena_bytes(),
+            None => nagaya_mk_qwen4_gfx1151::planned_arena_bytes(head),
             Some(value) => match value.as_integer().and_then(|n| u64::try_from(n).ok()) {
                 Some(bytes) if bytes > 0 => bytes,
                 _ => {
@@ -92,6 +105,7 @@ impl Qwen4Config {
             weights_bytes,
             slots,
             mtp,
+            head,
         })
     }
 
@@ -169,12 +183,12 @@ fn parse_slots(value: &toml::Value) -> Result<Vec<SlotClass>, PlanError> {
 pub fn plan(config: &toml::Table, devices: &[GroupDevice]) -> Result<Limits, PlanError> {
     check_devices(devices)?;
     let parsed = Qwen4Config::parse(config)?;
-    check_planned_weights(parsed.weights_bytes).map_err(|e| PlanError { message: e.message })?;
+    check_planned_weights(parsed.weights_bytes, parsed.head).map_err(|e| PlanError { message: e.message })?;
     let paths = parsed.paths()?;
     paths.validate().map_err(|e| PlanError {
         message: e.message().to_owned(),
     })?;
-    nagaya_mk_qwen4_gfx1151::plan_with_mtp(parsed.weights_bytes, &parsed.slots, parsed.mtp)
+    nagaya_mk_qwen4_gfx1151::plan_with_mtp(parsed.weights_bytes, &parsed.slots, parsed.mtp, parsed.head)
         .map_err(|message| PlanError { message })
 }
 
@@ -195,17 +209,17 @@ impl Factory for Qwen4Factory {
             kind: OpenErrorKind::Other,
             message: e.message,
         })?;
-        check_planned_weights(parsed.weights_bytes)?;
+        check_planned_weights(parsed.weights_bytes, parsed.head)?;
         let paths = parsed.paths().map_err(|e| OpenError {
             kind: OpenErrorKind::Other,
             message: e.message,
         })?;
-        let planned = nagaya_mk_qwen4_gfx1151::plan_with_mtp(parsed.weights_bytes, &parsed.slots, parsed.mtp).map_err(
-            |message| OpenError {
-                kind: OpenErrorKind::Other,
-                message,
-            },
-        )?;
+        let planned =
+            nagaya_mk_qwen4_gfx1151::plan_with_mtp(parsed.weights_bytes, &parsed.slots, parsed.mtp, parsed.head)
+                .map_err(|message| OpenError {
+                    kind: OpenErrorKind::Other,
+                    message,
+                })?;
         let engine = nagaya_mk_qwen4_gfx1151::open_with_mtp(
             &paths,
             &parsed.slots,
@@ -241,7 +255,7 @@ impl Factory for Qwen4Factory {
             Ok(p) => p,
             Err(e) => return Some(e.message),
         };
-        if let Err(e) = check_planned_weights(parsed.weights_bytes) {
+        if let Err(e) = check_planned_weights(parsed.weights_bytes, parsed.head) {
             return Some(e.message);
         }
         let paths = match parsed.paths() {
@@ -262,10 +276,11 @@ impl Factory for Qwen4Factory {
     fn describe(&self, config: &toml::Table, devices: &[GroupDevice]) -> Result<Option<(Identity, Limits)>, PlanError> {
         check_devices(devices)?;
         let parsed = Qwen4Config::parse(config)?;
-        check_planned_weights(parsed.weights_bytes).map_err(|e| PlanError { message: e.message })?;
+        check_planned_weights(parsed.weights_bytes, parsed.head).map_err(|e| PlanError { message: e.message })?;
         let paths = parsed.paths()?;
-        let planned = nagaya_mk_qwen4_gfx1151::plan_with_mtp(parsed.weights_bytes, &parsed.slots, parsed.mtp)
-            .map_err(|message| PlanError { message })?;
+        let planned =
+            nagaya_mk_qwen4_gfx1151::plan_with_mtp(parsed.weights_bytes, &parsed.slots, parsed.mtp, parsed.head)
+                .map_err(|message| PlanError { message })?;
         let (identity, limits) = nagaya_mk_qwen4_gfx1151::describe_with_mtp(
             &paths,
             &parsed.slots,
@@ -365,8 +380,8 @@ pub fn open_family_with(
     })
 }
 
-fn check_planned_weights(configured: u64) -> Result<(), OpenError> {
-    let expected = nagaya_mk_qwen4_gfx1151::planned_arena_bytes();
+fn check_planned_weights(configured: u64, head: HeadFormat) -> Result<(), OpenError> {
+    let expected = nagaya_mk_qwen4_gfx1151::planned_arena_bytes(head);
     if configured == expected {
         return Ok(());
     }
@@ -451,4 +466,59 @@ pub fn weights_problem(planned: &Limits, opened: &Limits) -> Result<(), OpenErro
              set `{WEIGHTS_KEY} = {opened}` in the config of the engine (or omit `{WEIGHTS_KEY}`)"
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn weights_term(limits: &Limits) -> u64 {
+        limits
+            .memory
+            .mandatory
+            .iter()
+            .find(|t| t.name == "weights")
+            .unwrap()
+            .bytes
+    }
+
+    fn mtp_term(limits: &Limits) -> u64 {
+        limits.memory.mandatory.iter().find(|t| t.name == "mtp").unwrap().bytes
+    }
+
+    #[test]
+    fn planning_follows_the_head_format_of_qwen4_head8() {
+        let config: toml::Table = toml::from_str("mtp = true").unwrap();
+        let bf16 = Qwen4Config::parse_with_head(&config, HeadFormat::Bf16).unwrap();
+        let int8 = Qwen4Config::parse_with_head(&config, HeadFormat::Int8G128).unwrap();
+        assert_eq!(bf16.head, HeadFormat::Bf16);
+        assert_eq!(int8.head, HeadFormat::Int8G128);
+        // The default weight arena is the one the engine loads for that head: 1017 MB BF16 against 516.5 MB int8.
+        assert_eq!(
+            bf16.weights_bytes,
+            nagaya_mk_qwen4_gfx1151::planned_arena_bytes(HeadFormat::Bf16)
+        );
+        assert_eq!(
+            int8.weights_bytes,
+            nagaya_mk_qwen4_gfx1151::planned_arena_bytes(HeadFormat::Int8G128)
+        );
+        assert!(bf16.weights_bytes - int8.weights_bytes > 500_000_000);
+
+        assert!(check_planned_weights(int8.weights_bytes, HeadFormat::Int8G128).is_ok());
+        assert!(check_planned_weights(bf16.weights_bytes, HeadFormat::Bf16).is_ok());
+        let wrong = check_planned_weights(bf16.weights_bytes, HeadFormat::Int8G128).unwrap_err();
+        assert_eq!(wrong.kind, OpenErrorKind::PartSize);
+
+        // With the int8 head, MTP drafts share it: the "mtp" term has no draft head of its own.
+        let plan =
+            |c: &Qwen4Config| nagaya_mk_qwen4_gfx1151::plan_with_mtp(c.weights_bytes, &c.slots, c.mtp, c.head).unwrap();
+        let (lb, li) = (plan(&bf16), plan(&int8));
+        assert_eq!(weights_term(&li), int8.weights_bytes);
+        assert_eq!(weights_term(&lb), bf16.weights_bytes);
+        assert_eq!(
+            mtp_term(&lb) - mtp_term(&li),
+            nagaya_mk_qwen4_gfx1151::planned_mtp_arena_bytes(HeadFormat::Bf16)
+                - nagaya_mk_qwen4_gfx1151::planned_mtp_arena_bytes(HeadFormat::Int8G128)
+        );
+    }
 }

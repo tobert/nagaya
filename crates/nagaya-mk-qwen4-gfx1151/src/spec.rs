@@ -13,6 +13,8 @@ use nagaya_abi::{
 };
 use sha2::{Digest, Sha256};
 
+use crate::arena::HeadFormat;
+
 /// Engine kind registered in placement profiles (`docs/new-engine.md`).
 pub const KIND: &str = "mk-qwen4-gfx1151";
 
@@ -472,6 +474,7 @@ pub(crate) fn identity_with_mtp(
     text: &TextFacts,
     canary_hash: &str,
     mtp: bool,
+    head: HeadFormat,
 ) -> Identity {
     let mut numbers = BTreeMap::new();
     let mut facts = BTreeMap::new();
@@ -481,9 +484,17 @@ pub(crate) fn identity_with_mtp(
     if mtp {
         facts.insert("mtp".to_owned(), "1".to_owned());
         facts.insert("mtp_max_k".to_owned(), DRAFT_MAX_K.to_string());
-        facts.insert("mtp_draft_head".to_owned(), "e4m3-block128".to_owned());
+        // Drafts read the E4M3 draft head, or the int8 main head when `QWEN4_HEAD8=1`.
+        let draft_head = match head {
+            HeadFormat::Bf16 => "e4m3-block128",
+            HeadFormat::Int8G128 => "int8-g128",
+        };
+        facts.insert("mtp_draft_head".to_owned(), draft_head.to_owned());
     }
+    // `QWEN4_HEAD8=1` stores `lm_head` as `int8 g128` and moves output bits, so it enters the identity (spec 8.5).
+    let head8 = u8::from(head == HeadFormat::Int8G128).to_string();
     numbers.insert("fast_mm".to_owned(), u8::from(fast_mm).to_string());
+    numbers.insert("head8".to_owned(), head8.clone());
     numbers.insert("fused".to_owned(), "1".to_owned());
     numbers.insert("device".to_owned(), "0".to_owned());
     numbers.insert("shards".to_owned(), shard_count.to_string());
@@ -506,6 +517,11 @@ pub(crate) fn identity_with_mtp(
             BitSetting {
                 name: "fused".to_owned(),
                 value: "1".to_owned(),
+                class: BitClass::Approx,
+            },
+            BitSetting {
+                name: "QWEN4_HEAD8".to_owned(),
+                value: head8,
                 class: BitClass::Approx,
             },
         ],
@@ -757,22 +773,29 @@ impl ModelConfig {
 /// Build validated `nagaya_abi::Limits` for `mk-qwen4-gfx1151` from planned weight bytes and slot classes,
 /// using `pass_scratch_declared_bytes(max_slot_tokens(classes))` with MTP disabled.
 pub fn limits(weights_bytes: u64, classes: &[SlotClass]) -> Result<Limits, String> {
-    limits_with_mtp(weights_bytes, classes, false)
+    limits_with_mtp(weights_bytes, classes, false, HeadFormat::Bf16)
 }
 
 /// Build validated `nagaya_abi::Limits` for `mk-qwen4-gfx1151`, optionally enabling the MTP speculative drafter.
-pub fn limits_with_mtp(weights_bytes: u64, classes: &[SlotClass], mtp: bool) -> Result<Limits, String> {
+/// `head` is the `lm_head` storage of the main arena (`QWEN4_HEAD8`); it sets the size of the `"mtp"` term.
+pub fn limits_with_mtp(
+    weights_bytes: u64,
+    classes: &[SlotClass],
+    mtp: bool,
+    head: HeadFormat,
+) -> Result<Limits, String> {
     plan_with_mtp(
         weights_bytes,
         pass_scratch_declared_bytes(max_slot_tokens(classes)),
         classes,
         mtp,
+        head,
     )
 }
 
 /// Build validated `nagaya_abi::Limits` for `mk-qwen4-gfx1151` from planned weight bytes, scratch bytes, and slot classes.
 pub fn plan(weights_bytes: u64, pass_scratch_bytes: u64, classes: &[SlotClass]) -> Result<Limits, String> {
-    plan_with_mtp(weights_bytes, pass_scratch_bytes, classes, false)
+    plan_with_mtp(weights_bytes, pass_scratch_bytes, classes, false, HeadFormat::Bf16)
 }
 
 /// Build validated `nagaya_abi::Limits` with optional MTP drafting (`Capability::Drafts`, `"mtp"` term, `DraftLimits`).
@@ -781,6 +804,7 @@ pub fn plan_with_mtp(
     pass_scratch_bytes: u64,
     classes: &[SlotClass],
     mtp: bool,
+    head: HeadFormat,
 ) -> Result<Limits, String> {
     if weights_bytes == 0 {
         return Err("weights_bytes must be non-zero".to_owned());
@@ -878,7 +902,7 @@ pub fn plan_with_mtp(
         mandatory.push(MandatoryTerm {
             name: MTP_TERM.to_owned(),
             tier: Tier::Device(0),
-            bytes: crate::mtp::mtp_declared_bytes(classes),
+            bytes: crate::mtp::mtp_declared_bytes(classes, head),
             lifetime: Lifetime::Engine,
             kinds: vec![Kind::Prefill, Kind::Decode],
         });
@@ -938,6 +962,46 @@ pub fn plan_with_mtp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn int8_head_enters_the_identity_and_the_default_says_bf16() {
+        let build = crate::binding::Build {
+            library_sha256: "sha256:00",
+            compiler: "clang",
+            hip: "hip",
+        };
+        let text = TextFacts {
+            tokenizer_hash: "sha256:11".to_owned(),
+            template: "t".to_owned(),
+        };
+        let id = |head| {
+            identity_with_mtp(
+                Path::new("/m/Qwen4"),
+                4,
+                &build,
+                true,
+                "spot-sha256:22",
+                &text,
+                "",
+                true,
+                head,
+            )
+        };
+        let (bf16, head8) = (id(HeadFormat::Bf16), id(HeadFormat::Int8G128));
+        assert_ne!(bf16, head8);
+        assert_eq!(bf16.numbers["head8"], "0");
+        assert_eq!(head8.numbers["head8"], "1");
+        assert_eq!(bf16.build["mtp_draft_head"], "e4m3-block128");
+        assert_eq!(head8.build["mtp_draft_head"], "int8-g128");
+        let setting = |i: &Identity| {
+            i.bit_settings
+                .iter()
+                .find(|b| b.name == "QWEN4_HEAD8")
+                .map(|b| (b.value.clone(), b.class))
+        };
+        assert_eq!(setting(&bf16), Some(("0".to_owned(), BitClass::Approx)));
+        assert_eq!(setting(&head8), Some(("1".to_owned(), BitClass::Approx)));
+    }
 
     #[test]
     fn state_byte_counts_match_abi_spec() {

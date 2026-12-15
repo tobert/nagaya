@@ -235,6 +235,8 @@ struct ThreadState {
     contexts: HashMap<u64, Context>,
     next_id: u64,
     fast_mm: bool,
+    /// `lm_head` storage, from `QWEN4_HEAD8` at open; reloads keep it.
+    head: arena::HeadFormat,
     reload: Option<Reload>,
     load_canary: Option<Result<canary::Report, String>>,
 }
@@ -561,9 +563,10 @@ fn part_id(part: usize) -> Result<u32, Call> {
 /// Start the singleton worker thread and load the Qwen4 engine.
 pub(crate) fn start(paths: Qwen4Paths, classes: Vec<SlotClass>, mtp: bool) -> Result<Arc<Worker>, Qwen4Error> {
     paths.validate()?;
-    let arena_bytes = arena::planned_arena_bytes();
-    spec::limits_with_mtp(arena_bytes, &classes, mtp).map_err(Qwen4Error::new)?;
-    let weight_need = arena_bytes + if mtp { arena::planned_mtp_arena_bytes() } else { 0 };
+    let head = head_format()?;
+    let arena_bytes = arena::planned_arena_bytes(head);
+    spec::limits_with_mtp(arena_bytes, &classes, mtp, head).map_err(Qwen4Error::new)?;
+    let weight_need = arena_bytes + if mtp { arena::planned_mtp_arena_bytes(head) } else { 0 };
     check_memory(weight_need)?;
 
     let (sender, receiver) = mpsc::channel();
@@ -607,15 +610,17 @@ pub(crate) fn describe(
     let (_, shard_count) = paths.validate()?;
     let digest = arena::spot_digest(&paths.model_dir).map_err(Qwen4Error::new)?;
     let fast_mm = fast_mm()?;
+    let head = head_format()?;
     let (_, build) = binding::linked().map_err(Qwen4Error::new)?;
     let text = spec::text_facts(&paths.model_dir).map_err(Qwen4Error::new)?;
-    let arena_bytes = arena::planned_arena_bytes();
+    let arena_bytes = arena::planned_arena_bytes(head);
     let key = canary::Key {
         checkpoint: digest.clone(),
         fast_mm,
+        head8: head == arena::HeadFormat::Int8G128,
     };
     let canary_hash = canary::identity_hash(check, &key)?;
-    let limits = spec::limits_with_mtp(arena_bytes, classes, mtp).map_err(Qwen4Error::new)?;
+    let limits = spec::limits_with_mtp(arena_bytes, classes, mtp, head).map_err(Qwen4Error::new)?;
     Ok((
         spec::identity_with_mtp(
             &paths.model_dir,
@@ -626,6 +631,7 @@ pub(crate) fn describe(
             &text,
             &canary_hash,
             mtp,
+            head,
         ),
         limits,
     ))
@@ -636,6 +642,25 @@ fn fast_mm() -> Result<bool, Qwen4Error> {
         Ok(value) => fast_mm_from(Some(&value)),
         Err(std::env::VarError::NotPresent) => fast_mm_from(None),
         Err(error) => Err(Qwen4Error::new(format!("QWEN4_FAST_MM: {error}"))),
+    }
+}
+
+/// The `lm_head` storage from `QWEN4_HEAD8` in the environment (`head_format_from`).
+pub(crate) fn head_format() -> Result<arena::HeadFormat, Qwen4Error> {
+    match std::env::var("QWEN4_HEAD8") {
+        Ok(value) => head_format_from(Some(&value)),
+        Err(std::env::VarError::NotPresent) => head_format_from(None),
+        Err(error) => Err(Qwen4Error::new(format!("QWEN4_HEAD8: {error}"))),
+    }
+}
+
+/// `QWEN4_HEAD8`: unset or `0` keeps the BF16 `lm_head`; `1` stores it as `int8 g128` (one f16 scale per row and
+/// 128 columns; half the bytes per decode step; moves output bits, so it is part of the identity).
+fn head_format_from(value: Option<&str>) -> Result<arena::HeadFormat, Qwen4Error> {
+    match value {
+        Some("0") | None => Ok(arena::HeadFormat::Bf16),
+        Some("1") => Ok(arena::HeadFormat::Int8G128),
+        Some(other) => Err(Qwen4Error::new(format!("QWEN4_HEAD8={other}: want 0 or 1"))),
     }
 }
 
@@ -706,8 +731,12 @@ pub(crate) fn open_problem(paths: &Qwen4Paths, classes: &[SlotClass], freed: u64
     if let Err(error) = paths.validate() {
         return Some(error.to_string());
     }
-    let arena_bytes = arena::planned_arena_bytes();
-    let limits = match spec::limits_with_mtp(arena_bytes, classes, mtp) {
+    let head = match head_format() {
+        Ok(head) => head,
+        Err(error) => return Some(error.to_string()),
+    };
+    let arena_bytes = arena::planned_arena_bytes(head);
+    let limits = match spec::limits_with_mtp(arena_bytes, classes, mtp, head) {
         Ok(l) => l,
         Err(e) => return Some(e),
     };
@@ -785,6 +814,7 @@ impl ThreadState {
         let (_, shard_count) = paths.validate()?;
         let digest = arena::spot_digest(&paths.model_dir).map_err(Qwen4Error::new)?;
         let fast_mm = fast_mm()?;
+        let head = head_format()?;
         let (binding, build) = binding::linked().map_err(Qwen4Error::new)?;
         if let Some(problem) = spec::parts_problem(
             |part| unsafe { (binding.state_bytes)(part) },
@@ -795,12 +825,12 @@ impl ThreadState {
 
         let text = spec::text_facts(&paths.model_dir).map_err(Qwen4Error::new)?;
         let (arena, ple, weights, arena_bytes) =
-            arena::load(&paths.model_dir, &binding, fast_mm).map_err(Qwen4Error::new)?;
+            arena::load(&paths.model_dir, &binding, fast_mm, head).map_err(Qwen4Error::new)?;
         let (vision_arena, vision_weights, _) =
             arena::load_vision(&paths.model_dir, &binding).map_err(Qwen4Error::new)?;
         let vision_ws = unsafe { VisionWorkspace::new(&binding) }.map_err(Qwen4Error::new)?;
         let (mtp_arena, mtp_weights) = if mtp {
-            let (ma, mw, _) = arena::load_mtp(&paths.model_dir, &binding, fast_mm).map_err(Qwen4Error::new)?;
+            let (ma, mw, _) = arena::load_mtp(&paths.model_dir, &binding, fast_mm, head).map_err(Qwen4Error::new)?;
             (Some(ma), Some(mw))
         } else {
             (None, None)
@@ -831,6 +861,7 @@ impl ThreadState {
             contexts: HashMap::new(),
             next_id: 0,
             fast_mm,
+            head,
             reload: Some(Reload {
                 paths: paths.clone(),
                 digest: digest.clone(),
@@ -847,6 +878,7 @@ impl ThreadState {
         let canary_key = canary::Key {
             checkpoint: digest.clone(),
             fast_mm,
+            head8: head == arena::HeadFormat::Int8G128,
         };
         let canary_hash = canary::record(&canary_key).unwrap_or_default();
         let identity = spec::identity_with_mtp(
@@ -858,8 +890,9 @@ impl ThreadState {
             &text,
             canary_hash,
             mtp,
+            head,
         );
-        let limits = spec::limits_with_mtp(arena_bytes, classes, mtp).map_err(Qwen4Error::new)?;
+        let limits = spec::limits_with_mtp(arena_bytes, classes, mtp, head).map_err(Qwen4Error::new)?;
         Ok((
             state,
             Spec {
@@ -881,7 +914,11 @@ impl ThreadState {
         reload.paths.validate().map_err(|e| e.to_string())?;
         let need = reload.arena_bytes
             + crate::vision::vision_declared_bytes()
-            + if self.mtp { arena::planned_mtp_arena_bytes() } else { 0 };
+            + if self.mtp {
+                arena::planned_mtp_arena_bytes(self.head)
+            } else {
+                0
+            };
         check_memory(need).map_err(|e| e.to_string())?;
         let digest = arena::spot_digest(&reload.paths.model_dir)?;
         if digest != reload.digest {
@@ -891,7 +928,8 @@ impl ThreadState {
                     .to_owned(),
             );
         }
-        let (arena, ple, weights, arena_bytes) = arena::load(&reload.paths.model_dir, &self.binding, self.fast_mm)?;
+        let (arena, ple, weights, arena_bytes) =
+            arena::load(&reload.paths.model_dir, &self.binding, self.fast_mm, self.head)?;
         if arena_bytes != reload.arena_bytes {
             return Err(format!(
                 "reloaded arena has {arena_bytes} bytes, first load had {}; restart the process",
@@ -901,7 +939,7 @@ impl ThreadState {
         let (vision_arena, vision_weights, _) = arena::load_vision(&reload.paths.model_dir, &self.binding)?;
         let vision_ws = unsafe { VisionWorkspace::new(&self.binding) }?;
         let (mtp_arena, mtp_weights) = if self.mtp {
-            let (ma, mw, _) = arena::load_mtp(&reload.paths.model_dir, &self.binding, self.fast_mm)?;
+            let (ma, mw, _) = arena::load_mtp(&reload.paths.model_dir, &self.binding, self.fast_mm, self.head)?;
             (Some(ma), Some(mw))
         } else {
             (None, None)
@@ -2401,6 +2439,11 @@ mod tests {
 
     #[test]
     fn fast_mm_and_watchdog_parsing() {
+        assert_eq!(head_format_from(None), Ok(arena::HeadFormat::Bf16));
+        assert_eq!(head_format_from(Some("0")), Ok(arena::HeadFormat::Bf16));
+        assert_eq!(head_format_from(Some("1")), Ok(arena::HeadFormat::Int8G128));
+        assert!(head_format_from(Some("2")).is_err());
+        assert!(head_format_from(Some("")).is_err());
         assert_eq!(fast_mm_from(None), Ok(true));
         assert_eq!(fast_mm_from(Some("1")), Ok(true));
         assert_eq!(fast_mm_from(Some("0")), Ok(false));

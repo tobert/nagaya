@@ -42,6 +42,13 @@ impl Tensor {
         assert_eq!(self.kind, WTYPE_F32, "tensor is type {}, not F32", self.kind);
         self.d as *const f32
     }
+
+    /// The f16 scales of an `INT8_G128` matrix, as the `f32` pointer that `MmArgs::scales` holds: the `INT8_G128`
+    /// matmul reads binary16 data through it (`hip/src/ops/mm.h`).
+    fn f16_scales(&self) -> *const f32 {
+        assert_eq!(self.kind, WTYPE_F16, "tensor is type {}, not F16", self.kind);
+        self.d as *const f32
+    }
 }
 
 #[derive(Default)]
@@ -61,7 +68,10 @@ pub(crate) struct Weights {
     out_hc_norm: Tensor,
     out_hc_down: Tensor,
     out_hc_up: Tensor,
+    /// `lm_head`: BF16 (or `BF16_TILED`), or `INT8_G128` with `QWEN4_HEAD8=1`.
     output: Tensor,
+    /// The `[248320, 16]` f16 scales of an `INT8_G128` `output`; `None` for a BF16 head.
+    output_s: Option<Tensor>,
 }
 
 /// Device-resident weights for the 1-layer Qwen4 MTP speculative drafter (`mtp.*`).
@@ -74,9 +84,9 @@ pub(crate) struct MtpWeights {
     out_hc_norm: Tensor,
     out_hc_down: Tensor,
     out_hc_up: Tensor,
-    /// E4M3 copy of `lm_head` (`FP8_BLOCK128` or `FP8_TILED`) for draft logits, and its `[1940, 16]` block scales.
-    draft_head: Tensor,
-    draft_head_s: Tensor,
+    /// E4M3 copy of `lm_head` (row-major `FP8_BLOCK128`) for draft logits, and its `[1940, 16]` f32 block scales.
+    /// `None` when the main head is int8 (`QWEN4_HEAD8=1`): drafts then read the main head.
+    draft_head: Option<(Tensor, Tensor)>,
 }
 
 impl MtpWeights {
@@ -131,8 +141,11 @@ impl MtpWeights {
             out_hc_norm: get("out_hc_norm")?,
             out_hc_down: get("out_hc_down")?,
             out_hc_up: get("out_hc_up")?,
-            draft_head: get("draft_head")?,
-            draft_head_s: get("draft_head_s")?,
+            draft_head: match (tensors.get("draft_head"), tensors.get("draft_head_s")) {
+                (Some(h), Some(s)) => Some((*h, *s)),
+                (None, None) => None,
+                _ => return Err("the MTP arena has only one of draft_head and draft_head_s".to_owned()),
+            },
         })
     }
 }
@@ -234,6 +247,7 @@ impl Weights {
             out_hc_down: get("out_hc_down")?,
             out_hc_up: get("out_hc_up")?,
             output: get("output")?,
+            output_s: head_scales(get("output")?, tensors.get("output_s").copied())?,
         })
     }
 }
@@ -390,6 +404,43 @@ fn mm_args(w: &Tensor, n: u32, k: u32, t: u32, x: *const f32, ldx: u32, y: *mut 
         mix_inject: std::ptr::null_mut(),
         mix_e: 0,
     }
+}
+
+/// Check the scales that go with `lm_head` tensor `head`: an `INT8_G128` head needs its f16 scales, a BF16 head has
+/// none.
+fn head_scales(head: Tensor, scales: Option<Tensor>) -> Result<Option<Tensor>, String> {
+    match (head.kind, scales) {
+        (WTYPE_INT8_G128, Some(s)) if s.kind == WTYPE_F16 => Ok(Some(s)),
+        (WTYPE_INT8_G128, _) => Err("the int8 lm_head (output) has no F16 scales (output_s)".to_owned()),
+        (_, None) => Ok(None),
+        (kind, Some(_)) => Err(format!(
+            "lm_head (output) of type {kind} has scales (output_s); only the int8 head takes them"
+        )),
+    }
+}
+
+/// `lm_head` matmul stage (`n = VOCAB`, `k = EMBD`) from `w` and, for an 8-bit head, its `scales`: f16 for the
+/// `INT8_G128` main head (`QWEN4_HEAD8=1`), f32 `[128, 128]` block scales for the E4M3 draft head.
+fn head_stage(
+    layer: u32,
+    w: &Tensor,
+    scales: Option<&Tensor>,
+    x: *const f32,
+    ldx: u32,
+    t: u32,
+    y: *mut f32,
+    ldy: u32,
+) -> Stage {
+    let mut s = mm_stage(layer, w, VOCAB, EMBD, x, ldx, t, y, ldy);
+    match (w.kind, scales) {
+        (WTYPE_INT8_G128, Some(sc)) => s.mm_mut().scales = sc.f16_scales(),
+        (WTYPE_FP8_BLOCK128, Some(sc)) => s.mm_mut().scales = sc.f32(),
+        (WTYPE_INT8_G128 | WTYPE_FP8_BLOCK128, None) | (_, Some(_)) => {
+            panic!("lm_head of type {} needs scales exactly when it is 8-bit", w.kind)
+        }
+        _ => {}
+    }
+    s
 }
 
 thread_local! {
@@ -649,13 +700,12 @@ impl Builder<'_> {
         if want_logits {
             hc_pre_tensors(&mut s, 1, mtp.out_hc_norm, mtp.out_hc_down, mtp.out_hc_up, None);
             let logits = self.scratch("logits", MAX_SEGMENTS as usize * VOCAB as usize);
-            if self.knobs.draft_head8 {
-                let mut head = mm_stage(1, &mtp.draft_head, VOCAB, EMBD, mixed, EMBD, 1, logits, VOCAB);
-                head.mm_mut().scales = mtp.draft_head_s.f32();
-                s.push(head);
-            } else {
-                s.push(mm_stage(1, &self.w.output, VOCAB, EMBD, mixed, EMBD, 1, logits, VOCAB));
-            }
+            // With an int8 main head (`QWEN4_HEAD8=1`) the MTP arena has no draft head and drafts read the main one.
+            let (w, sc) = match (&mtp.draft_head, self.knobs.draft_head8) {
+                (Some((h, hs)), true) => (h, Some(hs)),
+                _ => (&self.w.output, self.w.output_s.as_ref()),
+            };
+            s.push(head_stage(1, w, sc, mixed, EMBD, 1, logits, VOCAB));
         }
 
         self.optimize_and_schedule(s, ends, t)
@@ -845,18 +895,19 @@ impl Builder<'_> {
         hc_pre(&mut s, LAYERS, 0, false);
         if want_logits {
             let logits = self.scratch("logits", MAX_SEGMENTS as usize * VOCAB as usize);
+            let hs = w.output_s.as_ref();
             let ns = seg.len() as u32;
             if ns == 1 && all_logit_rows {
                 assert!(
                     t <= MAX_SEGMENTS,
                     "all_logit_rows t={t} exceeds logits scratch rows {MAX_SEGMENTS}"
                 );
-                s.push(mm_stage(LAYERS, &w.output, VOCAB, EMBD, mixed, EMBD, t, logits, VOCAB));
+                s.push(head_stage(LAYERS, &w.output, hs, mixed, EMBD, t, logits, VOCAB));
             } else if ns == 1 {
                 let x = mixed.wrapping_add((t as usize - 1) * EMBD as usize);
-                s.push(mm_stage(LAYERS, &w.output, VOCAB, EMBD, x, EMBD, 1, logits, VOCAB));
+                s.push(head_stage(LAYERS, &w.output, hs, x, EMBD, 1, logits, VOCAB));
             } else {
-                let mut hd = mm_stage(LAYERS, &w.output, VOCAB, EMBD, mixed, EMBD, ns, logits, VOCAB);
+                let mut hd = head_stage(LAYERS, &w.output, hs, mixed, EMBD, ns, logits, VOCAB);
                 hd.args.mm.x_row = self.buffers.head_rows;
                 s.push(hd);
             }
@@ -1556,11 +1607,73 @@ mod tests {
         assert!(knobs(Some("2")).is_err());
     }
 
+    fn fake(kind: u32, ne: [u64; 3], row_bytes: u64, addr: usize) -> Tensor {
+        // Host-only: the stage keeps the address; nothing reads it.
+        Tensor {
+            kind,
+            ne,
+            row_bytes,
+            d: addr as *const u8,
+        }
+    }
+
     #[test]
-    fn e4m3_draft_head_runs_on_the_exact_fp8_matmul() {
-        // Row-major E4M3 takes `op_mm` (FP8 K=2048 path) in both modes; only BF16 goes to WMMA.
+    fn int8_lm_head_stage_carries_its_f16_scales_and_bf16_has_none() {
+        let (n, k) = (u64::from(VOCAB), u64::from(EMBD));
+        let head8 = fake(WTYPE_INT8_G128, [k, n, 1], k, 0x1000);
+        let scales = fake(WTYPE_F16, [k / 128, n, 1], k / 128 * 2, 0x2000);
+        let f32s = fake(WTYPE_F32, [k / 128, n, 1], k / 128 * 4, 0x2000);
+        let bf16 = fake(WTYPE_BF16_TILED, [k, n, 1], k * 2, 0x3000);
+        let (x, y) = (0x4000 as *const f32, 0x5000 as *mut f32);
+
+        let s = head_stage(LAYERS, &head8, Some(&scales), x, EMBD, 2, y, VOCAB);
+        assert_eq!(s.op, ST_MM);
+        let a = s.mm();
+        assert_eq!(a.r#type, WTYPE_INT8_G128);
+        assert_eq!(a.scales, 0x2000 as *const f32);
+        assert_eq!((a.n, a.k, a.t, a.ldw), (VOCAB, EMBD, 2, k));
+
+        let s = head_stage(LAYERS, &bf16, None, x, EMBD, 1, y, VOCAB);
+        assert!(s.mm().scales.is_null());
+
+        // The E4M3 draft head takes its f32 block scales.
+        let e4m3 = fake(WTYPE_FP8_BLOCK128, [k, n, 1], k, 0x6000);
+        let s = head_stage(1, &e4m3, Some(&f32s), x, EMBD, 1, y, VOCAB);
+        assert_eq!(s.mm().scales, 0x2000 as *const f32);
+        assert_eq!(s.mm().r#type, WTYPE_FP8_BLOCK128);
+
+        assert_eq!(head_scales(head8, Some(scales)).unwrap().map(|t| t.d), Some(scales.d));
+        assert!(head_scales(head8, None).is_err());
+        assert!(head_scales(head8, Some(f32s)).is_err());
+        assert!(head_scales(bf16, None).unwrap().is_none());
+        assert!(head_scales(bf16, Some(scales)).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "needs scales exactly when it is 8-bit")]
+    fn int8_lm_head_stage_without_scales_panics() {
+        let (n, k) = (u64::from(VOCAB), u64::from(EMBD));
+        let head8 = fake(WTYPE_INT8_G128, [k, n, 1], k, 0x1000);
+        head_stage(
+            LAYERS,
+            &head8,
+            None,
+            std::ptr::null(),
+            EMBD,
+            1,
+            std::ptr::null_mut(),
+            VOCAB,
+        );
+    }
+
+    #[test]
+    fn eight_bit_heads_run_on_op_mm() {
+        // Row-major E4M3 (FP8 K=2048 path) and int8 (INT8_G128 path) take `op_mm` in both modes; only BF16 goes to
+        // WMMA.
         assert_eq!(mm_op(WTYPE_FP8_BLOCK128, VOCAB, EMBD, true), ST_MM);
         assert_eq!(mm_op(WTYPE_FP8_BLOCK128, VOCAB, EMBD, false), ST_MM);
+        assert_eq!(mm_op(WTYPE_INT8_G128, VOCAB, EMBD, true), ST_MM);
+        assert_eq!(mm_op(WTYPE_INT8_G128, VOCAB, EMBD, false), ST_MM);
         assert_eq!(mm_op(WTYPE_BF16_TILED, VOCAB, EMBD, true), ST_MM_WMMA);
     }
 }

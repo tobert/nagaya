@@ -116,7 +116,11 @@ fn arena_is_locked_and_pool_readings_fit_declarations() {
         assert_eq!(locked, size, "qwen4 weight arena is not fully locked: {line}");
         found_kib += size;
     }
-    let planned = nagaya_mk_qwen4_gfx1151::planned_arena_bytes();
+    let head = match engine.identity().numbers["head8"].as_str() {
+        "1" => nagaya_mk_qwen4_gfx1151::HeadFormat::Int8G128,
+        _ => nagaya_mk_qwen4_gfx1151::HeadFormat::Bf16,
+    };
+    let planned = nagaya_mk_qwen4_gfx1151::planned_arena_bytes(head);
     assert!(
         found_kib * 1024 >= planned,
         "locked qwen4 arena {found_kib} KiB < planned {planned} B"

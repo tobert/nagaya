@@ -27,6 +27,7 @@ mod stage;
 pub mod vision;
 mod worker;
 
+pub use arena::HeadFormat;
 pub use canary::CanaryCheck;
 pub use engine::{
     Hold, Qwen4Engine, describe, describe_with, describe_with_mtp, hold, hold_with, hold_with_mtp, open, open_with,
@@ -58,14 +59,26 @@ pub fn open_problem_with_mtp(paths: &Qwen4Paths, classes: &[SlotClass], freed_by
     worker::open_problem(paths, classes, freed_bytes, mtp)
 }
 
-/// Planned `Limits` for `weights_bytes` and `classes` with no GPU or weight reads (spec 2.4).
+/// Planned `Limits` for `weights_bytes` and `classes` with no GPU or weight reads (spec 2.4), BF16 `lm_head`.
 pub fn plan(weights_bytes: u64, classes: &[SlotClass]) -> Result<nagaya_abi::Limits, String> {
     spec::limits(weights_bytes, classes)
 }
 
-/// Planned `Limits` for `weights_bytes`, `classes`, and optional MTP drafter with no GPU or weight reads (spec 2.4).
-pub fn plan_with_mtp(weights_bytes: u64, classes: &[SlotClass], mtp: bool) -> Result<nagaya_abi::Limits, String> {
-    spec::limits_with_mtp(weights_bytes, classes, mtp)
+/// Planned `Limits` for `weights_bytes`, `classes`, an optional MTP drafter and the `lm_head` storage `head` with no
+/// GPU or weight reads (spec 2.4). Give the `head` that `head_format()` reads, the one the engine opens with.
+pub fn plan_with_mtp(
+    weights_bytes: u64,
+    classes: &[SlotClass],
+    mtp: bool,
+    head: HeadFormat,
+) -> Result<nagaya_abi::Limits, String> {
+    spec::limits_with_mtp(weights_bytes, classes, mtp, head)
+}
+
+/// The `lm_head` storage that the engine opens with, from `QWEN4_HEAD8` in the environment: unset or `0` keeps the
+/// BF16 head, `1` stores it as `int8 g128` (moves output bits; part of the identity). Other values are refused.
+pub fn head_format() -> Result<HeadFormat, Qwen4Error> {
+    worker::head_format()
 }
 
 /// GPU check of the FP8 weight expansion of the routed-expert matmul: for each E4M3FN code 0..=255, the f16 bits
@@ -85,14 +98,14 @@ pub fn mm_int8_device_check(codes: &[u8], scales: &[u16], x: &[f32], grid: u32) 
     binding::mm_int8_check(codes, scales, x, grid)
 }
 
-/// Exact deterministic byte size of the sealed Qwen4 weight arena.
-pub fn planned_arena_bytes() -> u64 {
-    arena::planned_arena_bytes()
+/// Exact deterministic byte size of the sealed Qwen4 weight arena with `lm_head` stored as `head`.
+pub fn planned_arena_bytes(head: HeadFormat) -> u64 {
+    arena::planned_arena_bytes(head)
 }
 
-/// Exact deterministic byte size of the sealed Qwen4 MTP weight arena.
-pub fn planned_mtp_arena_bytes() -> u64 {
-    arena::planned_mtp_arena_bytes()
+/// Exact deterministic byte size of the sealed Qwen4 MTP weight arena when the main `lm_head` is stored as `head`.
+pub fn planned_mtp_arena_bytes(head: HeadFormat) -> u64 {
+    arena::planned_mtp_arena_bytes(head)
 }
 
 /// Exact deterministic byte size of the sealed Qwen4 vision weight arena (`model.visual.*`).
