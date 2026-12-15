@@ -255,7 +255,7 @@ drafting) from a sharded safetensors directory. Set `QWEN4_MODEL_DIR` in the uni
 `on_demand`, since an on-demand text engine has no `[engines.family]` table), or set `model_dir` in both
 `[engines.config]` and `[engines.family]` for a resident engine. Its served model name is the final component of the
 model folder path (for example `Qwen4-35B-A3B-FP8`). `[engines.config]` accepts optional `model_dir`, `weights_bytes`
-(defaults to the exact deterministic arena size `37,876,834,304` bytes / `35.28 GiB`), `slots` (defaults to
+(defaults to the exact deterministic arena size of the selected head: `37,876,834,304` bytes / `35.28 GiB` with `QWEN4_HEAD8=0`, about `34.81 GiB` with `QWEN4_HEAD8=1`), `slots` (defaults to
 `2 x 32,768 + 2 x 262,144`, `26.28 GiB`), and `mtp` (boolean, defaults to `false`).
 
 - **Memory budget:** With the default `2 x 32K + 2 x 256K` slot pool, Qwen4 declares `35.28 GiB` of locked text weights,
