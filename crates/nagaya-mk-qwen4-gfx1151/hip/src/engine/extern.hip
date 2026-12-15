@@ -22,6 +22,7 @@ static_assert(offsetof(Context, ple_hist) == 60, "Context.ple_hist");
 static_assert(offsetof(Context, poisoned) == 68, "Context.poisoned");
 static_assert(offsetof(Context, mrope_pos) == 72, "Context.mrope_pos");
 static_assert(offsetof(Context, mrope_cursor) == 80, "Context.mrope_cursor");
+static_assert(offsetof(Context, kv_f16) == 84, "Context.kv_f16");
 static_assert(model::kVocab == 248320, "spec.rs VOCAB");
 static_assert(model::kMaxPassTokens == 256, "spec.rs MAX_PASS_TOKENS");
 static_assert(model::kMaxContext == 1048576, "spec.rs MAX_CONTEXT");

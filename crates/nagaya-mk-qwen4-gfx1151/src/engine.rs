@@ -722,7 +722,7 @@ impl Parts for Qwen4Engine {
     }
 
     fn cells_read(&mut self, state: State, part: usize, from: u64, n: u64, out: &mut [u8]) -> Result<(), PartError> {
-        if let Err(message) = spec::whole_read_problem(part, from, n, out.len()) {
+        if let Err(message) = spec::whole_read_problem(part, from, n, out.len(), self.worker.kv()) {
             self.last_error = Some(message);
             return Err(PartError::Refused);
         }
@@ -790,7 +790,7 @@ impl Slots for Qwen4Engine {
 
 impl Coverage for Qwen4Engine {
     fn coverage(&self, _state: State, part: PartId, bytes: &[u8]) -> CoverageSpan {
-        spec::coverage_of(part, bytes.len())
+        spec::coverage_of(part, bytes.len(), self.worker.kv())
     }
 
     fn fits(&self, coverage: &CoverageSpan, slot: SlotId) -> Result<(), String> {

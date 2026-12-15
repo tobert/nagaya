@@ -19,7 +19,7 @@ use crate::media::{self, DeviceRowSlice, HeldRows, ImageUse, LatentOverride};
 use crate::mtp::MtpSlotState;
 use crate::pass::{Knobs, MtpWeights, Weights};
 use crate::safetensors::ShardedSafetensors;
-use crate::spec::{self, SlotClass};
+use crate::spec::{self, KvFormat, SlotClass};
 use crate::vision::{VisionWeights, VisionWorkspace};
 
 /// Failure kind of `Qwen4Error` (spec 10.4).
@@ -237,6 +237,9 @@ struct ThreadState {
     fast_mm: bool,
     /// `lm_head` storage, from `QWEN4_HEAD8` at open; reloads keep it.
     head: arena::HeadFormat,
+    /// Storage of the K and V cells of every context, from `QWEN4_KV_F16` at open; a pass refuses when the variable
+    /// changes after open.
+    kv: KvFormat,
     reload: Option<Reload>,
     load_canary: Option<Result<canary::Report, String>>,
 }
@@ -348,6 +351,7 @@ pub(crate) struct Worker {
     paths: Qwen4Paths,
     classes: Vec<SlotClass>,
     mtp: bool,
+    kv: KvFormat,
     handles: Mutex<usize>,
 }
 
@@ -366,6 +370,11 @@ impl Worker {
 
     pub fn mtp(&self) -> bool {
         self.mtp
+    }
+
+    /// Storage of the K and V cells of the contexts of this engine (`QWEN4_KV_F16` at open).
+    pub fn kv(&self) -> KvFormat {
+        self.kv
     }
 
     fn ask<T>(&self, make: impl FnOnce(mpsc::Sender<T>) -> Command) -> Option<T> {
@@ -564,8 +573,9 @@ fn part_id(part: usize) -> Result<u32, Call> {
 pub(crate) fn start(paths: Qwen4Paths, classes: Vec<SlotClass>, mtp: bool) -> Result<Arc<Worker>, Qwen4Error> {
     paths.validate()?;
     let head = head_format()?;
+    let kv = kv_format()?;
     let arena_bytes = arena::planned_arena_bytes(head);
-    spec::limits_with_mtp(arena_bytes, &classes, mtp, head).map_err(Qwen4Error::new)?;
+    spec::limits_with_mtp(arena_bytes, &classes, mtp, head, kv).map_err(Qwen4Error::new)?;
     let weight_need = arena_bytes + if mtp { arena::planned_mtp_arena_bytes(head) } else { 0 };
     check_memory(weight_need)?;
 
@@ -575,16 +585,18 @@ pub(crate) fn start(paths: Qwen4Paths, classes: Vec<SlotClass>, mtp: bool) -> Re
     let thread_classes = classes.clone();
     std::thread::Builder::new()
         .name("qwen4-engine".to_owned())
-        .spawn(move || match ThreadState::open(&thread_paths, &thread_classes, mtp) {
-            Ok((state, spec)) => {
-                if ready.send(Ok(spec)).is_ok() {
-                    state.run(receiver);
+        .spawn(
+            move || match ThreadState::open(&thread_paths, &thread_classes, mtp, kv) {
+                Ok((state, spec)) => {
+                    if ready.send(Ok(spec)).is_ok() {
+                        state.run(receiver);
+                    }
                 }
-            }
-            Err(error) => {
-                let _ = ready.send(Err(error));
-            }
-        })
+                Err(error) => {
+                    let _ = ready.send(Err(error));
+                }
+            },
+        )
         .map_err(|error| Qwen4Error::new(format!("start the Qwen4 engine worker: {error}")))?;
 
     let spec = first
@@ -596,6 +608,7 @@ pub(crate) fn start(paths: Qwen4Paths, classes: Vec<SlotClass>, mtp: bool) -> Re
         paths,
         classes,
         mtp,
+        kv,
         handles: Mutex::new(0),
     }))
 }
@@ -611,6 +624,7 @@ pub(crate) fn describe(
     let digest = arena::spot_digest(&paths.model_dir).map_err(Qwen4Error::new)?;
     let fast_mm = fast_mm()?;
     let head = head_format()?;
+    let kv = kv_format()?;
     let (_, build) = binding::linked().map_err(Qwen4Error::new)?;
     let text = spec::text_facts(&paths.model_dir).map_err(Qwen4Error::new)?;
     let arena_bytes = arena::planned_arena_bytes(head);
@@ -618,9 +632,10 @@ pub(crate) fn describe(
         checkpoint: digest.clone(),
         fast_mm,
         head8: head == arena::HeadFormat::Int8G128,
+        kv_f16: kv == KvFormat::F16,
     };
     let canary_hash = canary::identity_hash(check, &key)?;
-    let limits = spec::limits_with_mtp(arena_bytes, classes, mtp, head).map_err(Qwen4Error::new)?;
+    let limits = spec::limits_with_mtp(arena_bytes, classes, mtp, head, kv).map_err(Qwen4Error::new)?;
     Ok((
         spec::identity_with_mtp(
             &paths.model_dir,
@@ -632,6 +647,7 @@ pub(crate) fn describe(
             &canary_hash,
             mtp,
             head,
+            kv,
         ),
         limits,
     ))
@@ -661,6 +677,25 @@ fn head_format_from(value: Option<&str>) -> Result<arena::HeadFormat, Qwen4Error
         Some("0") | None => Ok(arena::HeadFormat::Bf16),
         Some("1") => Ok(arena::HeadFormat::Int8G128),
         Some(other) => Err(Qwen4Error::new(format!("QWEN4_HEAD8={other}: want 0 or 1"))),
+    }
+}
+
+/// The storage of the K and V cells from `QWEN4_KV_F16` in the environment (`kv_format_from`).
+pub(crate) fn kv_format() -> Result<KvFormat, Qwen4Error> {
+    match std::env::var("QWEN4_KV_F16") {
+        Ok(value) => kv_format_from(Some(&value)),
+        Err(std::env::VarError::NotPresent) => kv_format_from(None),
+        Err(error) => Err(Qwen4Error::new(format!("QWEN4_KV_F16: {error}"))),
+    }
+}
+
+/// `QWEN4_KV_F16`: unset or `0` keeps `f32` K and V cells; `1` stores them as `f16`, rounded to nearest even, and a
+/// value past the f16 range traps (half the K and V bytes; moves output bits, so it is part of the identity).
+fn kv_format_from(value: Option<&str>) -> Result<KvFormat, Qwen4Error> {
+    match value {
+        Some("0") | None => Ok(KvFormat::F32),
+        Some("1") => Ok(KvFormat::F16),
+        Some(other) => Err(Qwen4Error::new(format!("QWEN4_KV_F16={other}: want 0 or 1"))),
     }
 }
 
@@ -735,8 +770,12 @@ pub(crate) fn open_problem(paths: &Qwen4Paths, classes: &[SlotClass], freed: u64
         Ok(head) => head,
         Err(error) => return Some(error.to_string()),
     };
+    let kv = match kv_format() {
+        Ok(kv) => kv,
+        Err(error) => return Some(error.to_string()),
+    };
     let arena_bytes = arena::planned_arena_bytes(head);
-    let limits = match spec::limits_with_mtp(arena_bytes, classes, mtp, head) {
+    let limits = match spec::limits_with_mtp(arena_bytes, classes, mtp, head, kv) {
         Ok(l) => l,
         Err(e) => return Some(e),
     };
@@ -810,15 +849,16 @@ fn probe_shapes(capacity: u32) -> [(u32, bool); 2] {
 }
 
 impl ThreadState {
-    fn open(paths: &Qwen4Paths, classes: &[SlotClass], mtp: bool) -> Result<(Self, Spec), Qwen4Error> {
+    fn open(paths: &Qwen4Paths, classes: &[SlotClass], mtp: bool, kv: KvFormat) -> Result<(Self, Spec), Qwen4Error> {
         let (_, shard_count) = paths.validate()?;
         let digest = arena::spot_digest(&paths.model_dir).map_err(Qwen4Error::new)?;
         let fast_mm = fast_mm()?;
         let head = head_format()?;
         let (binding, build) = binding::linked().map_err(Qwen4Error::new)?;
         if let Some(problem) = spec::parts_problem(
+            kv,
             |part| unsafe { (binding.state_bytes)(part) },
-            |part, n| unsafe { (binding.part_bytes)(part, n) },
+            |part, n| unsafe { (binding.part_bytes)(part, n, kv) },
         ) {
             return Err(Qwen4Error::new(problem));
         }
@@ -862,6 +902,7 @@ impl ThreadState {
             next_id: 0,
             fast_mm,
             head,
+            kv,
             reload: Some(Reload {
                 paths: paths.clone(),
                 digest: digest.clone(),
@@ -879,6 +920,7 @@ impl ThreadState {
             checkpoint: digest.clone(),
             fast_mm,
             head8: head == arena::HeadFormat::Int8G128,
+            kv_f16: kv == KvFormat::F16,
         };
         let canary_hash = canary::record(&canary_key).unwrap_or_default();
         let identity = spec::identity_with_mtp(
@@ -891,8 +933,9 @@ impl ThreadState {
             canary_hash,
             mtp,
             head,
+            kv,
         );
-        let limits = spec::limits_with_mtp(arena_bytes, classes, mtp, head).map_err(Qwen4Error::new)?;
+        let limits = spec::limits_with_mtp(arena_bytes, classes, mtp, head, kv).map_err(Qwen4Error::new)?;
         Ok((
             state,
             Spec {
@@ -995,7 +1038,7 @@ impl ThreadState {
 
     fn measure_pass_scratch(&mut self) -> Result<u64, String> {
         let before = self.free_device_bytes()?;
-        let context = unsafe { (self.binding.ctx_new)(self.engine, spec::PROBE_CAPACITY) };
+        let context = unsafe { (self.binding.ctx_new)(self.engine, spec::PROBE_CAPACITY, self.kv) };
         if context.is_null() {
             return Err(format!(
                 "the Qwen4 engine made no context of {} tokens for the pass scratch probe",
@@ -1089,7 +1132,7 @@ impl ThreadState {
                 let _ = reply.send(self.pass(request));
             }
             Command::PartBytes { part, n, reply } => {
-                let _ = reply.send(unsafe { (self.binding.part_bytes)(part, n) });
+                let _ = reply.send(unsafe { (self.binding.part_bytes)(part, n, self.kv) });
             }
             Command::ControlWrite { index, bytes, reply } => {
                 let _ = reply.send(self.control_write(index, &bytes));
@@ -1132,7 +1175,7 @@ impl ThreadState {
             .iter()
             .map(|c| {
                 u64::from(c.count)
-                    * (spec::context_declared_bytes(c.capacity)
+                    * (spec::context_declared_bytes(c.capacity, self.kv)
                         + if self.mtp {
                             crate::mtp::mtp_slot_bytes(c.capacity)
                         } else {
@@ -1178,7 +1221,7 @@ impl ThreadState {
                     return Err(error);
                 }
             };
-            if let Err(problem) = spec::class_problem(*class, device) {
+            if let Err(problem) = spec::class_problem(*class, device, self.kv) {
                 self.free_ids(&ids);
                 return Err(problem);
             }
@@ -1200,7 +1243,7 @@ impl ThreadState {
             }
             readings.push(ClassReading {
                 class: *class,
-                declared: u64::from(class.count) * spec::context_declared_bytes(class.capacity),
+                declared: u64::from(class.count) * spec::context_declared_bytes(class.capacity, self.kv),
                 device,
                 available_before: available_before.ok(),
                 available_after: available_after.ok(),
@@ -1220,7 +1263,10 @@ impl ThreadState {
             count: 1,
             capacity: capacity(which),
         });
-        let needed: u64 = classes.iter().map(|c| spec::context_declared_bytes(c.capacity)).sum();
+        let needed: u64 = classes
+            .iter()
+            .map(|c| spec::context_declared_bytes(c.capacity, self.kv))
+            .sum();
         memory_problem(
             "the Qwen4 canary contexts",
             mem_available().map_err(|e| e.to_string())?,
@@ -1300,7 +1346,7 @@ impl ThreadState {
         let made = open_contexts(
             count,
             capacity,
-            |cap| unsafe { (self.binding.ctx_new)(self.engine, cap) },
+            |cap| unsafe { (self.binding.ctx_new)(self.engine, cap, self.kv) },
             |ptr| unsafe { (self.binding.ctx_max)(ptr) },
             |ptr| unsafe { (self.binding.ctx_free)(self.engine, ptr) },
         )?;
@@ -1344,7 +1390,7 @@ impl ThreadState {
             0 => spec::GDN_STATE_BYTES,
             1 => spec::GDN_CONV_BYTES,
             2 => spec::PLE_CONV_BYTES,
-            3 => u64::from(n) * spec::KV_ROW_BYTES,
+            3 => u64::from(n) * self.kv.row_bytes(),
             4 => u64::from(n) * spec::IDX_ROW_BYTES,
             5 => spec::PLE_HIST_BYTES,
             6 => u64::from(n) * spec::MROPE_POS_ROW_BYTES,
@@ -1489,7 +1535,7 @@ impl ThreadState {
         }
         let bytes = Aligned::copy(bytes);
         let row = match part {
-            3 => spec::KV_ROW_BYTES,
+            3 => self.kv.row_bytes(),
             4 => spec::IDX_ROW_BYTES,
             6 => spec::MROPE_POS_ROW_BYTES,
             other => {
@@ -1599,7 +1645,7 @@ impl ThreadState {
             old,
             capacity,
             |ptr| unsafe { (self.binding.ctx_free)(self.engine, ptr) },
-            |cap| unsafe { (self.binding.ctx_new)(self.engine, cap) },
+            |cap| unsafe { (self.binding.ctx_new)(self.engine, cap, self.kv) },
             |ptr| unsafe { (self.binding.ctx_max)(ptr) },
         );
         match made {
@@ -1671,6 +1717,18 @@ impl ThreadState {
                     "QWEN4_FAST_MM changed from {} to {} after the engine opened",
                     u8::from(self.fast_mm),
                     u8::from(value)
+                )));
+            }
+            Err(error) => return Err(problem(error.to_string())),
+        }
+        match kv_format() {
+            Ok(value) if value == self.kv => {}
+            Ok(value) => {
+                return Err(problem(format!(
+                    "QWEN4_KV_F16 changed from {} to {} after the engine opened; the contexts hold {:?} cells",
+                    u8::from(self.kv == KvFormat::F16),
+                    u8::from(value == KvFormat::F16),
+                    self.kv
                 )));
             }
             Err(error) => return Err(problem(error.to_string())),
@@ -2448,6 +2506,12 @@ mod tests {
         assert_eq!(fast_mm_from(Some("1")), Ok(true));
         assert_eq!(fast_mm_from(Some("0")), Ok(false));
         assert!(fast_mm_from(Some("2")).is_err());
+        // `QWEN4_KV_F16` moves bits, so f16 cells need exactly "1".
+        assert_eq!(kv_format_from(None), Ok(KvFormat::F32));
+        assert_eq!(kv_format_from(Some("0")), Ok(KvFormat::F32));
+        assert_eq!(kv_format_from(Some("1")), Ok(KvFormat::F16));
+        assert!(kv_format_from(Some("")).is_err());
+        assert!(kv_format_from(Some("yes")).is_err());
 
         assert_eq!(watchdog_deadline(None), Ok(10.0));
         assert_eq!(watchdog_deadline(Some("30")), Ok(30.0));

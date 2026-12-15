@@ -27,6 +27,7 @@ struct Context {
   bool poisoned = false;
   uint32_t *mrope_pos = nullptr;  // [max][3] (T, H, W)
   uint32_t mrope_cursor = 0;
+  uint32_t kv_f16 = 0;            // 1: `kv` holds f16 values (QWEN4_KV_F16=1), 0: f32 values
 };
 
 const void *mega_kernel();

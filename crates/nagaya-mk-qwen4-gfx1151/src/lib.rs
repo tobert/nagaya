@@ -33,7 +33,7 @@ pub use engine::{
     Hold, Qwen4Engine, describe, describe_with, describe_with_mtp, hold, hold_with, hold_with_mtp, open, open_with,
     open_with_classes, open_with_mtp,
 };
-pub use spec::{DEFAULT_SLOT_CLASSES, MAX_CONTEXT, SlotClass};
+pub use spec::{DEFAULT_SLOT_CLASSES, KvFormat, MAX_CONTEXT, SlotClass};
 pub use worker::{ClassReading, Qwen4Error, Qwen4ErrorKind, Qwen4Paths};
 
 /// Memory and checkpoint pre-check before opening the engine with `DEFAULT_SLOT_CLASSES` (spec 3.3b).
@@ -64,21 +64,30 @@ pub fn plan(weights_bytes: u64, classes: &[SlotClass]) -> Result<nagaya_abi::Lim
     spec::limits(weights_bytes, classes)
 }
 
-/// Planned `Limits` for `weights_bytes`, `classes`, an optional MTP drafter and the `lm_head` storage `head` with no
-/// GPU or weight reads (spec 2.4). Give the `head` that `head_format()` reads, the one the engine opens with.
+/// Planned `Limits` for `weights_bytes`, `classes`, an optional MTP drafter, the `lm_head` storage `head` and the K
+/// and V storage `kv` with no GPU or weight reads (spec 2.4). Give the `head` that `head_format()` reads and the `kv`
+/// that `kv_format()` reads, the ones the engine opens with.
 pub fn plan_with_mtp(
     weights_bytes: u64,
     classes: &[SlotClass],
     mtp: bool,
     head: HeadFormat,
+    kv: KvFormat,
 ) -> Result<nagaya_abi::Limits, String> {
-    spec::limits_with_mtp(weights_bytes, classes, mtp, head)
+    spec::limits_with_mtp(weights_bytes, classes, mtp, head, kv)
 }
 
 /// The `lm_head` storage that the engine opens with, from `QWEN4_HEAD8` in the environment: unset or `0` keeps the
 /// BF16 head, `1` stores it as `int8 g128` (moves output bits; part of the identity). Other values are refused.
 pub fn head_format() -> Result<HeadFormat, Qwen4Error> {
     worker::head_format()
+}
+
+/// The storage of the attention K and V cells that the engine opens with, from `QWEN4_KV_F16` in the environment:
+/// unset or `0` keeps `f32`, `1` stores `f16` (half the slot bytes of K and V; moves output bits; part of the
+/// identity). Other values are refused.
+pub fn kv_format() -> Result<KvFormat, Qwen4Error> {
+    worker::kv_format()
 }
 
 /// GPU check of the FP8 weight expansion of the routed-expert matmul: for each E4M3FN code 0..=255, the f16 bits
@@ -96,6 +105,50 @@ pub fn fp8_expand_device_check() -> Result<Vec<[u16; 2]>, String> {
 #[cfg(feature = "hip")]
 pub fn mm_int8_device_check(codes: &[u8], scales: &[u16], x: &[f32], grid: u32) -> Result<Vec<f32>, String> {
     binding::mm_int8_check(codes, scales, x, grid)
+}
+
+/// GPU check of the conversions of the f16 K and V cells (`QWEN4_KV_F16=1`): the f16 bits that the attention prep
+/// stage stores for each value of `x` (at most 65,536), and the f32 bits that the attend stage reads for each of the
+/// 65,536 f16 codes. Compare with `formats::f32_to_f16_rne` and `formats::f16_to_f32`. Uses the GPU: run it only
+/// when the GPU is free.
+#[cfg(feature = "hip")]
+pub fn kv_f16_convert_device_check(x: &[f32]) -> Result<(Vec<u16>, Vec<u32>), String> {
+    binding::kv_f16_convert_check(x)
+}
+
+/// GPU check of the attention prep stage of one layer for `t` tokens from position `p0`: runs it into f32 cells and
+/// into f16 cells and returns both (`[p0 + t, 1024]`: f32 values, f16 bits). `k_raw` and `v_raw` are `[t, 512]`,
+/// `k_gamma` `[256]`, `inv_freq` `[32]`; the other prep inputs are zero. The f16 cells must be
+/// `formats::kv_f16` of the f32 cells. Uses the GPU: run it only when the GPU is free.
+#[cfg(feature = "hip")]
+pub fn kv_f16_prep_device_check(
+    p0: u32,
+    k_raw: &[f32],
+    v_raw: &[f32],
+    k_gamma: &[f32],
+    inv_freq: &[f32],
+    grid: u32,
+) -> Result<(Vec<f32>, Vec<u16>), String> {
+    binding::kv_f16_prep_check(p0, k_raw, v_raw, k_gamma, inv_freq, grid)
+}
+
+/// GPU check of the attention attend stage of one layer on f32 cells and on f16 cells (`[cells, 1024]` each; the f32
+/// cells hold the f16 values widened): returns the outputs `[t, 4096]` of both, which must be bit-identical. Token
+/// `i` of `q` and `gate` (`[t, 4096]`) attends to the first `sel_count[i]` cells of `sel[i * max_sel ..]`. Uses the
+/// GPU: run it only when the GPU is free.
+#[cfg(feature = "hip")]
+#[allow(clippy::too_many_arguments)]
+pub fn kv_f16_attend_device_check(
+    cells32: &[f32],
+    cells16: &[u16],
+    q: &[f32],
+    gate: &[f32],
+    sel: &[i32],
+    sel_count: &[u32],
+    max_sel: u32,
+    grid: u32,
+) -> Result<(Vec<f32>, Vec<f32>), String> {
+    binding::kv_f16_attend_check(cells32, cells16, q, gate, sel, sel_count, max_sel, grid)
 }
 
 /// Exact deterministic byte size of the sealed Qwen4 weight arena with `lm_head` stored as `head`.

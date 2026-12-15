@@ -1604,6 +1604,7 @@ dependencies = [
  "nagaya-abi",
  "nagaya-conformance",
  "nagaya-council",
+ "nagaya-family-qwen4",
  "nagaya-sched",
  "nagaya-store",
  "rayon",

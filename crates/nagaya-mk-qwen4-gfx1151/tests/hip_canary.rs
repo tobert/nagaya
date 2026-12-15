@@ -26,9 +26,10 @@ fn canary_measures_and_matches_load_canary_bit_exact() {
         "load canary and second canary run in same process must be bit-identical"
     );
     eprintln!(
-        "canary: hash={} fast_mm={fast_mm_str} head8={} short_ms={:.0} long_ms={:.0} decode_ms={:.0} total_ms={:.0} row0={}",
+        "canary: hash={} fast_mm={fast_mm_str} head8={} kv_f16={} short_ms={:.0} long_ms={:.0} decode_ms={:.0} total_ms={:.0} row0={}",
         canary::hex(&report.canary_hash),
         identity.numbers["head8"],
+        identity.numbers["kv_f16"],
         report.short_ms,
         report.long_ms,
         report.decode_ms,
@@ -39,6 +40,7 @@ fn canary_measures_and_matches_load_canary_bit_exact() {
         checkpoint: identity.checkpoint_digest.clone(),
         fast_mm: fast_mm_str == "1",
         head8: identity.numbers["head8"] == "1",
+        kv_f16: identity.numbers["kv_f16"] == "1",
     };
     match canary::record(&key) {
         Some(recorded) if recorded == canary::hex(&report.canary_hash) => eprintln!("RECORDS holds this exact hash"),

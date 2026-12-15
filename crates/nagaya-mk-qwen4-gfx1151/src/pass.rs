@@ -1172,8 +1172,14 @@ impl Builder<'_> {
                 c.max,
                 self.buffers.max_slot_tokens
             );
+            // The K and V cells of layer `ai` start `ai * max` cells into `c.kv`; a cell is 1,024 `f32` or `f16`
+            // values (`c.kv_f16`).
+            let kv_f16 = c.kv_f16;
+            let cell_bytes = c.kv_format().row_bytes() as usize / spec::QSA_LAYERS as usize;
             let kv =
-                c.kv.wrapping_add(ai * c.max as usize * (2 * KV_HEADS * HEAD_DIM) as usize);
+                c.kv.cast::<u8>()
+                    .wrapping_add(ai * c.max as usize * cell_bytes)
+                    .cast::<f32>();
             let ikc = c.idx_keys.wrapping_add(ai * c.max as usize * IDX_DIM as usize);
             let pkc = c.idx_pooled.wrapping_add(ai * max_nb as usize * IDX_DIM as usize);
             assert!(
@@ -1208,6 +1214,7 @@ impl Builder<'_> {
                 kv_cache: kv,
                 ik_cache: ikc,
                 mrope_pos: c.mrope_pos,
+                kv_f16,
             };
             prep.push(pr);
 
@@ -1261,6 +1268,7 @@ impl Builder<'_> {
                 t: ti,
                 max_sel,
                 attn_out: ao.wrapping_add(r * (HEADS * HEAD_DIM) as usize),
+                kv_f16,
             };
             attend.push(at);
             soff += ti as usize * max_nb as usize;
