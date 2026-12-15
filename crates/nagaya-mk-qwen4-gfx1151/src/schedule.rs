@@ -265,6 +265,15 @@ pub(crate) fn stage_footprint(s: &Stage, kv_cells: u64) -> Result<Footprint, Sch
     Ok(f)
 }
 
+/// Bytes of one K or V element for the `kv_f16` flag of an attention stage.
+fn kv_element_bytes(kv_f16: u32) -> Result<u64, ScheduleError> {
+    match kv_f16 {
+        0 => Ok(4),
+        1 => Ok(2),
+        other => refuse(format!("stage footprint: kv_f16 is {other}; want 0 or 1")),
+    }
+}
+
 fn state_footprint(s: &Stage, kv_cells: u64, f: &mut Footprint) -> Result<(), ScheduleError> {
     let (heads, kv_heads, head_dim) = (u64::from(HEADS), u64::from(KV_HEADS), u64::from(HEAD_DIM));
     let (idx_heads, idx_dim) = (u64::from(IDX_HEADS), u64::from(IDX_DIM));
@@ -300,7 +309,8 @@ fn state_footprint(s: &Stage, kv_cells: u64, f: &mut Footprint) -> Result<(), Sc
             f.wr(addr(a.gate_out), fl(t * q_row))?;
             f.wr(addr(a.iq_out), fl(t * idx_heads * idx_dim))?;
             let p0 = u64::from(a.p0);
-            f.wr(addr(a.kv_cache) + fl(p0 * kv_cell), fl(t * kv_cell))?;
+            let kv_elem = kv_element_bytes(a.kv_f16)?;
+            f.wr(addr(a.kv_cache) + p0 * kv_cell * kv_elem, t * kv_cell * kv_elem)?;
             f.wr(addr(a.ik_cache) + fl(p0 * idx_dim), fl(t * idx_dim))?;
         }
         ST_ATTN_SELECT => {
@@ -357,7 +367,7 @@ fn state_footprint(s: &Stage, kv_cells: u64, f: &mut Footprint) -> Result<(), Sc
             f.rd(addr(a.q_out), fl(t * q_row));
             f.rd(addr(a.gate_out), fl(t * q_row));
             if kv_cells != 0 {
-                f.rd(addr(a.kv_cache), fl(kv_cells * kv_cell));
+                f.rd(addr(a.kv_cache), kv_cells * kv_cell * kv_element_bytes(a.kv_f16)?);
             } else {
                 f.unbounded = true;
             }
@@ -687,5 +697,47 @@ mod tests {
         // The other row-major types keep 8 rows by 8 tokens.
         assert_eq!(item(WTYPE_FP8_BLOCK128, 1), 31_040);
         assert_eq!(item(WTYPE_BF16, 9), 2 * 31_040);
+    }
+
+    #[test]
+    fn kv_cell_footprints_follow_the_kv_format() {
+        let p = |a: u64| a as usize as *mut f32;
+        // Segment stages (sub > 0) of a multi-segment pass have exact footprints. A prep stage writes the cells of
+        // its 3 tokens from position 10: 1,024 values each.
+        let prep = |kv_f16: u32| {
+            let mut s = st(ST_ATTN_PREP, 3);
+            s.sub = 1;
+            let mut a: AttnPrepArgs = unsafe { std::mem::zeroed() };
+            (a.t, a.p0, a.kv_f16) = (3, 10, kv_f16);
+            (a.q_out, a.gate_out, a.iq_out, a.ik_cache) = (p(0x1000), p(0x2000), p(0x3000), p(0x4000));
+            a.kv_cache = p(0x10_0000);
+            s.args.aprep = a;
+            let f = stage_footprint(&s, 0).expect("prep footprint");
+            let w = *f.acc.iter().find(|x| x.write && x.lo >= 0x10_0000).expect("kv write");
+            (w.lo - 0x10_0000, w.hi - w.lo)
+        };
+        assert_eq!(prep(0), (10 * 4096, 3 * 4096));
+        assert_eq!(prep(1), (10 * 2048, 3 * 2048));
+        // An attend stage reads the cells that the prep stage wrote: 13 cells.
+        let attend = |kv_f16: u32| {
+            let mut s = st(ST_ATTN_CORE, 3);
+            s.sub = 1;
+            let mut a: AttnAttendArgs = unsafe { std::mem::zeroed() };
+            (a.t, a.max_sel, a.kv_f16) = (3, 2051, kv_f16);
+            a.attn_out = p(0x5000);
+            a.kv_cache = p(0x10_0000);
+            s.args.aatt = a;
+            let f = stage_footprint(&s, 13).expect("attend footprint");
+            let r = *f.acc.iter().find(|x| !x.write && x.lo == 0x10_0000).expect("kv read");
+            r.hi - r.lo
+        };
+        assert_eq!(attend(0), 13 * 4096);
+        assert_eq!(attend(1), 13 * 2048);
+        let mut s = st(ST_ATTN_CORE, 3);
+        s.sub = 1;
+        let mut a: AttnAttendArgs = unsafe { std::mem::zeroed() };
+        (a.t, a.kv_f16, a.attn_out, a.kv_cache) = (1, 2, p(0x5000), p(0x10_0000));
+        s.args.aatt = a;
+        assert!(stage_footprint(&s, 1).is_err(), "kv_f16 = 2 is refused");
     }
 }

@@ -28,8 +28,70 @@ __device__ inline int mrope_coord(const uint32_t *mrope_pos, uint32_t pos, uint3
   return int(mrope_pos[uint64_t(pos) * 3u + ax]);
 }
 
-template <uint32_t D>
-__device__ inline void norm_rope_lane(const float *in, float *out, const float *gamma, uint32_t lane, uint32_t pos,
+// K and V cells. With QWEN4_KV_F16=1 (`kv_f16` in the stage args) a cell value is an IEEE f16: the prep stage rounds
+// each f32 value to nearest even (v_cvt_f16_f32 in the default round mode; f16 denormals are kept), and a value that
+// rounds past the f16 range (|x| >= 65520), or NaN, traps: the cache never holds a clamped or infinite value (spec
+// 8.5). The attend stage widens f16 to f32 exactly. The cells keep the f32 layout, [cell][2 (K, V)][2][256], at 2
+// bytes a value, but a head row of 256 values is in lane order: lane l keeps its 8 values l + 32 j (j = 0..7) in
+// halves 8 l + j, so a lane reads or writes its part of a row with one 16-byte access (2-byte loads were 2.4x
+// slower in the attend stage), and each value meets the same query element as in the f32 path
+// (formats::kv_f16_position). formats::kv_f16 models the rounding; tests/hip_kv_f16.rs compares the bits.
+__device__ __attribute__((always_inline)) inline uint16_t kv_f16_bits(float x) {
+  return __builtin_bit_cast(uint16_t, _Float16(x));
+}
+
+__device__ __attribute__((always_inline)) inline bool kv_f16_fits(uint16_t bits) { return (bits & 0x7c00u) != 0x7c00u; }
+
+__device__ __attribute__((always_inline)) inline float kv_f16_value(uint16_t bits) {
+  return float(__builtin_bit_cast(_Float16, bits));
+}
+
+// One f16 cell value: the rounding of `x`, or a trap past the f16 range.
+__device__ __attribute__((always_inline)) inline uint32_t kv_f16_checked(float x) {
+  // The empty asm makes `x` a rounded f32 value in a register. Without it the compiler can fold the last multiply
+  // into the conversion (v_fma_mix, one rounding to f16 of the exact product), and the cell is then not the rounding
+  // of the f32 value (tests/hip_kv_f16.rs saw 1-ulp differences in K).
+  asm volatile("" : "+v"(x));
+  const uint16_t bits = kv_f16_bits(x);
+  if (!kv_f16_fits(bits)) QWEN4_HIP_TRAP(kTrapKvRange, kTrapFileAttn);
+  return bits;
+}
+
+// put_row / get_row: the values l + 32 j of a row, for lane l. `float *` rows are plain f32 rows; `uint16_t *` rows
+// are f16 head rows of 256 values in lane order (put_row rounds and traps past the f16 range; get_row widens).
+template <uint32_t N>
+__device__ __attribute__((always_inline)) inline void put_row(float *row, uint32_t lane, const float (&v)[N]) {
+#pragma unroll
+  for (uint32_t j = 0; j < N; ++j) row[lane + kWave * j] = v[j];
+}
+
+__device__ __attribute__((always_inline)) inline void put_row(uint16_t *row, uint32_t lane, const float (&v)[8]) {
+  uint4 w;
+  w.x = kv_f16_checked(v[0]) | (kv_f16_checked(v[1]) << 16);
+  w.y = kv_f16_checked(v[2]) | (kv_f16_checked(v[3]) << 16);
+  w.z = kv_f16_checked(v[4]) | (kv_f16_checked(v[5]) << 16);
+  w.w = kv_f16_checked(v[6]) | (kv_f16_checked(v[7]) << 16);
+  reinterpret_cast<uint4 *>(row)[lane] = w;
+}
+
+template <uint32_t N>
+__device__ __attribute__((always_inline)) inline void get_row(const float *row, uint32_t lane, float (&v)[N]) {
+#pragma unroll
+  for (uint32_t j = 0; j < N; ++j) v[j] = row[lane + kWave * j];
+}
+
+__device__ __attribute__((always_inline)) inline void get_row(const uint16_t *row, uint32_t lane, float (&v)[8]) {
+  const uint4 w = reinterpret_cast<const uint4 *>(row)[lane];
+  const uint32_t q[4] = {w.x, w.y, w.z, w.w};
+#pragma unroll
+  for (uint32_t j = 0; j < 4; ++j) {
+    v[2 * j] = kv_f16_value(uint16_t(q[j]));
+    v[2 * j + 1] = kv_f16_value(uint16_t(q[j] >> 16));
+  }
+}
+
+template <uint32_t D, typename Out = float>
+__device__ inline void norm_rope_lane(const float *in, Out *out, const float *gamma, uint32_t lane, uint32_t pos,
                                       const float *inv_freq, const uint32_t *mrope_pos) {
   static_assert(D % kWave == 0 && D >= model::kRopeDims, "D must be a multiple of kWave and cover the rope dims");
   constexpr uint32_t kPl = D / kWave;
@@ -45,8 +107,7 @@ __device__ inline void norm_rope_lane(const float *in, float *out, const float *
   for (uint32_t j = 0; j < kPl; ++j) local[j] *= r * gamma[lane + kWave * j];
   const float freq = float(mrope_coord(mrope_pos, pos, lane)) * inv_freq[lane];
   rope_pair(local[0], local[1], cosf(freq), sinf(freq));
-#pragma unroll
-  for (uint32_t j = 0; j < kPl; ++j) out[lane + kWave * j] = local[j];
+  put_row(out, lane, local);
 }
 
 // ---- stage 1: prep (RMSNorm+RoPE for Q/K/index-Q, cache writes for K/V/raw-index-key) ----
@@ -64,10 +125,32 @@ struct AttnPrepArgs {
   float *q_out;            // [T, 16*256]
   float *gate_out;         // [T, 16*256]
   float *iq_out;           // [T, 4*128]
-  float *kv_cache;         // [(p0+T)][2][2][256]
+  float *kv_cache;         // [(p0+T)][2][2][256], f32 values, or f16 values when kv_f16 is 1
   float *ik_cache;         // [(p0+T)][128]
   const uint32_t *mrope_pos;  // [max][3] or null (1D fallback)
+  uint32_t kv_f16;         // 1: kv_cache holds f16 values (put_row rounds, and traps past the f16 range)
 };
+
+template <typename Cell>
+__device__ __attribute__((always_inline)) inline void attn_prep_kv(const AttnPrepArgs &a, uint32_t tok, uint32_t pos,
+                                                                  uint32_t unit, uint32_t lane) {
+  constexpr uint32_t kHd = model::kHeadDim;
+  Cell *cells = reinterpret_cast<Cell *>(a.kv_cache);
+  if (unit < model::kHeads + model::kKvHeads) {
+    const uint32_t kh = unit - model::kHeads;
+    const float *kin = a.k_raw + (uint64_t(tok) * model::kKvHeads + kh) * kHd;
+    Cell *kcache = cells + ((uint64_t(pos) * 2 + 0) * model::kKvHeads + kh) * kHd;
+    norm_rope_lane<kHd>(kin, kcache, a.k_gamma, lane, pos, a.inv_freq, a.mrope_pos);
+  } else {
+    const uint32_t vh = unit - (model::kHeads + model::kKvHeads);
+    const float *vin = a.v_raw + (uint64_t(tok) * model::kKvHeads + vh) * kHd;
+    Cell *vcache = cells + ((uint64_t(pos) * 2 + 1) * model::kKvHeads + vh) * kHd;
+    float v[kHd / kWave];
+#pragma unroll
+    for (uint32_t j = 0; j < kHd / kWave; ++j) v[j] = vin[lane + kWave * j];
+    put_row(vcache, lane, v);
+  }
+}
 
 // 16 Q + 2 K + 2 V + 4 index-Q + 1 raw index-K = 25 units per token.
 constexpr uint32_t kAttnPrepUnits = model::kHeads + model::kKvHeads + model::kKvHeads + model::kIdxHeads + 1;  // 25
@@ -86,17 +169,9 @@ __device__ inline void attn_prep_item(const AttnPrepArgs &a, uint32_t linear) {
     float *gout = a.gate_out + (uint64_t(tok) * model::kHeads + h) * kHd;
 #pragma unroll
     for (uint32_t j = 0; j < kHd / kWave; ++j) gout[lane + kWave * j] = qin[kHd + lane + kWave * j];
-  } else if (unit < model::kHeads + model::kKvHeads) {
-    const uint32_t kh = unit - model::kHeads;
-    const float *kin = a.k_raw + (uint64_t(tok) * model::kKvHeads + kh) * kHd;
-    float *kcache = a.kv_cache + ((uint64_t(pos) * 2 + 0) * model::kKvHeads + kh) * kHd;
-    norm_rope_lane<kHd>(kin, kcache, a.k_gamma, lane, pos, a.inv_freq, a.mrope_pos);
   } else if (unit < model::kHeads + 2 * model::kKvHeads) {
-    const uint32_t vh = unit - (model::kHeads + model::kKvHeads);
-    const float *vin = a.v_raw + (uint64_t(tok) * model::kKvHeads + vh) * kHd;
-    float *vcache = a.kv_cache + ((uint64_t(pos) * 2 + 1) * model::kKvHeads + vh) * kHd;
-#pragma unroll
-    for (uint32_t j = 0; j < kHd / kWave; ++j) vcache[lane + kWave * j] = vin[lane + kWave * j];
+    if (a.kv_f16) attn_prep_kv<uint16_t>(a, tok, pos, unit, lane);
+    else attn_prep_kv<float>(a, tok, pos, unit, lane);
   } else if (unit < model::kHeads + 2 * model::kKvHeads + model::kIdxHeads) {
     const uint32_t ih = unit - (model::kHeads + 2 * model::kKvHeads);
     const float *iqin = a.iq_raw + (uint64_t(tok) * model::kIdxHeads + ih) * kId;
@@ -362,11 +437,12 @@ __device__ __attribute__((always_inline)) inline void op_attn_pool(const AttnSel
 struct AttnAttendArgs {
   const float *q_out;        // [T, 16*256]
   const float *gate_out;     // [T, 16*256]
-  const float *kv_cache;     // [(p0+T)][2][2][256]
+  const float *kv_cache;     // [(p0+T)][2][2][256], f32 values, or f16 values when kv_f16 is 1
   const int32_t *sel;        // [T][max_sel]
   const uint32_t *sel_count; // [T]
   uint32_t t, max_sel;
   float *attn_out;           // [T, 16*256]
+  uint32_t kv_f16;           // 1: kv_cache holds f16 values (get_row widens them exactly)
 };
 
 constexpr uint32_t kAttnSlices = kWavesPerBlock;  // 8
@@ -374,7 +450,7 @@ __device__ __attribute__((always_inline)) inline uint32_t attn_slice_lo(uint32_t
   return s * n / kAttnSlices;
 }
 
-template <uint32_t kH>
+template <uint32_t kH, typename Cell>
 __device__ __attribute__((always_inline)) inline void attn_slice(const AttnAttendArgs &a, const int32_t *sel,
                                                                  uint32_t len,
                                                                  const float (&qlocal)[kH][model::kHeadDim / kWave],
@@ -389,18 +465,16 @@ __device__ __attribute__((always_inline)) inline void attn_slice(const AttnAtten
     m[hh] = -FLT_MAX;
     l[hh] = 0.f;
   }
+  const Cell *kv_base = reinterpret_cast<const Cell *>(a.kv_cache);
   const auto kv_row = [&](int32_t cell, uint32_t kv) {
-    return a.kv_cache + ((uint64_t(cell) * 2 + kv) * model::kKvHeads + kvh) * kHd;
+    return kv_base + ((uint64_t(cell) * 2 + kv) * model::kKvHeads + kvh) * kHd;
   };
   int32_t cells = sel[lane < len ? lane : 0];
   float kn[kPl], vn[kPl];
   {
     const int32_t c0 = __shfl(cells, 0, kWave);
-#pragma unroll
-    for (uint32_t j = 0; j < kPl; ++j) {
-      kn[j] = kv_row(c0, 0)[lane + kWave * j];
-      vn[j] = kv_row(c0, 1)[lane + kWave * j];
-    }
+    get_row(kv_row(c0, 0), lane, kn);
+    get_row(kv_row(c0, 1), lane, vn);
   }
   for (uint32_t i = 0; i < len; ++i) {
     float kc[kPl], vc[kPl];
@@ -415,11 +489,8 @@ __device__ __attribute__((always_inline)) inline void attn_slice(const AttnAtten
         cells = sel[e < len ? e : i + 1];
       }
       const int32_t cn = __shfl(cells, (i + 1) % kWave, kWave);
-#pragma unroll
-      for (uint32_t j = 0; j < kPl; ++j) {
-        kn[j] = kv_row(cn, 0)[lane + kWave * j];
-        vn[j] = kv_row(cn, 1)[lane + kWave * j];
-      }
+      get_row(kv_row(cn, 0), lane, kn);
+      get_row(kv_row(cn, 1), lane, vn);
     }
 #pragma unroll
     for (uint32_t hh = 0; hh < kH; ++hh) {
@@ -467,7 +538,8 @@ __device__ __attribute__((always_inline)) inline void attn_attend_item(const Att
 #pragma unroll
       for (uint32_t j = 0; j < kPl; ++j) qlocal[hh][j] = q[lane + kWave * j];
     }
-    attn_slice<kH>(a, sel + lo, hi - lo, qlocal, kvh, lane, m, l, acc);
+    if (a.kv_f16) attn_slice<kH, uint16_t>(a, sel + lo, hi - lo, qlocal, kvh, lane, m, l, acc);
+    else attn_slice<kH, float>(a, sel + lo, hi - lo, qlocal, kvh, lane, m, l, acc);
   }
 #pragma unroll
   for (uint32_t hh = 0; hh < kH; ++hh) {

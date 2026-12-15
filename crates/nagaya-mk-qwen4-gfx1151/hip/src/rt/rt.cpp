@@ -28,6 +28,7 @@ const char *status_name(uint32_t s) {
     case kTrapAttnSelect: return "trap-attn-select";
     case kTrapAttnNoSel: return "trap-attn-no-selection";
     case kTrapBadOp: return "trap-bad-op";
+    case kTrapKvRange: return "trap-kv-f16-range";
   }
   return "unknown";
 }

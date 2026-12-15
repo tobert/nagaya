@@ -123,8 +123,42 @@ pub const PLE_CONV_BYTES: u64 = 4 * (PLE_CONV_STATE_LEN as u64) * (HC_DIM as u64
 pub const PLE_HIST_BYTES: u64 = 8;
 pub const MROPE_CURSOR_BYTES: u64 = 4;
 
-/// Per-token cells/derived bytes per slot.
-pub const KV_ROW_BYTES: u64 = 4 * (QSA_LAYERS as u64) * 2 * (QSA_KV_HEADS as u64) * (QSA_HEAD_DIM as u64); // 40_960
+/// Storage of the attention K and V cells (part 3, `kv`), chosen at open by `QWEN4_KV_F16`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum KvFormat {
+    /// `f32` values (the default).
+    #[default]
+    F32,
+    /// IEEE `f16` values, rounded to nearest even when the attention prep stage writes them
+    /// (`formats::kv_f16`); a value that does not fit traps. Each head row of 256 values is in lane order
+    /// (`formats::kv_f16_position`). Half the bytes of `F32`; moves output bits.
+    F16,
+}
+
+impl KvFormat {
+    /// Bytes of one K or V element.
+    pub const fn element_bytes(self) -> u64 {
+        match self {
+            Self::F32 => 4,
+            Self::F16 => 2,
+        }
+    }
+
+    /// Bytes of one context token of part 3 over the 10 attention layers: 40,960 (`F32`) or 20,480 (`F16`).
+    pub const fn row_bytes(self) -> u64 {
+        self.element_bytes() * (QSA_LAYERS as u64) * 2 * (QSA_KV_HEADS as u64) * (QSA_HEAD_DIM as u64)
+    }
+
+    /// The dtype of part 3 in `Limits`.
+    pub const fn dtype(self) -> Dtype {
+        match self {
+            Self::F32 => Dtype::F32,
+            Self::F16 => Dtype::F16,
+        }
+    }
+}
+
+/// Per-token cells/derived bytes per slot (part 3, `kv`, has `KvFormat::row_bytes`).
 pub const IDX_ROW_BYTES: u64 = 4 * (QSA_LAYERS as u64) * (IDX_HEAD_DIM as u64); // 5_120
 pub const MROPE_POS_ROW_BYTES: u64 = 12; // 3 * u32: [T, H, W]
 pub const IDX_POOLED_PER_TOKEN_BYTES: u64 = IDX_ROW_BYTES / (IDX_COMPRESS_RATIO as u64); // 1_280
@@ -133,8 +167,11 @@ pub const IDX_POOLED_PER_TOKEN_BYTES: u64 = IDX_ROW_BYTES / (IDX_COMPRESS_RATIO 
 pub const FIXED_STATE_BYTES: u64 =
     GDN_STATE_BYTES + GDN_CONV_BYTES + PLE_CONV_BYTES + PLE_HIST_BYTES + MROPE_CURSOR_BYTES;
 
-/// Per-token state bytes per slot (47,372 bytes = 46.26 KiB).
-pub const PER_TOKEN_STATE_BYTES: u64 = KV_ROW_BYTES + IDX_ROW_BYTES + MROPE_POS_ROW_BYTES + IDX_POOLED_PER_TOKEN_BYTES;
+/// Per-token state bytes per slot with K and V stored as `kv`: 47,372 bytes (46.26 KiB) for `F32`, 26,892 bytes
+/// (26.26 KiB) for `F16`.
+pub const fn per_token_state_bytes(kv: KvFormat) -> u64 {
+    kv.row_bytes() + IDX_ROW_BYTES + MROPE_POS_ROW_BYTES + IDX_POOLED_PER_TOKEN_BYTES
+}
 
 /// One slot class in a placement plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,7 +181,8 @@ pub struct SlotClass {
 }
 
 /// Default long-context slot pool for 128 GB Strix Halo (`gfx1151`, 112 GiB pool):
-/// 2 medium slots of 32,768 tokens + 2 deep persistent-agent slots of 262,144 tokens (~26.26 GiB total).
+/// 2 medium slots of 32,768 tokens + 2 deep persistent-agent slots of 262,144 tokens (26.28 GiB declared with `f32`
+/// K and V, 15.03 GiB with `f16`).
 pub const DEFAULT_SLOT_CLASSES: [SlotClass; 2] = [
     SlotClass {
         count: 2,
@@ -156,14 +194,14 @@ pub const DEFAULT_SLOT_CLASSES: [SlotClass; 2] = [
     },
 ];
 
-/// Exact device state bytes for one context slot of `capacity` tokens.
-pub fn context_bytes(capacity: u32) -> u64 {
-    FIXED_STATE_BYTES + PER_TOKEN_STATE_BYTES * u64::from(capacity)
+/// Exact device state bytes for one context slot of `capacity` tokens with K and V stored as `kv`.
+pub fn context_bytes(capacity: u32, kv: KvFormat) -> u64 {
+    FIXED_STATE_BYTES + per_token_state_bytes(kv) * u64::from(capacity)
 }
 
 /// Device bytes declared to the ledger for one context slot (raw state + allocator overhead).
-pub fn context_declared_bytes(capacity: u32) -> u64 {
-    context_bytes(capacity) + CONTEXT_ALLOCATION_BYTES
+pub fn context_declared_bytes(capacity: u32, kv: KvFormat) -> u64 {
+    context_bytes(capacity, kv) + CONTEXT_ALLOCATION_BYTES
 }
 
 /// Device bytes declared for the pass scratch pool for a slot pool whose largest slot holds `max_slot_tokens`.
@@ -190,9 +228,9 @@ pub fn scratch_problem(max_slot_tokens: u32, measured: u64) -> Result<(), String
     Ok(())
 }
 
-/// Check that a class of contexts took no more device memory than declared.
-pub fn class_problem(class: SlotClass, measured: u64) -> Result<(), String> {
-    let declared = u64::from(class.count) * context_declared_bytes(class.capacity);
+/// Check that a class of contexts with K and V stored as `kv` took no more device memory than declared.
+pub fn class_problem(class: SlotClass, measured: u64, kv: KvFormat) -> Result<(), String> {
+    let declared = u64::from(class.count) * context_declared_bytes(class.capacity, kv);
     if measured > declared {
         return Err(format!(
             "{} contexts of {} tokens took {measured} bytes of device memory; this binding declares {declared}. \
@@ -203,8 +241,9 @@ pub fn class_problem(class: SlotClass, measured: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// The 9 state parts of `mk-qwen4-gfx1151` (parts 0..=7 stored, part 8 derived; `docs/engine-abi.md` "Qwen4").
-pub fn parts() -> Vec<PartLimits> {
+/// The 9 state parts of `mk-qwen4-gfx1151` (parts 0..=7 stored, part 8 derived; `docs/engine-abi.md` "Qwen4"),
+/// with part 3 (`kv`) in the dtype of `kv`.
+pub fn parts(kv: KvFormat) -> Vec<PartLimits> {
     vec![
         PartLimits {
             name: "gdn_state".to_owned(),
@@ -242,7 +281,7 @@ pub fn parts() -> Vec<PartLimits> {
         PartLimits {
             name: "kv".to_owned(),
             kind: PartKind::Cells,
-            dtype: Dtype::F32,
+            dtype: kv.dtype(),
             shape: vec![
                 u64::from(QSA_LAYERS),
                 2,
@@ -318,19 +357,19 @@ pub fn slot_capacity(slot: u32, classes: &[SlotClass]) -> Option<u32> {
     None
 }
 
-/// Bytes of one row of a cells part (`kv` = part 3, `idx_keys` = part 4, `mrope_pos` = part 6).
-pub fn row_bytes(part: usize) -> Option<u64> {
+/// Bytes of one row of a cells part (`kv` = part 3 stored as `kv`, `idx_keys` = part 4, `mrope_pos` = part 6).
+pub fn row_bytes(part: usize, kv: KvFormat) -> Option<u64> {
     match part {
-        3 => Some(KV_ROW_BYTES),
+        3 => Some(kv.row_bytes()),
         4 => Some(IDX_ROW_BYTES),
         6 => Some(MROPE_POS_ROW_BYTES),
         _ => None,
     }
 }
 
-/// Positions covered by `len` bytes of `part`.
-pub fn coverage_of(part: usize, len: usize) -> CoverageSpan {
-    let Some(row) = row_bytes(part) else {
+/// Positions covered by `len` bytes of `part`, with part 3 stored as `kv`.
+pub fn coverage_of(part: usize, len: usize, kv: KvFormat) -> CoverageSpan {
+    let Some(row) = row_bytes(part, kv) else {
         return CoverageSpan { part, start: 0, end: 0 };
     };
     let len = len as u64;
@@ -347,7 +386,7 @@ pub fn coverage_of(part: usize, len: usize) -> CoverageSpan {
 
 /// Check that a coverage span fits in `slot` of `classes` (cells are written from position 0).
 pub fn fits_in(span: &CoverageSpan, slot: u32, classes: &[SlotClass]) -> Result<(), String> {
-    if row_bytes(span.part).is_none() {
+    if row_bytes(span.part, KvFormat::F32).is_none() {
         return Err(format!(
             "part {} is not a cells part; only parts 3, 4, and 6 hold rows",
             span.part
@@ -369,12 +408,12 @@ pub fn fits_in(span: &CoverageSpan, slot: u32, classes: &[SlotClass]) -> Result<
     Ok(())
 }
 
-/// Check that a `cells_read` asks for a whole cells part from position 0.
-pub fn whole_read_problem(part: usize, from: u64, n: u64, len: usize) -> Result<(), String> {
+/// Check that a `cells_read` asks for a whole cells part from position 0, with part 3 stored as `kv`.
+pub fn whole_read_problem(part: usize, from: u64, n: u64, len: usize, kv: KvFormat) -> Result<(), String> {
     if part == 8 {
         return Err("part 8 (idx_pooled) is derived state and is not readable".to_owned());
     }
-    let row = row_bytes(part).ok_or_else(|| format!("part {part} is not a cells part; read it with part_read"))?;
+    let row = row_bytes(part, kv).ok_or_else(|| format!("part {part} is not a cells part; read it with part_read"))?;
     if from != 0 {
         return Err(format!(
             "the Qwen4 engine has no range read: a cells read starts from 0, and this one starts at {from}; read from 0"
@@ -393,12 +432,14 @@ fn declared_part_bytes(part: &PartLimits) -> u64 {
     part.shape.iter().product::<u64>() * part.dtype.element_bytes()
 }
 
-/// Check that the linked HIP library reports the exact same stored part sizes as this binding declares.
+/// Check that the linked HIP library reports the exact same stored part sizes as this binding declares, with part 3
+/// stored as `kv`.
 pub fn parts_problem(
+    kv: KvFormat,
     engine_state_bytes: impl Fn(u32) -> u64,
     engine_part_bytes: impl Fn(u32, u32) -> u64,
 ) -> Option<String> {
-    for (index, part) in parts().iter().enumerate() {
+    for (index, part) in parts(kv).iter().enumerate() {
         if !part.is_stored() {
             continue;
         }
@@ -475,6 +516,7 @@ pub(crate) fn identity_with_mtp(
     canary_hash: &str,
     mtp: bool,
     head: HeadFormat,
+    kv: KvFormat,
 ) -> Identity {
     let mut numbers = BTreeMap::new();
     let mut facts = BTreeMap::new();
@@ -495,6 +537,10 @@ pub(crate) fn identity_with_mtp(
     let head8 = u8::from(head == HeadFormat::Int8G128).to_string();
     numbers.insert("fast_mm".to_owned(), u8::from(fast_mm).to_string());
     numbers.insert("head8".to_owned(), head8.clone());
+    // `QWEN4_KV_F16=1` stores K and V as f16 and moves output bits, so it enters the identity (spec 8.5). The parked
+    // states of one format have another identity digest than the other, so a restore under the other refuses them.
+    let kv_f16 = u8::from(kv == KvFormat::F16).to_string();
+    numbers.insert("kv_f16".to_owned(), kv_f16.clone());
     numbers.insert("fused".to_owned(), "1".to_owned());
     numbers.insert("device".to_owned(), "0".to_owned());
     numbers.insert("shards".to_owned(), shard_count.to_string());
@@ -522,6 +568,11 @@ pub(crate) fn identity_with_mtp(
             BitSetting {
                 name: "QWEN4_HEAD8".to_owned(),
                 value: head8,
+                class: BitClass::Approx,
+            },
+            BitSetting {
+                name: "QWEN4_KV_F16".to_owned(),
+                value: kv_f16,
                 class: BitClass::Approx,
             },
         ],
@@ -773,16 +824,18 @@ impl ModelConfig {
 /// Build validated `nagaya_abi::Limits` for `mk-qwen4-gfx1151` from planned weight bytes and slot classes,
 /// using `pass_scratch_declared_bytes(max_slot_tokens(classes))` with MTP disabled.
 pub fn limits(weights_bytes: u64, classes: &[SlotClass]) -> Result<Limits, String> {
-    limits_with_mtp(weights_bytes, classes, false, HeadFormat::Bf16)
+    limits_with_mtp(weights_bytes, classes, false, HeadFormat::Bf16, KvFormat::F32)
 }
 
 /// Build validated `nagaya_abi::Limits` for `mk-qwen4-gfx1151`, optionally enabling the MTP speculative drafter.
-/// `head` is the `lm_head` storage of the main arena (`QWEN4_HEAD8`); it sets the size of the `"mtp"` term.
+/// `head` is the `lm_head` storage of the main arena (`QWEN4_HEAD8`); it sets the size of the `"mtp"` term. `kv` is
+/// the storage of the K and V cells (`QWEN4_KV_F16`); it sets the slot bytes and the `"context"` term.
 pub fn limits_with_mtp(
     weights_bytes: u64,
     classes: &[SlotClass],
     mtp: bool,
     head: HeadFormat,
+    kv: KvFormat,
 ) -> Result<Limits, String> {
     plan_with_mtp(
         weights_bytes,
@@ -790,12 +843,20 @@ pub fn limits_with_mtp(
         classes,
         mtp,
         head,
+        kv,
     )
 }
 
 /// Build validated `nagaya_abi::Limits` for `mk-qwen4-gfx1151` from planned weight bytes, scratch bytes, and slot classes.
 pub fn plan(weights_bytes: u64, pass_scratch_bytes: u64, classes: &[SlotClass]) -> Result<Limits, String> {
-    plan_with_mtp(weights_bytes, pass_scratch_bytes, classes, false, HeadFormat::Bf16)
+    plan_with_mtp(
+        weights_bytes,
+        pass_scratch_bytes,
+        classes,
+        false,
+        HeadFormat::Bf16,
+        KvFormat::F32,
+    )
 }
 
 /// Build validated `nagaya_abi::Limits` with optional MTP drafting (`Capability::Drafts`, `"mtp"` term, `DraftLimits`).
@@ -805,6 +866,7 @@ pub fn plan_with_mtp(
     classes: &[SlotClass],
     mtp: bool,
     head: HeadFormat,
+    kv: KvFormat,
 ) -> Result<Limits, String> {
     if weights_bytes == 0 {
         return Err("weights_bytes must be non-zero".to_owned());
@@ -828,8 +890,8 @@ pub fn plan_with_mtp(
                 class.capacity
             ));
         }
-        let one_raw = context_bytes(class.capacity);
-        let one_declared = context_declared_bytes(class.capacity);
+        let one_raw = context_bytes(class.capacity, kv);
+        let one_declared = context_declared_bytes(class.capacity, kv);
         pool_bytes = pool_bytes
             .checked_add(
                 one_declared
@@ -910,7 +972,7 @@ pub fn plan_with_mtp(
 
     let limits = Limits {
         capabilities,
-        parts: parts(),
+        parts: parts(kv),
         inputs: Inputs::TokensAndRows,
         devices: vec![0],
         stages: vec![Stage {
@@ -985,6 +1047,7 @@ mod tests {
                 "",
                 true,
                 head,
+                KvFormat::F32,
             )
         };
         let (bf16, head8) = (id(HeadFormat::Bf16), id(HeadFormat::Int8G128));
@@ -1011,13 +1074,117 @@ mod tests {
         assert_eq!(PLE_HIST_BYTES, 8);
         assert_eq!(MROPE_CURSOR_BYTES, 4);
         assert_eq!(FIXED_STATE_BYTES, 66_158_604);
-        assert_eq!(KV_ROW_BYTES, 40_960);
+        assert_eq!(KvFormat::F32.row_bytes(), 40_960);
+        assert_eq!(KvFormat::F16.row_bytes(), 20_480);
         assert_eq!(IDX_ROW_BYTES, 5_120);
         assert_eq!(MROPE_POS_ROW_BYTES, 12);
         assert_eq!(IDX_POOLED_PER_TOKEN_BYTES, 1_280);
-        assert_eq!(PER_TOKEN_STATE_BYTES, 47_372);
-        assert_eq!(context_bytes(32_768), 66_158_604 + 47_372 * 32_768);
-        assert_eq!(context_bytes(262_144), 66_158_604 + 47_372 * 262_144);
+        assert_eq!(per_token_state_bytes(KvFormat::F32), 47_372);
+        assert_eq!(per_token_state_bytes(KvFormat::F16), 26_892);
+        assert_eq!(context_bytes(32_768, KvFormat::F32), 66_158_604 + 47_372 * 32_768);
+        assert_eq!(context_bytes(262_144, KvFormat::F32), 66_158_604 + 47_372 * 262_144);
+        assert_eq!(context_bytes(262_144, KvFormat::F16), 66_158_604 + 26_892 * 262_144);
+    }
+
+    #[test]
+    fn f16_kv_halves_the_kv_bytes_of_the_slots_and_the_context_term() {
+        let context_term = |kv| {
+            let limits = limits_with_mtp(1 << 30, &DEFAULT_SLOT_CLASSES, false, HeadFormat::Bf16, kv).unwrap();
+            let term = limits
+                .memory
+                .mandatory
+                .iter()
+                .find(|t| t.name == "context")
+                .unwrap()
+                .bytes;
+            (term, limits)
+        };
+        let (f32_term, f32_limits) = context_term(KvFormat::F32);
+        let (f16_term, f16_limits) = context_term(KvFormat::F16);
+        // The default pool holds 2 * 32,768 + 2 * 262,144 tokens; f16 saves 20,480 bytes for each (11.25 GiB).
+        assert_eq!(f32_term, 28_222_554_160);
+        assert_eq!(f16_term, 16_142_958_640);
+        assert_eq!(f32_term - f16_term, 589_824 * 20_480);
+        for (one, two) in f32_limits.slots.iter().zip(&f16_limits.slots) {
+            assert_eq!(one.bytes - two.bytes, one.tokens * 20_480);
+        }
+        assert_eq!(f32_limits.parts[3].dtype, Dtype::F32);
+        assert_eq!(f16_limits.parts[3].dtype, Dtype::F16);
+        for (index, part) in f16_limits.parts.iter().enumerate() {
+            if index != 3 {
+                assert_eq!(part, &f32_limits.parts[index], "only part 3 follows the KV format");
+            }
+        }
+        // Rows of part 3 follow the format; the other cells parts do not.
+        assert_eq!(row_bytes(3, KvFormat::F16), Some(20_480));
+        assert_eq!(row_bytes(3, KvFormat::F32), Some(40_960));
+        assert_eq!(row_bytes(4, KvFormat::F16), Some(IDX_ROW_BYTES));
+        assert_eq!(coverage_of(3, 3 * 20_480, KvFormat::F16).end, 3);
+        assert_eq!(coverage_of(3, 3 * 40_960, KvFormat::F32).end, 3);
+        assert!(whole_read_problem(3, 0, 3, 3 * 20_480, KvFormat::F16).is_ok());
+        assert!(whole_read_problem(3, 0, 3, 3 * 40_960, KvFormat::F16).is_err());
+        assert!(whole_read_problem(3, 0, 3, 3 * 20_480, KvFormat::F32).is_err());
+        // The binding check refuses an engine whose part 3 does not have the bytes of the format.
+        let rows = |kv: KvFormat| {
+            move |part: u32, n: u32| match part {
+                3 => u64::from(n) * kv.row_bytes(),
+                4 => u64::from(n) * IDX_ROW_BYTES,
+                _ => u64::from(n) * MROPE_POS_ROW_BYTES,
+            }
+        };
+        let fixed = |part: u32| match part {
+            0 => GDN_STATE_BYTES,
+            1 => GDN_CONV_BYTES,
+            2 => PLE_CONV_BYTES,
+            5 => PLE_HIST_BYTES,
+            _ => MROPE_CURSOR_BYTES,
+        };
+        assert_eq!(parts_problem(KvFormat::F16, fixed, rows(KvFormat::F16)), None);
+        assert_eq!(parts_problem(KvFormat::F32, fixed, rows(KvFormat::F32)), None);
+        assert!(parts_problem(KvFormat::F16, fixed, rows(KvFormat::F32)).is_some());
+    }
+
+    #[test]
+    fn f16_kv_enters_the_identity_and_its_digest() {
+        let build = crate::binding::Build {
+            library_sha256: "sha256:00",
+            compiler: "clang",
+            hip: "hip",
+        };
+        let text = TextFacts {
+            tokenizer_hash: "sha256:11".to_owned(),
+            template: "t".to_owned(),
+        };
+        let id = |kv| {
+            identity_with_mtp(
+                Path::new("/m/Qwen4"),
+                4,
+                &build,
+                true,
+                "spot-sha256:22",
+                &text,
+                "",
+                false,
+                HeadFormat::Bf16,
+                kv,
+            )
+        };
+        let (f32_id, f16_id) = (id(KvFormat::F32), id(KvFormat::F16));
+        assert_eq!(f32_id.numbers["kv_f16"], "0");
+        assert_eq!(f16_id.numbers["kv_f16"], "1");
+        let setting = |i: &Identity| {
+            i.bit_settings
+                .iter()
+                .find(|b| b.name == "QWEN4_KV_F16")
+                .map(|b| (b.value.clone(), b.class))
+        };
+        assert_eq!(setting(&f32_id), Some(("0".to_owned(), BitClass::Approx)));
+        assert_eq!(setting(&f16_id), Some(("1".to_owned(), BitClass::Approx)));
+        // The store keys parked states by this digest, and quarantines a state whose digest is not the engine's.
+        assert_ne!(
+            nagaya_store::identity_digest(&f32_id),
+            nagaya_store::identity_digest(&f16_id)
+        );
     }
 
     #[test]

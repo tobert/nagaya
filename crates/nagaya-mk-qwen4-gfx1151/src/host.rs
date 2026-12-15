@@ -12,14 +12,14 @@ use std::path::Path;
 
 use rayon::prelude::*;
 
-use crate::formats::{bf16_to_f32, expand_fp8_block_f32, expand_ple_fp8_row_f32};
+use crate::formats::{bf16_to_f32, expand_fp8_block_f32, expand_ple_fp8_row_f32, f16_to_f32, kv_f16};
 use crate::ple::{PLE_EMBED_DIM, PLE_EOS, PLE_HEAD_DIM, PLE_HEADS, PleLayout};
 use crate::safetensors::{ShardedSafetensors, TensorDtype};
 use crate::spec::{
     EMBD, EXPERTS, GDN_CONV_DIM, GDN_CONV_KERNEL, GDN_HEAD_DIM, GDN_K_HEADS, GDN_LAYERS, GDN_V_HEADS, HC_COUNT, HC_DIM,
-    HC_LOWRANK, IDX_BUDGET, IDX_COMPRESS_RATIO, IDX_HEAD_DIM, IDX_HEADS, LAYERS, MOE_INTERMEDIATE, PLE_CONV_DILATION,
-    PLE_CONV_KERNEL, PLE_CONV_STATE_LEN, PLE_LAYER_INDEX_0, QSA_HEAD_DIM, QSA_HEADS, QSA_KV_HEADS, QSA_LAYERS,
-    QSA_ROPE_DIMS, SHARED_INTERMEDIATE, TOP_K, VOCAB,
+    HC_LOWRANK, IDX_BUDGET, IDX_COMPRESS_RATIO, IDX_HEAD_DIM, IDX_HEADS, KvFormat, LAYERS, MOE_INTERMEDIATE,
+    PLE_CONV_DILATION, PLE_CONV_KERNEL, PLE_CONV_STATE_LEN, PLE_LAYER_INDEX_0, QSA_HEAD_DIM, QSA_HEADS, QSA_KV_HEADS,
+    QSA_LAYERS, QSA_ROPE_DIMS, SHARED_INTERMEDIATE, TOP_K, VOCAB,
 };
 
 const PREFIX: &str = "model.language_model.";
@@ -83,6 +83,7 @@ pub struct HostModel {
     ple_layout: PleLayout,
     ple_scale_bf16: u16,
     inv_freq: [f64; (QSA_ROPE_DIMS / 2) as usize],
+    kv: KvFormat,
 }
 
 impl HostModel {
@@ -112,7 +113,14 @@ impl HostModel {
             ple_layout,
             ple_scale_bf16,
             inv_freq,
+            kv: KvFormat::F32,
         })
+    }
+
+    /// Store the K and V cells as `kv` (default `F32`). With `F16` each cell value is rounded as the device rounds it
+    /// (`formats::kv_f16`), so `HostState::kv` holds f16 values, and a value past the f16 range fails the forward.
+    pub fn set_kv_format(&mut self, kv: KvFormat) {
+        self.kv = kv;
     }
 
     /// Run `tokens` through all 40 layers, updating `state` in place, and return logits at the last position.
@@ -631,6 +639,12 @@ impl HostModel {
                 let v_src = &v_raw[(t * kvh_n + h) * hd..(t * kvh_n + h + 1) * hd];
                 let v_dst = &mut kv_row[(kvh_n + h) * hd..(kvh_n + h + 1) * hd];
                 v_dst.copy_from_slice(v_src);
+            }
+            if self.kv == KvFormat::F16 {
+                for value in &mut kv_row {
+                    let bits = kv_f16(*value).map_err(|e| format!("attention layer {qsa_idx} position {pos}: {e}"))?;
+                    *value = f16_to_f32(bits);
+                }
             }
             kv_cache.extend_from_slice(&kv_row);
 

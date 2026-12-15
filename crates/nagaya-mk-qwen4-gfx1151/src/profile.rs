@@ -20,8 +20,13 @@ use crate::stage::*;
 
 const F: u64 = 4;
 
-/// Bytes of the cells that one KV position holds: K and V for each KV head, `f32`.
-const KV_CELL_BYTES: u64 = 2 * KV_HEADS as u64 * HEAD_DIM as u64 * F;
+/// Values in one K and V cell of one attention layer (2 * 2 heads * 256).
+const KV_CELL_VALUES: u64 = 2 * KV_HEADS as u64 * HEAD_DIM as u64;
+
+/// Bytes of one K or V value: 2 for f16 cells (`QWEN4_KV_F16=1`), 4 for f32 cells.
+fn kv_value_bytes(kv_f16: u32) -> u64 {
+    if kv_f16 != 0 { 2 } else { F }
+}
 
 /// Weight bytes of an `n x k` matrix of type `kind`, with the FP8 block scales.
 pub(crate) fn weight_bytes(kind: u32, n: u32, k: u32) -> u64 {
@@ -239,8 +244,9 @@ fn one_stage(s: &Stage, group_t: &HashMap<usize, u32>, select: &HashMap<(u32, u3
             let t = u64::from(a.t);
             let kv = 2 * u64::from(KV_HEADS) * head_dim;
             let ins = heads * 2 * head_dim + kv + idx_heads * idx_dim + idx_dim;
-            let outs = 2 * heads * head_dim + idx_heads * idx_dim + kv + idx_dim;
-            bytes(F * (2 * head_dim + idx_dim), F * t * (ins + outs))
+            let outs = 2 * heads * head_dim + idx_heads * idx_dim + idx_dim;
+            let cells = kv_value_bytes(a.kv_f16) * t * KV_CELL_VALUES;
+            bytes(F * (2 * head_dim + idx_dim), F * t * (ins + outs) + cells)
         }
         ST_ATTN_POOL => {
             let a = s.asel();
@@ -276,7 +282,7 @@ fn one_stage(s: &Stage, group_t: &HashMap<usize, u32>, select: &HashMap<(u32, u3
                 (visible.min(sum), 1)
             };
             StageBytes {
-                other: cells * KV_CELL_BYTES + F * (3 * t * heads * head_dim + sum + t),
+                other: cells * KV_CELL_VALUES * kv_value_bytes(a.kv_f16) + F * (3 * t * heads * head_dim + sum + t),
                 estimate,
                 ..StageBytes::default()
             }
@@ -437,14 +443,41 @@ mod tests {
     }
 
     fn attn_pair(t: u32, p0: u32) -> Vec<StageBytes> {
+        attn_pair_kv(t, p0, 0)
+    }
+
+    fn attn_pair_kv(t: u32, p0: u32, kv_f16: u32) -> Vec<StageBytes> {
         let mut em = st(ST_ATTN_EMIT, 7);
         em.args.asel = sel_args(t, p0);
         let mut at = st(ST_ATTN_CORE, 7);
         let mut aa: AttnAttendArgs = unsafe { std::mem::zeroed() };
         aa.t = t;
         aa.max_sel = IDX_BUDGET + IDX_RATIO - 1;
+        aa.kv_f16 = kv_f16;
         at.args.aatt = aa;
         stage_bytes(&[em, at])
+    }
+
+    #[test]
+    fn f16_kv_cells_count_two_bytes_an_element() {
+        let q = 16 * 256 * 4;
+        // A cell is 2 (K, V) * 2 heads * 256 values: 4,096 bytes in f32, 2,048 bytes in f16.
+        let b = attn_pair_kv(1, 99, 1);
+        assert_eq!(b[1].other, 100 * 2048 + 3 * q + 100 * 4 + 4);
+        let b = attn_pair_kv(1, 4999, 1);
+        assert_eq!(b[1].other, 2048 * 2048 + 3 * q + 2048 * 4 + 4);
+        // The prep stage writes one cell for each token: 2 * 2 * 256 values of 2 bytes.
+        let prep = |kv_f16| {
+            let mut s = st(ST_ATTN_PREP, 3);
+            let mut a: AttnPrepArgs = unsafe { std::mem::zeroed() };
+            a.t = 3;
+            a.kv_f16 = kv_f16;
+            s.args.aprep = a;
+            one(s)
+        };
+        let (f32_prep, f16_prep) = (prep(0), prep(1));
+        assert_eq!(f32_prep.other - f16_prep.other, 3 * 1024 * 2);
+        assert_eq!(f32_prep.weight, f16_prep.weight);
     }
 
     #[test]

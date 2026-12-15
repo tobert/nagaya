@@ -7,7 +7,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use nagaya_abi::{Engine, Identity, Limits};
-use nagaya_mk_qwen4_gfx1151::{DEFAULT_SLOT_CLASSES, HeadFormat, Qwen4Error, Qwen4ErrorKind, Qwen4Paths, SlotClass};
+use nagaya_mk_qwen4_gfx1151::{
+    DEFAULT_SLOT_CLASSES, HeadFormat, KvFormat, Qwen4Error, Qwen4ErrorKind, Qwen4Paths, SlotClass,
+};
 
 use crate::admission::{Factory, GroupDevice, OpenError, OpenErrorKind, PlanError};
 use crate::serving::{OpenedFamily, ServedName};
@@ -38,20 +40,26 @@ pub struct Qwen4Config {
     /// `lm_head` storage the engine opens with: `QWEN4_HEAD8` of this process (`nagaya_mk_qwen4_gfx1151::head_format`).
     /// The weight arena and the `"mtp"` term depend on it.
     pub head: HeadFormat,
+    /// Storage of the attention K and V cells the engine opens with: `QWEN4_KV_F16` of this process
+    /// (`nagaya_mk_qwen4_gfx1151::kv_format`). The slot bytes and the `"context"` term depend on it.
+    pub kv: KvFormat,
 }
 
 impl Qwen4Config {
     /// Parse `[engines.config]` for `mk-qwen4-gfx1151`, refusing unknown keys or invalid slot shapes, with the
-    /// `lm_head` storage that `QWEN4_HEAD8` in the environment selects (refused when it is not `0` or `1`).
+    /// `lm_head` storage that `QWEN4_HEAD8` and the K and V storage that `QWEN4_KV_F16` in the environment select
+    /// (each refused when it is not `0` or `1`).
     pub fn parse(config: &toml::Table) -> Result<Self, PlanError> {
-        let head = nagaya_mk_qwen4_gfx1151::head_format().map_err(|e| PlanError {
+        let knob = |e: Qwen4Error| PlanError {
             message: e.message().to_owned(),
-        })?;
-        Self::parse_with_head(config, head)
+        };
+        let head = nagaya_mk_qwen4_gfx1151::head_format().map_err(knob)?;
+        let kv = nagaya_mk_qwen4_gfx1151::kv_format().map_err(knob)?;
+        Self::parse_with(config, head, kv)
     }
 
-    /// `parse` with an explicit `lm_head` storage `head`.
-    pub fn parse_with_head(config: &toml::Table, head: HeadFormat) -> Result<Self, PlanError> {
+    /// `parse` with an explicit `lm_head` storage `head` and K and V storage `kv`.
+    pub fn parse_with(config: &toml::Table, head: HeadFormat, kv: KvFormat) -> Result<Self, PlanError> {
         let fail = |message: String| PlanError { message };
         for key in config.keys() {
             if !matches!(key.as_str(), WEIGHTS_KEY | MODEL_DIR_KEY | SLOTS_KEY | MTP_KEY) {
@@ -106,6 +114,7 @@ impl Qwen4Config {
             slots,
             mtp,
             head,
+            kv,
         })
     }
 
@@ -188,7 +197,7 @@ pub fn plan(config: &toml::Table, devices: &[GroupDevice]) -> Result<Limits, Pla
     paths.validate().map_err(|e| PlanError {
         message: e.message().to_owned(),
     })?;
-    nagaya_mk_qwen4_gfx1151::plan_with_mtp(parsed.weights_bytes, &parsed.slots, parsed.mtp, parsed.head)
+    nagaya_mk_qwen4_gfx1151::plan_with_mtp(parsed.weights_bytes, &parsed.slots, parsed.mtp, parsed.head, parsed.kv)
         .map_err(|message| PlanError { message })
 }
 
@@ -214,12 +223,17 @@ impl Factory for Qwen4Factory {
             kind: OpenErrorKind::Other,
             message: e.message,
         })?;
-        let planned =
-            nagaya_mk_qwen4_gfx1151::plan_with_mtp(parsed.weights_bytes, &parsed.slots, parsed.mtp, parsed.head)
-                .map_err(|message| OpenError {
-                    kind: OpenErrorKind::Other,
-                    message,
-                })?;
+        let planned = nagaya_mk_qwen4_gfx1151::plan_with_mtp(
+            parsed.weights_bytes,
+            &parsed.slots,
+            parsed.mtp,
+            parsed.head,
+            parsed.kv,
+        )
+        .map_err(|message| OpenError {
+            kind: OpenErrorKind::Other,
+            message,
+        })?;
         let engine = nagaya_mk_qwen4_gfx1151::open_with_mtp(
             &paths,
             &parsed.slots,
@@ -278,9 +292,14 @@ impl Factory for Qwen4Factory {
         let parsed = Qwen4Config::parse(config)?;
         check_planned_weights(parsed.weights_bytes, parsed.head).map_err(|e| PlanError { message: e.message })?;
         let paths = parsed.paths()?;
-        let planned =
-            nagaya_mk_qwen4_gfx1151::plan_with_mtp(parsed.weights_bytes, &parsed.slots, parsed.mtp, parsed.head)
-                .map_err(|message| PlanError { message })?;
+        let planned = nagaya_mk_qwen4_gfx1151::plan_with_mtp(
+            parsed.weights_bytes,
+            &parsed.slots,
+            parsed.mtp,
+            parsed.head,
+            parsed.kv,
+        )
+        .map_err(|message| PlanError { message })?;
         let (identity, limits) = nagaya_mk_qwen4_gfx1151::describe_with_mtp(
             &paths,
             &parsed.slots,
@@ -489,8 +508,8 @@ mod tests {
     #[test]
     fn planning_follows_the_head_format_of_qwen4_head8() {
         let config: toml::Table = toml::from_str("mtp = true").unwrap();
-        let bf16 = Qwen4Config::parse_with_head(&config, HeadFormat::Bf16).unwrap();
-        let int8 = Qwen4Config::parse_with_head(&config, HeadFormat::Int8G128).unwrap();
+        let bf16 = Qwen4Config::parse_with(&config, HeadFormat::Bf16, KvFormat::F32).unwrap();
+        let int8 = Qwen4Config::parse_with(&config, HeadFormat::Int8G128, KvFormat::F32).unwrap();
         assert_eq!(bf16.head, HeadFormat::Bf16);
         assert_eq!(int8.head, HeadFormat::Int8G128);
         // The default weight arena is the one the engine loads for that head: 1017 MB BF16 against 516.5 MB int8.
@@ -510,8 +529,9 @@ mod tests {
         assert_eq!(wrong.kind, OpenErrorKind::PartSize);
 
         // With the int8 head, MTP drafts share it: the "mtp" term has no draft head of its own.
-        let plan =
-            |c: &Qwen4Config| nagaya_mk_qwen4_gfx1151::plan_with_mtp(c.weights_bytes, &c.slots, c.mtp, c.head).unwrap();
+        let plan = |c: &Qwen4Config| {
+            nagaya_mk_qwen4_gfx1151::plan_with_mtp(c.weights_bytes, &c.slots, c.mtp, c.head, c.kv).unwrap()
+        };
         let (lb, li) = (plan(&bf16), plan(&int8));
         assert_eq!(weights_term(&li), int8.weights_bytes);
         assert_eq!(weights_term(&lb), bf16.weights_bytes);
@@ -520,5 +540,37 @@ mod tests {
             nagaya_mk_qwen4_gfx1151::planned_mtp_arena_bytes(HeadFormat::Bf16)
                 - nagaya_mk_qwen4_gfx1151::planned_mtp_arena_bytes(HeadFormat::Int8G128)
         );
+    }
+
+    fn context_term(limits: &Limits) -> u64 {
+        limits
+            .memory
+            .mandatory
+            .iter()
+            .find(|t| t.name == "context")
+            .unwrap()
+            .bytes
+    }
+
+    #[test]
+    fn planning_follows_the_kv_format_of_qwen4_kv_f16() {
+        let config: toml::Table = toml::from_str("mtp = true").unwrap();
+        let f32_kv = Qwen4Config::parse_with(&config, HeadFormat::Int8G128, KvFormat::F32).unwrap();
+        let f16_kv = Qwen4Config::parse_with(&config, HeadFormat::Int8G128, KvFormat::F16).unwrap();
+        assert_eq!(f32_kv.kv, KvFormat::F32);
+        assert_eq!(f16_kv.kv, KvFormat::F16);
+        // The weights do not depend on the KV format.
+        assert_eq!(f32_kv.weights_bytes, f16_kv.weights_bytes);
+        let plan = |c: &Qwen4Config| {
+            nagaya_mk_qwen4_gfx1151::plan_with_mtp(c.weights_bytes, &c.slots, c.mtp, c.head, c.kv).unwrap()
+        };
+        let (l32, l16) = (plan(&f32_kv), plan(&f16_kv));
+        // The default pool holds 589,824 tokens; f16 cells save 20,480 bytes for each, 11.25 GiB in all. The MTP
+        // drafter keeps f32 cells, so its term does not change.
+        assert_eq!(context_term(&l32) - context_term(&l16), 589_824 * 20_480);
+        assert_eq!(mtp_term(&l32), mtp_term(&l16));
+        assert_eq!(weights_term(&l32), weights_term(&l16));
+        assert_eq!(l32.parts[3].dtype, nagaya_abi::Dtype::F32);
+        assert_eq!(l16.parts[3].dtype, nagaya_abi::Dtype::F16);
     }
 }

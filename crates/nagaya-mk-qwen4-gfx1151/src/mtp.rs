@@ -244,6 +244,9 @@ impl MtpSlotState {
             poisoned: false,
             mrope_pos: std::ptr::null_mut(),
             mrope_cursor: 0,
+            // The drafter keeps f32 K and V with either `QWEN4_KV_F16`: its cells never reach an output row
+            // (`rows_exact`), and `mtp_slot_bytes` sizes them as f32.
+            kv_f16: 0,
         });
 
         Ok(Self {

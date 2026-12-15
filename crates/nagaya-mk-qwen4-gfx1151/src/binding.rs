@@ -4,6 +4,7 @@
 
 use std::ffi::{c_char, c_int, c_void};
 
+use crate::spec::KvFormat;
 use crate::stage::{Stage, StageBytes};
 
 #[repr(C)]
@@ -39,14 +40,16 @@ pub(crate) type LaunchEach = unsafe extern "C" fn(*mut c_void, *const Stage, u32
 pub(crate) type ControlApply = unsafe extern "C" fn(*mut f32, u32, *const f32, f32, u32, f32);
 pub(crate) type MaxCoopGrid = unsafe extern "C" fn() -> i32;
 pub(crate) type StatusName = unsafe extern "C" fn(u32) -> *const c_char;
-pub(crate) type CtxNew = unsafe extern "C" fn(*mut c_void, u32) -> *mut c_void;
+/// Engine, capacity in tokens, and the storage of the K and V cells.
+pub(crate) type CtxNew = unsafe fn(*mut c_void, u32, KvFormat) -> *mut c_void;
 pub(crate) type CtxFree = unsafe extern "C" fn(*mut c_void, *mut c_void);
 pub(crate) type CtxN = unsafe extern "C" fn(*mut c_void) -> u32;
 pub(crate) type CtxMax = unsafe extern "C" fn(*mut c_void) -> u32;
 pub(crate) type CtxOwnsKv = unsafe extern "C" fn(*mut c_void) -> bool;
 pub(crate) type CtxPoisoned = unsafe extern "C" fn(*mut c_void) -> bool;
 pub(crate) type StateBytes = unsafe extern "C" fn(u32) -> u64;
-pub(crate) type PartBytes = unsafe extern "C" fn(u32, u32) -> u64;
+/// Part, token count, and the storage of the K and V cells (part 3).
+pub(crate) type PartBytes = unsafe fn(u32, u32, KvFormat) -> u64;
 pub(crate) type StateRead = unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut c_void);
 pub(crate) type StateWrite = unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *const c_void);
 pub(crate) type CellsWrite = unsafe extern "C" fn(*mut c_void, *mut c_void, u32, u32, *const c_void);
@@ -170,6 +173,32 @@ mod linked {
         );
         pub(super) fn qwen4_max_coop_grid() -> i32;
         pub(super) fn qwen4_fp8_expand_check(out: *mut u16) -> c_int;
+        pub(super) fn qwen4_kv_f16_convert_check(x: *const f32, n: u32, bits: *mut u16, wide: *mut u32) -> c_int;
+        pub(super) fn qwen4_kv_f16_prep_check(
+            t: u32,
+            p0: u32,
+            k_raw: *const f32,
+            v_raw: *const f32,
+            k_gamma: *const f32,
+            inv_freq: *const f32,
+            cells32: *mut f32,
+            cells16: *mut u16,
+            grid: u32,
+        ) -> c_int;
+        pub(super) fn qwen4_kv_f16_attend_check(
+            t: u32,
+            cells: u32,
+            cells32: *const f32,
+            cells16: *const u16,
+            q: *const f32,
+            gate: *const f32,
+            sel: *const i32,
+            sel_count: *const u32,
+            max_sel: u32,
+            out32: *mut f32,
+            out16: *mut f32,
+            grid: u32,
+        ) -> c_int;
         pub(super) fn qwen4_mm_int8_check(
             codes: *const u8,
             scales: *const u16,
@@ -335,6 +364,130 @@ pub(crate) fn mm_int8_check(codes: &[u8], scales: &[u16], x: &[f32], grid: u32) 
         ));
     }
     Ok(y)
+}
+
+/// Values in one K and V cell of one attention layer: `[2 (K, V)][2 heads][256]`.
+const KV_CELL: usize = 1024;
+
+fn hip_check(rc: c_int, what: &str) -> Result<(), String> {
+    if rc != 0 {
+        return Err(format!(
+            "{what} failed with HIP error {rc}; check that a gfx1151 GPU is free"
+        ));
+    }
+    Ok(())
+}
+
+/// Runs the conversions of the f16 K and V cells on the GPU: the f16 bits that the prep stage stores for each value
+/// of `x` (at most 65,536), and the f32 bits that the attend stage reads for each of the 65,536 f16 codes.
+#[cfg(feature = "hip")]
+pub(crate) fn kv_f16_convert_check(x: &[f32]) -> Result<(Vec<u16>, Vec<u32>), String> {
+    if x.len() > 65_536 {
+        return Err(format!("kv_f16_convert_check: at most 65536 values; got {}", x.len()));
+    }
+    let mut bits = vec![0u16; x.len()];
+    let mut wide = vec![0u32; 65_536];
+    let rc =
+        unsafe { linked::qwen4_kv_f16_convert_check(x.as_ptr(), x.len() as u32, bits.as_mut_ptr(), wide.as_mut_ptr()) };
+    hip_check(rc, "qwen4_kv_f16_convert_check")?;
+    Ok((bits, wide))
+}
+
+/// Runs `op_attn_prep` of one layer on the GPU for `t` tokens from position `p0`, into f32 cells and into f16 cells.
+/// `k_raw` and `v_raw` are `[t, 512]`, `k_gamma` `[256]`, `inv_freq` `[32]`. Returns the cells `[p0 + t, 1024]` of
+/// both runs (f32 values, f16 bits).
+#[cfg(feature = "hip")]
+pub(crate) fn kv_f16_prep_check(
+    p0: u32,
+    k_raw: &[f32],
+    v_raw: &[f32],
+    k_gamma: &[f32],
+    inv_freq: &[f32],
+    grid: u32,
+) -> Result<(Vec<f32>, Vec<u16>), String> {
+    let t = k_raw.len() / 512;
+    if t == 0 || k_raw.len() != t * 512 || v_raw.len() != t * 512 || k_gamma.len() != 256 || inv_freq.len() != 32 {
+        return Err(format!(
+            "kv_f16_prep_check: want k_raw and v_raw [t, 512] with t > 0, k_gamma [256], inv_freq [32]; got {}, {},              {}, {}",
+            k_raw.len(),
+            v_raw.len(),
+            k_gamma.len(),
+            inv_freq.len()
+        ));
+    }
+    let cells = (p0 as usize + t) * KV_CELL;
+    let mut cells32 = vec![0.0f32; cells];
+    let mut cells16 = vec![0u16; cells];
+    let rc = unsafe {
+        linked::qwen4_kv_f16_prep_check(
+            t as u32,
+            p0,
+            k_raw.as_ptr(),
+            v_raw.as_ptr(),
+            k_gamma.as_ptr(),
+            inv_freq.as_ptr(),
+            cells32.as_mut_ptr(),
+            cells16.as_mut_ptr(),
+            grid,
+        )
+    };
+    hip_check(rc, "qwen4_kv_f16_prep_check")?;
+    Ok((cells32, cells16))
+}
+
+/// Runs `op_attn_attend` of one layer on the GPU on f32 cells and on f16 cells (`[cells, 1024]` each): token `i` of
+/// `q` and `gate` (`[t, 4096]`) attends to `sel[i * max_sel ..]` (first `sel_count[i]` entries). Returns the outputs
+/// `[t, 4096]` of both runs.
+#[cfg(feature = "hip")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn kv_f16_attend_check(
+    cells32: &[f32],
+    cells16: &[u16],
+    q: &[f32],
+    gate: &[f32],
+    sel: &[i32],
+    sel_count: &[u32],
+    max_sel: u32,
+    grid: u32,
+) -> Result<(Vec<f32>, Vec<f32>), String> {
+    let cells = cells32.len() / KV_CELL;
+    let t = sel_count.len();
+    let rows = t * 4096;
+    if cells == 0
+        || cells32.len() != cells * KV_CELL
+        || cells16.len() != cells32.len()
+        || t == 0
+        || q.len() != rows
+        || gate.len() != rows
+        || sel.len() != t * max_sel as usize
+        || sel_count.iter().any(|&n| n == 0 || n > max_sel)
+        || sel.iter().any(|&c| c < -1 || c >= cells as i32)
+    {
+        return Err(
+            "kv_f16_attend_check: want cells [c, 1024] of both formats, q and gate [t, 4096], sel [t, max_sel] of              cells, and 1..=max_sel selected cells for each token"
+                .to_owned(),
+        );
+    }
+    let mut out32 = vec![0.0f32; rows];
+    let mut out16 = vec![0.0f32; rows];
+    let rc = unsafe {
+        linked::qwen4_kv_f16_attend_check(
+            t as u32,
+            cells as u32,
+            cells32.as_ptr(),
+            cells16.as_ptr(),
+            q.as_ptr(),
+            gate.as_ptr(),
+            sel.as_ptr(),
+            sel_count.as_ptr(),
+            max_sel,
+            out32.as_mut_ptr(),
+            out16.as_mut_ptr(),
+            grid,
+        )
+    };
+    hip_check(rc, "qwen4_kv_f16_attend_check")?;
+    Ok((out32, out16))
 }
 
 #[cfg(not(feature = "hip"))]

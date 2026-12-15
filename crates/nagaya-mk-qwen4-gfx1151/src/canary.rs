@@ -55,7 +55,7 @@ pub enum CanaryCheck {
     Measure,
 }
 
-/// Key of a canary record: checkpoint spot digest, `QWEN4_FAST_MM` and `QWEN4_HEAD8`.
+/// Key of a canary record: checkpoint spot digest, `QWEN4_FAST_MM`, `QWEN4_HEAD8` and `QWEN4_KV_F16`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Key {
     /// Checkpoint digest with `spot-sha256:` prefix.
@@ -64,15 +64,18 @@ pub struct Key {
     pub fast_mm: bool,
     /// Value of `QWEN4_HEAD8`: true for `1` (`int8 g128` `lm_head`), false when unset or `0` (BF16 `lm_head`).
     pub head8: bool,
+    /// Value of `QWEN4_KV_F16`: true for `1` (`f16` K and V cells), false when unset or `0` (`f32` cells).
+    pub kv_f16: bool,
 }
 
 impl Key {
     pub fn describe(&self) -> String {
         format!(
-            "checkpoint {}, QWEN4_FAST_MM={}, QWEN4_HEAD8={}",
+            "checkpoint {}, QWEN4_FAST_MM={}, QWEN4_HEAD8={}, QWEN4_KV_F16={}",
             self.checkpoint,
             u8::from(self.fast_mm),
-            u8::from(self.head8)
+            u8::from(self.head8),
+            u8::from(self.kv_f16)
         )
     }
 }
@@ -81,6 +84,7 @@ struct Record {
     checkpoint: &'static str,
     fast_mm: bool,
     head8: bool,
+    kv_f16: bool,
     canary_hash: &'static str,
 }
 
@@ -94,12 +98,14 @@ const RECORDS: &[Record] = &[
         checkpoint: "spot-sha256:c585fe85eb9b58de4e39459992cc798854afccfcba6ebd03348d7596df457b85",
         fast_mm: true,
         head8: false,
+        kv_f16: false,
         canary_hash: "6d91830c138c55ed236d26683d0879d9f8eee711e71596867602a1cae3bc3055",
     },
     Record {
         checkpoint: "spot-sha256:c585fe85eb9b58de4e39459992cc798854afccfcba6ebd03348d7596df457b85",
         fast_mm: false,
         head8: false,
+        kv_f16: false,
         canary_hash: "89512c1c9720c493ff041ab00525a9c761dfbe14a843690e4549dd16f12c1c8a",
     },
     // QWEN4_HEAD8=1: int8 g128 lm_head (measured on gfx1151 by two processes, 2026-12-14).
@@ -107,7 +113,24 @@ const RECORDS: &[Record] = &[
         checkpoint: "spot-sha256:c585fe85eb9b58de4e39459992cc798854afccfcba6ebd03348d7596df457b85",
         fast_mm: true,
         head8: true,
+        kv_f16: false,
         canary_hash: "f0c9bc9adbea4a222b3fd4005aa2fb973c48070b91fbbf6bb9f9b1baed4a8f61",
+    },
+    // QWEN4_KV_F16=1: f16 K and V cells, with the BF16 and with the int8 g128 lm_head (measured on gfx1151 by two
+    // processes each, 2026-12-15).
+    Record {
+        checkpoint: "spot-sha256:c585fe85eb9b58de4e39459992cc798854afccfcba6ebd03348d7596df457b85",
+        fast_mm: true,
+        head8: false,
+        kv_f16: true,
+        canary_hash: "162e1d86b52d4259d32a7d7ba090b63b0f472b7b94f51e97a61ab8ad8da5f504",
+    },
+    Record {
+        checkpoint: "spot-sha256:c585fe85eb9b58de4e39459992cc798854afccfcba6ebd03348d7596df457b85",
+        fast_mm: true,
+        head8: true,
+        kv_f16: true,
+        canary_hash: "637c87e768c76a1ba1558b36f27ac29704b483e55ba683044d8d4c035624c82e",
     },
 ];
 
@@ -119,7 +142,12 @@ pub fn record(key: &Key) -> Option<&'static str> {
 fn lookup(table: &[Record], key: &Key) -> Option<&'static str> {
     table
         .iter()
-        .find(|line| line.checkpoint == key.checkpoint && line.fast_mm == key.fast_mm && line.head8 == key.head8)
+        .find(|line| {
+            line.checkpoint == key.checkpoint
+                && line.fast_mm == key.fast_mm
+                && line.head8 == key.head8
+                && line.kv_f16 == key.kv_f16
+        })
         .map(|line| line.canary_hash)
 }
 
@@ -177,10 +205,11 @@ pub fn verify(check: CanaryCheck, key: &Key, run: &Result<Report, String>) -> Re
 /// Format a `Record` entry line ready to paste into `RECORDS`.
 pub fn table_line(key: &Key, hash: &[u8; 32]) -> String {
     format!(
-        "Record {{ checkpoint: \"{}\", fast_mm: {}, head8: {}, canary_hash: \"{}\" }}",
+        "Record {{ checkpoint: \"{}\", fast_mm: {}, head8: {}, kv_f16: {}, canary_hash: \"{}\" }}",
         key.checkpoint,
         key.fast_mm,
         key.head8,
+        key.kv_f16,
         hex(hash)
     )
 }
@@ -478,11 +507,13 @@ mod tests {
             checkpoint: "spot-sha256:c585fe85eb9b58de4e39459992cc798854afccfcba6ebd03348d7596df457b85".to_owned(),
             fast_mm: true,
             head8: false,
+            kv_f16: false,
         };
         let recorded_exact = Key {
             checkpoint: recorded_fast.checkpoint.clone(),
             fast_mm: false,
             head8: false,
+            kv_f16: false,
         };
         // The BF16 head records do not stand for the int8 head: its bits differ.
         let head8 = Key {
@@ -494,7 +525,24 @@ mod tests {
             record(&head8),
             Some("f0c9bc9adbea4a222b3fd4005aa2fb973c48070b91fbbf6bb9f9b1baed4a8f61")
         );
-        assert!(head8.describe().ends_with("QWEN4_HEAD8=1"));
+        assert!(head8.describe().ends_with("QWEN4_HEAD8=1, QWEN4_KV_F16=0"));
+        // The f32 cache records do not stand for the f16 cache: its bits differ.
+        for base in [&recorded_fast, &head8] {
+            let kv_f16 = Key {
+                kv_f16: true,
+                ..base.clone()
+            };
+            assert_ne!(record(&kv_f16), record(base));
+            assert!(kv_f16.describe().ends_with("QWEN4_KV_F16=1"));
+        }
+        let kv_f16 = Key {
+            kv_f16: true,
+            ..recorded_fast.clone()
+        };
+        assert_eq!(
+            record(&kv_f16),
+            Some("162e1d86b52d4259d32a7d7ba090b63b0f472b7b94f51e97a61ab8ad8da5f504")
+        );
         assert_eq!(
             record(&recorded_fast),
             Some("6d91830c138c55ed236d26683d0879d9f8eee711e71596867602a1cae3bc3055")
@@ -511,12 +559,13 @@ mod tests {
             checkpoint: "spot-sha256:abc".to_owned(),
             fast_mm: true,
             head8: false,
+            kv_f16: false,
         };
         let line = table_line(&key, &[0xab; 32]);
         assert_eq!(
             line,
             format!(
-                "Record {{ checkpoint: \"spot-sha256:abc\", fast_mm: true, head8: false, canary_hash: \"{}\" }}",
+                "Record {{ checkpoint: \"spot-sha256:abc\", fast_mm: true, head8: false, kv_f16: false, canary_hash: \"{}\" }}",
                 "ab".repeat(32)
             )
         );

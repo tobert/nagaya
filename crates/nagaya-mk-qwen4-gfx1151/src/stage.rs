@@ -274,9 +274,13 @@ pub(crate) struct AttnPrepArgs {
     pub q_out: *mut f32,
     pub gate_out: *mut f32,
     pub iq_out: *mut f32,
+    /// Base of the K and V cells of this layer: `f32` values, or `f16` values when `kv_f16` is 1.
     pub kv_cache: *mut f32,
     pub ik_cache: *mut f32,
     pub mrope_pos: *const u32,
+    /// 1 when `kv_cache` holds `f16` values (`QWEN4_KV_F16=1`): the stage rounds K and V to nearest even and traps
+    /// on a value past the f16 range. 0 for `f32` values.
+    pub kv_f16: u32,
 }
 
 #[repr(C)]
@@ -313,6 +317,8 @@ pub(crate) struct AttnAttendArgs {
     pub t: u32,
     pub max_sel: u32,
     pub attn_out: *mut f32,
+    /// 1 when `kv_cache` holds `f16` values (`QWEN4_KV_F16=1`), 0 for `f32` values.
+    pub kv_f16: u32,
 }
 
 #[repr(C)]

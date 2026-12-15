@@ -48,7 +48,8 @@ enum Status : uint32_t {
   kTrapAttnSelect,    // attention selection: NaN/negative block score or emission mismatch
   kTrapAttnNoSel,     // attention attend: token with no selected cells
   kTrapBadOp,         // dispatcher default: unknown op or weight type
-  kTrapLast = kTrapBadOp,
+  kTrapKvRange,       // attention prep: a K or V value past the f16 range of the f16 cache (QWEN4_KV_F16=1)
+  kTrapLast = kTrapKvRange,
 };
 constexpr uint32_t kTrapFirst = kTrapActRange;
 const char *status_name(uint32_t s);  // async-signal-safe
