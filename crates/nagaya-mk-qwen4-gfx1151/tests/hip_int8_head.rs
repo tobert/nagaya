@@ -32,7 +32,7 @@ fn int8_head_matmul_matches_host_model_bits_for_every_token_count() {
             if i % 97 == 0 {
                 (r % 0x3FF + 1) as u16
             } else {
-                ((r >> 10) % 16 + 1) as u16 * 0x400 | (r & 0x3FF) as u16
+                (((r >> 10) % 16 + 1) as u16 * 0x400) | (r & 0x3FF) as u16
             }
         })
         .collect();
