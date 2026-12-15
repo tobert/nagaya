@@ -77,10 +77,15 @@ fn score_bytes(a: &AttnSelectArgs) -> StageBytes {
     bytes(weight, keys + F * t * idx_heads * idx_dim + F * scores)
 }
 
-/// Bytes of `attn_select_emit`: the scores in, the selection and its count out.
+/// Bytes of `attn_select_emit`: the scores in, the selection and its count out. A token that selects every block
+/// (the dense branch) reads no score.
 fn emit_bytes(a: &AttnSelectArgs) -> StageBytes {
     let t = u64::from(a.t);
-    let scores: u64 = (0..a.t).map(|tok| scored_blocks(a, tok)).sum();
+    let block_topk = u64::from(a.budget) / u64::from(a.ratio);
+    let scores: u64 = (0..a.t)
+        .map(|tok| scored_blocks(a, tok))
+        .filter(|&nb| nb > block_topk)
+        .sum();
     bytes(0, F * scores + F * t * u64::from(a.max_sel) + F * t)
 }
 
@@ -451,8 +456,14 @@ mod tests {
         assert_eq!(b[1].estimate, 0);
         assert_eq!(
             b[0].other,
-            25 * 4 + 2051 * 4 + 4,
-            "scores read, sel and sel_count written"
+            2051 * 4 + 4,
+            "dense: no score is read; sel and sel_count written"
+        );
+        let b = attn_pair(1, 4999);
+        assert_eq!(
+            b[0].other,
+            1250 * 4 + 2051 * 4 + 4,
+            "sparse: scores read, sel and sel_count written"
         );
         // Sparse: 512 blocks of 4 cells and no tail at position 4999.
         let b = attn_pair(1, 4999);

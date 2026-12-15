@@ -1083,6 +1083,8 @@ __device__ __attribute__((always_inline)) inline void mm_wmma_fp8_moe_item(const
   _Float16 *xs = reinterpret_cast<_Float16 *>(lds_arena());
   const uint32_t units = a.k / 32;
   const uint32_t k_blocks = a.k / 128;
+  // The lookahead copies `nblk` after each block; with one block nothing loads it.
+  if (kBlockAhead && k_blocks < 2) QWEN4_HIP_TRAP(kTrapBadArgs, kTrapFileMm);
   uint4 blk[kFp8ChunkUnits], nblk[kFp8ChunkUnits];
   if constexpr (kBlockAhead) {
 #pragma unroll
