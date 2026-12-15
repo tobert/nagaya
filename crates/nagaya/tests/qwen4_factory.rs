@@ -7,7 +7,7 @@ use nagaya::admission::{Factory, GroupDevice, OpenErrorKind};
 use nagaya::qwen4::{self, Qwen4Config, Qwen4Factory};
 use nagaya::serving::FamilyRegistry;
 use nagaya_abi::Limits;
-use nagaya_mk_qwen4_gfx1151::{DEFAULT_SLOT_CLASSES, Qwen4Error, SlotClass};
+use nagaya_mk_qwen4_gfx1151::{DEFAULT_SLOT_CLASSES, HeadFormat, Qwen4Error, SlotClass};
 
 fn table(src: &str) -> toml::Table {
     src.parse().expect("valid TOML table")
@@ -27,7 +27,12 @@ fn config_parse_defaults_and_custom_slots_work() {
     let empty = Qwen4Config::parse(&table("")).expect("empty config uses defaults");
     assert_eq!(empty.model_dir, None);
     assert_eq!(empty.weights_bytes, 37_876_834_304);
-    assert_eq!(empty.weights_bytes, nagaya_mk_qwen4_gfx1151::planned_arena_bytes());
+    assert_eq!(
+        empty.weights_bytes,
+        nagaya_mk_qwen4_gfx1151::planned_arena_bytes(HeadFormat::Bf16)
+    );
+    // QWEN4_HEAD8 is unset in the test environment: the BF16 head.
+    assert_eq!(empty.head, HeadFormat::Bf16);
     assert_eq!(empty.slots, DEFAULT_SLOT_CLASSES);
     assert!(!empty.mtp);
 
@@ -82,9 +87,10 @@ fn config_parse_refuses_unknown_keys_and_bad_slots() {
     assert!(err.message.contains("boolean"), "{err}");
 
     let limits_mtp = nagaya_mk_qwen4_gfx1151::plan_with_mtp(
-        nagaya_mk_qwen4_gfx1151::planned_arena_bytes(),
+        nagaya_mk_qwen4_gfx1151::planned_arena_bytes(HeadFormat::Bf16),
         &DEFAULT_SLOT_CLASSES,
         true,
+        HeadFormat::Bf16,
     )
     .expect("plan_with_mtp");
     limits_mtp.check().expect("MTP limits ABI check");
@@ -132,9 +138,11 @@ fn open_error_and_weights_problem_map_error_kinds_correctly() {
     assert_eq!(other.message, "io error");
 
     let limits_with_weights = |bytes: Option<u64>| -> Limits {
-        let mut limits =
-            nagaya_mk_qwen4_gfx1151::plan(nagaya_mk_qwen4_gfx1151::planned_arena_bytes(), &DEFAULT_SLOT_CLASSES)
-                .expect("plan");
+        let mut limits = nagaya_mk_qwen4_gfx1151::plan(
+            nagaya_mk_qwen4_gfx1151::planned_arena_bytes(HeadFormat::Bf16),
+            &DEFAULT_SLOT_CLASSES,
+        )
+        .expect("plan");
         match bytes {
             Some(b) => {
                 limits
@@ -182,8 +190,11 @@ fn family_registry_compiles_in_qwen4_and_refuses_unknown_family_keys() {
         canary_hash: String::new(),
         build: Default::default(),
     };
-    let limits = nagaya_mk_qwen4_gfx1151::plan(nagaya_mk_qwen4_gfx1151::planned_arena_bytes(), &DEFAULT_SLOT_CLASSES)
-        .expect("plan");
+    let limits = nagaya_mk_qwen4_gfx1151::plan(
+        nagaya_mk_qwen4_gfx1151::planned_arena_bytes(HeadFormat::Bf16),
+        &DEFAULT_SLOT_CLASSES,
+    )
+    .expect("plan");
     let opened = nagaya::process::OpenedEngine {
         name: "qwen4".to_owned(),
         thread: std::thread::current().id(),

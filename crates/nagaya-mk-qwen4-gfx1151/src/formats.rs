@@ -335,9 +335,11 @@ pub fn quantize_bf16_int8_g128(
     check_len("int8 codes", codes.len(), rows * cols)?;
     check_len("int8 f16 scales", scales.len(), rows * cols / INT8_GROUP)?;
     let groups = src
-        .chunks_exact(2 * INT8_GROUP)
-        .zip(codes.chunks_exact_mut(INT8_GROUP))
-        .zip(scales.iter_mut());
+        .as_chunks::<{ 2 * INT8_GROUP }>()
+        .0
+        .iter()
+        .zip(codes.as_chunks_mut::<INT8_GROUP>().0)
+        .zip(scales);
     for ((group, out), scale) in groups {
         let mut w = [0.0f32; INT8_GROUP];
         for (v, b) in w.iter_mut().zip(group.as_chunks::<2>().0) {
