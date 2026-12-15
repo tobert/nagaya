@@ -30,6 +30,8 @@ pub enum FormatError {
     ScaleRange,
     /// A value to quantize is NaN or infinite.
     NonFiniteValue,
+    /// A K or V value of the attention cache rounds past the f16 range (`|x| >= 65520`), or is NaN or infinite.
+    KvRange,
     /// Slice length does not match matrix/block dimensions.
     Length {
         what: &'static str,
@@ -52,6 +54,11 @@ impl fmt::Display for FormatError {
             Self::NonFiniteValue => write!(
                 f,
                 "a weight to quantize to E4M3 is NaN or infinite; the checkpoint is damaged. Re-download the affected shard."
+            ),
+            Self::KvRange => write!(
+                f,
+                "a K or V value of the attention cache is NaN, infinite or at least 65520 in magnitude, past the range \
+                 of the f16 cache (QWEN4_KV_F16=1); the f16 cache cannot hold it. Run with QWEN4_KV_F16=0."
             ),
             Self::DimensionOverflow => write!(f, "FP8 matrix dimensions overflow usize; cannot compute element count."),
             Self::ScaleRange => write!(
@@ -285,6 +292,60 @@ pub fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits(sign | mag)
 }
 
+/// Round `value` to IEEE binary16 bits, to nearest with ties to even, as the device converts (`v_cvt_f16_f32` in the
+/// default mode). Values that round past 65504 (`|value| >= 65520`) give infinity, f16 subnormals are kept, and NaN
+/// gives a quiet NaN.
+pub fn f32_to_f16_rne(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let man = bits & 0x7F_FFFF;
+    if exp == 0xFF {
+        return sign | 0x7C00 | if man != 0 { 0x200 | (man >> 13) as u16 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7C00;
+    }
+    // Keep `shift` low bits of the 24-bit significand `m`, and round on the bits that go.
+    let round = |m: u32, shift: u32| -> u32 {
+        let kept = m >> shift;
+        let rest = m & ((1 << shift) - 1);
+        let half = 1 << (shift - 1);
+        kept + u32::from(rest > half || (rest == half && kept & 1 == 1))
+    };
+    if e <= 0 {
+        // f16 subnormal (step 2^-24) or zero. A carry into 0x0400 gives the smallest normal value, as it should.
+        if e < -10 {
+            return sign;
+        }
+        return sign | round(man | 0x80_0000, (14 - e) as u32) as u16;
+    }
+    // Normal: a carry out of the 10-bit mantissa moves into the exponent, and from 0x7BFF to infinity.
+    sign | round(((e as u32) << 23) | man, 13) as u16
+}
+
+/// One value of the f16 attention cache (`QWEN4_KV_F16=1`): `f32_to_f16_rne(value)`, or `KvRange` when the result is
+/// not finite (`|value| >= 65520`, infinity or NaN). The cache never holds a clamped or infinite value (spec 8.5).
+pub fn kv_f16(value: f32) -> Result<u16, FormatError> {
+    let bits = f32_to_f16_rne(value);
+    if bits & 0x7C00 == 0x7C00 {
+        return Err(FormatError::KvRange);
+    }
+    Ok(bits)
+}
+
+/// Values in one head row of the attention cache (`QSA_HEAD_DIM`).
+pub const KV_HEAD_ROW: usize = 256;
+
+/// Position of value `e` (`0..256`) of a K or V head row in the f16 cache (`QWEN4_KV_F16=1`). The device keeps a head
+/// row in lane order: lane `l` of a 32-lane wave holds values `l + 32 j` (`j = 0..7`) at positions `8 l + j`, so it
+/// reads or writes them with one 16-byte access. The f32 cache keeps natural order (position `e`).
+pub const fn kv_f16_position(e: usize) -> usize {
+    assert!(e < KV_HEAD_ROW, "a head row holds 256 values");
+    (e % 32) * 8 + e / 32
+}
+
 /// Smallest IEEE binary16 value at or above the finite `value` (`0 <= value <= 65504`), as bits. A value beyond that
 /// range (negative, NaN, or above the largest finite f16) returns `ScaleRange`.
 pub fn f16_ceil(value: f32) -> Result<u16, FormatError> {
@@ -377,6 +438,59 @@ fn check_len(what: &'static str, got: usize, want: usize) -> Result<(), FormatEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f32_to_f16_rne_rounds_each_f16_interval_to_nearest_even() {
+        for h in 0u16..0x7C00 {
+            let x = f16_to_f32(h);
+            assert_eq!(f32_to_f16_rne(x), h, "f16 {h:#06x} is exact");
+            assert_eq!(f32_to_f16_rne(-x), h | 0x8000, "-f16 {h:#06x} is exact");
+            // The midpoint to the next f16 value is exact in f32. Above 0x7BFF the next step is 2^16 (infinity).
+            let mid = if h == 0x7BFF {
+                65520.0
+            } else {
+                (x + f16_to_f32(h + 1)) / 2.0
+            };
+            let even = if h & 1 == 0 { h } else { h + 1 };
+            assert_eq!(f32_to_f16_rne(mid), even, "tie above {h:#06x} goes to even");
+            assert_eq!(f32_to_f16_rne(mid.next_up()), h + 1, "above the tie of {h:#06x}");
+            assert_eq!(f32_to_f16_rne(mid.next_down()), h, "below the tie of {h:#06x}");
+            assert_eq!(f32_to_f16_rne(-mid.next_up()), (h + 1) | 0x8000);
+        }
+        assert_eq!(f32_to_f16_rne(65520.0), 0x7C00);
+        assert_eq!(f32_to_f16_rne(-1.0e9), 0xFC00);
+        assert_eq!(f32_to_f16_rne(f32::INFINITY), 0x7C00);
+        assert_eq!(f32_to_f16_rne(f32::MIN_POSITIVE), 0);
+        assert_eq!(f32_to_f16_rne(-f32::MIN_POSITIVE), 0x8000);
+        assert!(f16_to_f32(f32_to_f16_rne(f32::NAN)).is_nan());
+    }
+
+    #[test]
+    fn kv_f16_positions_are_lane_order_and_a_permutation() {
+        assert_eq!(kv_f16_position(0), 0);
+        assert_eq!(kv_f16_position(32), 1, "lane 0, second value");
+        assert_eq!(kv_f16_position(1), 8, "lane 1, first value");
+        assert_eq!(kv_f16_position(255), 255);
+        assert_eq!(kv_f16_position(33), 9);
+        let mut seen = [false; KV_HEAD_ROW];
+        for e in 0..KV_HEAD_ROW {
+            seen[kv_f16_position(e)] = true;
+        }
+        assert!(seen.iter().all(|&s| s));
+    }
+
+    #[test]
+    fn kv_f16_refuses_a_value_that_rounds_past_the_f16_range() {
+        assert_eq!(kv_f16(65504.0), Ok(0x7BFF));
+        assert_eq!(kv_f16(65519.996), Ok(0x7BFF));
+        assert_eq!(kv_f16(-65519.996), Ok(0xFBFF));
+        assert_eq!(kv_f16(1.0), Ok(0x3C00));
+        assert_eq!(kv_f16(-0.0), Ok(0x8000));
+        assert_eq!(kv_f16(65520.0), Err(FormatError::KvRange));
+        assert_eq!(kv_f16(-65520.0), Err(FormatError::KvRange));
+        assert_eq!(kv_f16(f32::INFINITY), Err(FormatError::KvRange));
+        assert_eq!(kv_f16(f32::NAN), Err(FormatError::KvRange));
+    }
 
     #[test]
     fn decode_e4m3_handles_zero_subnormal_normal_max_and_rejects_nan() {
