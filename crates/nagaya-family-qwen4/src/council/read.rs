@@ -6,14 +6,16 @@ use std::sync::Arc;
 use gogi_proto::canon::content_id;
 use gogi_proto::context::Context;
 use gogi_proto::decision::{check_queue_schema, queue_call, queue_tool};
+use gogi_proto::objects::ObjectRef;
 use gogi_proto::spec::{QuestionKind, Spec};
 use nagaya_council::family::{
-    Advance, Asked, Continues, ControlHit, DecisionInput, FamilyError, RawRead, ReadDone, ReadPlan, ReadStep, Rendering,
+    Advance, Asked, Continues, ControlHit, DecisionInput, FamilyError, MediaInput, RawRead, ReadDone, ReadPlan,
+    ReadStep, Rendering,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 
-use super::messages::{message_value, tools_value, turn_value};
-use super::{Qwen4Family, Site, encode_options, refusal};
+use super::messages::{ImagePart, message_value, tools_value, turn_value};
+use super::{Qwen4Family, Site, encode_options, expand_image_placeholders, refusal};
 use crate::encoding::{EncodeSegment, IM_START, Qwen4ChatEncoder, THINK_CLOSE, THINK_OPEN, TOOL_CALL_OPEN};
 use crate::tokenizer::{Tokenizer, check_text};
 
@@ -266,12 +268,142 @@ fn check_asked(family: &Qwen4Family, spec: &Spec, asked: &[Asked]) -> Result<(),
     Ok(())
 }
 
-pub(crate) fn decision_read(family: &Qwen4Family, input: &DecisionInput<'_>) -> Result<Box<dyn ReadPlan>, FamilyError> {
+/// Plan a decision read. `case_media` are the objects of the case turn, in order (spec 11.11, "Media in a decision").
+pub(crate) fn decision_read(
+    family: &Qwen4Family,
+    input: &DecisionInput<'_>,
+    case_media: &[ObjectRef],
+) -> Result<Box<dyn ReadPlan>, FamilyError> {
     check_asked(family, input.spec, input.asked)?;
     match input.context {
-        Some((c, rendering)) if queue_call(c).is_some() => queue_plan(family, input, c, rendering),
-        _ => plain_plan(family, input),
+        Some((c, rendering)) if queue_call(c).is_some() => {
+            // spec 11.11, "Media in a decision": the case of a queue read is the result of its call, so the read holds
+            // no image.
+            if let Some(part) = family.image_parts(c)?.first() {
+                return Err(FamilyError::client_param(
+                    part.param(),
+                    "nothing ran: a queue read of Qwen4 holds no image. Send the decision with a context that is not \
+                     a queue, or with no image in the context.",
+                ));
+            }
+            if !case_media.is_empty() {
+                return Err(FamilyError::client_param(
+                    case_param(0),
+                    "nothing ran: the case of a queue read is the result of its call, which holds no image. Send the \
+                     decision with no case_media, or with a context that is not a queue.",
+                ));
+            }
+            queue_plan(family, input, c, rendering)
+        }
+        _ => plain_plan(family, input, case_media),
     }
+}
+
+fn case_param(i: usize) -> String {
+    format!("case_media[{i}]")
+}
+
+/// The image parts of the case turn at message `message`, one for each object of `case_media`, in order. An object of
+/// a media type that the family does not read is a client error that names it. The case turn is not a message of the
+/// request, so an error of a case part names `case_media[i]` (`case_param`), never `ImagePart::param`.
+fn case_parts(message: usize, case_media: &[ObjectRef]) -> Result<Vec<ImagePart>, FamilyError> {
+    case_media
+        .iter()
+        .enumerate()
+        .map(|(i, object)| {
+            if !crate::media::MEDIA_INPUTS.contains(&object.mime.as_str()) {
+                return Err(FamilyError::client_param(
+                    case_param(i),
+                    format!(
+                        "nothing ran: Qwen4 reads {}, not {}. Send one of those.",
+                        crate::media::MEDIA_INPUTS.join(" and "),
+                        object.mime
+                    ),
+                ));
+            }
+            Ok(ImagePart {
+                message,
+                part: i,
+                id: object.id.clone(),
+                mime: object.mime.clone(),
+            })
+        })
+        .collect()
+}
+
+/// The case turn: a user message of one image part for each object of `case`, then the label and the case as one
+/// text part. With no image it is a user message of the text alone, as before.
+fn case_value(text: &str, case: &[ImagePart]) -> Value {
+    if case.is_empty() {
+        return turn_value("user", text);
+    }
+    let part = |kind: &str| {
+        let mut item = Map::new();
+        item.insert("type".to_owned(), Value::String(kind.to_owned()));
+        item
+    };
+    let mut content: Vec<Value> = case.iter().map(|_| Value::Object(part("image"))).collect();
+    let mut words = part("text");
+    words.insert("text".to_owned(), Value::String(text.to_owned()));
+    content.push(Value::Object(words));
+    let mut obj = Map::new();
+    obj.insert("role".to_owned(), Value::String("user".to_owned()));
+    obj.insert("content".to_owned(), Value::Array(content));
+    Value::Object(obj)
+}
+
+/// The prefix of a plain read after its context, and the input of each image of the case. `tokens` hold one
+/// `<|image_pad|>` for each image of the read: those of the context first, then those of the case. Each becomes the
+/// positions of its image, as in a rendering. The expanded tokens must begin with `context`. A read with no image keeps
+/// its tokens.
+fn expand_read(
+    family: &Qwen4Family,
+    tokens: &[u32],
+    context: &[u32],
+    context_parts: &[ImagePart],
+    case: &[ImagePart],
+) -> Result<(Vec<u32>, Vec<MediaInput>), FamilyError> {
+    let (expanded, spans) = if context_parts.is_empty() && case.is_empty() {
+        (tokens.to_vec(), Vec::new())
+    } else {
+        let parts: Vec<ImagePart> = context_parts.iter().chain(case).cloned().collect();
+        let counts = context_parts
+            .iter()
+            .map(|part| family.grid_named(part, &part.param()))
+            .chain(
+                case.iter()
+                    .enumerate()
+                    .map(|(j, part)| family.grid_named(part, &case_param(j))),
+            )
+            .map(|grid| Ok(grid?.tokens()))
+            .collect::<Result<Vec<_>, FamilyError>>()?;
+        let placeholders = Rendering {
+            tokens: tokens.to_vec(),
+            end: tokens.len(),
+            boundaries: Vec::new(),
+            control_text: Vec::new(),
+            media: Vec::new(),
+        };
+        let expanded = expand_image_placeholders(placeholders, family.image_pad()?, &parts, &counts)?;
+        (expanded.tokens, expanded.media)
+    };
+    if !expanded.starts_with(context) {
+        return Err(FamilyError::internal(
+            "the read does not extend the rendering of its context. The rendering is not the context's.",
+        ));
+    }
+    let case_spans = &spans[spans.len() - case.len()..];
+    if case_spans.iter().any(|span| span.first < context.len()) {
+        return Err(FamilyError::internal(
+            "an image of the case is inside the tokens of the context. The rendering is not the context's.",
+        ));
+    }
+    let media = case_spans
+        .iter()
+        .enumerate()
+        .map(|(j, span)| family.media_input_named(span, &case_param(j)))
+        .collect::<Result<Vec<_>, FamilyError>>()?;
+    Ok((expanded[context.len()..].to_vec(), media))
 }
 
 fn context_tokens<'a>(input: &DecisionInput<'a>) -> &'a [u32] {
@@ -304,9 +436,15 @@ struct PlainPlan {
     steps: Vec<(Vec<u32>, Vec<u32>)>,
     cursor: Cursor,
     control_text: Vec<ControlHit>,
+    /// The record and the rows of each image of the case.
+    media: Vec<MediaInput>,
 }
 
-fn plain_plan(family: &Qwen4Family, input: &DecisionInput<'_>) -> Result<Box<dyn ReadPlan>, FamilyError> {
+fn plain_plan(
+    family: &Qwen4Family,
+    input: &DecisionInput<'_>,
+    case_media: &[ObjectRef],
+) -> Result<Box<dyn ReadPlan>, FamilyError> {
     let spec = spec_layer(input.spec)?;
     let case_turn = format!("{}:\n{}", input.spec.input_label, input.case);
     let mut control_text = hits_of(family, "spec", &spec.client);
@@ -318,7 +456,9 @@ fn plain_plan(family: &Qwen4Family, input: &DecisionInput<'_>) -> Result<Box<dyn
     let context_thinking = input.context.is_some_and(|(c, _)| c.thinking);
     let (mut messages, tools) = context_messages(input)?;
     messages.push(turn_value("user", &spec.text));
-    messages.push(turn_value("user", &case_turn));
+    // spec 11.11, "Media in a decision": the case turn holds each object of case_media in order, then its text.
+    let case = case_parts(messages.len(), case_media)?;
+    messages.push(case_value(&case_turn, &case));
     let mut segs = Qwen4ChatEncoder::encode(&messages, tools.as_deref(), encode_options(context_thinking, false))
         .map_err(refusal)?;
     push_special(&mut segs, format!("{IM_START}assistant\n"));
@@ -329,13 +469,11 @@ fn plain_plan(family: &Qwen4Family, input: &DecisionInput<'_>) -> Result<Box<dyn
     let answer_ids = family.tokenizer().tokenize_segment(ANSWER, false).map_err(refusal)?;
     let mut base = prompt.ids;
     base.extend_from_slice(&answer_ids);
-    let context = context_tokens(input);
-    if !base.starts_with(context) {
-        return Err(FamilyError::internal(
-            "the read does not extend the rendering of its context. The rendering is not the context's.",
-        ));
-    }
-    let mut prefix = base[context.len()..].to_vec();
+    let context_parts = match input.context {
+        Some((c, _)) => family.image_parts(c)?,
+        None => Vec::new(),
+    };
+    let (mut prefix, media) = expand_read(family, &base, context_tokens(input), &context_parts, &case)?;
     family.tweak(Site::Prefix, &mut prefix);
 
     let mut steps = Vec::new();
@@ -355,13 +493,19 @@ fn plain_plan(family: &Qwen4Family, input: &DecisionInput<'_>) -> Result<Box<dyn
         family.tweak(Site::Feed, &mut feed);
         steps.push((feed, a.options.iter().map(|&j| family.letters[j]).collect()));
     }
-    let rendered_text = format!("{}{ANSWER}", prompt.text);
+    // spec 11.11, "Media in a decision": the hash covers the text, then the id of each image of the read in order.
+    let mut rendered_text = format!("{}{ANSWER}", prompt.text);
+    for part in context_parts.iter().chain(&case) {
+        rendered_text.push('\n');
+        rendered_text.push_str(&part.id);
+    }
     Ok(Box::new(PlainPlan {
         prefix,
         rendered_hash: content_id(rendered_text.as_bytes()),
         steps,
         cursor: Cursor::new(),
         control_text,
+        media,
     }))
 }
 
@@ -372,6 +516,10 @@ impl ReadPlan for PlainPlan {
 
     fn control_text(&self) -> &[ControlHit] {
         &self.control_text
+    }
+
+    fn media(&self) -> Vec<MediaInput> {
+        self.media.clone()
     }
 
     fn advance(&mut self, last: Option<&[f64]>) -> Result<Advance, FamilyError> {

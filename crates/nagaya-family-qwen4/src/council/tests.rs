@@ -51,6 +51,38 @@ fn family() -> Qwen4Family {
     Qwen4Family::new(synthetic_tokenizer()).expect("synthetic Qwen4Family builds")
 }
 
+/// A synthetic byte-level tokenizer with the spaced letters, the chat markers and the three vision markers.
+pub(super) fn vision_tokenizer() -> Tokenizer {
+    let mut lines = Vec::new();
+    for b in 0u8..=255 {
+        lines.push(format!("{} {}", BASE64.encode([b]), b));
+    }
+    let mut rank = 256u32;
+    for letter in b'A'..=b'Z' {
+        lines.push(format!("{} {rank}", BASE64.encode([b' ', letter])));
+        rank += 1;
+    }
+    let base = rank as usize;
+    let cfg = json!({
+        "added_tokens_decoder": {
+            (base).to_string(): { "content": "<|endoftext|>", "special": true },
+            (base + 1).to_string(): { "content": "<|im_start|>", "special": true },
+            (base + 2).to_string(): { "content": "<|im_end|>", "special": true },
+            (base + 3).to_string(): { "content": "<tool_call>", "special": true },
+            (base + 4).to_string(): { "content": "</tool_call>", "special": true },
+            (base + 5).to_string(): { "content": "<think>", "special": true },
+            (base + 6).to_string(): { "content": "</think>", "special": true },
+            (base + 7).to_string(): { "content": "<tool_response>", "special": true },
+            (base + 8).to_string(): { "content": "</tool_response>", "special": true },
+            (base + 9).to_string(): { "content": "<|vision_start|>", "special": true },
+            (base + 10).to_string(): { "content": "<|vision_end|>", "special": true },
+            (base + 11).to_string(): { "content": "<|image_pad|>", "special": true }
+        }
+    });
+    Tokenizer::from_tiktoken_and_config_unchecked(lines.join("\n").as_bytes(), cfg.to_string().as_bytes(), 12)
+        .expect("valid synthetic vision tokenizer")
+}
+
 fn ctx(v: Value) -> Context {
     serde_json::from_value(v).expect("valid test context")
 }
@@ -891,35 +923,7 @@ fn render_image_object_part_expands_image_pad_and_builds_media_rows() {
         }
     }
 
-    let mut lines = Vec::new();
-    for b in 0u8..=255 {
-        lines.push(format!("{} {}", BASE64.encode([b]), b));
-    }
-    let mut rank = 256u32;
-    for letter in b'A'..=b'Z' {
-        lines.push(format!("{} {rank}", BASE64.encode([b' ', letter])));
-        rank += 1;
-    }
-    let base = rank as usize;
-    let cfg = json!({
-        "added_tokens_decoder": {
-            (base).to_string(): { "content": "<|endoftext|>", "special": true },
-            (base + 1).to_string(): { "content": "<|im_start|>", "special": true },
-            (base + 2).to_string(): { "content": "<|im_end|>", "special": true },
-            (base + 3).to_string(): { "content": "<tool_call>", "special": true },
-            (base + 4).to_string(): { "content": "</tool_call>", "special": true },
-            (base + 5).to_string(): { "content": "<think>", "special": true },
-            (base + 6).to_string(): { "content": "</think>", "special": true },
-            (base + 7).to_string(): { "content": "<tool_response>", "special": true },
-            (base + 8).to_string(): { "content": "</tool_response>", "special": true },
-            (base + 9).to_string(): { "content": "<|vision_start|>", "special": true },
-            (base + 10).to_string(): { "content": "<|vision_end|>", "special": true },
-            (base + 11).to_string(): { "content": "<|image_pad|>", "special": true }
-        }
-    });
-    let tok =
-        Tokenizer::from_tiktoken_and_config_unchecked(lines.join("\n").as_bytes(), cfg.to_string().as_bytes(), 12)
-            .expect("valid synthetic vision tokenizer");
+    let tok = vision_tokenizer();
 
     // Build a minimal 64x64 RGB PNG (resizes up to 256x256 = 64 image tokens).
     let mut png_bytes = Vec::new();

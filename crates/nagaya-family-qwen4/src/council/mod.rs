@@ -9,6 +9,8 @@
 //! Decisions support both plain reads (spec + case user turns followed by closed-thinking `Answer to question`) and
 //! queue reads (tool result turn followed by closed-thinking `<tool_call>\n<function={queue}>\n<parameter=answers>\n`).
 
+#[cfg(test)]
+mod case_media_tests;
 mod messages;
 mod read;
 mod reply;
@@ -343,15 +345,25 @@ impl Qwen4Family {
     }
 
     fn part_grid(&self, part: &ImagePart) -> Result<crate::media::Grid, FamilyError> {
-        let param = part.param();
-        let bytes = self.object_bytes(&part.id, &param)?;
-        crate::media::grid(&bytes, &part.mime).map_err(|e| media_error(&param, e))
+        self.grid_named(part, &part.param())
+    }
+
+    /// The grid of an image part from the header of its object, with `param` as the request member that an error
+    /// names.
+    pub(crate) fn grid_named(&self, part: &ImagePart, param: &str) -> Result<crate::media::Grid, FamilyError> {
+        let bytes = self.object_bytes(&part.id, param)?;
+        crate::media::grid(&bytes, &part.mime).map_err(|e| media_error(param, e))
     }
 
     fn media_input(&self, span: &MediaSpan) -> Result<MediaInput, FamilyError> {
-        let param = format!("the object {}", span.id);
-        let bytes = self.object_bytes(&span.id, &param)?;
-        let rows = crate::media::prepare(&bytes, &span.mime).map_err(|e| media_error(&param, e))?;
+        self.media_input_named(span, &format!("the object {}", span.id))
+    }
+
+    /// The record and the rows of one span, with `param` as the request member that an error names. A count of
+    /// positions that the rows do not give is a defect of the caller.
+    pub(crate) fn media_input_named(&self, span: &MediaSpan, param: &str) -> Result<MediaInput, FamilyError> {
+        let bytes = self.object_bytes(&span.id, param)?;
+        let rows = crate::media::prepare(&bytes, &span.mime).map_err(|e| media_error(param, e))?;
         if rows.positions() != span.count {
             return Err(FamilyError::internal(format!(
                 "the span of {} has {} positions, and its prepared image rows give {}",
@@ -365,6 +377,13 @@ impl Qwen4Family {
             meta: rows.record(span.first),
             rows: rows.bytes().into(),
         })
+    }
+
+    /// The token id of `<|image_pad|>`, the placeholder of each image position.
+    pub(crate) fn image_pad(&self) -> Result<u32, FamilyError> {
+        self.tokenizer
+            .special_id(crate::encoding::IMAGE_PAD)
+            .ok_or_else(|| FamilyError::internal("Qwen4 tokenizer is missing `<|image_pad|>` special token"))
     }
 
     /// The control text hits in `text`, labeled with `place`.
@@ -490,15 +509,21 @@ impl Family for Qwen4Family {
             .iter()
             .map(|part| Ok(self.part_grid(part)?.tokens()))
             .collect::<Result<Vec<_>, FamilyError>>()?;
-        let placeholder = self
-            .tokenizer
-            .special_id(crate::encoding::IMAGE_PAD)
-            .ok_or_else(|| FamilyError::internal("Qwen4 tokenizer is missing `<|image_pad|>` special token"))?;
-        expand_image_placeholders(rendering, placeholder, &parts, &counts)
+        expand_image_placeholders(rendering, self.image_pad()?, &parts, &counts)
     }
 
     fn decision_read(&self, input: &DecisionInput<'_>) -> Result<Box<dyn ReadPlan>, FamilyError> {
-        read::decision_read(self, input)
+        read::decision_read(self, input, &[])
+    }
+
+    /// Each object of `case_media` is an image part of the case turn, before its text (spec 11.11, "Media in a
+    /// decision").
+    fn decision_read_with_media(
+        &self,
+        input: &DecisionInput<'_>,
+        case_media: &[gogi_proto::objects::ObjectRef],
+    ) -> Result<Box<dyn ReadPlan>, FamilyError> {
+        read::decision_read(self, input, case_media)
     }
 
     fn raw_read(&self, letters: &[String], suffixes: &[String]) -> Result<RawRead, FamilyError> {
