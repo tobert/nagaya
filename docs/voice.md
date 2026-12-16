@@ -102,6 +102,38 @@ and greedy sampling. It cuts the utterances itself, by energy, until phase 1. Ne
 clip is a 400 that kaijutsu does not retry. Measure here: the time from the end of speech to the text, and the WER on
 a few of our own clips.
 
+**The contract of phase 0.**
+
+- The audio is a WAV of PCM, 16-bit little-endian, mono, 16,000 Hz. Thus the strict reader takes it, with no ffmpeg,
+  and its rows are the same each time. Kaijutsu decodes the codec of the phone and resamples with one fixed resampler:
+  another resampler moves the bits.
+- The request has `thinking` off, temperature 0, a fixed seed, `max_tokens` 256, no `parent`, and one fixed
+  instruction with a version. The instruction is part of the recipe.
+- The hard bound is 4,096 frames: 655,600 samples, 40.975 s. The soft cap is 30 s an utterance, cut at a silence, as
+  the beats route cuts chunks of 30 s. Kaijutsu sends no clip shorter than about 0.3 s. 30 s is about 960 KB.
+- A speech endpoint is not consent to submit a turn. Kaijutsu decides what a text does.
+
+**Retention today.** The nagaya keeps more than a voice path wants:
+
+- **Objects.** Each WAV is a file of the store (6.15). It stays across restarts. A cached object leaves only when the
+  budget of objects is full (200 GiB on the B70 host), least recently used first. A forwarded request copies it to
+  the target node (11.1a).
+- **Context records.** Each generation holds a record (6.17, gogi "Context records"): its context, with the object
+  id, and its reply, which is the transcript. The book holds 10,000 records and drops the least recently named.
+- **Snapshots.** Model state from the audio, in the store, evicted by budget. A pin lasts at most a day.
+- **Logs.** A sample of the failures of 2026-11-26 holds counts and the text of the failure, with no audio, no
+  transcript and no object id. No rule of the spec forbids content in a log.
+- **Deletion.** The council has `DELETE` for specs, pins and keeps. It has none for objects or records.
+
+**Proposed rules of retention.**
+
+1. Kaijutsu owns the recording. The nagaya holds voice audio as cache only: no keeps on it.
+2. gogi gains `DELETE /council/v2/objects/{id}` (a 409 while a keep holds it; the delete reaches each node that holds
+   a copy, and drops each snapshot whose recipe names the object) and `DELETE /council/v2/contexts/{id}`.
+3. Until then, a profile key bounds the age of cached objects and records of a media type, such as `audio/*` at 24
+   hours. The spec gains a rule: logs and spans carry ids and counts, never media bytes, message text or reply text.
+4. The transcribe route of phase 1 holds no context record. Its reply is the one copy of the text.
+
 ### Phase 1: two routes of analysis
 
 Both follow 11.19: an extension of the nagaya (11.4a), one route per task, moved to `/council/v2/analysis/<task>` when
