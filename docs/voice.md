@@ -162,6 +162,47 @@ Without phase 2, kaijutsu gets the same finals by phase 1 alone: it puts a short
 every half second or so, and puts each ended segment to the transcribe route. The cost is the round trips and the
 speech model running again on audio it saw before. Phase 2 removes both, and adds partials.
 
+## The kaijutsu shape
+
+This is kaijutsu's design to make; the nagaya side above fits it as follows.
+
+- **A transcript is a rendition of an audio block.** Kaijutsu has media description shadows (`kind = 'description'`,
+  `kj shadow describe`). They render a Media block with a model slot of the context, and cache the rendition by
+  `(cas_hash, kind, backend, model, preset)`. A transcript is the same thing with `kind = 'transcript'`: the audio
+  block is the source, and the text is its rendition. The cache key matches the nagaya rule above: the same audio and
+  the same model give the same text.
+- **A second rendition makes it coherent.** A shadow of `kind = 'transcript-edit'` takes the raw transcript, the recent
+  conversation and the personal lexicon (below), and makes the smallest edit that fixes names, words and punctuation.
+  Then the text goes into the editor buffer for the user, or into the conversation.
+- **The second pass must not invent.** A text model that only reads the draft can turn a wrong word into a fluent
+  wrong sentence. Two guards: keep the raw transcript beside the edit, so the user sees the diff; and give the pass the
+  audio too, with `lfm3-omni`, so it checks the words against the sound, not only against the conversation. A cheaper
+  third way: the recognizer gives a few candidates, and a read of the council (`reads`) scores each in the context of
+  the conversation. That picks among things the model heard; it writes nothing new.
+
+## Tuning to one speaker
+
+Four steps, cheapest first. Each needs the one before it to measure against.
+
+1. **A lexicon in the request.** Qwen3-ASR was trained to take context words in its system prompt: names, terms,
+   spellings. Order matters, and a long list hurts. Nemotron ASR Streaming takes a list of up to about 500 boosted
+   words in a request, with scores, and maps of a wrong token to a wanted word. This is the `prompt` of the transcribe
+   route. Kaijutsu builds the list: the names of contexts and characters, the words of the project, and each word
+   that the user corrected.
+2. **The corrections are the training data.** Each final gives a triple: the content id of the audio segment, the raw
+   text, and the text that the user kept after the edit. Kaijutsu keeps the triples, and the nagaya keeps the audio
+   (keeps, gogi "Objects and keeps"). This costs nothing at the time and is the input of steps 3 and 4. It is also the
+   test set: a WER on the user's own speech, before and after each change.
+3. **Few-shot in the prompt.** A few of the user's own segments with their kept text, in the context of the request.
+   Research shows it for atypical speech; for a typical voice the gain is not known. Cheap to try once step 2 holds
+   data.
+4. **A LoRA of the recognizer.** Papers adapt Qwen3-ASR with LoRA on its encoder and decoder (rank 16), and conformer
+   transducers with LoRA or DoRA on 5 to 10 minutes of one speaker. Most of that work is on atypical speech, where the
+   gains are large; on a typical voice expect less, and measure. The training runs offline, outside the nagaya. The
+   nagaya serves the result: the LoRA is an object with a content id, and the recipe names it, as the image engines do
+   (11.9c). Thus the engine for the ASR model takes a LoRA from its first version. The text engines of the nagaya
+   take no LoRA today.
+
 ## For gogi
 
 The council contract needs these, when the routes move from the nagaya to gogi:
@@ -203,4 +244,11 @@ Unchanged: objects, keeps, content ids, errors, and request ids all serve as the
   technical report <https://arxiv.org/pdf/2612.00514>
 - Smart Turn: <https://github.com/pipecat-ai/smart-turn>; Silero VAD with a turn model:
   <https://docs.livekit.io/agents/logic/turns/vad.md>
+- Qwen3-ASR context biasing and order: <https://arxiv.org/pdf/2608.05759>; a LoRA of Qwen3-ASR (encoder and decoder):
+  <https://arxiv.org/pdf/2612.10578>; hotword retrieval for LLM ASR: <https://arxiv.org/pdf/2512.21828v1>
+- Nemotron ASR word boosting: <https://docs.nvidia.com/nim/speech/latest/asr/customization/customization.html>,
+  <https://docs.nvidia.com/nemo/speech/latest/asr/asr_customization/word_boosting.html>
+- Speaker personalization with LoRA and DoRA: <https://research.samsung.com/blog/Speaker-Personalization-for-Automatic-Speech-Recognition-using-Weight-Decomposed-Low-Rank-Adaptation>;
+  few-shot in context: <https://arxiv.org/html/2509.15516v2>; full fine-tune vs LoRA on one speaker:
+  <https://arxiv.org/pdf/2606.31722>
 - Streaming Sortformer: <https://developer.nvidia.com/blog/identify-speakers-in-meetings-calls-and-voice-apps-in-real-time-with-nvidia-streaming-sortformer>
