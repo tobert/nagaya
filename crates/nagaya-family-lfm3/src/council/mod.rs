@@ -1122,3 +1122,34 @@ impl Lfm3Family {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// engine-abi "The longest clip": a clip that the audio encoder cannot take is a 400 that names the part, not
+    /// an internal error, which stops the process (spec 8.5).
+    #[test]
+    fn a_clip_too_long_for_the_audio_encoder_is_a_client_error_that_names_the_part() {
+        let part = MediaPart {
+            message: 2,
+            part: 1,
+            kind: MediaKind::Audio,
+            id: "blake3:00".to_string(),
+            mime: "audio/wav".to_string(),
+        };
+        match media_error(&part, crate::media::MediaError::Clip { frames: 4_724 }) {
+            FamilyError::Client(invalid) => {
+                assert_eq!(invalid.param.as_deref(), Some("messages[2].content[1]"));
+                assert!(
+                    invalid
+                        .message
+                        .starts_with("messages[2].content[1] is a clip of 4724 mel frames"),
+                    "{}",
+                    invalid.message
+                );
+            }
+            other => panic!("a clip too long is a client error: {other:?}"),
+        }
+    }
+}

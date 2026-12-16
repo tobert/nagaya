@@ -16,9 +16,8 @@ pub const MAX_PIXELS: usize = 25_165_824;
 /// The positions of the largest pair: the engine takes an image of at most 2,048 positions
 /// (`nagaya-mk-lfm3-bmg` `media::MAX_IMAGE_POSITIONS`).
 pub const MAX_PAIR_POSITIONS: usize = 2_048;
-/// The mel frames of the longest sound: the audio encoder takes at most 4,096, about 41 s
-/// (`nagaya-mk-lfm3-bmg` `audio::MAX_CLIP_FRAMES`).
-pub const MAX_SOUND_FRAMES: usize = 4_096;
+/// The mel frames of the longest sound: the audio encoder takes at most 4,096, about 41 s ([`super::audio::MAX_FRAMES`]).
+pub const MAX_SOUND_FRAMES: usize = super::audio::MAX_FRAMES;
 
 /// The rate of the sound that the audio encoder reads.
 pub const SOUND_RATE: u32 = 16_000;

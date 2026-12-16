@@ -23,6 +23,9 @@ pub const FREQUENCIES: usize = N_FFT / 2 + 1;
 pub const BINS: usize = 128;
 /// The frames of one position: the audio encoder reduces the frames by 8.
 pub const STRIDE: usize = 8;
+/// The mel frames of the longest clip: the audio encoder takes at most 4,096, 512 positions or about 41 s
+/// (`nagaya-mk-lfm3-bmg` `audio::MAX_CLIP_FRAMES`, engine-abi "The longest clip").
+pub const MAX_FRAMES: usize = 4_096;
 /// The floor of the log mel values.
 const LOG_FLOOR: f64 = -12.0;
 /// The offset and the divisor of the normalization.
@@ -55,6 +58,17 @@ pub fn padded(samples: usize) -> usize {
 /// The mel frames of a clip of `samples` samples (`num_frames`).
 pub fn frames(samples: usize) -> usize {
     1 + (padded(samples) - N_FFT) / HOP
+}
+
+/// The mel frames of a clip of `samples` samples, or an error when the audio encoder cannot take that many. The
+/// engine refuses a longer clip only inside a pass, where a failure stops the process (spec 8.5), so the family
+/// refuses it first, as a client error.
+pub fn checked_frames(samples: usize) -> Result<usize, MediaError> {
+    let count = frames(samples);
+    if count > MAX_FRAMES {
+        return Err(MediaError::Clip { frames: count });
+    }
+    Ok(count)
 }
 
 /// The positions of `frames` mel frames: `ceil(frames / 8)` (`num_encoder_tokens`).
@@ -271,5 +285,7 @@ pub fn mel(samples: &[f32]) -> AudioRows {
 
 /// Read a WAV and compute its mel rows.
 pub fn prepare(bytes: &[u8]) -> Result<AudioRows, MediaError> {
-    Ok(mel(&clip_samples(bytes)?.0))
+    let samples = clip_samples(bytes)?.0;
+    checked_frames(samples.len())?;
+    Ok(mel(&samples))
 }

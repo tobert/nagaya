@@ -35,6 +35,8 @@ pub enum MediaError {
     Mime(String),
     /// The bytes are not a video that the server can read. The text says what the decoder found.
     Video(String),
+    /// The clip has more mel frames than the audio encoder takes ([`audio::MAX_FRAMES`]).
+    Clip { frames: usize },
 }
 
 impl fmt::Display for MediaError {
@@ -56,6 +58,13 @@ impl fmt::Display for MediaError {
             MediaError::Video(why) => write!(
                 f,
                 "is not a video that the server can read: {why}. Send an MP4 or a WebM with a video stream"
+            ),
+            MediaError::Clip { frames } => write!(
+                f,
+                "is a clip of {frames} mel frames, about {:.1} s, and the audio encoder takes at most {} frames, \
+                 about 41 s. Send a shorter clip",
+                (*frames - 1) as f64 * audio::HOP as f64 / f64::from(audio::RATE),
+                audio::MAX_FRAMES
             ),
         }
     }
@@ -122,7 +131,9 @@ pub fn positions(bytes: &[u8], mime: &str) -> Result<usize, MediaError> {
             let (height, width) = image::size(bytes, mime)?;
             image::positions(height, width)
         }
-        "audio/wav" => Ok(audio::positions(audio::frames(audio::clip_samples(bytes)?.0.len()))),
+        "audio/wav" => Ok(audio::positions(audio::checked_frames(
+            audio::clip_samples(bytes)?.0.len(),
+        )?)),
         other => Err(MediaError::Mime(other.to_string())),
     }
 }

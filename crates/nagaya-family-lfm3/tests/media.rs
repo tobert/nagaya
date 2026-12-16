@@ -399,6 +399,62 @@ fn the_oracle_clip_gives_the_mel_rows_of_the_reference() {
     assert_eq!(media::positions(&bytes, "audio/wav").unwrap(), 19);
 }
 
+/// The most samples of a clip of `frames` mel frames, so one more sample adds a frame:
+/// `frames(n) = 1 + (padded(n) - N_FFT) / HOP`, and `padded` rounds up to a whole step.
+fn samples_of_frames(frames: usize) -> usize {
+    audio::N_FFT + (frames - 1) * audio::HOP
+}
+
+#[test]
+fn a_clip_of_4096_frames_the_longest_the_audio_encoder_takes_is_read() {
+    let n = samples_of_frames(4_096);
+    assert_eq!(audio::frames(n), 4_096);
+    let bytes = wav(1, 1, 16_000, 16, &pattern_clip(n));
+    assert_eq!(media::positions(&bytes, "audio/wav").unwrap(), 512);
+    let rows = media::prepare(&bytes, "audio/wav").unwrap();
+    assert_eq!(rows.positions(), 512);
+    assert_eq!(rows.values().len(), 4_096 * audio::BINS);
+}
+
+/// engine-abi "The longest clip": a clip over 4,096 frames is a 400 that names the part. Before this rule held here,
+/// the engine refused the clip inside a pass, and the failed pass stopped the process (spec 8.5): a clip of 4,724
+/// frames did so twice on 2026-11-26.
+#[test]
+fn a_clip_longer_than_the_audio_encoder_takes_is_a_client_error_before_any_rows() {
+    for (n, frames) in [
+        // One sample past the longest clip adds a frame.
+        (samples_of_frames(4_096) + 1, 4_097),
+        // The length of the clip that stopped the process.
+        (samples_of_frames(4_724), 4_724),
+    ] {
+        assert_eq!(audio::frames(n), frames);
+        let bytes = wav(1, 1, 16_000, 16, &pattern_clip(n));
+        let errors = [
+            (
+                "positions",
+                media::positions(&bytes, "audio/wav")
+                    .map(|_| ())
+                    .expect_err("positions"),
+            ),
+            (
+                "prepare",
+                media::prepare(&bytes, "audio/wav").map(|_| ()).expect_err("prepare"),
+            ),
+        ];
+        for (call, e) in errors {
+            // The council turns this error into a 400 that names the part (`media_error`, its unit test).
+            assert!(
+                matches!(e, MediaError::Clip { frames: f } if f == frames),
+                "{call} of {frames} frames: {e:?}"
+            );
+            assert!(
+                e.to_string().contains("Send a shorter clip"),
+                "{call} of {frames} frames: {e}"
+            );
+        }
+    }
+}
+
 #[test]
 fn only_a_wav_of_pcm_in_16_bits_mono_at_16_khz_is_read() {
     let pcm = pattern_clip(500);
