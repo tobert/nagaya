@@ -273,7 +273,7 @@ fn fill_rows(
 ) {
     let mut frame = [0.0f64; N_FFT];
     let mut power = [0.0f64; FREQUENCIES];
-    for (local, row_out) in out.chunks_exact_mut(BINS).enumerate() {
+    for (local, row_out) in out.as_chunks_mut::<BINS>().0.iter_mut().enumerate() {
         let start = (start_frame + local) * HOP;
         for (n, v) in frame.iter_mut().enumerate() {
             // torch multiplies the frame by the window in f32.
