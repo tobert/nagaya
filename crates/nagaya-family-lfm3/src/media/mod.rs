@@ -9,6 +9,7 @@ pub mod audio;
 pub mod decode;
 pub mod image;
 pub mod video;
+pub mod window;
 
 use std::fmt;
 
