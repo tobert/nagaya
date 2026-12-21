@@ -1,6 +1,6 @@
 # Voice: speech to text for a mobile client
 
-This doc holds a design, not rules. Every rule here is **Proposed**. It started on 2026-12-16 (Claude Opus 5.5), from
+This doc holds a design, not rules. Every rule here is **Proposed**. It started on 2026-12-16, from
 one goal: a kaijutsu app on a phone with a voice mode. The phone joins the tailnet and connects as the other kaijutsu
 frontends do. It streams the microphone to kaijutsu. The nagaya finds the speech and its end, and turns it into text,
 so kaijutsu can act on the text. The same path keeps a plain recording.
