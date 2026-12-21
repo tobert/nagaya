@@ -424,26 +424,25 @@ fn mel_with_threads_is_bit_identical_for_one_and_four_threads() {
 }
 
 #[test]
-fn a_clip_of_4096_frames_the_longest_the_audio_encoder_takes_is_read() {
-    let n = samples_of_frames(4_096);
-    assert_eq!(audio::frames(n), 4_096);
+fn a_clip_of_16384_frames_the_longest_the_audio_encoder_takes_is_read() {
+    let n = samples_of_frames(16_384);
+    assert_eq!(audio::frames(n), 16_384);
     let bytes = wav(1, 1, 16_000, 16, &pattern_clip(n));
-    assert_eq!(media::positions(&bytes, "audio/wav").unwrap(), 512);
+    assert_eq!(media::positions(&bytes, "audio/wav").unwrap(), 2_048);
     let rows = media::prepare(&bytes, "audio/wav").unwrap();
-    assert_eq!(rows.positions(), 512);
-    assert_eq!(rows.values().len(), 4_096 * audio::BINS);
+    assert_eq!(rows.positions(), 2_048);
+    assert_eq!(rows.values().len(), 16_384 * audio::BINS);
 }
 
-/// engine-abi "The longest clip": a clip over 4,096 frames is a 400 that names the part. Before this rule held here,
-/// the engine refused the clip inside a pass, and the failed pass stopped the process (spec 8.5): a clip of 4,724
-/// frames did so twice on 2026-11-26.
+/// engine-abi "The longest clip": a clip over 16,384 frames is a 400 that names the part. Before the bound check
+/// lived in the family, the engine refused long clips inside a pass, stopping the process (spec 8.5).
 #[test]
 fn a_clip_longer_than_the_audio_encoder_takes_is_a_client_error_before_any_rows() {
     for (n, frames) in [
         // One sample past the longest clip adds a frame.
-        (samples_of_frames(4_096) + 1, 4_097),
-        // The length of the clip that stopped the process.
-        (samples_of_frames(4_724), 4_724),
+        (samples_of_frames(16_384) + 1, 16_385),
+        // Well past the 2,048-position bound.
+        (samples_of_frames(17_000), 17_000),
     ] {
         assert_eq!(audio::frames(n), frames);
         let bytes = wav(1, 1, 16_000, 16, &pattern_clip(n));

@@ -730,10 +730,7 @@ impl Lfm3Engine {
                         .expect("check_pass refuses a clip when the model has no audio encoder")
                         .2
                         .holds(frames, bytes);
-                    let (w, bufs, _) = self
-                        .audio
-                        .as_ref()
-                        .expect("the audio encoder held the clip above");
+                    let (w, bufs, _) = self.audio.as_ref().expect("the audio encoder held the clip above");
                     let e = self.b.audio.as_ref().expect("the audio weights load with the encoder");
                     let media = self
                         .tower
@@ -874,7 +871,7 @@ impl Lfm3Engine {
 
     /// The rows of the audio encoder of one clip after `upto`, from its mel rows `[frames][mel]`: `[positions][hidden]`
     /// of the encoder, or `[positions][out]` after the projector. The probe of the audio oracle uses it. It writes the
-    /// rows of the projector to the residual buffer of the pass, as a span does, and it keeps the slots.
+    /// rows of the projector to `bufs.rows`, sized for `MAX_CLIP_POSITIONS`, and it keeps the slots.
     pub fn audio_rows(&mut self, mel: &[f32], upto: Stage) -> Result<Vec<f32>, String> {
         let Some((w, bufs, held)) = &mut self.audio else {
             return Err(format!("{} has no audio encoder", self.b.model.name()));
@@ -893,16 +890,16 @@ impl Lfm3Engine {
         }
         let frames = mel.len() / e.mel;
         let positions = audio::positions(frames);
-        if positions > bufs.positions || positions > self.config.max_block {
+        if positions > bufs.positions {
             return Err(format!(
                 "a clip of {frames} frames takes {positions} positions, and the probe takes at most {}",
-                bufs.positions.min(self.config.max_block)
+                bufs.positions
             ));
         }
         let clip = Clip {
             mel: bufs.mel,
             frames,
-            out: self.bufs.x,
+            out: bufs.rows,
         };
         let tasks = audio::encode(e, w, bufs, clip, upto);
         let (at, width) = match upto {

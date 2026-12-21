@@ -306,7 +306,7 @@ impl MediaRules {
             {
                 Err(format!(
                     "media record {i} is a clip of {frames} frames, and the audio encoder takes at most {} frames \
-                 (about 41 s); send a shorter clip",
+                 (about 164 s); send a shorter clip",
                     crate::audio::MAX_CLIP_FRAMES
                 ))
             }
@@ -668,7 +668,7 @@ mod tests {
         assert!(e.contains("names only the spans that it reads"), "{e}");
     }
 
-    /// With the audio encoder, a clip of up to 4,096 frames fills its positions, and a longer clip is refused before
+    /// With the audio encoder, a clip of up to 16,384 frames fills its positions, and a longer clip is refused before
     /// the encoder sees it (engine-abi "The audio encoder of LFM3").
     #[test]
     fn a_clip_is_taken_with_the_encoder_up_to_the_longest_clip() {
@@ -689,7 +689,7 @@ mod tests {
         let long = clip(crate::audio::MAX_CLIP_FRAMES + 1);
         let tokens = vec![AUDIO; long.count];
         let e = check_spans(&rules, &[long], &tokens, 0, long.bytes()).unwrap_err();
-        assert!(e.contains("4097 frames") && e.contains("at most 4096"), "{e}");
+        assert!(e.contains("16385 frames") && e.contains("at most 16384"), "{e}");
     }
 
     #[test]

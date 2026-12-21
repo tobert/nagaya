@@ -321,7 +321,7 @@ fn the_tasks_of_the_oracle_clip_run_the_downsampler_the_layers_and_the_projector
     assert_eq!(count(&t, OP_ATTN_SCORES), 7);
     // Each attention layer reads the window of 32 keys, and its value plane follows the most positions.
     for task in t.iter().filter(|x| x.opcode == OP_ATTN_SCORES) {
-        assert_eq!((task.n, task.k, task.x), (19, 96, (512u64 << 32) | 32));
+        assert_eq!((task.n, task.k, task.x), (19, 96, (2048u64 << 32) | 32));
         assert_eq!(task.m, 8 | 4 << 16);
     }
     // lin_mid, lin_end, lin_out; 10 conv layers of 3; 7 attention layers of 5; 2 in the projector.
@@ -383,7 +383,7 @@ fn a_clip_of_one_frame_has_one_position_and_the_longest_clip_fits_the_buffers() 
 }
 
 #[test]
-#[should_panic(expected = "a clip of 4097 frames takes 513 positions, and the buffers hold 1 to 512 positions")]
+#[should_panic(expected = "a clip of 16385 frames takes 2049 positions, and the buffers hold 1 to 2048 positions")]
 fn a_clip_past_the_buffers_is_refused() {
     let e = omni();
     let (w, b) = (weights(&e), bufs(&e, MAX_CLIP_POSITIONS));
@@ -418,17 +418,17 @@ fn a_clip_of_no_frames_is_refused() {
     );
 }
 
-/// Each buffer holds the longest clip: the plane after conv_in is the largest, 2,048 by 64 by 256 values.
+/// Each buffer holds the longest clip: the plane after conv_in is the largest, 8,192 by 64 by 256 values.
 #[test]
 fn the_buffers_hold_the_longest_clip() {
     let e = omni();
     let b = bufs(&e, MAX_CLIP_POSITIONS);
-    assert_eq!(b.plane_b - b.plane_a, (2048 * 64 * 256 * 4) as u64);
-    assert_eq!(b.x - b.plane_b, (1024 * 32 * 256 * 4) as u64);
-    assert_eq!(b.plane_a - b.mel, (4096 * 128 * 4) as u64);
+    assert_eq!(b.plane_b - b.plane_a, (8192 * 64 * 256 * 4) as u64);
+    assert_eq!(b.x - b.plane_b, (4096 * 32 * 256 * 4) as u64);
+    assert_eq!(b.plane_a - b.mel, (16384 * 128 * 4) as u64);
     let total = bufs_bytes(&e, MAX_CLIP_POSITIONS);
     assert_eq!(b.rows - b.zeros, rounded((e.taps - 1) * e.hidden * 4) as u64);
-    // The rows of the clip for the backbone come last: 512 positions of 2,048 values.
+    // The rows of the clip for the backbone come last: 2,048 positions of 2,048 values.
     assert_eq!(
         total as u64,
         b.rows + rounded(MAX_CLIP_POSITIONS * e.out * 4) as u64 - b.mel

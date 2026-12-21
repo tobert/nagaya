@@ -22,9 +22,9 @@ use nagaya_mk_bmg::tasks;
 
 use crate::weights::{Upload, rounded};
 
-/// The most positions of one clip, and so the most rows of a span (engine-abi "The audio encoder of LFM3"). It is the
-/// largest feed block.
-pub const MAX_CLIP_POSITIONS: usize = 512;
+/// The most positions of one clip, and so the most rows of a span (engine-abi "The audio encoder of LFM3").
+/// **Proposed**: raised from 512 to 2,048 positions (about 164 s) to match the image span bound and fit card-1 VRAM.
+pub const MAX_CLIP_POSITIONS: usize = 2_048;
 
 /// The mel frames of one position: the three strides of 2 of the downsampler.
 pub const FRAMES_PER_POSITION: usize = 8;

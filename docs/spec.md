@@ -4696,8 +4696,9 @@ above leaves these choices open. Each follows the checkpoint's own processors (`
 - **The decode gate.** The frames come from ffmpeg in the family, and from torchcodec in the reference. Both use
   ffmpeg's decoder, its color conversion and its resampler. With ffmpeg 9.0.2, both give the same bits
   of the frames and of the sound. So the decode gate is a gate of bits with the same ffmpeg build.
-- **Limits.** A pair of more than 2,048 positions is a 400 that names the part. So is a sound of more than 4,096 mel
-  frames, about 41 s. These are the limits of the engine's tower and encoder. The family checks them before its work.
+- **Limits.** A pair of more than 2,048 positions is a 400 that names the part. So is a sound of more than 16,384 mel
+  frames, about 164 s (**Proposed**: raised from 4,096 mel frames, about 41 s, to match the 2,048-position image span
+  bound). These are the limits of the engine's tower and encoder. The family checks them before its work.
 - **Types.** `media.inputs` lists `video/mp4` and `video/webm` in a build with the feature. A video with no video
   stream is a 400 that names the part. A video with no sound track gives frames only.
 

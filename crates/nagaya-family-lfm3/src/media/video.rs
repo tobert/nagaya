@@ -16,7 +16,7 @@ pub const MAX_PIXELS: usize = 25_165_824;
 /// The positions of the largest pair: the engine takes an image of at most 2,048 positions
 /// (`nagaya-mk-lfm3-bmg` `media::MAX_IMAGE_POSITIONS`).
 pub const MAX_PAIR_POSITIONS: usize = 2_048;
-/// The mel frames of the longest sound: the audio encoder takes at most 4,096, about 41 s ([`super::audio::MAX_FRAMES`]).
+/// The mel frames of the longest sound: the audio encoder takes at most 16,384, about 164 s ([`super::audio::MAX_FRAMES`]).
 pub const MAX_SOUND_FRAMES: usize = super::audio::MAX_FRAMES;
 
 /// The rate of the sound that the audio encoder reads.
@@ -202,7 +202,7 @@ pub fn limits(height: usize, width: usize, samples: Option<usize>) -> Result<(),
         let frames = super::audio::frames(samples);
         if frames > MAX_SOUND_FRAMES {
             return Err(MediaError::Video(format!(
-                "its sound is {:.1} s, and the audio encoder takes at most {MAX_SOUND_FRAMES} mel frames, about 41 s. \
+                "its sound is {:.1} s, and the audio encoder takes at most {MAX_SOUND_FRAMES} mel frames, about 164 s. \
                  Send a shorter video, or one with no sound",
                 samples as f64 / f64::from(SOUND_RATE)
             )));
