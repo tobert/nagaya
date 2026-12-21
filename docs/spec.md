@@ -5218,6 +5218,53 @@ Beat This! (CPJKU, ISMIR 2024; MIT for code and weights).
   tests. The bound of 600 s of audio gives at most 21 quanta, so an interactive request holds the CPU group for
   about 30 s at most.
 
+**11.20 Summarize.** **Proposed** (2026-12-21). Reason: kaijutsu caches compact renditions of text documents, images,
+voice notes, music tracks, and videos under one contract. Rather than reimplement windowing, chunking, structured
+extraction, and provenance scoring in every client, one extension route drives any served council model (first `lfm3`
+and `lfm3-omni`, 11.11). `docs/summarize.md` holds the full design and rationale.
+
+- **The route.** `POST /nagaya/v1/analysis/summarize`, an extension (11.4a). It moves to `/council/v2/analysis/summarize`
+  when gogi has the contract.
+- **The request.** `{"model", "inputs", "shape"?, "focus"?, "max_tokens"?, "window_s"?, "beats"?, "loop"?, "cite"?,
+  "audio_out"?, "keep_record"?, "class"?, "priority"?, "timeout_ms"?}`. `inputs` holds 1 to 64 items of type `text`,
+  `object` (`blake3:` id and `mime`, checked by gogi object rules 1 to 4 plus UTF-8 `text/plain`, `text/markdown`, and
+  `application/json`), or `context` (a held context-record id, 6.17). `shape` is `brief`, `bullets` (default), or
+  `sections`. `focus` is at most 512 bytes. `window_s` is `5.0..=40.0` (default `30.0`). `beats` is an optional list
+  of strictly rising times in seconds (e.g. from 11.19). `loop` is a bool (`true` selects `{6, 10, 2}` on 24-layer
+  LFM3) or a `{start, end, count}` object (11.16). `cite`, `audio_out`, and `keep_record` default to false. `class`
+  defaults to `batch` (5.3), and `timeout_ms` defaults to `120_000` (5.8).
+- **The inputs and windowing.** Windowing runs on call threads in memory with no temporary objects written to the store.
+  - Text objects are read directly as UTF-8; invalid UTF-8 is a 400 naming `inputs[i]`.
+  - Audio objects (`audio/wav`, up to 1,800 s) decode once. Clips within `MAX_FRAMES` enter as one span unless `beats`
+    and `window_s` ask for section windows. Longer clips split into windows of at most `window_s` (and at most
+    `MAX_FRAMES` mel frames): beat-snapped to the latest beat in `[cursor + 0.5 * window_s, cursor + window_s]` when
+    `beats` is given, else silence-snapped to the minimum-RMS 160-sample hop frame in `[cursor + window_s - 2.0,
+    cursor + window_s]` (ties broken by latest frame). Each window carries a `[mm:ss.t–mm:ss.t]` prefix.
+  - Video objects (`video/mp4`, `video/webm`, behind `video`, up to 1,800 s) keep sampled frames (`4..=384`) and split
+    soundtracks past `MAX_FRAMES` into consecutive `AudioRows` windows aligned to `<t seconds>` frame-pair markers.
+- **The execution.**
+  - Single-pass when `prompt_tokens + max_tokens + 256 <= context_tokens`: greedy generation (`thinking: false`,
+    `temperature: 0`, fixed seed `0`). On a model declaring `describe`, `shape: "sections"` runs a fixed 4-question
+    `describe` spec (`overview`, `key_points`, `timeline`, `open_questions`) from the held head of the inputs turn.
+  - Hierarchical Map-Reduce when larger than `context_tokens`: partitions items and windows at clean boundaries into
+    chunks of at most `min(16_384, context_tokens / 2)` tokens, maps in waves of up to `min(slots,
+    replies_per_generation)` parallel contexts, then synthesizes the tagged digests (recursing if needed).
+  - `cite: true` scores each claim via `reads` / `leave_one_out` log-probability gain against the held input or window
+    snapshots vs. an empty baseline, returning top supporting `(input, start_s?, end_s?, score)` entries and a
+    `grounded` flag.
+  - `audio_out: true` runs a short `audio/wav` generation from `summary` (11.11, "The generation modes"); refused with
+    400 naming `audio_out` when `media.outputs` lacks `audio/wav`.
+- **The reply and `rendition_id`.** `{"model", "rendition_id", "shape", "summary", "sections"?, "claims"?, "audio"?,
+  "record_id"?, "usage"}`. `rendition_id` is `blake3:` with derive-key `nagaya summarize rendition v1` over the engine
+  identity digest, prompt-schema version (`v1`), `shape`, `focus`, resolved `loop`, `window_s`, `beats`, each input's
+  `ContentId` (or BLAKE3 of raw text/context), `mime`, and `label`, `max_tokens`, `cite`, `audio_out`, and any ffmpeg
+  decoder/resampler versions used. Equal `rendition_id` inputs yield identical bits (8.5). `usage` gives
+  `{"windows", "chunks", "prompt_tokens", "completion_tokens", "ms"}`.
+- **Retention.** `keep_record: false` (default) writes no entry in the context-record book (6.17). `keep_record: true`
+  keeps the record and returns `record_id`.
+- **Forwarding.** When `model` is on a peer, the coordinator forwards the request and any referenced missing objects
+  under 11.1a.
+
 ## 12. Identity
 
 **12.1 Fields.** An engine identity has the fields of `identity()` in the ABI:

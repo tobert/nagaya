@@ -1,0 +1,198 @@
+# Summarize: deterministic multimodal renditions on LFM3 and LFM3-Omni
+
+This doc holds a design and plan. Every rule here is **Proposed** (2026-12-21). Goal: one deterministic extension route,
+`POST /nagaya/v1/analysis/summarize`, that turns text, context records, or content-addressed media objects (`image/png`,
+`image/jpeg`, `audio/wav`, `video/mp4`, `video/webm`, or UTF-8 text objects) — singly or in mixed bundles — into a
+compact rendition for kaijutsu's rendition shadow cache (`kind = 'summary'`).
+
+## What exists today
+
+- **`lfm3` and `lfm3-omni` (`spec 11.11`, `engine-abi` "LFM3"):**
+  - `lfm3` (`LFM3-1.7B`, 8 slots of 32,768 tokens) runs 8-way joined decode passes (~321 tokens/s with 8 members).
+  - `lfm3-omni` (`LFM3-Omni-2B`, 4 slots of 32,768 tokens) projects images (`image/png`, `image/jpeg`, up to 2,048
+    positions each), audio clips (`audio/wav`, 12.5 positions/s, up to 2,048 positions / 16,384 mel frames / ~164 s),
+    and videos (`video/mp4`, `video/webm`, 2 fps with synchronized `ClipPart` audio behind `--features video`) into the
+    same 2,048-wide backbone residual stream before layer 0.
+  - Both models support `describe` text questions (`spec 11.11`, "Text questions of the LFM3 family"), `decisions` with
+    `leave_one_out` and `case_media`, and `layer_loops` (`spec 11.16`, e.g. `{start: 6, end: 10, count: 2}`).
+  - `lfm3-omni` holds device-side caches for the last encoded image (`HeldRows`) and last encoded audio clip
+    (`HeldAudio`), plus an 8-entry host LRU cache of `AudioRows` keyed by `ContentId` and 4-thread bit-identical mel
+    extraction.
+  - `lfm3-omni` also supports spoken `audio/wav` output (`LiquidCodec`, 24 kHz mono PCM, 1,920 samples/frame).
+- **Beats (`spec 11.19`):** `POST /nagaya/v1/analysis/beats` returns deterministic beat and downbeat timestamps in
+  seconds for music tracks.
+- **Objects, records, and forwarding (`spec 6.15`, `6.17`, `11.1a`):** Objects and context records are
+  content-addressed, and peer forwarding copies missing objects with forwarded requests.
+
+## Why a dedicated route instead of raw prompts
+
+- **Uniform rendition contract:** Every kaijutsu Media block — image, voice recording, music track, screen capture,
+  markdown document, or mixed bundle — gets one cache key (`rendition_id`) and one response shape.
+- **Host-side windowing:** Long audio and video exceed single-span encoder caps (`MAX_FRAMES` mel frames) and long
+  documents exceed one slot. Windowing belongs on the call thread, not duplicated across clients.
+- **No context-book churn:** Background rendition jobs default to `keep_record: false` so they do not evict live chat
+  records from the 10,000-entry context book.
+- **Grounded output:** Optional `cite: true` attributes each summary claim to specific input/window snapshots via
+  `reads` / `leave_one_out` log-probability gain.
+
+## Request and reply contract
+
+`POST /nagaya/v1/analysis/summarize` (extension route under `spec 11.4a`; moves to `/council/v2/analysis/summarize`
+when gogi adopts the contract).
+
+### Request
+
+```json
+{
+  "model": "lfm3-omni",
+  "inputs": [
+    {"type": "object", "id": "blake3:...", "mime": "audio/wav", "label": "mix-v3"},
+    {"type": "text", "text": "124 BPM, 4/4, key of D minor", "label": "notes"}
+  ],
+  "shape": "bullets",
+  "focus": "arrangement and instrumentation changes",
+  "max_tokens": 384,
+  "window_s": 30.0,
+  "beats": [0.48, 0.96, 1.45],
+  "loop": true,
+  "cite": true,
+  "audio_out": false,
+  "keep_record": false,
+  "class": "batch",
+  "priority": 0,
+  "timeout_ms": 120000
+}
+```
+
+- `model`: name of a served council model (on any node in the cluster; forwards under `spec 11.1a`).
+- `inputs`: `1..=64` items in order:
+  - `{"type": "text", "text": string, "label"?: string}`
+  - `{"type": "object", "id": "blake3:...", "mime": string, "label"?: string}` (checked by gogi object rules 1–4;
+    accepts the model's `media.inputs` plus UTF-8 `text/plain`, `text/markdown`, and `application/json`).
+  - `{"type": "context", "id": "blake3:...", "label"?: string}` (resolved from the local context-record book; 404
+    naming `inputs[i]` when absent).
+- `shape`: `"brief"` (default `max_tokens: 160`), `"bullets"` (default, `max_tokens: 384`), or `"sections"` (default
+  `max_tokens: 512`, returning `overview`, `key_points`, `timeline`, and `open_questions`).
+- `focus`: optional instruction fragment, at most 512 bytes.
+- `max_tokens`: optional positive integer within the model's generation limit.
+- `window_s`: optional target window length in seconds (`5.0..=40.0`, default `30.0` when windowing triggers).
+- `beats`: optional strictly rising `f64` timestamps in seconds (e.g. downbeats from `POST /nagaya/v1/analysis/beats`).
+- `loop`: optional `bool` or `{"start": u32, "end": u32, "count": u32}`. `true` resolves to `{start: 6, end: 10,
+  count: 2}` on a 24-layer LFM3 model when `layer_loops` covers it; refused with 400 naming `loop` when unsupported.
+- `cite`: optional `bool` (default `false`).
+- `audio_out`: optional `bool` (default `false`). Refused with 400 naming `audio_out` when `media.outputs` lacks
+  `audio/wav`.
+- `keep_record`: optional `bool` (default `false`).
+- `class` (default `"batch"`), `priority`, `timeout_ms` (default `120_000`) follow `spec 5.3`, `5.4`, and `5.8`.
+
+### Reply
+
+```json
+{
+  "model": "lfm3-omni",
+  "rendition_id": "blake3:...",
+  "shape": "bullets",
+  "summary": "- 00:00-00:31: sparse pad intro...\n",
+  "sections": null,
+  "claims": [
+    {
+      "text": "00:00-00:31: sparse pad intro...",
+      "grounded": true,
+      "sources": [{"input": 0, "start_s": 0.0, "end_s": 31.2, "score": 2.41}]
+    }
+  ],
+  "audio": null,
+  "record_id": null,
+  "usage": {"windows": 6, "chunks": 1, "prompt_tokens": 2340, "completion_tokens": 182, "ms": 4810}
+}
+```
+
+- `sections` is omitted (or `null`) unless `shape == "sections"`.
+- `claims` is omitted unless `cite == true`.
+- `audio` (`{"id": "blake3:...", "mime": "audio/wav", "duration_s": f64}`) is omitted unless `audio_out == true`.
+- `record_id` is omitted unless `keep_record == true`.
+
+## Host-side media windowing
+
+Windowing removes single-span encoder limits while keeping every prepared row in memory (no temporary objects written
+to `ObjectStore`).
+
+- **Text objects:** Objects stored as `text/plain`, `text/markdown`, or `application/json` are read directly as UTF-8
+  text parts without client re-upload. Invalid UTF-8 is a 400 naming `inputs[i]`.
+- **Images (`image/png`, `image/jpeg`):** Pass through the model's existing image processor (`<= 2,048` positions per
+  image). Each image is tagged with its input index and optional `label`.
+- **Audio (`audio/wav`, up to 1,800 s / 30 min):** Decoded and resampled once to 16 kHz mono on a call thread
+  (`clip_samples`). A clip within `MAX_FRAMES` enters as a single span `[00:00.0–mm:ss.t]` unless both `beats` and
+  `window_s` request musical section windows. Longer clips cut deterministically into windows of at most `window_s`
+  (and at most `MAX_FRAMES` mel frames):
+  1. **Beat-snapped (music):** When `beats` is provided, cut at the latest beat in `[cursor + 0.5 * window_s,
+     cursor + window_s]`, falling back to silence snap if no beat falls in range, so stems and songs do not split
+     mid-bar.
+  2. **Silence-snapped (speech and general audio):** Choose the 160-sample hop frame with minimum RMS energy in
+     `[cursor + window_s - 2.0, cursor + window_s]` (ties broken by the latest frame), falling back to exact
+     `window_s`.
+  Each window becomes an `AudioRows` span preceded by `[mm:ss.t–mm:ss.t]`. At 12.5 positions/s, 30 minutes of audio
+  is 22,500 tokens — fitting inside one 32,768-token `lfm3-omni` slot.
+- **Video (`video/mp4`, `video/webm`, `--features video`, up to 1,800 s / 30 min):** `ffmpeg` extracts sampled frames
+  (`4..=384` inside the 25,165,824-pixel budget) and the 16 kHz mono soundtrack. When the soundtrack exceeds
+  `MAX_FRAMES` mel frames, it splits into consecutive `AudioRows` windows aligned to the `<t seconds>` frame-pair
+  markers so long videos keep full audio beside their visual frames.
+
+## Execution: single-pass and batched Map-Reduce
+
+- **Single-pass (`prompt_tokens + max_tokens + 256 <= context_tokens`):**
+  - Build one context with `snap: true` at the end of the inputs turn and generate greedily (`thinking: false`,
+    `temperature: 0`, fixed seed `0`, optional resolved `loop`).
+  - When `shape == "sections"` on a model declaring `describe`, run a fixed 4-question `describe` spec (`overview`,
+    `key_points`, `timeline`, `open_questions`) starting from the held head of the inputs turn (`spec 11.11`, "Text
+    questions of the LFM3 family"), then render `summary` deterministically from the 4 sections.
+- **Hierarchical Map-Reduce (`> context_tokens`):**
+  - Partition inputs and windows at clean item, window, or paragraph boundaries into chunks of at most
+    `min(16_384, context_tokens / 2)` tokens.
+  - Run map extractions in waves of up to `min(slots, replies_per_generation)` parallel contexts (`Service` multi-context
+    batching, joining up to 8 decode rows per pass on `lfm3` and 4 on `lfm3-omni`).
+  - Tag each chunk digest with its input indices and timestamp range, then run one final synthesis pass (recursing if
+    the joined digests still exceed `context_tokens`).
+- **Spoken briefing (`audio_out: true`):** Runs one short synthesis pass in `audio/wav` output mode (`speech` or
+  `interleaved`, matching `spec 11.11`, "The generation modes") from the finished `summary` and returns the sealed
+  output object's `ContentId` and duration.
+
+## Provenance and grounding (`cite: true`)
+
+- Split the finished `summary` into claims (bullet lines for `"bullets"`, section lines for `"sections"`, sentences for
+  `"brief"`).
+- Using `reads` / `leave_one_out` over the held input or window snapshots against an empty-input baseline, score each
+  claim's log-probability gain from each source `(input, start_s?, end_s?)`.
+- Keep the top supporting sources per claim sorted by descending `score` (ties broken by input order and start time).
+- Set `grounded: false` when no source increases the claim's log-likelihood above the prior, flagging potential
+  unsupported statements for the caller.
+
+## Determinism, `rendition_id`, and retention
+
+- `rendition_id` is `blake3:` with derive-key `"nagaya summarize rendition v1"` over:
+  - the engine `Identity` digest,
+  - the prompt-schema version (`v1`),
+  - `shape`, `focus`, resolved `loop`, `window_s`, and `beats`,
+  - each input's `ContentId` (or BLAKE3 of raw text/context bytes), `mime`, and `label`,
+  - `max_tokens`, `cite`, `audio_out`, and
+  - `ffmpeg` decoder/resampler versions (`swresample=...`, `avformat=...`) whenever resampling or video decode ran.
+- Identical `rendition_id` inputs yield bit-identical outputs (`spec 8.5`).
+- `keep_record: false` (default) writes no entry into the context-record book (`spec 6.17`). `keep_record: true` stores
+  the record and returns `record_id`, preparing for future LFM3 KV cartridge export (`docs/lab.md`, "`cartridges`").
+
+## Kaijutsu integration
+
+- **Rendition shadow cache:** `(cas_hash, 'summary', 'nagaya', model, preset)` maps directly to `rendition_id`.
+- **Music workflows:** Call `POST /nagaya/v1/analysis/beats` on a track to get downbeats, then pass the track object,
+  `beats`, and optional stem/chart/notes inputs to `POST /nagaya/v1/analysis/summarize`.
+- **Mobile voice briefings:** Set `audio_out: true` on `lfm3-omni` to get both markdown text and a playable
+  `audio/wav` summary in one round trip.
+
+## Open
+
+- Exact claim-grounding threshold for `grounded: true` vs `false`, calibrated on a labeled set of text, image, audio,
+  and video summaries.
+- Whether `POST /nagaya/v1/analysis/summarize` should cache finished JSON replies in a small host/store table keyed by
+  `rendition_id`, or leave caching to kaijutsu.
+- Porting KV cartridge span export (`docs/lab.md`, "`cartridges`") to LFM3 with RoPE key rotation so `record_id` can
+  also be mounted as a distilled KV cartridge.

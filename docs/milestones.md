@@ -19,6 +19,7 @@ This is the order:
 8. Milestone 29 steps 5 and 6, the merge and the latent swarm, on Inkling 2 (B70): started on 2026-11-29. The plan is
    in "Milestone 29 steps 5 and 6" below.
 9. Milestone 38, Qwen4-35B-A3B on `gfx1151`: done on 2026-12-05 on Strix Halo (`Qwen/Qwen4-35B-A3B-FP8`: text, 27-layer ViT vision, 1-layer MTP drafts, lab routes).
+10. Milestone 39, multimodal summarize (`POST /nagaya/v1/analysis/summarize`), on LFM3 and LFM3-Omni: planned on 2026-12-21. The design is in `docs/summarize.md`.
 
 Milestone 32, context records, starts in gogi and runs beside these. It changes the contract, so it must be done
 before the publication.
@@ -1356,3 +1357,27 @@ Do the steps in this order. Each step ends with the workspace checks green:
    - **Lab routes & latent steps:** `project`, `trace`, `compose`, and `ensemble` with `fold`-tap latent steps (`LatentMap::from_fold`, `nagaya-mk-qwen4-gfx1151/src/lab.rs`, `tests/hip_lab.rs`) verified bit-exact on `gfx1151`.
    - **MTP speculative drafting (`spec 6.14`):** Optional `mtp = true` 1-layer QSA + 256-expert FP8 MoE drafter (`mtp.*`, 0.85 GiB sealed arena, 4-slot recurrent rewind snapshots, device-side `argmax.hip`, `K = 3`, `rows_exact = true`, `block_cost = [1.0, 1.16, 1.22, 1.27]`, `draft_cost = 0.40`) passed 9/9 `nagaya-conformance` gates including `drafts_rewind_bits`, 64/64 exact token match at `T = 0` and `T = 0.7`, and **27.18 vs 20.77 tok/s (1.31x speedup)** in `tests/hip_drafts.rs`.
    - **Vision & 3D M-RoPE (`[11, 11, 10]`):** Standalone 27-layer ViT (`hip/src/engine/vision.hip`, 0.83 GiB sealed arena + 98 MiB persistent workspace, `MAX_PIXELS = 1_048_576`, `HeldRows` split-image cache), 9-part context state (`mrope_pos`, `mrope_cursor`), and `nagaya-family-qwen4` image preprocessor (`png` + `zune-jpeg`, bicubic `smart_resize`). Verified against PyTorch `Qwen4MoeVisionModel` (`1.67e-6` host max diff, `7.39e-6` GPU exact F32 max diff, `0.999974` GPU WMMA cos_sim), bit-exact split image & multimodal park-and-restore (`0.0000e0`), and `655 ms` (`512×512`) / `4.13 s` (`1024×1024`) ViT+prefill latency in `tests/hip_vision.rs`.
+
+## Milestone 39: multimodal summarize
+
+One deterministic extension route (`POST /nagaya/v1/analysis/summarize`, `spec 11.20`) turns text, context records, and
+content-addressed media objects (`image/png`, `image/jpeg`, `audio/wav`, `video/mp4`, `video/webm`, and UTF-8 text
+objects) into compact renditions for kaijutsu's shadow cache. The design is in `docs/summarize.md`. Every rule is
+**Proposed** (2026-12-21).
+
+Do the steps in this order. Each step ends with the workspace checks green:
+
+1. **Spec and design.** Done on 2026-12-21 (`docs/summarize.md`, `docs/spec.md` 11.20 Proposed).
+2. **Deterministic media windowing and `rendition_id` planner.** Beat-snapped and silence-snapped WAV cutter producing
+   in-memory `AudioRows` spans up to 1,800 s, long-video soundtrack windowing aligned to `<t seconds>` frame-pair
+   markers, UTF-8 text object reader, context-record flattener, token-budget chunker, and `rendition_id` derivation
+   (`nagaya summarize rendition v1`). Pure host unit and mutation tests.
+3. **Single-pass and batched Map-Reduce `SummarizeService` and HTTP route.** `crates/nagaya/src/summarize.rs` and
+   `crates/nagaya/src/http/summarize.rs`, supporting `brief` / `bullets` / `sections` (via `describe`), `loop`,
+   `keep_record`, `audio_out`, and peer + object forwarding (`spec 11.1a`). Fake-engine HTTP conformance and mutation
+   tests.
+4. **Provenance and grounding (`cite: true`).** Score each summary claim with `reads` / `leave_one_out` log-probability
+   gain against held input and window snapshots vs. an empty baseline; fake-engine and real-model tests.
+5. **Card trial, music workflow integration, and review.** Live trial on text, image, a >3 min music track with
+   `POST /nagaya/v1/analysis/beats` downbeats, video, and a mixed bundle; calibrate the `grounded` threshold; run a
+   kaibo review round with a cast of another model family.
