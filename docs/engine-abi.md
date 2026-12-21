@@ -1179,6 +1179,12 @@ embed(ids) -> vector | why      runs one input and gives its pooled vector
   2.4e-7 (`cases.json`, `batch_vs_single_max_abs`). A batch that pads as torch does breaks the rule.
 - **Later inputs.** Audio and images are optional members of a later call. An engine that lacks one refuses a call
   that names it.
+- **CPU-group engine (`mk-embeddinggemma2-cpu`).** **Proposed** (2026-12-21). Runs `google/embeddinggemma-2` in the CPU
+  group (spec 3.2c) so embedding requests can float across nodes without GPU contention. Its `limits().devices` is
+  empty, its mandatory memory term `"weights-and-scratch"` is in `host` (scaled strictly by `[cpu] threads`), and it
+  produces identical bits across thread counts and SIMD levels via `libm` transcendentals and fixed 8-lane pairwise
+  non-FMA reductions. A startup canary verifies the checkpoint bits at `open` and maps refusal to
+  `OpenErrorKind::Canary`.
 
 ## Beats
 

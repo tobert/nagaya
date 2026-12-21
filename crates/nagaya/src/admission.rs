@@ -249,6 +249,10 @@ impl Registry {
         let mut registry = Self::new();
         // The CPU group needs no GPU feature (spec 3.2c).
         registry.register(crate::beatthis::KIND, Box::new(crate::beatthis::BeatThisFactory));
+        registry.register(
+            crate::embeddinggemma2::KIND_CPU,
+            Box::new(crate::embeddinggemma2::EmbeddingGemma2CpuFactory),
+        );
         #[cfg(feature = "hip")]
         registry.register(
             crate::beatthis_gfx1151::KIND,
