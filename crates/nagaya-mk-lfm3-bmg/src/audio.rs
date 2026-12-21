@@ -629,6 +629,42 @@ pub struct Clip {
     pub out: u64,
 }
 
+/// The clip whose projector output `AudioBufs::rows` holds, and the count of the runs of the audio encoder.
+///
+/// A clip split across feed blocks, or referenced by multiple `ClipPart` spans of a video, carries the mel rows of
+/// the whole clip with each span. The encoder runs for the first of them, and later spans copy their rows from
+/// `AudioBufs::rows`.
+#[derive(Debug, Default)]
+pub struct HeldAudio {
+    /// The frame count and the BLAKE3 hash of the mel bytes.
+    clip: Option<(usize, [u8; 32])>,
+    runs: u64,
+}
+
+impl HeldAudio {
+    /// True when `AudioBufs::rows` holds the projector output of the clip of `frames` and `bytes`. If not, this
+    /// records the clip and counts a run, and the caller must run the audio encoder before reading `rows`.
+    pub fn holds(&mut self, frames: usize, bytes: &[u8]) -> bool {
+        let clip = Some((frames, *blake3::hash(bytes).as_bytes()));
+        if self.clip == clip {
+            return true;
+        }
+        self.clip = clip;
+        self.runs += 1;
+        false
+    }
+
+    /// `AudioBufs::rows` holds the output of no clip: another task wrote it.
+    pub fn forget(&mut self) {
+        self.clip = None;
+    }
+
+    /// The count of the clips that the audio encoder ran for.
+    pub fn runs(&self) -> u64 {
+        self.runs
+    }
+}
+
 /// The tasks of one clip, up to `upto`. They read the mel rows of `clip` and the weights, they use `bufs`, and they
 /// write the rows of the clip to `clip.out`. The tasks need no state from an earlier clip.
 pub fn encode(e: &Encoder, w: &AudioWeights, bufs: &AudioBufs, clip: Clip, upto: Stage) -> Vec<MkTaskDescriptor> {

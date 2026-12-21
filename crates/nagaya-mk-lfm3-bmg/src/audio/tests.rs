@@ -280,6 +280,25 @@ fn count(t: &[MkTaskDescriptor], op: u16) -> usize {
 const OUT: u64 = 1 << 50;
 
 #[test]
+fn the_audio_encoder_runs_one_time_for_a_clip_and_again_for_another_clip() {
+    let mut held = HeldAudio::default();
+    let a = vec![1u8; 128];
+    let mut b = a.clone();
+    b[64] ^= 1;
+    assert!(!held.holds(16, &a), "nothing is held at the start");
+    assert!(held.holds(16, &a), "the second block or ClipPart of the clip");
+    assert!(held.holds(16, &a), "the third block or ClipPart of the clip");
+    assert_eq!(held.runs(), 1);
+    assert!(!held.holds(16, &b), "a 1-byte difference is another clip");
+    assert!(!held.holds(8, &b), "another frame count is another clip");
+    assert!(!held.holds(16, &a), "the first clip is held no more");
+    assert_eq!(held.runs(), 4);
+    held.forget();
+    assert!(!held.holds(16, &a), "forget forces a miss");
+    assert_eq!(held.runs(), 5);
+}
+
+#[test]
 fn the_tasks_of_the_oracle_clip_run_the_downsampler_the_layers_and_the_projector() {
     let e = omni();
     let (w, b) = (weights(&e), bufs(&e, MAX_CLIP_POSITIONS));

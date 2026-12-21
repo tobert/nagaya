@@ -1375,7 +1375,9 @@ The audio encoder of Omni follows these rules.
 - **The memory.** The engine of Omni loads the weights of the encoder and the projector at the open. It holds one
   set of buffers for the longest clip. The terms `weights` and `work` hold their bytes.
 - **One clip at a time.** The encoder holds no state between clips, as in the reference. Each conv layer starts
-  from a state of zeros, and the attention reads only the keys of its clip, at positions from 0.
+  from a state of zeros, and the attention reads only the keys of its clip, at positions from 0. `bufs.rows` holds the
+  projector output of the last clip (keyed by frame count and BLAKE3 hash of the mel bytes), so a clip split across
+  blocks or the `ClipPart` spans of a video runs the encoder once.
 - **The plane.** The tasks keep the plane of the downsampler with the channels last. The open puts the columns of
   `lin_out` in that order once. Thus each 1 x 1 convolution is a plain matmul.
 
