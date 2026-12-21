@@ -13,6 +13,7 @@ members = [
     "crates/nagaya-mk-qwen3tts-bmg",
     "crates/nagaya-mk-sdxl-bmg",
     "crates/nagaya-mk-embeddinggemma2-bmg",
+    "crates/nagaya-mk-embeddinggemma2-cpu",
     "crates/nagaya-mk-lfm3-bmg",
     "crates/nagaya-mk-inkling2-bmg",
     "crates/nagaya-mk-cuda",
@@ -65,6 +66,10 @@ opt-level = 3
 
 # The CPU interpreter of Beat This! runs whole chunks of the model in its tests: about 130 GFLOP for 30 s of final0.
 [profile.dev.package.nagaya-mk-beatthis-cpu]
+opt-level = 3
+
+# The CPU engine for EmbeddingGemma 2 runs full 24-layer forward passes in its oracle and canary tests.
+[profile.dev.package.nagaya-mk-embeddinggemma2-cpu]
 opt-level = 3
 
 [profile.dev.package.libm]

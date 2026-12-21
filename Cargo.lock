@@ -1497,6 +1497,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "nagaya-mk-embeddinggemma2-cpu"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "libm",
+ "nagaya-abi",
+ "nagaya-conformance",
+ "nagaya-family-embeddinggemma2",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "nagaya-mk-gemma4-bmg"
 version = "0.1.0"
 dependencies = [
