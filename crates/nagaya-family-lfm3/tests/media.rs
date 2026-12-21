@@ -406,6 +406,24 @@ fn samples_of_frames(frames: usize) -> usize {
 }
 
 #[test]
+fn mel_with_threads_is_bit_identical_for_one_and_four_threads() {
+    for count in [1usize, 63, 64, 149, 1025] {
+        let samples = audio::samples(&pattern_clip(samples_of_frames(count)));
+        assert_eq!(audio::frames(samples.len()), count);
+        let one = audio::mel_with_threads(&samples, 1);
+        let four = audio::mel_with_threads(&samples, 4);
+        let default = audio::mel(&samples);
+        assert_eq!(one.frames, count);
+        assert_eq!(four.frames, count);
+        let one_bits: Vec<u32> = one.values.iter().map(|v| v.to_bits()).collect();
+        let four_bits: Vec<u32> = four.values.iter().map(|v| v.to_bits()).collect();
+        let def_bits: Vec<u32> = default.values.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(one_bits, four_bits, "frames={count}: 1 vs 4 threads");
+        assert_eq!(one_bits, def_bits, "frames={count}: 1 vs default");
+    }
+}
+
+#[test]
 fn a_clip_of_4096_frames_the_longest_the_audio_encoder_takes_is_read() {
     let n = samples_of_frames(4_096);
     assert_eq!(audio::frames(n), 4_096);

@@ -165,10 +165,16 @@ pub struct Lfm3Family {
     /// The prepared videos of the last few video parts, by content id. A render, its rows and a read each need them,
     /// and a decode is slow.
     videos: std::sync::Mutex<Vec<(String, Arc<crate::media::video::Video>)>>,
+    /// The prepared audio rows of the last few audio parts, by content id. Repeated renders, row preparations,
+    /// multi-question decisions, and forks over the same clip decode WAV and compute mel once.
+    audios: std::sync::Mutex<Vec<(String, Arc<crate::media::AudioRows>)>>,
 }
 
 /// The prepared videos that a family keeps.
 const VIDEOS_KEPT: usize = 4;
+
+/// The prepared audio clips that a family keeps.
+const AUDIOS_KEPT: usize = 8;
 
 /// Decode and prepare a video part that `param` names.
 #[cfg(feature = "video")]
@@ -309,6 +315,7 @@ impl Lfm3Family {
             template_id: String::new(),
             objects: None,
             videos: std::sync::Mutex::new(Vec::new()),
+            audios: std::sync::Mutex::new(Vec::new()),
             codes: std::sync::OnceLock::new(),
         };
         let council = council_hash(&test_set::renders(&family));
@@ -621,6 +628,32 @@ impl Lfm3Family {
         Ok(video)
     }
 
+    /// The prepared audio rows of the object `id`, from the family's LRU cache or from a decode and mel extraction.
+    /// `param` names the part in an error.
+    fn audio(&self, id: &str, param: &str) -> Result<Arc<crate::media::AudioRows>, FamilyError> {
+        {
+            let mut kept = self.audios.lock().expect("the audio lock");
+            if let Some(pos) = kept.iter().position(|(k, _)| k == id) {
+                let entry = kept.remove(pos);
+                let audio = Arc::clone(&entry.1);
+                kept.push(entry);
+                return Ok(audio);
+            }
+        }
+        let bytes = self.object_bytes(id, param)?;
+        let audio = Arc::new(
+            crate::media::audio::prepare(&bytes)
+                .map_err(|e| FamilyError::client_param(param.to_owned(), format!("{param} {e}.")))?,
+        );
+        let mut kept = self.audios.lock().expect("the audio lock");
+        kept.retain(|(k, _)| k != id);
+        kept.push((id.to_owned(), Arc::clone(&audio)));
+        if kept.len() > AUDIOS_KEPT {
+            kept.remove(0);
+        }
+        Ok(audio)
+    }
+
     /// The pieces of a video in the token space of the template: for each pair, its time, its markers, its video
     /// tokens and its run of sound (spec 11.11, "The video of a request"). It copies no rows.
     fn video_pieces(&self, video: &crate::media::video::Video) -> Result<Vec<media::Piece>, FamilyError> {
@@ -711,6 +744,13 @@ impl Lfm3Family {
             let video = self.video(&part.id, &part_param(part))?;
             return self.video_pieces(&video);
         }
+        if part.kind == MediaKind::Audio {
+            let audio = self.audio(&part.id, &part_param(part))?;
+            return Ok(vec![media::Piece::Span {
+                token: self.placeholder_token(MediaKind::Audio),
+                count: audio.positions(),
+            }]);
+        }
         let bytes = self.part_bytes(part)?;
         let count = crate::media::positions(&bytes, &part.mime).map_err(|e| media_error(part, e))?;
         Ok(vec![media::Piece::Span {
@@ -728,6 +768,10 @@ impl Lfm3Family {
         if part.kind == MediaKind::Video {
             let video = self.video(&part.id, &part_param(part))?;
             return Ok(self.video_rows(&video));
+        }
+        if part.kind == MediaKind::Audio {
+            let audio = self.audio(&part.id, &part_param(part))?;
+            return Ok(vec![crate::media::MediaRows::Audio((*audio).clone())]);
         }
         let bytes = self.part_bytes(part)?;
         let header = crate::media::positions(&bytes, &part.mime).map_err(|e| media_error(part, e))?;
@@ -1092,20 +1136,25 @@ impl Lfm3Family {
         &self,
         span: &nagaya_council::family::MediaSpan,
     ) -> Result<nagaya_council::family::MediaInput, FamilyError> {
-        let objects = self.objects.as_ref().ok_or_else(|| {
-            FamilyError::internal("a rendering holds a media span, and the family has no object reader")
-        })?;
-        let bytes = objects.bytes(&span.id).ok_or_else(|| {
-            FamilyError::client(format!(
-                "nothing ran: the object {} left the server after the request named it. Upload it, then send the \
-                 request again.",
-                span.id
-            ))
-        })?;
         // The recipe media type can name the resampler after a `;`: the rows read the type itself.
         let mime = span.mime.split(';').next().unwrap_or(&span.mime);
-        let rows = crate::media::prepare(&bytes, mime)
-            .map_err(|e| FamilyError::client(format!("nothing ran: the object {} {e}.", span.id)))?;
+        let rows = if mime == "audio/wav" {
+            let audio = self.audio(&span.id, &format!("the object {}", span.id))?;
+            crate::media::MediaRows::Audio((*audio).clone())
+        } else {
+            let objects = self.objects.as_ref().ok_or_else(|| {
+                FamilyError::internal("a rendering holds a media span, and the family has no object reader")
+            })?;
+            let bytes = objects.bytes(&span.id).ok_or_else(|| {
+                FamilyError::client(format!(
+                    "nothing ran: the object {} left the server after the request named it. Upload it, then send the \
+                     request again.",
+                    span.id
+                ))
+            })?;
+            crate::media::prepare(&bytes, mime)
+                .map_err(|e| FamilyError::client(format!("nothing ran: the object {} {e}.", span.id)))?
+        };
         if rows.positions() != span.count {
             return Err(FamilyError::internal(format!(
                 "the media span of {} has {} positions, and its object gives {}",
