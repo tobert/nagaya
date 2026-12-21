@@ -4,6 +4,8 @@
 //! - A refused pass changes nothing. A poisoned slot refuses each call that changes it until a clear, and the other
 //!   slots stay usable. A clear then a pass give the bits of a fresh slot.
 //! - A slot keeps its count of cycles, and another count on a slot that holds positions is refused.
+//! - A rewind after a block of drafts gives the parts and the logits of a plain run, and it is bounded: one block from
+//!   the farthest pass, not below a restored count, not in an open restore, not on a poisoned slot.
 //!
 //! `INKLING2_MODEL_DIR=<folder> INKLING2_GOLDEN_DIR=<folder> NAGAYA_TEST_CARDS=<pci address> cargo test -p
 //!  nagaya-mk-inkling2-sm121 --features cuda --test cuda_engine_state -- --test-threads=1 --nocapture`
@@ -280,4 +282,106 @@ fn a_slot_keeps_its_count_of_cycles() {
     assert_eq!(count(&mut engine, 0), 0);
     engine.pass(&[segment(0, 0, &ids, vec![16], Some(2))], &[]).unwrap();
     assert_eq!(count(&mut engine, 0), 2);
+}
+
+/// A block of 8 rows whose drafts 3 to 7 are wrong, a rewind to the accepted count and 4 plain rows give every part and
+/// every logit of a plain run of the same tokens. The bounds of a rewind hold on the engine.
+#[test]
+fn a_rewind_after_a_refused_draft_reads_as_a_plain_run() {
+    let Some(dir) = model_dir("cuda_engine_state") else {
+        return;
+    };
+    let _guard = watchdog(Duration::from_secs(900), "the rewind gate of the engine");
+    let mut engine = open(config(&dir, &[1024, 1024], CacheFormat::F32));
+    let chat = chat_ids();
+    let prompt = ids_of(&chat, 2, 0, 17);
+    for slot in [0u32, 1] {
+        engine.pass(&[segment(slot, 0, &prompt, vec![16], None)], &[]).unwrap();
+    }
+    // Slot 1: the anchor and 7 drafts, of which the first 2 are right.
+    let plain = ids_of(&chat, 4, 17, 7);
+    let mut block = plain[..3].to_vec();
+    block.extend((0..5).map(|j| (plain[(j + 3) % plain.len()] + 11) % 150_000));
+    let drafted = engine
+        .pass(&[segment(1, 17, &block, (17..20).collect(), None)], &[])
+        .unwrap();
+    assert_eq!(
+        engine.rewind(State::Slot(1), 16),
+        WriteResult::Refused,
+        "below one block from 25"
+    );
+    assert!(engine.last_error().unwrap().contains("at most 8"));
+    assert_eq!(
+        engine.slots().unwrap().slot_high(1),
+        25,
+        "a refused rewind changes nothing"
+    );
+    assert_eq!(engine.rewind(State::Slot(1), 26), WriteResult::Refused);
+    assert_eq!(engine.rewind(State::Slot(1), 20), WriteResult::Ok);
+    assert_eq!(engine.slots().unwrap().slot_high(1), 20);
+    let accepted = engine
+        .pass(&[segment(0, 17, &plain[..3], (17..20).collect(), None)], &[])
+        .unwrap();
+    assert_eq!(
+        logit_bits(&drafted),
+        logit_bits(&accepted),
+        "the logits of the accepted rows"
+    );
+    let tail = &plain[3..7];
+    let want = engine
+        .pass(&[segment(0, 20, tail, (20..24).collect(), None)], &[])
+        .unwrap();
+    let got = engine
+        .pass(&[segment(1, 20, tail, (20..24).collect(), None)], &[])
+        .unwrap();
+    assert_eq!(
+        logit_bits(&got),
+        logit_bits(&want),
+        "the logits of the 4 rows after the rewind"
+    );
+    assert!(
+        read_all(&mut engine, 1) == read_all(&mut engine, 0),
+        "a part differs after the rewind"
+    );
+    // A poisoned slot refuses a rewind; a clear frees it.
+    engine.poison_for_test(1);
+    assert_eq!(engine.rewind(State::Slot(1), 24), WriteResult::Refused);
+    assert!(engine.last_error().unwrap().contains("poisoned"));
+    assert_eq!(engine.slots().unwrap().slot_clear(1), WriteResult::Ok);
+    assert_eq!(engine.rewind(State::Slot(1), 0), WriteResult::Ok);
+    // A restore of slot 0 into slot 1: a rewind waits for set_n, and then stops at the restored count.
+    let parts = read_all(&mut engine, 0);
+    let limits = engine.limits();
+    for (id, bytes) in parts.iter().enumerate() {
+        let result = if limits.parts[id].is_row() {
+            let start = engine.coverage().unwrap().coverage(State::Slot(0), id, &[]).start;
+            engine
+                .parts()
+                .unwrap()
+                .cells_write(State::Slot(1), id, start, 24 - start, bytes)
+        } else {
+            engine.parts().unwrap().part_write(State::Slot(1), id, bytes)
+        };
+        assert_eq!(result, WriteResult::Ok, "part {id}");
+    }
+    assert_eq!(
+        engine.rewind(State::Slot(1), 0),
+        WriteResult::Refused,
+        "an open restore"
+    );
+    assert_eq!(engine.parts().unwrap().set_n(State::Slot(1), 24), WriteResult::Ok);
+    assert_eq!(
+        engine.rewind(State::Slot(1), 23),
+        WriteResult::Refused,
+        "below the restored count"
+    );
+    let next = ids_of(&chat, 4, 24, 1);
+    let want = engine.pass(&[segment(0, 24, &next, vec![24], None)], &[]).unwrap();
+    let got = engine.pass(&[segment(1, 24, &next, vec![24], None)], &[]).unwrap();
+    assert_eq!(logit_bits(&got), logit_bits(&want), "a pass after the restore");
+    assert_eq!(
+        engine.rewind(State::Slot(1), 24),
+        WriteResult::Ok,
+        "back to the restored count"
+    );
 }

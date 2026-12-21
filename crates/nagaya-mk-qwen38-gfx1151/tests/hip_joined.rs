@@ -65,6 +65,7 @@ fn segment(engine: &Qwen38Engine, slot: u32, tokens: &[u32], logits: bool) -> Se
         outputs.logit_rows = vec![start + tokens.len() as u64 - 1];
     }
     Segment {
+        decode_rows: false,
         control: Vec::new(),
         state,
         inputs: SegmentInputs::Tokens(tokens.to_vec()),

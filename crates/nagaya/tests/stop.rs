@@ -107,6 +107,7 @@ fn inventory(ids: &[DeviceId]) -> Inventory {
 
 fn segment(state: State, tokens: &[u32]) -> Segment {
     Segment {
+        decode_rows: false,
         control: Vec::new(),
         state,
         inputs: SegmentInputs::Tokens(tokens.to_vec()),

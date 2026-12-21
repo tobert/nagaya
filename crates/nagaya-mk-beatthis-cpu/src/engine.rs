@@ -97,6 +97,7 @@ pub fn limits(config: &Config, threads: usize) -> Limits {
         feed: None,
         layer_loops: None,
         cycles: None,
+        drafts: None,
     }
 }
 

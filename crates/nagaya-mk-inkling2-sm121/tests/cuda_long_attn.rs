@@ -7,8 +7,8 @@
 //! - the accuracy against the host form `ops::attend` (the bound of the binding, 4e-6 of the row maximum, at every depth). The host form reads every
 //!   position of every head, so it checks only a sample of the rows: row 0 at 1 row, rows 0 and 15 at 16 rows, and
 //!   rows 0, 255 and 511 at 512 rows. The device runs all the rows;
-//! - the bits of each sampled row of a block equal the bits of the same position run alone as a decode step, which
-//!   checks the rows that the host form does not;
+//! - each sampled row run alone as a decode step (the 1-row path, whose sums differ from the block's: Decided
+//!   2026-11-29) is within the same bound of the host form;
 //! - for a bf16 or an e4m3 cache: the f32 form on the cubin of the f32 format, on the same values, gives the same bits.
 //!
 //! The speed is reported (wall time of the least launch, bytes of the cache, GB/s against 252 GB/s) and not asserted.
@@ -103,6 +103,7 @@ fn long_depth(positions: usize) {
                     let run = run_attn(&dev, &planes, input, rows, pos0, 48, launches, false);
                     // The accuracy: the sample of rows against the host form.
                     let mut worst = 0f64;
+                    let mut wants = Vec::new();
                     for t in host_sample(rows) {
                         let want = host_row(layer, &pool, input, t, pos0 + t, window);
                         let (rel, _) = worst_error(&run.out[t * width..(t + 1) * width], &want);
@@ -122,21 +123,24 @@ fn long_depth(positions: usize) {
                             rel <= ACCURACY_BOUND,
                             "{format:?} {kind} {rows} rows at {positions} positions: row {t} error {rel:e}, bound {ACCURACY_BOUND:e}"
                         );
+                        wants.push((t, want));
                     }
-                    // The rows alone: the same position as a decode step gives the bits of the block.
+                    // The rows alone: a decode step runs the 1-row path (warp per key, chunks widened by depth),
+                    // whose sums differ from the block's. Each path is within the bound of the host form; the two
+                    // paths can be up to twice the bound apart (5.2e-6 measured at 524,288 positions).
                     if rows > 1 {
-                        for t in host_sample(rows) {
-                            let alone = run_attn(&dev, &planes, &one_row(input, t), 1, pos0 + t, 48, 0, false).out;
-                            assert_eq!(
-                                bits(&alone),
-                                bits(&run.out[t * width..(t + 1) * width]),
-                                "{format:?} {kind} {rows} rows at {positions} positions: row {t} differs as a decode step"
+                        for (t, want) in &wants {
+                            let alone = run_attn(&dev, &planes, &one_row(input, *t), 1, pos0 + t, 48, 0, false).out;
+                            let (rel, _) = worst_error(&alone, want);
+                            assert!(
+                                rel <= ACCURACY_BOUND,
+                                "{format:?} {kind} {rows} rows at {positions} positions: row {t} as a decode step has error {rel:e}, bound {ACCURACY_BOUND:e}"
                             );
                         }
                     }
                     let bytes = cache_bytes(format, positions, window);
                     eprintln!(
-                        "cuda_long: {positions} {format:?} {kind} {rows:3} rows: error {worst:.2e}, rows-alone bits equal, {:8.1} ms, cache {:7.1} MB = {:6.1} GB/s",
+                        "cuda_long: {positions} {format:?} {kind} {rows:3} rows: error {worst:.2e}, rows alone within the bound of the host form, {:8.1} ms, cache {:7.1} MB = {:6.1} GB/s",
                         run.wall_ns as f64 / 1e6,
                         bytes as f64 / 1e6,
                         bytes as f64 / run.wall_ns as f64

@@ -33,6 +33,7 @@ fn refused(limits: &Limits, words: &str) {
 
 fn segment(slot: u32, cycles: Option<u8>) -> Segment {
     Segment {
+        decode_rows: false,
         state: State::Slot(slot),
         inputs: SegmentInputs::Tokens(vec![5, 6, 7]),
         positions: vec![0, 1, 2],

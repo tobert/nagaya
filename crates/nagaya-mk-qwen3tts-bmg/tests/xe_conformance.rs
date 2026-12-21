@@ -37,7 +37,8 @@ fn the_conformance_suite_passes_on_the_card() {
             "quantum_resume_fit",
             "segments_exact_bits",
             "stage_path_bits",
-            "feed_rule_bits"
+            "feed_rule_bits",
+            "decode_rows_alone_bits"
         ],
         "{suite}"
     );

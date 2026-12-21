@@ -34,7 +34,10 @@ pub fn config(dir: &Path, slots: &[usize], cache: CacheFormat) -> Config {
         slots: slots.to_vec(),
         max_block: spec::DEFAULT_MAX_BLOCK,
         extra_runs: spec::DEFAULT_EXTRA_RUNS,
+        taps: false,
+        drafter: None,
         cache,
+        dense: nagaya_mk_cuda::repack::DenseFormat::Bf16,
     }
 }
 
@@ -74,6 +77,7 @@ pub fn ids_of(chat: &[u32], seed: usize, at: usize, rows: usize) -> Vec<u32> {
 /// A segment of `ids` at positions from `from` in `slot`, with logits for the rows `logit_rows` (positions).
 pub fn segment(slot: u32, from: u64, ids: &[u32], logit_rows: Vec<u64>, cycles: Option<u8>) -> Segment {
     Segment {
+        decode_rows: false,
         control: Vec::new(),
         state: State::Slot(slot),
         inputs: SegmentInputs::Tokens(ids.to_vec()),

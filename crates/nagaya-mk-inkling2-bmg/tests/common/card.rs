@@ -40,6 +40,7 @@ pub fn open_with(which: Which, slots: Vec<usize>, max_block: usize, extra_runs: 
 /// A segment of `tokens` from position `from` of `slot`, with the logits of the positions `logits`.
 pub fn segment(slot: u32, from: u64, tokens: &[u32], logits: &[u64]) -> Segment {
     Segment {
+        decode_rows: false,
         control: Vec::new(),
         state: State::Slot(slot),
         inputs: SegmentInputs::Tokens(tokens.to_vec()),

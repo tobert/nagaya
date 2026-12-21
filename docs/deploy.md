@@ -4,7 +4,7 @@ This doc tells how to build the nagaya and install it as a systemd user unit. Th
 2.4, 3.3 and 10.1-10.4. The directory `deploy/` holds three examples:
 
 - `deploy/strix-halo/`: an AMD Strix Halo machine, with one gfx1151 GPU and 128 GB of unified memory. Qwen-Image 2.1
-  is resident, and the Qwen3.8 engine is on demand.
+  is resident, and the Qwen3.8 and Qwen4 engines are on demand.
 - `deploy/b70-pair/`: a machine with two Intel Arc Pro B70 cards and an iGPU that drives the display. LFM3, LFM3-Omni,
   SDXL and EmbeddingGemma 2 are resident. Gemma 4 is on demand on both cards, and Inkling 2 Mini on card 0.
 - `deploy/dgx-spark/`: an NVIDIA DGX Spark, with one GB10 GPU and 128 GB of unified memory. One engine,
@@ -72,8 +72,9 @@ cd ~/src/nagaya
 PATH=/usr/local/cuda/bin:$PATH nice -n 10 cargo build --release -p nagaya --features cuda
 ```
 
-- The feature `hip` registers the kinds `mk-qwen38-gfx1151` and `qwenimage21`. The build compiles the HIP code of
-  the Qwen3.8 engine with ROCm's `clang++` and links it statically. It needs ROCm at `/opt/rocm`.
+- The feature `hip` registers the kinds `mk-qwen38-gfx1151`, `mk-qwen4-gfx1151`, and `qwenimage21`. The build compiles
+  the HIP code of the Qwen3.8 and Qwen4 engines with ROCm's `clang++` and links them statically. It needs ROCm at
+  `/opt/rocm`.
 - The feature `xe` registers the kinds `mk-gemma4-bmg`, `qwen3tts-bmg`, `mk-sdxl-bmg`, `mk-embeddinggemma2-bmg`,
   `mk-lfm3-bmg` and `mk-inkling2-bmg`. `build.rs` compiles the kernels with `ocloc`.
 - The feature `cuda` registers the kind `mk-inkling2-sm121`. `build.rs` compiles the kernels with `nvcc` 13.2 for
@@ -247,6 +248,46 @@ When the canary refuses an open, for example after an update of ROCm or a change
 The card tests of a deploy open the engine in the checked form, so a deploy finds a mismatch before the service does.
 A mismatch at a swap after the start stops the process, as each failed open of a swap does.
 
+## The Qwen4 engine (`mk-qwen4-gfx1151`)
+
+The Qwen4 engine serves `Qwen/Qwen4-35B-A3B-FP8` (text + 27-layer ViT vision + optional 1-layer MTP speculative
+drafting) from a sharded safetensors directory. Set `QWEN4_MODEL_DIR` in the unit environment (required when `qwen4` is
+`on_demand`, since an on-demand text engine has no `[engines.family]` table), or set `model_dir` in both
+`[engines.config]` and `[engines.family]` for a resident engine. Its served model name is the final component of the
+model folder path (for example `Qwen4-35B-A3B-FP8`). `[engines.config]` accepts optional `model_dir`, `weights_bytes`
+(defaults to the exact deterministic arena size of the selected head: `37,876,834,304` bytes / `35.28 GiB` with `QWEN4_HEAD8=0`, about `34.81 GiB` with `QWEN4_HEAD8=1`), `slots` (defaults to
+`2 x 32,768 + 2 x 262,144`, `26.28 GiB`, or `15.03 GiB` with `QWEN4_KV_F16=1`), and `mtp` (boolean, defaults to
+`false`).
+
+- **Memory budget:** With the default `2 x 32K + 2 x 256K` slot pool, Qwen4 declares `35.28 GiB` of locked text weights,
+  `0.94 GiB` of resident vision tower + workspace (`model.visual.*`, up to `1024 x 1024` px / 1,024 image tokens),
+  `26.28 GiB` of slots, `300 MiB` of pass scratch, and `10 MiB` of control table (`~62.80 GiB` total). Together with
+  `qwen-image-fusal` (`~34.82 GiB`) and the `2 GiB` host store (`~99.62 GiB` total), both fit inside the `112 GiB`
+  Strix Halo pool with `~12.4 GiB` free. Setting `mtp = true` adds the mandatory `"mtp"` term (`~4.95 GiB`: `1.33 GiB`
+  drafter arena with its `0.47 GiB` E4M3 draft head + per-slot 1-layer KV and 4-slot recurrent rewind buffers +
+  scratch), bringing Qwen4 to `~67.75 GiB` (still fitting alongside `qwen-image-fusal` and the `2 GiB` store with
+  `~7.4 GiB` free). Qwen3.8 (`78.0 GB`) and Qwen4
+  cannot be co-loaded in the `112 GiB` pool; unload one before loading the other.
+- **Canary:** Like Qwen3.8, Qwen4 runs a fixed-token canary at each open (`crates/nagaya-mk-qwen4-gfx1151/src/canary.rs`,
+  ~1.1 s with `QWEN4_FAST_MM=1` or ~2.4 s with `QWEN4_FAST_MM=0`) and refuses to start (exit 3) on mismatch or when a
+  checkpoint has no recorded canary (including `describe` for an unloaded engine). Measure a new checkpoint or setting
+  with `cargo test -p nagaya-mk-qwen4-gfx1151 --features hip --test hip_canary -- --nocapture`.
+- **Precision vs speed (`QWEN4_FAST_MM` and `mtp`):** Unset (`1`, default) uses load-time 16-row tiled weights and
+  8-wave WMMA matmuls (`828.8 tok/s` prefill, `21.0 tok/s` batch=1 decode, `34.9 tok/s` batch=2 decode, `655 ms` for a
+  `512 x 512` image ViT + prefill; with `mtp = true`, `~29.5 tok/s` batch=1 decode at 1.46x speedup with bit-exact
+  verify/rewind on the 64-token `hip_drafts` bench, `~38 tok/s` over 256 tokens). `QWEN4_FAST_MM=0` uses exact F32
+  matmuls (`~197 tok/s` prefill, `~18.0 tok/s` batch=1 decode,
+  `<= 2.5e-5` top-64 logit diff against CPU F32, `7.4e-6` GPU ViT max diff vs PyTorch). `QWEN4_FAST_MM` is part of the
+  engine identity (both modes have recorded canaries); `mtp` changes zero output bits (`rows_exact = true`) and lives
+  only in `Identity::build`. `QWEN4_HEAD8=1` (experiment, off by default) stores `lm_head` as `int8 g128`: `lm_head`
+  2.2 ms instead of 4.9 ms per decode step, `0.47 GiB` less in the weight arena and, with `mtp = true`, in the
+  `"mtp"` term; it moves output bits, so it is part of the identity and has its own canary record. The server plans
+  the head that the knob selects; set it in the unit environment of the process. `QWEN4_KV_F16=1` (experiment, off by
+  default) stores the attention K and V cells as f16: the default slot pool declares `15.03 GiB` instead of
+  `26.28 GiB`. It moves output bits, so it is part of the identity, has its own canary records (with either head),
+  and parked states of one setting do not restore under the other (the store quarantines them as another identity).
+  The server plans the slot bytes that the knob selects; set it in the unit environment of the process.
+
 ## The kaijutsu gate
 
 kaijutsu is a client whose gate council reads decisions from a nagaya. Its gate config names the address of the
@@ -329,11 +370,13 @@ then.
 
 ## Settings left unset
 
-The unit leaves one setting of the Qwen3.8 engine unset. Set it with a drop-in file:
+The unit leaves two settings of the Strix Halo text engines unset. Set either with a drop-in file:
 `systemctl --user edit nagaya.service`.
 
-- `QWEN38_FAST_QMM=0` selects the exact path. Unset means the fast path, an approximation. The identity carries the
-  setting (`docs/engine-abi.md`). A change of it changes the identity.
+- `QWEN38_FAST_QMM=0` selects the exact path of Qwen3.8. Unset means the fast path, an approximation. The identity
+  carries the setting (`docs/engine-abi.md`). A change of it changes the identity.
+- `QWEN4_FAST_MM=0` selects the exact F32 path of Qwen4. Unset (`1`) selects the WMMA fast-prefill path. Both modes are
+  recorded in `canary.rs` and carried in the identity.
 
 The B70 unit sets no Level Zero variable. `ZE_AFFINITY_MASK` would hide a card, and the engine finds its cards by PCI
 address.
@@ -346,7 +389,8 @@ The B70 unit keeps the arenas of the engines through a restart (spec 10.2). It s
 - `systemctl --user restart` attaches the stored arenas, for example the 31 slabs of Gemma 4, in about 1.2 s.
 - `systemctl --user stop` clears the fd store, so the next start loads cold.
 
-The Qwen3.8 engine exports no arena, so the Strix Halo unit sets no fd store. Each restart loads the weights again.
+Neither the Qwen3.8 nor the Qwen4 engine exports an arena, so the Strix Halo unit sets no fd store. Each restart loads
+the weights again.
 
 ## The B70 example
 
@@ -396,12 +440,15 @@ the weights. The name differs from `inkling2-mini` of the B70 example, so both c
 
 - The slots are a list: `slots = [131072, 131072, 131072, 131072]` gives 4 slots of 128K positions. A count of slots
   gives slots of 32,768 positions.
-- The cache is `e4m3`. The slots take 9,108,586,496 bytes. An `f32` cache takes about four times as many.
-- The plan is 28,303,621,732 bytes. It has four terms:
+- The cache is `e4m3`. The slots take 9,258,926,080 bytes. An `f32` cache takes about four times as many.
+- The engine drafts with the DFlash2 drafter, so the dense weights are `bf16` ("Drafts on the DGX Spark", below).
+- The plan is 29,895,437,320 bytes. It has five terms (`the_dgx_spark_profile_admits_on_the_probed_gb10_machine` prints
+  them and pins the sum):
   - the weights: 18,889,360,896 bytes;
-  - the slots: 9,108,586,496 bytes;
-  - the work of a pass: 238,297,188 bytes;
-  - pinned host memory: 67,377,152 bytes.
+  - the slots: 9,258,926,080 bytes;
+  - the work of a pass: 283,128,068 bytes (18,876,416 of them the tap region of the drafter);
+  - pinned host memory: 67,639,296 bytes;
+  - the drafter: 1,396,382,980 bytes.
 - The pool of `device(0)` and `host` is 109 GiB, or 117,037,858,816 bytes. The host has 127,598,640 kB, and the safety
   floor is 12 GiB (spec 4.7). The store takes 4 GiB of host memory from the pool.
 - The profile names the model folder twice: in `model_dir` of the engine, and in the family table. The unit sets no
@@ -409,7 +456,43 @@ the weights. The name differs from `inkling2-mini` of the B70 example, so both c
 - The unit has no fd store, because the engine exports no arena. The unit stops in 60 s at most.
 
 The test `the_dgx_spark_profile_admits_on_the_probed_gb10_machine` plans the profile on a recorded GB10 machine. It
-reads the model folder from `INKLING2_MODEL_DIR`, and it skips when the variable is unset.
+reads the model folder from `INKLING2_MODEL_DIR` and the drafter folder from `DFLASH2_DIR`, and it skips when one is
+unset.
+
+### Drafts on the DGX Spark
+
+The engine drafts with the DFlash2 drafter (`docs/engine-abi.md`, the GB10 binding, "The drafts"). The drafts change no
+token and no bit of a kept row. The example profile turns them on (decided 2026-12-01). Stage f measured their speed
+(`docs/gb10-research.md` D1b, 2026-12-01), greedy: 1.58, 1.40 and 1.18 times the `bf16` reply with no drafts at 4K,
+32K and 128K, and 1.39, 1.24 and 1.07 times the `mxfp8` reply with no drafts (the profile before drafts). Only a
+request at 3 cycles drafts (the drafter reads the taps of 3 cycles); a request at 1 or 2 cycles is served with no
+drafts. To turn them on in another profile:
+
+1. Download `incoai/Inkling-2-Mini-DFlash2` at rev 4f9088ea (Apache-2.0) into the Hugging Face cache of the host.
+2. In `[engines.config]`, add `drafter = "<the folder of the snapshot>"`, and delete `dense = "mxfp8"`: the
+   drafter's cubin reads `bf16` items, so the engine refuses a drafter with `mxfp8` dense weights. `max_block` must
+   be 8 or more (the default is 512).
+3. Optional, in `[engines.family]`: `drafts = false` keeps the drafter loaded and drafts nothing, for an A/B with the
+   same engine config (each change of the key reloads the engine). `drafts_max_temperature = <t>` lets a sampled request
+   at a temperature up to `t` draft. The default is 0: only greedy requests (temperature 0 or `top_k` 1) draft. The
+   example profile sets 1.0, the value that stage f measured (the highest temperature measured with drafts at or above
+   the speed of no drafts).
+   A text engine on demand has no family table, so it keeps the defaults.
+4. Change the profile (below). A change of `[engines.config]` or `[engines.family]` reloads the engine.
+
+What changes:
+
+- The `dense` key is a bit setting, so its removal changes the identity of the engine, and the store keeps no state
+  of the old identity. The `drafter` key changes no identity number and no bit setting. The identity's `build`
+  names the drafter (`drafter_digest`, `drafter_cubin_blake3`).
+- The plan grows by 1,415,521,540 bytes with 4 slots and blocks of 512 rows: the term `drafter` of 1,396,382,980
+  bytes on `device(0)` (989,967,360 of weights, 47,185,920 a slot of context rings, 217,671,940 of work), the tap
+  region of 18,876,416 bytes in `work`, and 262,144 bytes of `pinned`. The pool of the example holds it.
+- The plan refuses a folder whose `config.json` or tensors differ from rev 4f9088ea, with the key or the tensor named.
+  The plan runs at the start and at a profile change, so a missing or wrong drafter folder stops the start (or refuses
+  the new profile), not only the open of the engine. The open refuses weights with another SHA-256, and a machine that
+  cannot hold the plan, with the bytes that are short and the drafter's part of them; remove `drafter` to serve with no
+  drafts.
 
 ## A card test beside the service
 

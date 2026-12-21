@@ -98,6 +98,16 @@ pub fn checkpoint_digest_cached(config_text: &str, weights: &Path) -> Result<Str
     )
 }
 
+/// The digest of the DFlash2 drafter's folder `dir` for the identity's `build` (`spec::identity_build`): the digest of
+/// [`checkpoint_digest`] over its `config.json` and `model.safetensors`, through the cache. It names what runs; the
+/// drafter moves no bit of an output, so it is not the checkpoint digest of the identity.
+pub fn drafter_digest(dir: &Path) -> Result<String, String> {
+    let config_path = dir.join("config.json");
+    let text = std::fs::read_to_string(&config_path)
+        .map_err(|e| format!("cannot read the drafter's `{}`: {e}", config_path.display()))?;
+    checkpoint_digest_cached(&text, &dir.join(crate::drafter::config::DRAFTER_WEIGHTS_FILE))
+}
+
 /// `checkpoint_digest` with `workers` threads. The digest does not depend on the count.
 pub fn checkpoint_digest_with(config_text: &str, weights: &Path, workers: usize) -> Result<String, String> {
     let config: serde_json::Value =

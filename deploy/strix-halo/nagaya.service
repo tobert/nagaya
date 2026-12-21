@@ -30,6 +30,9 @@ Environment=NAGAYA_CONFIG=%h/.config/nagaya/nagaya.toml
 # a library.
 Environment="QWEN38_SHARDS=/srv/models/Qwen3.8-Flash-Next-GGUF/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf:/srv/models/Qwen3.8-Flash-Next-GGUF/Qwen3.8-Flash-Next-UD-IQ4_XS-00002-of-00003.gguf:/srv/models/Qwen3.8-Flash-Next-GGUF/Qwen3.8-Flash-Next-UD-IQ4_XS-00003-of-00003.gguf"
 # Unset on purpose: QWEN38_FAST_QMM (the fast path). docs/deploy.md says how to set it.
+# Sharded safetensors directory for Qwen4-35B-A3B-FP8 (`mk-qwen4-gfx1151`).
+Environment="QWEN4_MODEL_DIR=/srv/models/Qwen4-35B-A3B-FP8"
+# Unset on purpose: QWEN4_FAST_MM (1 = WMMA fast prefill, 0 = exact F32 decode).
 # OpenTelemetry: OTLP over gRPC to a collector on 4317 (spec 9.1). The exporter speaks gRPC, not OTLP/HTTP on 4318.
 # Without a collector, remove the line: the exporter logs a transport error every 5 s. Without it, stderr only.
 Environment=OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4317

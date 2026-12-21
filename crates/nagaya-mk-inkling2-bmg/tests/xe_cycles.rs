@@ -36,6 +36,7 @@ fn feed(engine: &mut Inkling2Engine, ids: &[u32], split: &[usize], cycles: Optio
             Vec::new()
         };
         let segment = Segment {
+            decode_rows: false,
             cycles,
             ..card::segment(0, at as u64, &ids[at..at + n], &logits)
         };
@@ -129,6 +130,7 @@ fn gates(which: Which) {
     let ids = &chat[..5];
     let _ = feed_open(&mut engine, ids, Some(5));
     let next = Segment {
+        decode_rows: false,
         cycles: Some(3),
         ..card::segment(0, 5, &chat[5..6], &[5])
     };
@@ -141,6 +143,7 @@ fn gates(which: Which) {
 /// Feed `ids` from position 0 of slot 0 at `cycles`, and keep the slot.
 fn feed_open(engine: &mut Inkling2Engine, ids: &[u32], cycles: Option<u8>) -> usize {
     let segment = Segment {
+        decode_rows: false,
         cycles,
         ..card::segment(0, 0, ids, &[])
     };

@@ -215,6 +215,7 @@ impl Lfm3Engine {
         }
         let pos = self.held.n[index];
         let segment = Segment {
+            decode_rows: false,
             control: Vec::new(),
             state: State::Slot(slot),
             inputs: SegmentInputs::Tokens(vec![AUDIO_OUT_TOKEN]),

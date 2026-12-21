@@ -23,6 +23,7 @@ pub enum Mutation {
 
 fn segment(slot: u32, from: u64, ids: &[u32], logit_rows: Vec<u64>) -> Segment {
     Segment {
+        decode_rows: false,
         control: Vec::new(),
         state: State::Slot(slot),
         inputs: SegmentInputs::Tokens(ids.to_vec()),

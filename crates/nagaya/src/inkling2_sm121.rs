@@ -15,7 +15,16 @@ use crate::admission::{GroupDevice, PlanError};
 pub const KIND: &str = spec::KIND;
 
 /// Allowed keys of the engine config table.
-const KEYS: [&str; 5] = ["model_dir", "slots", "max_block", "extra_runs", "cache"];
+const KEYS: [&str; 8] = [
+    "model_dir",
+    "slots",
+    "max_block",
+    "extra_runs",
+    "cache",
+    "dense",
+    "taps",
+    "drafter",
+];
 
 /// Read `model_dir` from `table` and verify that it names an existing directory.
 pub fn model_dir(table: &toml::Table, what: &str) -> Result<PathBuf, String> {
@@ -43,7 +52,7 @@ pub fn config(table: &toml::Table) -> Result<Config, PlanError> {
     if let Some(key) = table.keys().find(|key| !KEYS.contains(&key.as_str())) {
         return Err(fail(format!(
             "{what} has the key `{key}`, which the engine does not know; the keys are `model_dir`, `slots`, \
-             `max_block`, `extra_runs` and `cache`"
+             `max_block`, `extra_runs`, `cache`, `dense`, `taps` and `drafter`"
         )));
     }
     let model_dir = model_dir(table, &what).map_err(fail)?;
@@ -91,12 +100,53 @@ pub fn config(table: &toml::Table) -> Result<Config, PlanError> {
             )));
         }
     };
+    let dense = match table.get("dense") {
+        None => spec::DEFAULT_DENSE,
+        Some(toml::Value::String(name)) => {
+            spec::parse_dense(name).map_err(|message| fail(format!("{what}: {message}")))?
+        }
+        Some(value) => {
+            return Err(fail(format!(
+                "`dense` in {what} is {value}; write `\"bf16\"` or `\"mxfp8\"`"
+            )));
+        }
+    };
+    let taps = match table.get("taps") {
+        None => false,
+        Some(toml::Value::Boolean(on)) => *on,
+        Some(value) => {
+            return Err(fail(format!("`taps` in {what} is {value}; write `true` or `false`")));
+        }
+    };
+    // The folder of the DFlash2 drafter (DFlash2 design 6.4). With it the engine turns the taps on and declares drafts.
+    let drafter = match table.get("drafter") {
+        None => None,
+        Some(toml::Value::String(path)) => {
+            let dir = PathBuf::from(path);
+            if !dir.is_dir() {
+                return Err(fail(format!(
+                    "the drafter folder `{}` of {what} is not a directory; name the folder of \
+                     Inkling-2-Mini-DFlash2, or remove `drafter`",
+                    dir.display()
+                )));
+            }
+            Some(dir)
+        }
+        Some(value) => {
+            return Err(fail(format!(
+                "`drafter` in {what} is {value}; write the path of the folder of the drafter"
+            )));
+        }
+    };
     let config = Config {
         model_dir,
         slots,
         max_block,
         extra_runs,
         cache,
+        dense,
+        taps,
+        drafter,
     };
     config.check().map_err(|message| fail(format!("{what}: {message}")))?;
     Ok(config)

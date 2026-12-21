@@ -197,6 +197,7 @@ train        train_pass(segments) -> status, ms, loss     a forward, a backward 
 close        close()                     frees the engine in the process
 control      control_write(index, bytes) / segment.control   control vectors in a table on the device (below)
 layer_loops  segment.layer_loop                a span of layers that runs more than once (below)
+drafts       draft(state, anchor) / rewind(state, n)   the engine's own drafter (below)
 ```
 
 An engine without `close` stays open until the process exits. The nagaya changes such an engine only through a
@@ -935,8 +936,11 @@ Before this rule, the watchdog did not read `max_quantum_ms`. It stopped the pro
   It is a host call that does no device work and changes no state. `Some(b)` declares a long pass. `Err` refuses the
   pass before it runs.
 - `Limits::check_pass_bound` holds the rules of `b`. The engine declares a ceiling, and `b` is more than
-  `max_quantum_ms` and at most the ceiling. The pass holds one segment. A bound that breaks a rule refuses the pass
-  before it runs.
+  `max_quantum_ms` and at most the ceiling. The pass holds one segment (a long block), or it is a batch of decode
+  rows: several segments, each one token with no rows. A bound that breaks a rule refuses the pass before it runs.
+  - The batch rule was decided 2026-11-29. Reason: in a batch each row reads its own cache, so 8 rows deep in long
+    slots pass the quantum (GB10 binding, "A batch of decode rows"). The watchdog arms the deadline of a batch as for
+    a long block.
 - The process asks for the bound of each pass just before the pass, after the scheduler chose the quantum. A long
   pass keeps the order of classes. The scheduler runs the ready quantum of the highest rank, and it joins only
   plain decode rows of one token.
@@ -1032,6 +1036,12 @@ The rules:
    such as reads and branch blocks. Their outputs fall under the tolerance of the served model.
 7. A slot can hold a span in part, when its last pass held fewer than `block` tokens. A job that continues the span
    feeds that last pass again, with the new tokens after it.
+8. **Decode rows that keep their bits** (decided 2026-11-29). `feed.decode_rows_alone` is true when each row of a
+   pass of plain decode rows has the bits of the same row in a pass alone. A plain decode row is one token on its
+   own segment, with its logit row and no media. Then the decode rows of several jobs may share a pass and still
+   write rows that the store keeps: a reply keeps its decoded head (spec 6.14, "No head from a shared pass"). The
+   engine must prove the declaration with a gate of bits. The GB10 Inkling 2 engine declares it
+   (`tests/cuda_pass_batch.rs`). Each other engine declares false.
 
 Spec 6.14 gives how decode steps, drafts and branch blocks meet the rule.
 
@@ -1039,7 +1049,8 @@ The store keeps the decode rows of a reply under the recipe of a decoded head. T
 
 - In rule 2, a span also starts at a decoded head. A decoded head is a seal, as a boundary is.
 - Rule 6 stays as it is. A reply whose decode row shared a pass holds no decoded head, so the store keeps no row of
-  a pass with two segments.
+  a pass with two segments. The exception is rule 8: an engine that declares `decode_rows_alone` keeps the bits of
+  each plain decode row of a shared pass, and its reply keeps its decoded head (spec 6.14).
 
 Reason: the feed rule keeps the recipe as tokens plus boundaries. The other way is a kernel whose reductions do not
 depend on the token count (spec 5.7). That costs speed on the one-token path.
@@ -1519,6 +1530,44 @@ taps: lens                                   the final norm and the head of each
 
 Reason: a table that `open` sizes keeps the rule that `pass` never allocates. A vector of 24 layers at 2,048 values
 is 196,608 bytes. Thus a table of 8 entries is 1.5 MiB on a card of 32 GiB.
+
+## Drafts
+
+This section holds the engine's part of the drafts of an engine's own drafter (`docs/milestones.md` milestone 37,
+stage d). **Proposed** 2026-11-30, with the ABI of stage (d1). The GB10 binding gives the engine's side ("The GB10
+Inkling 2 binding", "The drafts").
+
+```
+limits().drafts: {max_k, cycles, block_cost, draft_cost, rows_exact}?   with the capability `drafts`
+draft(state, anchor) -> {tokens, confidence} | refused | failed         max_k drafts after the anchor
+rewind(state, n) -> ok | refused | failed                               lower the count past refused drafts
+segment.decode_rows: bool                                               each row with the bits of its decode step
+```
+
+- **A block.** The job feeds the last sampled token (the anchor, at the slot's count `n`) and `K` drafts, `K` from 0
+  to `max_k`, in one pass with a logit row for each of the `K + 1` rows. It draws each row with the plain draw (spec
+  11.2, purpose 0) and keeps a draft only when it equals the token drawn before it. Then it rewinds the slot to
+  `n + a + 1`, past the rows of the refused drafts, `a` the count of kept drafts.
+- **`draft`.** It gives `max_k` drafts and a confidence in [0, 1] for each, and changes no byte of the slot's state.
+  A refusal names why (a bad anchor or slot, a count of cycles that the drafter does not read). A failure resets the
+  drafter's context of the slot; the job runs the block with `K` 0. The drafts change no token: they only choose what
+  the pass checks.
+- **`rewind`.** `n` is at least the count before the last pass of the slot and at most the count after it, and the
+  slot had no write, clear or restore since that pass. After it, every part read gives what a plain feed of the
+  kept tokens gives. A refused call changes nothing; a failed one poisons the state (D6).
+- **The limits.** `max_k + 1` rows fit `max_logit_rows` and `max_pass_inputs`. `block_cost[rows - 1]` is the cost of
+  a verify pass of `rows` rows in decode steps, every logit row read; `draft_cost` is the cost of a `draft` call.
+  `cycles` lists the counts of cycles whose passes the drafter reads (empty for an engine with no cycles). An engine
+  with stages declares no drafts in v0, because a verify pass runs whole.
+- **`rows_exact`.** True when each row of a verify pass has the bits of the decode step at its position (design rule 4
+  of milestone 37). Spec 6.14 names what it changes for a decoded head (stage d2).
+- **`segment.decode_rows`.** The job sets it on each verify pass to an engine with `rows_exact`, also on a block of one
+  row (K 0). The engine then runs the 1 to `max_k + 1` rows so that each row has the bits of the decode step at its
+  position; with it false, the engine runs the rows in its plain form (a block of a prefill, whose rows can differ from
+  decode steps). An engine without `rows_exact` refuses a segment with it, and changes nothing
+  (`Limits::check_segment_decode_rows`, `refuse_decode_rows`). Reason (**Proposed** 2026-12-01, with stage d2): the
+  engine cannot tell a verify pass from a block of the same tokens, and a block of a prefill must keep its bits; a
+  rule inferred from the outputs (every row a logit row) would make the bits depend on what the caller reads.
 
 ## Layer loops
 
@@ -2153,6 +2202,10 @@ the oracle have one layout.
 - **The rows of `blocks`.** Each row of `blocks` but the first is also a row of `residual`. The tap gives them in the
   shape that the attention residuals read.
 - **Taps and logit rows.** A tap needs a logit row. A pass with a tap and no logit row gives outputs of no bytes.
+- **The features of a drafter are not taps.** Decided 2026-11-30: the rows that the GB10 engine copies for its own
+  draft head (`Config.taps` of `nagaya-mk-inkling2-sm121`) are internal to that engine, so `limits().taps` stays
+  empty and the rules above do not apply to them. Reason: a drafter's features are internal state that the engine
+  reads itself, for each row of a block, so they are not lab taps.
 
 **Control vectors.** They follow "Control vectors". These rules are of this engine:
 
@@ -2884,7 +2937,20 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
           `ops_moe.cuh`. A change to OP_ATTN can need this tuning again.
       - The chunk is 256 keys on absolute positions (`ATTN_CHUNK_KEYS`). A chunk starts a new softmax state and
         gives a partial. The partials of a (KV head, tile) merge in chunk order, from the state (sink, 1, 0).
-        A chunk with no key of a row is skipped. The chunk size is a member of the engine identity.
+        A chunk with no key of a row is skipped. The chunk size is fixed in the cubin, so the identity holds it
+        through `cubin_blake3`.
+      - The decode step of a full run (1 row, `op_attn_decode_row`) widens the chunk: it takes the least multiple of
+        256 keys that gives each KV head at most 48 chunks (`DECODE_MAX_CHUNKS`, the identity number
+        `attn_decode_chunks`). Each of the 8 consumer warps streams a slice of the keys of a chunk with the query in
+        registers, in `f32` with `__expf`, and the 8 warp states merge in `f32` before the partial. A warp adds its
+        keys in series, so the count bounds the error: 12 chunks gave 4.1e-6 of the row maximum at 524,288
+        positions, over the bound, and 48 give 6.2e-7.
+      - Decided 2026-11-29: these sums differ from the MMA path, so a decode row does not have the bits of the same
+        row in a block (spec 6.14 "Decode"). Both are within the bound of the oracle. The pass amplifies the gap: a
+        later row can flip a code of a quantizer or a route, so a prompt fed row by row ends 2.7 to 5.0 logits from
+        the same prompt in one block, with the same top token (`cuda_pass_decode`). Reason: the `e4m3` step at
+        409,600 positions (3 cycles) fell from 88 ms on the MMA path to 63.0 ms on the 1-row path with 48 chunks
+        (60.6 ms with 12, which broke the bound). The bits of the 1-row path do not depend on the grid.
       - The sum `l` and the output `o` of the merge are double-float values (two `f32` words). Both modes use the
         same order and the same explicit intrinsics. The serial `f32` merge
         drifted to 2.1e-5 of the row maximum at 524,288 positions. The double-float merge keeps the error of a full
@@ -2892,7 +2958,8 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
         a new engine identity. `tests/long_support/merge_model.rs` is the host model of the merge order.
       - Split mode (up to 16 rows): one item for each chunk, KV head and tile. The merge group is a KV head and a
         tile, and the item that arrives last merges the partials. Whole mode (more rows): one item for each (KV
-        head, tile), which merges its chunks in shared memory. Both modes give the same bits.
+        head, tile), which merges its chunks in shared memory. Both modes give the same bits for a block of 2 rows or
+        more.
       - Fields: `a` is the queries (`f32`, `[rows][24][128]`). `b` and `e` are the key plane and the value plane.
         `c` is the output: the attention times the sigmoid of the gate. `f` is the scratch.
       - `n` is the window (1,024) or 0 for a full run. `k` is the rows of a plane for each head, and `kt` the keys
@@ -2904,7 +2971,9 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
         `window + max_block - 1`.
       - Oracle: `ops::{attend, relative_logits, relative_bias}`. Bound 4e-6 of the row maximum. Worst: 1.8e-6, at 1
         to 70,000 positions, on full and sliding layers, for a decode and for blocks of 512 rows.
-      - The bits of a row equal its decode step for 7, 16, 17 and 512 rows and at the four grids. The `e4m3` form
+      - A row of a block of 7, 16, 17 or 512 rows is within the bound of its decode step, and the bits of each
+        do not depend on the grid (four grids). At 409,600 and 524,288 positions each is within the bound of the
+        oracle (`cuda_long_attn`). The `e4m3` form
         equals the `f32` form of the same packed values bit for bit, and so does the `bf16` form. Worst error of the
         `bf16` form: 1.8e-6. Its gap to the unrounded `f32` cache is at most 7.2e-3 of the row maximum, and that of
         `e4m3` is 1.2e-1.
@@ -2915,12 +2984,14 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
       - At depth the op runs to 524,288 positions in each format with no fault. That includes 2,048 chunks in the
         split mode. The test `cuda_long_attn` asserts 4e-6 of the row maximum at 409,600 and at 524,288
         positions. Kernel times of one full run, on the profile cubin:
-        - A decode step at 1 row takes the times below, in ms, for `f32`, `bf16` and `e4m3`.
+        - A decode step at 1 row took the times below before the 1-row path (39159e51), in ms, for `f32`, `bf16` and
+          `e4m3`. The 1-row path reads the cache at 209 GB/s in `f32` at 524,288 positions (20.5 ms for 4.3 GB,
+          `cuda_long_attn`).
           - At 8,192 positions: 0.34, 0.19 and 0.12.
           - At 409,600 positions: 16.9, 10.7 and 7.1.
           - At 524,288 positions: 21.5, 13.4 and 9.0.
-        - The merge takes 3.6 to 4.3 ms of the decode step at 524,288 positions: about 2 us for each chunk, in
-          series.
+        - With 2,048 chunks of 256 keys, the merge took 3.6 to 4.3 ms of the decode step at 524,288 positions:
+          about 2 us for each chunk, in series. The 1-row path has at most 48 chunks.
         - A block of 512 rows takes the times below, in ms, in the same order.
           - At 131,072 positions: 151.5, 126.1 and 123.9.
           - At 409,600 positions: 471, 393 and 387.
@@ -2979,6 +3050,88 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
 
       The cache layout moved the bits of the gate output of `OP_PROJ`, because `OP_ATTN` now applies the sigmoid.
 
+  - **The rows form** (milestone 37 step 12, a batch of decode rows). **Proposed**, built (`gb10-rows`, stage A).
+    `FLAG_ROWS` (bit 12) makes each row of `OP_PROJ`, `OP_OUT_MIX` or the down mode of the expert op one token of its
+    own context, on its own slot at its own position. A row gives the bits of the same op run alone on its slot as a
+    block of one token. Reason: those three ops chain the convolution state of a slot across the rows of a block, and
+    in a batch the rows are separate contexts. The other ops of a pass already give each row the same bits at 1 to 16
+    rows.
+    - **The table of rows** (`RowTable`, `protocol.rs`; `MkRowTable` in `megakernel.cu`, 16-byte aligned): the
+      address of the positions (`u32` each), the count of rows (1 to 8, equal to the rows of the task), then for each
+      row its `conv` rings (the 4 streams of `RunSlot::conv`, at `ROW_CONV_OFFSET_*`), `k_plane`, `v_plane` and
+      `plane_rows`. Its `window` is not read yet.
+    - **Where an op finds it:** `OP_PROJ` table slot 15 (`PROJ_TABLE_ROWS`; slots 11 to 14 keep row 0's pointers,
+      and `pos0` is 0); `OP_OUT_MIX` the state slot 11; the down mode of the expert op its conv-state slot 4.
+    - **The arithmetic:** each row takes its lags from its own conv ring, as the first row of a block: the ring rows of
+      the positions `p - 3 .. p` of its own position `p` (`CONV_RING` = 16 rows, the raw row of position `q` in the
+      row `q % 16`). It writes its raw row into the ring row of `p` (merged with the slot rewind of `gb10-mtp-rewind`,
+      2026-11-30; before, each row pushed `[s1, s2, raw]` into a state of 3 rows). The expression of the convolution
+      is the one of the plain form.
+    - **The checks trap** on: a table that is null or not 16-byte aligned; a count that is 0, over 8 or not the rows
+      of the task; a null or misaligned pointer of a row; `plane_rows` that is 0 or not a multiple of 64; on a full
+      layer a position at or past `plane_rows`; two rows on one conv state, or (`OP_PROJ`) on one plane;
+      `FLAG_ROWS` with `FLAG_BLOCK_FORM`, or with the up mode.
+    - **The block cubins have no rows form:** their flag masks leave `FLAG_ROWS` out, so they trap on it.
+    - **Registers:** the first cubins stay at 168, the MXFP8 cubins at 142 to 144, every cubin at 0 spill and 0
+      stack. The 1-row decode at 131,072 positions (`e4m3`, 3 cycles) takes 41 ms, against 42.0 before (measured
+      2026-11-29).
+    - **Gates:** `cuda_proj`, `cuda_out_mix` and `cuda_down` compare N = 1, 2, 3 and 8 rows on slots of other plane
+      lengths, at positions 0 to 3, past the window and past a ring wrap, with each row alone, bit for bit, at 4
+      grids, in each cache format and the MXFP8 dense cubins; the trap files hold each refusal above.
+  - **A batch of decode rows** (milestone 37 step 12). Built (`gb10-batch`, `gb10-batch2`).
+    - **What:** a pass of 2 to 8 segments, each one decode token on its own slot at its own position
+      (`Pass::run_batch`, `Held::check_batch`). The weight ops run once over the rows. `OP_PROJ`, `OP_OUT_MIX` and the
+      down op take the rows form. `limits().max_segments` is `min(8, max_block)`.
+    - **The bits:** each row has the bits of the same step on its slot in a pass alone. `tests/cuda_pass_batch.rs`
+      proves it at 1, 2, 3 and 8 rows, at 1, 3 and 5 cycles, in each cache format and with the MXFP8 dense cubins, at
+      4 grids, at positions 0 to 3, past the window, past a wrap of the ring, and at the top of a band of the widened
+      chunk. So the feed rule declares `decode_rows_alone` (D11 rule 8), and a reply of a batch keeps its decoded
+      head.
+    - **One `OP_ATTN` task for each row.** Each row is a plain task of 1 row with the descriptor of its pass alone, so
+      its bits hold by construction and the attention kernel does not change. OUT_MIX waits on N tasks, so the graph
+      adds N - 2 JOINs to a run. The B70 binding instead runs one task with `FLAG_ATTN_ROWS` ("The first Inkling 2
+      binding"). On GB10 that form needs `op_attn_decode_row` to take its fields as arguments: a copy of the
+      descriptor makes a stack frame, which the build refuses, and one instance of the dispatch spilled 12 to 28
+      bytes. Revisit it if the JOINs show in the profile or if more than 8 rows are wanted.
+    - **The scratch of a row:** the region of `ScratchKind::Attn` holds the scratch of a block, then one region of a
+      row for each row, each 256-byte aligned. A row is sized for the most chunks at any position of the longest slot.
+      The widened chunk of a full decode row makes the count of chunks a sawtooth: 48 at 12,288 * j - 1.
+      `spec::attn_region_bytes` gives the region, and both the scratch layout and the `work` of the limits take it.
+      - The two parts do not overlap (found 2026-11-30, lane gb10-b2). A block of 2 to 16 rows writes its partials
+        from the start of the region, and the task of a row keeps its merge counters at the start of its own region.
+        A counter starts at 0 and only its merger sets it back. When the two parts shared bytes, a block at depth (a
+        block of 16 rows past about 4,096 positions in slots of 8,192) left partials in the counters of rows 1 to 7,
+        and the attention of those rows in a later batch never merged. The rows cost 8 * 3,244,288 bytes at most.
+    - **The ring:** the pass runs the rows in the order of their slots (Proposed), so one ring serves each set of
+      slots. `TABLES` is 2,048: 8 rows at 5 cycles hold 1,418 task tables. A batch of 8 rows has 1,106 tasks at 3
+      cycles and 1,706 at 5, under the ring of 2,048.
+    - **The host time:** `HostTime.build` of 8 rows at 5 cycles is 23 ms cold and 0.28 ms for a parked ring (debug
+      test build). `MAX_BUILT` stays 64 (Proposed): 4 slots at one count of cycles give 15 batch shapes. Raise it to
+      128 if several counts of cycles run at once.
+    - **A verify block** (decode order, decided 2026-11-30; `Pass::run_verify`, lane gb10-b2). A block of 2 to 8 rows
+      on one slot, each row with the bits of a call of 1 row at its position. The ops of a block of at most 8 rows
+      reach no row-count form that differs from 1 row. The one exception is `OP_ATTN`, so a verify block runs one
+      task of 1 row for each row: the task of a batch row, at `pos0 + r` on the block's slot, after the PROJ of the
+      block. No kernel change, so the identity stays. The gate is `tests/cuda_pass_verify.rs`. The engine runs it for a
+      segment with `decode_rows` (stage d2, "The drafts" below).
+    - **The engine:** a pass of one segment keeps the plain path (Proposed), so a lone decode keeps the plain form of
+      the ops. A batch zeroes the conv state of each slot at position 0, and then one launch runs every row. A failure
+      after a slot changed poisons every slot of the batch. A batch declares a bound (`bound::batch_bound_ms`, D8)
+      when its rows are deep: each row reads its own cache.
+    - **The measure** (`tests/cuda_batch_rate.rs`, 2026-11-29, release, `e4m3` cache, MXFP8 dense, 3 cycles, 8 slots
+      filled with seeded rows): tokens each second of the batch, and the speedup over 1 row.
+
+      | Positions | 1 row | 2 rows | 4 rows | 8 rows |
+      |---|---|---|---|---|
+      | 4,096 | 39.1 (25.6 ms) | 56.3 (1.44x) | 79.8 (2.04x) | 96.2 (2.46x) |
+      | 131,072 | 27.3 (36.7 ms) | 35.4 (1.30x) | 44.3 (1.62x) | 48.9 (1.79x) |
+
+      The weight ops run once over the rows, but each row reads its own cache, so the gain falls with depth: at
+      131,072 positions a step of 8 rows takes 163.8 ms, 20.5 ms for each row. The gate times `Pass::run_slot` and
+      `Pass::run_batch` on a parked ring, not the engine: the 1-row step at 131,072 positions is 36.7 ms here and
+      40.7 ms through the engine (`cuda_latency`). The seeded rows set the attention's work exactly. They change the
+      routing of the experts, so the batch columns can move by a few percent: an earlier run that filled the slots by
+      prefill gave 101.9 tokens each second at 8 rows and 4,096 positions, within 6% of the table.
   - **The block form of the matmul** (a prefill). **Proposed**, built.
     `FLAG_BLOCK_FORM` puts `OP_MATMUL_BF16` or `OP_PROJ` into the form for many rows. The host picks the form. The
     form is not part of the engine identity, because it gives the bits of the decode form.
@@ -3287,6 +3440,16 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
     The identity numbers hold `cache` and the `cubin_blake3` of that cubin.
   - `feed.block` and `cache` are `ReferenceDefining` bit settings. The dtype of the k and v parts is `F32`, `BF16`
     or `F8E4M3`.
+  - The config key `dense` is `bf16` (the default) or `mxfp8` (item D2 of `docs/gb10-research.md`). With `mxfp8`
+    the open quantizes `J`, `wo` and the head to `e4m3` with a `ue8m0` scale for each 32 values of a row
+    (`repack_mxfp8_from_bf16`, the rule of `quant::quantize_mxfp8_ue8m0`), and it loads the cubins built with
+    `MK_DENSE_MXFP8`. In them `mm_item_partials` quantizes each block of 32 values of a row of `x` the same way and
+    runs `mma.sync` `m16n8k32` `kind::mxf8f6f4` with block scales. An item is `16 * kt` code bytes and 512 scale
+    bytes. The weights take 17.83 GB, against 18.89. The MXFP8 cubins have no block form: PROJ and the matmul of
+    OUT_MIX run their decode form at every row count, and a block-form task traps. The identity numbers then hold
+    `dense`, the hashes are of the MXFP8 cubins, and `dense` is a `ReferenceDefining` bit setting. With `bf16` the
+    identity is unchanged. Gate: `cuda_dense_mxfp8_ops` (within 0.09 epsilons of the terms of the host model of both
+    quantizations; the bits of a row do not depend on the rows or the grid).
   - Until step 13 the limits hold no `Control`, no taps, no `TokensAndRows`, no `vision` or `control` term, and
     no work reserve of the tower.
   - The held-state rules mirror the B70 `Held`, with a ring of 1,536 rows, no spill, and tokens only (`held.rs`).
@@ -3481,6 +3644,49 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
     reads the keys again. A profile can still set `max_block` lower.
   - Each bound of the model is below the timeout of 30 s. Thus the bound changes only the warning of a slow pass.
 
+- **The drafts** (milestone 37, the DFlash2 drafter, stages c to e; **Proposed** where no decision is dated).
+  - The config key `drafter = "<folder>"` names the folder of `incoai/Inkling-2-Mini-DFlash2` at rev 4f9088ea
+    (Apache-2.0). With it the engine loads the drafter in its own cubin and ring, on the stream of the trunk, turns
+    the taps on, and declares `drafts`: `max_k` 7, `cycles` [3] (the taps are visits 5, 23 and 41 of a model of 3
+    passes), `rows_exact`, `block_cost` of 1 to 8 rows (verify passes in decode order at 4K positions: 1.0, 1.294,
+    1.464, 1.640, 1.820, 1.929, 2.027, 2.159) and `draft_cost` 0.353 steps, both measured 2026-12-01 by stage f
+    (`tests/cuda_verify_cost.rs`; `docs/gb10-research.md` D1b). With no key every limit is as before.
+  - The refusals (DFlash2 design 6.4). The plan refuses before the GPU opens and reads no weight byte: a folder with
+    no `config.json` or `model.safetensors`, a switch or size of `config.json` that differs from the rev, a tensor
+    that is missing, of another dtype or shape, or not of the rev (`drafter::config::check_folder`), `dense = mxfp8`
+    (the drafter's cubin reads `bf16` items), and `max_block` below 8. The load refuses weights whose SHA-256 is not
+    the rev's.
+  - The context ring. Each slot has a ring of 2,304 rows of the keys and values of the drafter's 5 layers (`bf16`,
+    47,185,920 bytes). A draft at position `P` reads the positions `[lo, P)`, `lo = max(draft_from, P - 2047)`. The
+    rows of each pass at 3 cycles wait in the tap region; the engine commits them into the slot's ring before the
+    next trunk launch, or in the next draft's launch. It commits the rows of refused drafts too, and the spare rows
+    of the ring keep that exact. A pass at another count of cycles, or a row of a batch, writes no taps, so
+    `draft_from` moves past its rows; a restore sets it to the restored count; a failed commit or draft sets it to
+    the slot's count (`drafter/context.rs` has the table). A failed drafter launch touches no trunk byte.
+  - The ring is not a part (decided 2026-11-30): a snapshot holds no drafter state, so after a restore the drafts see
+    less context until the next prefill fills the ring. The tokens stay exact.
+  - The memory. The plan has one more mandatory term, `drafter`, on `device(0)`, for the engine's lifetime: the
+    weights (989,967,360 bytes: the 81 `bf16` tensors, repacked with no added byte, and RoPE's 64 `f64`), a context
+    ring for each slot (47,185,920 bytes each), and the work (217,671,940 bytes at `max_block` 512, 56,132,100 at
+    8). Most of the work is the scratch of the drafter's ring (159,708,672 bytes at 512 rows): the partials of the
+    commit's matmuls of 512 rows and of the draft's. The ring's descriptors add 262,144
+    bytes to `pinned`, and the tap region (18,876,416 bytes at 512 rows) joins `work`. With 4 slots and blocks of
+    512 rows the term is 1,396,382,980 bytes. `drafter::memory` computes it, and its tests pin the numbers. The open
+    counts the term with the other device terms, so a machine that cannot hold it refuses before the load, and the
+    message names the bytes that are short and the drafter's part of the plan. After the load the open refuses a
+    drafter that took more bytes than its term (`health::drafter_problem`).
+  - The identity. The drafter changes no bit of a row (`rows_exact`), so the identity numbers and the bit settings
+    are the same with and without it, and a change of the drafter keeps the store (spec 6.14). The identity's
+    `build` names what runs: `drafter_digest`, the digest of the checkpoint (spec 12.2) over the drafter's
+    `config.json` and `model.safetensors`, through the digest cache (`blake3:896e98e6...a846` for rev 4f9088ea),
+    `drafter_k_slices` (the K slice of each K of its matmuls: `2304`, `4096` and `6912`), `drafter_attn_chunk` (256
+    keys) and `drafter_cubin_blake3`. `describe` gives the same `build`.
+  - The served model's settings `drafts` and `drafts_max_temperature` live in `[engines.family]` (`docs/deploy.md`,
+    "Drafts on the DGX Spark").
+  - The gates: `cuda_drafter_commit`, `cuda_drafter_block` (stages c1 to c3), `cuda_pass_verify` and
+    `cuda_engine_drafts` (d2: drafted replies equal undrafted ones in tokens, parts and head), and
+    `cuda_engine_drafter_plan` (e: the term equals the drafter's allocations, part by part; the build names the
+    drafter).
 - **Identity and oracle.** Because expert activations are quantized to NVFP4 and MXFP8, this engine has its own
   quantized host oracle and engine identity. Its `numbers` hold `quant` (`nvfp4_fouroversix_mae+mxfp8_ue8m0`),
   `max_block`, `extra_runs`, `cache`, and `state` (`3`, `STATE_LAYOUT` in `spec.rs:28`). They also hold the `nvcc`
@@ -3503,6 +3709,64 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
   - The attention scratch on top holds the partials of the split mode: 24 groups, each chunk of 256 keys, 16 rows of
     132 floats. At 512 rows it takes 324,403,296 bytes for 409,600 positions and 415,236,192 bytes for 524,288
     (`attn_scratch_bytes`, `spec.rs`).
+
+## Qwen4
+
+The engine kind `mk-qwen4-gfx1151` serves `Qwen/Qwen4-35B-A3B-FP8` (architecture `qwen4_moe`) on `gfx1151` unified memory (milestone 38). The facts come from the checkpoint `config.json`, `encoding_qwen4.py`, `tokenization_qwen4.py`, and transformers `qwen4_moe`. Each rule below is **Proposed**.
+
+**Names and crates.**
+- Engine crate: `nagaya-mk-qwen4-gfx1151`, kind `mk-qwen4-gfx1151`, feature `hip`.
+- Family crate: `nagaya-family-qwen4`, family name `qwen4`.
+- Default environment variable for the model folder when `[engines.family]` omits `model_dir`: `QWEN4_MODEL_DIR`.
+
+**Architecture (`qwen4_moe`, 35B-A3B).**
+- **Layers.** 40 layers of width `hidden_size = 2048` in 10 groups of 4: 3 Gated DeltaNet (`linear_attention`) layers followed by 1 Qwen Sparse Attention (`full_attention`) layer (`il % 4 == 3`: layers 3, 7, ..., 39).
+- **Hyper-connections (gated residual).** `hc_count = 4` parallel streams (`hc_hidden_size = 8192`, `hc_lowrank = 256`). Each attention and MoE block mixes the 4 streams through grouped `RMSNorm` (`+1` weight convention, `eps = 1e-6`), down/up projection (`silu(down(x) / 4)` then `sigmoid(up)`), and injects the block output back with `2 * sigmoid(block_inject_weight(x_normed) / 4)`. A final `hyper_connection_mixer` collapses the 4 streams to width 2048 before `lm_head`.
+- **Gated DeltaNet (30 layers).** `num_k_heads = 16`, `num_v_heads = 32`, `head_k_dim = head_v_dim = 128`, `conv_dim = 8192`, `conv_kernel_size = 4` (SiLU after depthwise conv). Output norm is `RMSNormGated` with `output_gate_type = "sigmoid"` (not SiLU).
+- **Qwen Sparse Attention (10 layers).** `num_attention_heads = 16`, `num_key_value_heads = 2`, `head_dim = 256`, `partial_rotary_factor = 0.25` (64 split-half `rotate_half` RoPE dims pairing `(i, i + 32)`, `rope_theta = 1e7`, M-RoPE sections `[11, 11, 10]`). `q_proj` outputs query + gate (`8192`), and attention output multiplies by `sigmoid(gate)` before `o_proj`. The QSA indexer has `4` query heads and `1` key head of dim `128`, `compress_ratio = 4`, and `budget = 2048` (512 blocks of 4 tokens).
+- **MoE.** 256 routed experts (`num_experts_per_tok = 8`, softmax routing with `norm_topk_prob = true`, `moe_intermediate_size = 512`, SwiGLU) plus 1 sigmoid-gated shared expert (`shared_expert_intermediate_size = 512`).
+- **PLE n-gram embedding (1-indexed layer 2, 0-indexed layer 1).** `ngram_size = 3`, `heads_per_ngram = 8` (16 heads: 8 bigram + 8 trigram), `ple_embed_dim = 2048` (`128` per head), `ngram_vocab_size_base = 10_000_000`, `seed = 1234`, `eos_token_id = 248_044`, 160,003,584 rows across 128 checkpoint shards (`[1_250_028, 128]` `F8_E4M3` with scalar `BF16` `weight_scale`, 20.48 GB), followed by `ple_conv_kernel_size = 4` with dilation `3` (`short_conv_state_len = 9`, width `8192`).
+- **Vocabulary.** `vocab_size = 248_320` (`248_044` base `tiktoken.model` BPE entries + `276` special/reserved slots).
+
+**Weights and precision (`Qwen/Qwen4-35B-A3B-FP8`).**
+- **Format.** Sharded safetensors (`model.safetensors.index.json`, 33 shards, 60.16 GB total). Only routed MoE experts (`layers.*.mlp.experts.*` and `mtp.layers.0.mlp.experts.*`, `[128, 128]` `F32` `weight_scale_inv`) and the 128 PLE n-gram shards (scalar `BF16` `weight_scale`) are stored as `F8_E4M3` (31,616 tensors). Every dense projection — including `embed_tokens`, `lm_head`, all GDN, all full-attention QKV/O and QSA indexer weights, all hyper-connections, router, shared experts, PLE projections, norms, and the vision tower — remains `BF16`/`F32`.
+- **Expansion rule (Proposed).** `gfx1151` has no native FP8 matrix unit, so FP8 weights stay packed in memory and expand in registers/LDS to `f32` (or `bf16` if measured to match the oracle): `val = decode_e4m3(code) * weight_scale_inv[row / 128, col / 128]`. Any E4M3 NaN code (`0x7F`, `0xFF`) or non-finite scale is a load-time error (spec 8.5).
+- **PLE table placement (Proposed).** Keep the 128-shard `F8_E4M3` PLE n-gram table (20.48 GB) memory-mapped with `MADV_RANDOM` + per-pass `MADV_WILLNEED` (as in `nagaya-mk-qwen38-gfx1151`), gathering and dequantizing 16 rows per token on the host before launch (`val = decode_e4m3(code) * weight_scale`). GPU-resident weights then take ~39.67 GB (~36.95 GiB) including vision/MTP, or ~37.87 GB (~35.27 GiB) text-only, leaving >70 GiB of the 112 GiB unified pool for long-context slots and scratch.
+
+**The parts of one state (9 parts: 8 stored + 1 derived).**
+- Part 0: `gdn_state` (Fixed, `F32`, `[30, 32, 128, 128]`): 62,914,560 bytes.
+- Part 1: `gdn_conv` (Fixed, `F32`, `[30, 3, 8192]`): 2,949,120 bytes.
+- Part 2: `ple_conv` (Fixed, `F32`, `[9, 8192]`): 294,912 bytes.
+- Part 3: `kv` (Cells, `F32`, `[10, 2, 2, 256]`): 40,960 bytes/token. With `QWEN4_KV_F16=1`: `F16`, 20,480 bytes/token, each head row of 256 values in lane order (below).
+- Part 4: `idx_keys` (Cells, `F32`, `[10, 128]`): 5,120 bytes/token.
+- Part 5: `ple_hist` (Fixed, `U32`, `[2]`): 8 bytes.
+- Part 6: `mrope_pos` (Cells, `U32`, `[3]`): 12 bytes/token (`[T, H, W]` 3D M-RoPE coordinates).
+- Part 7: `mrope_cursor` (Fixed, `U32`, `[1]`): 4 bytes (next 3D M-RoPE temporal position).
+- Part 8: `idx_pooled` (Derived, `F32`, `[10, 128]`): 1,280 bytes/token (1 pooled row per 4 tokens).
+
+Total state bytes for a slot of capacity `C` tokens (a multiple of `256`):
+`66_158_604 + 47_372 * C` bytes (fixed ~63.1 MiB, plus 46.26 KiB/token; 32K = 1.51 GiB, 256K = 11.63 GiB, 512K = 23.25 GiB).
+With `QWEN4_KV_F16=1`: `66_158_604 + 26_892 * C` bytes (26.26 KiB/token; 32K = 0.88 GiB, 256K = 6.63 GiB).
+
+**Binding choices (`mk-qwen4-gfx1151`, Decided 2026-12-04 / updated 2026-12-05).**
+- **Inputs and media (`Inputs::TokensAndRows`).** Accepts plain tokens plus two row record kinds: kind 1 (32-byte image record carrying `object_id`, pixel geometry, and 3D grid `[T, H, W]`) and kind 5 (latent step embedding rows of width `2048` `F32`, matching `nagaya-family-qwen4`).
+- **Vision tower (`model.visual.*`, Proposed).** Standalone 27-layer ViT kernel (`hip/src/engine/vision.hip`, compiled separately so `k_mega` keeps 189 VGPRs / 0 B scratch) backed by a sealed ~0.83 GiB BF16 weight arena and a 98 MiB persistent device workspace (`VIS_MAX_TOKENS = 1024`, `VIS_MAX_PATCHES = 4096`), declared as mandatory device term `"vision"` (~0.94 GiB including 16 MiB margin). `nagaya-family-qwen4` resizes `image/png` and `image/jpeg` inputs with `smart_resize` (factor `32`, `MIN_PIXELS = 65_536`, `MAX_PIXELS = 1_048_576` **Proposed**, bounding worst-case ViT + prefill well under `max_quantum_ms`). Split image passes reuse a single-entry `HeldRows` device cache so chunked image prefill is bit-exact (`0.0000e0`).
+- **Logit rows, taps, and lab routes.** Without MTP, each segment requests either no logit row or only the last fed position (`[last]`); with MTP enabled, a single-segment verify pass may request up to `1 + DRAFT_MAX_K = 4` logit rows. Supports `residual` (`40 × 8192` f32) and `fold` (`2048` f32, post-mixer collapsed residual before `lm_head`) taps and an 8-entry device control table (`40 × 8192` f32 per entry; `Add`/`Ablate`/`Clamp` bit-exact with host 8-lane dot order). `project`, `trace`, `compose`, and `ensemble` (including `fold`-tap latent steps) are registered for `mk-qwen4-gfx1151`.
+- **Optional MTP speculative drafting (`spec 6.14`, Decided 2026-12-05).** Enabled by `mtp = true` in `[engines.config]` (default `false`). Loads the 1-layer QSA + 256-expert FP8 MoE drafter (`mtp.*`) into a sealed ~1.33 GiB tiled arena, allocates per-slot 1-layer MTP KV/indexer caches plus 4-slot recurrent rewind snapshots (`gdn_state`, `gdn_conv`, `ple_conv`), and declares `Capability::Drafts`, mandatory device term `"mtp"` (~4.95 GiB on default `2 × 32K + 2 × 256K` slots), `max_k = 3`, `rows_exact = true`, `block_cost = [1.0, 1.16, 1.22, 1.27]`, and `draft_cost = 0.23`. The drafter uses 1-D sequential RoPE positions (`mrope_pos == nullptr`), which is exact for text and intentionally 1-D over image spans (cannot affect output bits because `rows_exact = true` verifies every draft against the main model's 3-D M-RoPE rows). Because `rows_exact = true` moves zero output bits, `mtp` metadata lives only in `Identity::build` (never `numbers` or `bit_settings`), keeping snapshot identity unchanged between `mtp = false` and `mtp = true`.
+- **8-bit draft head (Decided 2026-12-13).** A draft step takes its logits from an E4M3 copy of `lm_head` that the engine makes at load into the MTP arena (`draft_head`, `[248320, 2048]` codes, 0.51 GB, plus one f32 scale per `[128, 128]` block, `scale = amax / 448`, round to nearest even; `formats::quantize_bf16_rows128_e4m3`). The codes stay row-major with `QWEN4_FAST_MM=1` and run on the exact FP8 matmul (`op_mm`, K=2048 path, about 237 GB/s; the tiled expert WMMA item read 202 GB/s for this `t = 1` shape). Reason: the BF16 head was 78% of a draft step (4.97 of 6.4 ms); the copy halves its bytes (2.14 ms), and `draft(K=3)` falls from 19.6 to 10.9 ms. Verify passes keep the BF16 head, so drafts stay proposals and no output bit moves; on the 256-token `hip_drafts` bench acceptance stays within 2 points (greedy 61.1 to 63.3%, `T = 0.7` 54.3 to 52.5%) and drafted decode goes from 33.7 to 38.6 tok/s greedy and from 29.6 to 32.4 tok/s at `T = 0.7`. The copy adds 0.47 GiB to the `"mtp"` term and about 0.5 s to the load. `QWEN4_DRAFT_HEAD8=0` uses the BF16 head for draft logits (diagnostic A/B only). `Identity::build` records `mtp_draft_head = e4m3-block128`. An `int8 g128` draft copy (the `QWEN4_HEAD8` format below) was measured and not adopted (Decided 2026-12-14): on the 256-token `hip_drafts` bench, alternating runs, `draft(K=3)` took 10.94 to 11.11 ms against 10.88 to 10.91 ms for E4M3, and acceptance did not change (greedy 165/270 against 167/264; `T = 0.7` over three seeds 421/1032 against 422/1029).
+- **8-bit `lm_head` for all logits (`QWEN4_HEAD8=1`, Proposed 2026-12-14, experiment, off by default).** The loader stores `lm_head` in the main arena as `int8 g128` in place of the BF16 head: symmetric int8 codes (`output`, `[248320, 2048]`, 508.6 MB, `INT8_G128`) and one f16 scale per row and 128 columns (`output_s`, `[248320, 16]`, 7.9 MB, a separate stream so the code rows stay 2048-byte aligned); the scale is `amax / 127` rounded up to an f16 value, the codes are `round_ties_even(w / scale)` in `-127..=127` (`formats::quantize_bf16_int8_g128`). Every logit row (decode, prefill, verify, and draft: with `mtp = true` the MTP arena then holds no E4M3 draft head) runs on the `INT8_G128` path of `op_mm` (`hip/src/ops/mm.h`): 16 rows (2 per wave) by up to 4 tokens per item, the weights of an item read once for its tokens, int8 to f32 exact, one f32 FMA chain per 32-column unit, the unit sum times its f16 scale added with one FMA, then the fixed `wave_sum`. `host::int8_g128_dot` reproduces the device bits, and `tests/hip_int8_head.rs` checks every output bit for `t = 1..9` and two grid sizes. The knob moves output bits, so it is part of the identity (`numbers.head8`, bit setting `QWEN4_HEAD8`) and of the canary key; `RECORDS` holds its hash. The `nagaya` server plans the head that `QWEN4_HEAD8` selects (`Qwen4Config::head`, `planned_arena_bytes(head)`, `plan_with_mtp(.., head)`), so the knob can be served. Measured on `gfx1151` (`hip_oracle` bench, `QWEN4_PROFILE=1`, medians of 32 decode steps, three alternating runs, off / on): `lm_head` at batch 1 4.86 to 4.89 ms (`mm_wmma`, 209 GB/s) / 2.21 to 2.24 ms (232 GB/s); at batch 2 4.88 to 4.90 ms / 2.28 to 2.29 ms (227 GB/s; the E4M3 head took 2.68 ms at batch 2 on the generic `op_mm` loop); kernel at batch 1 43.2 to 43.6 / 40.8 ms, at batch 2 52.6 to 53.2 / 50.4 to 50.6 ms. Accuracy: argmax stays exact on the five oracle prompts and the greedy decode text of the bench (batch 1 and batch 2, 32 steps) does not change; oracle KL goes from `1.8e-5, 7.6e-5, 5.1e-3, 3.1e-3, 1.7e-3` to `9.7e-5, 7.0e-5, 2.4e-3, 2.9e-3, 1.7e-3`. On the host (`tests/host_head8.rs`, 896 teacher-forced prompt positions, head quantization alone) top-1 agrees with the BF16 head at 891 of 896 positions and the mean KL(BF16 || int8) is 1.05e-4 (p99 6.4e-4), against 872 of 896 and 1.5e-3 for the E4M3 `[128, 128]` head of an earlier experiment. Memory: main arena 35.28 / 34.81 GiB, MTP arena 1.33 / 0.85 GiB. `k_mega` keeps 189 VGPRs, no spills, 9424 B of LDS.
+- **f16 K and V cells (`QWEN4_KV_F16=1`, Proposed 2026-12-15, experiment, off by default).** Part 3 (`kv`) holds IEEE f16 values: 20,480 bytes for each token instead of 40,960, so the default slot pool (`2 x 32,768 + 2 x 262,144`) declares 15.03 GiB instead of 26.28 GiB (`spec::KvFormat`, `context_bytes(capacity, kv)`, `parts(kv)`). The attention prep stage computes K (RMSNorm and RoPE) and V in f32 as before and rounds each value to nearest even (`v_cvt_f16_f32`, f16 subnormals kept); a value that rounds past 65504 (`|x| >= 65520`), or NaN, traps (`trap-kv-f16-range`): the cache never holds a clamped or infinite value (spec 8.5). An empty asm before each conversion keeps the f32 rounding of the value: without it the compiler folded the last multiply of K into the conversion (`v_fma_mix`, one rounding of the exact product), and 1-ulp differences appeared. The attend stage widens f16 to f32 exactly; all other arithmetic is the f32 path. Each head row of 256 values is in lane order (lane `l` holds values `l + 32 j` at `8 l + j`, `formats::kv_f16_position`), so a lane reads or writes its part of a row with one 16-byte access: with 2-byte loads in natural order the attend stage was 2.4x slower than f32 (5.1 against 2.1 ms at 32K..256K). `formats::kv_f16` is the host model of the rounding; `tests/hip_kv_f16.rs` checks every finite f16 value, every midpoint and its neighbours on the device, all 65,536 widenings, the cells of `op_attn_prep` against the rounding of its f32 cells, and `op_attn_attend` on f16 cells against f32 cells that hold the same values (equal bits). Value range measured on the host over the five oracle prompts (`tests/host_kv_f16.rs`, 4.59 M values each): largest `|K|` 18.3, largest `|V|` 86.6 (headroom 756x), about 1e-4 of the values in the f16 subnormal range, none past it. The knob moves output bits, so it is part of the identity (`numbers.kv_f16`, bit setting `QWEN4_KV_F16`, Approx) and of the canary key, with records for both heads; a pass refuses when the variable changes after open. A parked state of one setting has another identity digest than the other, and the store quarantines it on restore. The MTP drafter keeps f32 cells (its term does not change). The `nagaya` server plans the slots that the knob selects (`Qwen4Config::kv`, `plan_with_mtp(.., kv)`). Accuracy: on the host (f32 forward, cache rounding alone, 896 teacher-forced positions) top-1 agrees with the f32 cache at 881 of 896 positions, mean KL(f32 || f16) 2.3e-3 (median 1.3e-4, p99 3.3e-2); this is about 20 times the cost of the int8 head. On `gfx1151` (`hip_oracle`) argmax stays exact on the five prompts and oracle KL goes from `1.8e-5, 7.6e-5, 5.1e-3, 3.1e-3, 1.7e-3` to `7.6e-5, 2.0e-4, 8.0e-3, 3.0e-3, 9.6e-4`; the 32-step greedy text of the bench changes at step 5. At long context (`hip_longctx`, teacher-forced text at 1K, 32K, 128K, 256K, 12 steps each) top-1 agrees at 47 of 48 steps, mean KL per length 2.0e-3 to 6.4e-3, and 64 greedy steps after 256K give the same tokens. Time (`QWEN4_PROFILE=1`, medians, same session, off / on): `attn_core` 1.12 / 0.99 ms at 1K, 2.09 / 1.83 ms at 32K, 2.15 / 1.85 ms at 256K (84.5 / 42.6 MB, 40 / 23 GB/s: the gather on 16 of 80 workgroups is bound by latency, not bytes); `attn_emit` (3.0 ms at 256K), `attn_score` and `attn_prep` do not change. `k_mega` keeps 189 VGPRs, no spills.
+- **Restore rule (`set_n`).** Restoring a slot from stored parts writes parts 0–7 (including `ple_hist` part 5, `mrope_pos` part 6, and `mrope_cursor` part 7) before calling `set_n(n)`, which recomputes derived `idx_pooled` (part 8) for all complete 4-token blocks `0..n/4`.
+- **Close residue.** Dropping the last handle/hold frees all context slots, the 35.28 GiB sealed text weight arena, the vision arena/workspace, optional MTP arena/buffers, and the PLE shard mmaps. Like Qwen3.8, the HIP runtime, pass scratch pool (~300 MiB declared at 256K max slot), and 10 MiB control table remain resident for the lifetime of the worker thread (spec 3.3).
+- **Canary (spec 8.1).** Runs on every weight load in two private contexts (5-token short prompt + 300-token long prompt split 256+44 + 8 joined 2-segment greedy decode steps = 19 logit rows), hashing with tag `nagaya qwen4 canary v1` and comparing against `RECORDS` in `src/canary.rs` keyed by `(checkpoint spot-sha256, QWEN4_FAST_MM, QWEN4_HEAD8, QWEN4_KV_F16)`. `QWEN4_FAST_MM=1` uses load-time 16-row tiled BF16/FP8 weights (`WTYPE_BF16_TILED`, `WTYPE_FP8_TILED`) and 8-wave WMMA decode; diagnostic schedule/fusion knobs (`QWEN4_FUSE`, `QWEN4_UNFUSED`, etc.) are bit-neutral.
+- **Quantum bound (D8).** `max_quantum_ms = 10_000` (measured on `gfx1151`: 249-token text prefill ~320 ms WMMA / ~1.26 s exact F32; worst-case `1024 × 1024` 1,024-token image ViT + chunk-0 prefill 4.13 s WMMA / 8.54 s exact F32; watchdog default 10 s).
+- **Placement profile schema (`[engines.config]` & `[engines.family]`).** Runs on `devices = [0]` only. `[engines.config]` accepts optional `model_dir` (defaults to `QWEN4_MODEL_DIR`), `weights_bytes` (defaults to `planned_arena_bytes(head)` for the selected head, `37_876_834_304` with `QWEN4_HEAD8=0`; a mismatch refuses at `plan`/`open`), `slots` (array of `{ count, capacity }` tables, defaulting to `2 × 32,768 + 2 × 262,144`), and `mtp` (boolean, defaults to `false`). `[engines.family]` accepts optional `model_dir` (defaults to `QWEN4_MODEL_DIR`; an on-demand engine keeps `[engines.family]` empty and reads `QWEN4_MODEL_DIR`). The served model name is the final path component of the model directory (`model_name_from_dir`, e.g. `Qwen4-35B-A3B-FP8`).
+
+**Family rules (`nagaya-family-qwen4`, Proposed).**
+- **Tokenizer.** Read `tiktoken.model` (base64-encoded token bytes + rank) and `tokenizer_config.json` (`added_tokens_decoder`). Hash `tiktoken.model` with `sha256:` for `Identity::tokenizer_hash` (spec 12.3).
+- **Chat encoding.** Implement Qwen4's native segment-based encoder (`encoding_qwen4.py`: `allow_special=True` for scaffolding, `allow_special=False` for client/tool/reasoning text) rather than the backward-compatibility Jinja template in `tokenizer-compat/`. Reason: `README-tokenizer.md` explicitly warns that the compat Jinja template produces different token IDs on special-looking user text.
+- **Thinking controls.** `thinking: false` maps to `reasoning_effort = "off"` (prefills `<think></think>`); `thinking: true` maps to `reasoning_effort = "high"` (the model default, prefills `<think>`), with `preserve_thinking = true`. Typed `ReasoningEffort` (`Off`, `Low`, `High`, `XHigh`) is kept in the library for future council support.
+- **Images in decisions (Proposed 2026-12-15).** A plain read holds the images of its context and of its `case_media` (spec 11.11, "Media in a decision"). The case turn is the user message after the spec turn: one image part for each object of `case_media`, in order, then the label and the case as one text part. A read with no `case_media` keeps the case turn as text, so its tokens and its `rendered_hash` do not change. The family expands each `<|image_pad|>` of the read to the positions of its image and gives the 32-byte record and the patch rows of each case image at its position in the whole read. The case turn is not a head (the spec turn is before it), so the job feeds the case images after the build of the context, and each pass that holds a position of an image gets its record and its rows. `rendered_hash` covers the text of the read, then the id of each image of the context and of the case, in order. An error of a case image (a media type other than `image/png` or `image/jpeg`, an object that the family cannot read, bytes that do not decode, an aspect ratio above 200) is a 400 that names `case_media[i]`. A queue read refuses an image part of its context, or any `case_media`, with a 400 that names it. Images that do not fit a slot are the 413 `context_tokens` of each job. Reason: the rules of "Media in a decision" and the shape of the Inkling 2 reads (spec 11.18, "Reads"); before this rule, a decision over a context with an image stopped the process with an internal error, because the read did not expand the images of its context.
 
 ## Not covered yet
 

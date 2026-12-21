@@ -60,7 +60,10 @@ fn config(dir: &Path, slots: Vec<usize>) -> Config {
         slots,
         max_block: DEFAULT_MAX_BLOCK,
         extra_runs: DEFAULT_EXTRA_RUNS,
+        taps: false,
+        drafter: None,
         cache: DEFAULT_CACHE,
+        dense: nagaya_mk_cuda::repack::DenseFormat::Bf16,
     }
 }
 
@@ -78,10 +81,10 @@ fn plan_sums_the_header_and_sizes_the_slots_with_no_model() {
         lim.memory.mandatory.iter().all(|t| t.name != "vision"),
         "the tower of images is not served yet"
     );
-    assert_eq!(bytes("kv"), 34_866_888_704 + 2 * 2_654_633_984);
+    assert_eq!(bytes("kv"), 34_967_388_160 + 2 * 2_755_133_440);
     // The classes of slots are sorted by length, and equal lengths make one class.
     let classes: Vec<(u32, u64, u64)> = lim.slots.iter().map(|s| (s.count, s.tokens, s.bytes)).collect();
-    assert_eq!(classes, vec![(2, 32_768, 2_654_633_984), (1, 524_288, 34_866_888_704)]);
+    assert_eq!(classes, vec![(2, 32_768, 2_755_133_440), (1, 524_288, 34_967_388_160)]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -107,5 +110,37 @@ fn plan_refuses_a_missing_expert_tensor_a_wrong_dtype_and_a_wrong_pad_token() {
     let dir = write_model("pad", &tensors(), r#"{"pad_token_id": 5}"#);
     let error = spec::plan(&config(&dir, vec![32_768])).unwrap_err();
     assert!(error.contains("pad_token_id") && error.contains("199999"), "{error}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With the key `drafter` the plan checks the drafter's folder first (DFlash2 design 6.4) and adds the term `drafter`
+/// on `device(0)` (`spec::drafter_bytes`). A folder that is not there is refused by name. The real folder of rev
+/// 4f9088ea (`DFLASH2_DIR`) plans the term; the test skips that half when the variable is not set.
+#[test]
+fn plan_checks_the_drafter_folder_and_adds_its_term() {
+    let dir = write_model("drafter", &tensors(), GENERATION);
+    let missing = dir.join("no-drafter");
+    let e = spec::plan(&Config {
+        drafter: Some(missing.clone()),
+        ..config(&dir, vec![131_072; 4])
+    })
+    .unwrap_err();
+    assert!(e.contains("no-drafter") && e.contains("not a directory"), "{e}");
+    let plain = spec::plan(&config(&dir, vec![131_072; 4])).unwrap();
+    assert!(plain.memory.mandatory.iter().all(|t| t.name != "drafter"));
+    if let Some(drafter) = std::env::var_os("DFLASH2_DIR") {
+        let lim = spec::plan(&Config {
+            drafter: Some(PathBuf::from(drafter)),
+            ..config(&dir, vec![131_072; 4])
+        })
+        .unwrap();
+        let term = lim.memory.mandatory.iter().find(|t| t.name == "drafter").unwrap();
+        assert_eq!(term.bytes, 1_396_382_980);
+        assert_eq!(term.tier, nagaya_abi::Tier::Device(0));
+    } else {
+        eprintln!(
+            "plan_checks_the_drafter_folder_and_adds_its_term: the real folder is skipped, DFLASH2_DIR is not set"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

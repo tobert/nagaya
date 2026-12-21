@@ -10,8 +10,9 @@ use nagaya_abi::{
     WriteResult,
 };
 use nagaya_conformance::{
-    Admit, Outcome, admission_refusal_changes_nothing, park_and_restore, quantum_identity, quantum_isolation,
-    quantum_resume_fit, quantum_same_boundaries, run_all, seal_only_at_boundaries, segments_exact_bits,
+    Admit, Outcome, admission_refusal_changes_nothing, drafts_rewind_bits, park_and_restore, quantum_identity,
+    quantum_isolation, quantum_resume_fit, quantum_same_boundaries, run_all, seal_only_at_boundaries,
+    segments_exact_bits,
 };
 use nagaya_ledger::{Admission, Budget, EnginePlan, Ledger, LedgerError, Profile};
 
@@ -703,6 +704,7 @@ impl Engine for CellsOnlyConstantRead {
             control: None,
             layer_loops: None,
             cycles: None,
+            drafts: None,
         }
     }
 
@@ -1365,6 +1367,7 @@ impl NanAfterAPass {
             control: None,
             layer_loops: None,
             cycles: None,
+            drafts: None,
         };
         Self {
             limits,
@@ -1530,6 +1533,7 @@ fn limits_with(mandatory_bytes: u64) -> Limits {
         control: None,
         layer_loops: None,
         cycles: None,
+        drafts: None,
     }
 }
 
@@ -1684,13 +1688,23 @@ fn the_suite_runs_every_gate_and_fake_always_passes() {
             "segments_exact_bits",
             "stage_path_bits",
             "feed_rule_bits",
+            "decode_rows_alone_bits",
+            "drafts_rewind_bits",
         ]
     );
     assert!(suite.passed(), "{suite}");
     assert_eq!(suite.failures().count(), 0);
     // FakeAlways has no stages and no feed rule (engine-abi D1, D11).
     let not_applicable: Vec<&str> = suite.not_applicable().map(|gate| gate.name).collect();
-    assert_eq!(not_applicable, vec!["stage_path_bits", "feed_rule_bits"]);
+    assert_eq!(
+        not_applicable,
+        vec![
+            "stage_path_bits",
+            "feed_rule_bits",
+            "decode_rows_alone_bits",
+            "drafts_rewind_bits"
+        ]
+    );
 }
 
 #[test]
@@ -2035,4 +2049,139 @@ fn the_suite_holds_at_most_three_engines_at_once() {
     assert!(suite.passed(), "{suite}");
     assert_eq!(alive.get(), 0, "an engine outlived the suite");
     assert!(most.get() <= 3, "the suite held {} engines at once", most.get());
+}
+
+/// A fake with a drafter, in roomy slots: the prefix of the gate and a block of 8 rows fit slot 0.
+fn drafted() -> FakeAlways {
+    let slots = vec![SlotLimit {
+        bytes: 4096,
+        count: 2,
+        tokens: 4096,
+    }];
+    FakeAlways::with_slots(slots)
+        .with_vocab(64)
+        .with_drafts(nagaya_abi::fake::FakeDrafter::new(nagaya_abi::DraftLimits {
+            max_k: 7,
+            cycles: Vec::new(),
+            block_cost: vec![1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7],
+            draft_cost: 0.3,
+            rows_exact: true,
+        }))
+}
+
+#[test]
+fn the_drafts_gate_passes_the_fake_with_a_drafter_and_runs_in_the_suite() {
+    assert_pass(drafts_rewind_bits(&mut drafted), "drafts_rewind_bits");
+    let suite = run_all(&mut drafted);
+    assert!(suite.passed(), "{suite}");
+    assert!(
+        suite
+            .gates
+            .iter()
+            .any(|gate| gate.name == "drafts_rewind_bits" && matches!(gate.outcome, Outcome::Pass)),
+        "{suite}"
+    );
+}
+
+/// A drafted fake whose pass breaks the rule of decode rows (`Segment::decode_rows`): with `strip`, it runs a flagged
+/// segment as a plain one (so an engine without `rows_exact` takes a flag it must refuse); without, it refuses every
+/// flagged segment (so an engine that declares `rows_exact` does not honor it).
+struct DecodeRowsBroken {
+    inner: FakeAlways,
+    strip: bool,
+}
+
+impl Engine for DecodeRowsBroken {
+    fn identity(&self) -> Identity {
+        self.inner.identity()
+    }
+
+    fn limits(&self) -> Limits {
+        self.inner.limits()
+    }
+
+    fn pass(&mut self, segments: &[Segment], taps: &[Tap]) -> Result<PassOut, PassError> {
+        if segments.iter().any(|segment| segment.decode_rows) {
+            if !self.strip {
+                return Err(PassError {
+                    kind: nagaya_abi::PassErrorKind::Refused,
+                    message: "nothing ran: this engine refuses decode rows".to_owned(),
+                });
+            }
+            let plain: Vec<Segment> = segments
+                .iter()
+                .map(|segment| Segment {
+                    decode_rows: false,
+                    ..segment.clone()
+                })
+                .collect();
+            return self.inner.pass(&plain, taps);
+        }
+        self.inner.pass(segments, taps)
+    }
+
+    fn last_error(&self) -> Option<String> {
+        self.inner.last_error()
+    }
+
+    fn parts(&mut self) -> Option<&mut dyn Parts> {
+        self.inner.parts()
+    }
+
+    fn coverage(&mut self) -> Option<&mut dyn Coverage> {
+        self.inner.coverage()
+    }
+
+    fn seal(&mut self) -> Option<&mut dyn Seal> {
+        self.inner.seal()
+    }
+
+    fn slots(&mut self) -> Option<&mut dyn Slots> {
+        self.inner.slots()
+    }
+
+    fn drafts(&mut self) -> Option<&mut dyn nagaya_abi::Drafts> {
+        self.inner.drafts()
+    }
+}
+
+/// A drafted fake whose drafts declare `rows_exact` as `rows_exact`.
+fn drafted_with(rows_exact: bool) -> FakeAlways {
+    let slots = vec![SlotLimit {
+        bytes: 4096,
+        count: 2,
+        tokens: 4096,
+    }];
+    FakeAlways::with_slots(slots)
+        .with_vocab(64)
+        .with_drafts(nagaya_abi::fake::FakeDrafter::new(nagaya_abi::DraftLimits {
+            max_k: 7,
+            cycles: Vec::new(),
+            block_cost: vec![1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7],
+            draft_cost: 0.3,
+            rows_exact,
+        }))
+}
+
+/// The drafts gate sends its verify pass with decode rows to an engine with `rows_exact`, and checks that an engine
+/// without it refuses them and changes nothing.
+#[test]
+fn the_drafts_gate_checks_the_decode_rows_of_the_verify_pass() {
+    assert_pass(drafts_rewind_bits(&mut || drafted_with(false)), "drafts_rewind_bits");
+    let mut refuses = || DecodeRowsBroken {
+        inner: drafted_with(true),
+        strip: false,
+    };
+    assert!(
+        matches!(drafts_rewind_bits(&mut refuses), Outcome::Fail(_)),
+        "an engine with rows_exact that refuses decode rows must fail the gate"
+    );
+    let mut takes = || DecodeRowsBroken {
+        inner: drafted_with(false),
+        strip: true,
+    };
+    match drafts_rewind_bits(&mut takes) {
+        Outcome::Fail(failure) => assert!(failure.message.contains("decode rows"), "{}", failure.message),
+        other => panic!("an engine without rows_exact that takes decode rows must fail the gate: {other:?}"),
+    }
 }

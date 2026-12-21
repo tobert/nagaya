@@ -7,9 +7,11 @@
 //! of the B70 crate.
 //!
 //! The gates:
-//! - the accuracy of a decode row against the host form, at 1, 1,024, 4,096 and 65,536 positions;
-//! - the bits of a row do not depend on the count of rows, on its place in the block, or on the grid (design rules 4
-//!   and 5), in both modes of the op;
+//! - the accuracy of a decode row against the host form, at 1 to 257 positions and at 1,024, 4,096 and 65,536 (the
+//!   cap of 48 chunks of a decode step starts past 12,288 positions; `cuda_long_attn` gates it at depth);
+//! - the bits of a row of a block of 2 rows or more do not depend on the count of rows, on its place in the block, or
+//!   on the grid (design rules 4 and 5), in both modes of the op. A row run alone as a decode step (the 1-row path,
+//!   Decided 2026-11-29) is within the bound of the block's row, and its bits do not depend on the grid;
 //! - the e4m3 cache: the f32 form of the op on the same packed cache gives the same bits (the expansion is exact), and
 //!   the gap to the f32 cache is reported;
 //! - the speed: the cache read of a decode step against the measured peak, and the time of a block of 512 rows.
@@ -583,9 +585,17 @@ fn decode_accuracy(cubin: Option<CacheFormat>, format: CacheFormat) {
     };
     let dev = cubin.map_or_else(open, open_cache);
     let mut worst = 0f64;
-    // A full run at 1, 1,024, 4,096 and 65,536 positions, and a sliding run before and after its ring wraps.
-    let cases: [(&Layer, usize, usize); 7] = [
+    // A full run at 1, 1,024, 4,096 and 65,536 positions, and a sliding run before and after its ring wraps. The short
+    // contexts (2 to 17, 33, 257 positions) are the first steps of a reply after a short prompt.
+    let cases: [(&Layer, usize, usize); 14] = [
         (full, 0, 1),
+        (full, 0, 2),
+        (full, 0, 3),
+        (full, 0, 16),
+        (full, 0, 17),
+        (full, 0, 33),
+        (full, 0, 257),
+        (slide, WINDOW, 3),
         (full, 0, 1024),
         (full, 0, 4096),
         (full, 0, 65_536),
@@ -615,7 +625,8 @@ fn decode_accuracy(cubin: Option<CacheFormat>, format: CacheFormat) {
     eprintln!("cuda_attn: decode {format:?}: the worst error of all cases is {worst:.2e}, bound {ACCURACY_BOUND:.0e}");
 }
 
-/// The bits of every row of a block equal the bits of the same row run alone as a decode step, at every grid.
+/// The bits of a block do not depend on the grid. Each sampled row of the block is within the bound of the same row run
+/// alone as a decode step: the 1-row path has other sums (Decided 2026-11-29), and its bits do not depend on the grid.
 fn check_rows_and_grids(
     dev: &CudaDevice,
     layer: &Layer,
@@ -646,10 +657,23 @@ fn check_rows_and_grids(
             gate: input.gate[t * width..(t + 1) * width].to_vec(),
         };
         let alone = run_attn(dev, &planes, &one, 1, pos0 + t, 48, 0, false).out;
-        assert_eq!(
-            bits(&alone),
-            bits(&reference[t * width..(t + 1) * width]),
-            "row {t} of {rows} rows from {pos0} differs from the same position as a decode step"
+        // A decode step runs the 1-row path (a warp per key, chunks widened by depth): its bits do not depend on the
+        // grid, and it is within `ACCURACY_BOUND` of the block's row.
+        if t == sample[0] {
+            for grid in GRIDS {
+                let again = run_attn(dev, &planes, &one, 1, pos0 + t, grid, 0, false).out;
+                assert_eq!(
+                    bits(&again),
+                    bits(&alone),
+                    "1 row at {}: grid {grid} changes the bits",
+                    pos0 + t
+                );
+            }
+        }
+        let (rel, _) = worst_error(&alone, &reference[t * width..(t + 1) * width]);
+        assert!(
+            rel <= ACCURACY_BOUND,
+            "row {t} of {rows} rows from {pos0} differs from the same position as a decode step by {rel:e} (bound {ACCURACY_BOUND:e})"
         );
     }
     planes.free(dev);
@@ -675,7 +699,7 @@ fn bits_do_not_depend_on_rows_or_grid(cubin: Option<CacheFormat>, format: CacheF
     let dev = &cubin.map_or_else(open, open_cache);
     let full_pool = make_pool(full, format);
     let slide_pool = make_pool(slide, format);
-    // The split mode: 1, 7 and 16 rows. A block of 7 rows is 21 rows of the MMA, and 16 rows are 3 tiles.
+    // The split mode: 7 and 16 rows (the rows alone are decode steps of 1 row). A block of 7 rows is 21 rows of the MMA, and 16 rows are 3 tiles.
     for rows in [7usize, 16] {
         let sample: Vec<usize> = (0..rows).collect();
         check_rows_and_grids(dev, full, &full_pool, 0, 4000, rows, &sample);
@@ -686,7 +710,7 @@ fn bits_do_not_depend_on_rows_or_grid(cubin: Option<CacheFormat>, format: CacheF
     check_rows_and_grids(dev, full, &full_pool, 0, 3000, 512, &[0, 1, 255, 256, 300, 511]);
     check_rows_and_grids(dev, slide, &slide_pool, WINDOW, 3000, 512, &[0, 1, 255, 511]);
     eprintln!(
-        "cuda_attn: {format:?}: the bits are equal for 7, 16, 17 and 512 rows against a decode step, and at grids {GRIDS:?}"
+        "cuda_attn: {format:?}: 7, 16, 17 and 512 rows are within the bound of a decode step, and their bits are equal at grids {GRIDS:?}"
     );
 }
 

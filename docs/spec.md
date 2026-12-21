@@ -1085,7 +1085,9 @@ In v0 the windows have no key in the bootstrap config. A measurement that
 changes them adds the key (2.1).
 
 An engine with a feed rule (6.14) declares no `segments_exact`. The scheduler joins its segments only when no
-segment writes rows that the store keeps, as for reads and branch blocks.
+segment writes rows that the store keeps, as for reads and branch blocks. The exception is an engine whose feed rule
+declares `decode_rows_alone` (engine-abi D11 rule 8): its plain decode rows keep the bits of their pass alone, so a
+reply whose decode rows shared a pass keeps its decoded head (6.14).
 
 **The first joins of an engine with `segments_exact`.** The process joins only the decode quanta of such an engine at
 first, as it does for a feed rule (engine-abi "Batched passes"):
@@ -1526,7 +1528,11 @@ the rule made each of its rows. These rules follow:
   (6.2) names bytes, so a park of such a state is still exact.
 - **Drafts.** A draft test feeds one token and k drafts in one pass, with k + 1 logit rows. The rows of a
   rejected draft stay past the token count, and the next pass writes over them. The logits fall
-  under the tolerance of the served model.
+  under the tolerance of the served model. On an engine that declares `rows_exact` in its drafts (engine-abi
+  "Drafts"), the logits of each row are the bits of the decode step at its position, not a tolerance. A job drafts on
+  an engine with a feed rule only when the engine declares `rows_exact`: the tokens of a drafted reply then equal
+  those of plain decode (**Proposed** 2026-12-01, with the drafts of stage d; `council/generations.rs`
+  `drafting_for`).
 - **Branch blocks.** A branch block is a read. It feeds the tail of a case and each branch in one pass with
   per-token `meta` (`branch_block`, `gemma4.rs:1521-1554`). No row of it is kept, also the rows of the tail. No build
   continues from the slot after it. The job restores a held snapshot, or feeds again from a boundary.
@@ -1548,6 +1554,9 @@ The goal is that the nagaya does not run again what it has run. These rules foll
   tokens. It also says that a decode quantum made each of their rows. It is another recipe than the recipe of the
   same tokens fed by the rule. Thus the bits of each state still follow from its recipe, and the tripwire (6.7)
   stays whole.
+  A drafted block is a decode quantum. On an engine that declares `rows_exact` in its drafts (engine-abi "Drafts"),
+  each kept row of a block has the bits of a decode quantum of one token, so the recipe says the same of those rows
+  (below, "The exception for drafts").
 - **The record names the head.** The context record of a reply (gogi "The reply in a record") keeps the id of its
   decoded head. A build of that context starts from the head on two conditions. The store holds the head, and
   the rendering of the context starts with its tokens. It makes no difference whether the request names the record
@@ -1561,7 +1570,14 @@ The goal is that the nagaya does not run again what it has run. These rules foll
   example, the reply parser of LFM3 removes white space at the ends of the content. Then the context has no decoded
   head, and the next build feeds the reply by the rule, as before.
 - **No head from a draft.** A reply whose rows came from a pass with drafts has no decoded head, because those rows
-  depend on the drafts. The drafts are not built (below), so this rule has no code yet.
+  can depend on the drafts.
+- **The exception for drafts.** An engine that declares `rows_exact` in its drafts gives each row of a drafted block
+  (a verify pass that asks for decode rows, `Segment::decode_rows`) the bits of the decode step at its position. Its rewind lowers the count past the refused rows, and no part read
+  reaches them: a row part reads only positions below the count, and a fixed part holds the state of the positions
+  below the count. Then a reply whose rows came from drafted blocks keeps its decoded head. Only the engine's
+  declaration makes the exception. The GB10 Inkling 2 engine declares it (decided 2026-11-30). Its gate: a reply with
+  drafts equals the reply without them in tokens, in the parts of the final state and in the bytes of the head
+  (`crates/nagaya-mk-inkling2-sm121/tests/cuda_engine_drafts.rs`).
 - **The closing tokens.** The template ends the reply with tokens that the model did not sample, such as a newline
   after the end token. The job feeds them after the reply, at most 8 tokens (11.3c), and then it holds the head.
 - **The items of the recipe.** The recipe has the items of tags 5, 6, 7 and 10 (6.2). Tag 5 is the recipe that the
@@ -1569,12 +1585,18 @@ The goal is that the nagaya does not run again what it has run. These rules foll
   prompt. Tag 6 holds the sampled tokens and the closing tokens. Tag 7 is the position of the head.
 - **One token in each pass.** Each token of tag 6 had a pass of one token alone. The job feeds the last sampled
   token and the closing tokens in that way too, as decode quanta with no logit row.
+  On an engine with the exception for drafts, a token of tag 6 can come from a drafted block instead. Its row has the
+  bits of a pass of that token alone, which is what the recipe names.
 - **No head from a shared pass.** A reply holds no decoded head when one of its decode rows shared a pass with a
   row of another job. A reply of an ensemble (`docs/lab.md`) holds none. Reason: with a feed rule, the bits can
-  depend on the token count of the pass (engine-abi D11). The ABI has no declaration that they do not. Thus the
-  rule of 5.7 stays whole: no joined segment writes a row that the store keeps.
+  depend on the token count of the pass (engine-abi D11).
+- **The exception: decode rows that keep their bits.** An engine whose feed rule declares `decode_rows_alone`
+  (engine-abi D11 rule 8) gives each plain decode row of a shared pass the bits of its pass alone. Then a reply whose
+  decode rows shared a pass keeps its decoded head. Only the engine's declaration makes the exception: the rule of
+  5.7 stays whole for every other engine with a feed rule. The GB10 Inkling 2 engine declares it (decided
+  2026-11-29).
 - **LFM3 can do more later.** The bits of LFM3 do not depend on the other segments of a pass (engine-abi "Batched
-  passes"). A later declaration in the ABI can let it keep the head of a shared pass.
+  passes"). It can declare `decode_rows_alone` after a gate of its bits.
 - **The span after the head.** A decoded head is a seal, as a boundary is. A build that starts from it feeds the
   rest by the rule, as a new span from the head. Each later boundary chains from the recipe of the head. The
   response counts the tokens of the head in `usage.kept`.
@@ -1606,16 +1628,19 @@ The code of these rules:
 Thus no job continues a span today, and rule 7 has no code yet. The tests are in
 `crates/nagaya/tests/council_feed.rs`.
 
-Drafts are a setting of the served model, not a bit setting of the engine. The nagaya's generation job makes the
-prompt-lookup drafts. The first Gemma 4 engine makes them in the same way: keys of 4 and 3 tokens, and at most 7
-drafts. Reason: drafts change no row that the store keeps. Thus a change of the setting must not change the identity
+Drafts are a setting of the served model, not a bit setting of the engine. The plan of the prompt-lookup drafts: the
+nagaya's generation job makes them, and the first Gemma 4 engine makes them in the same way: keys of 4 and 3 tokens,
+and at most 7 drafts. Reason: drafts change no row that the store keeps. Thus a change of the setting must not change the identity
 and lose the store. A test on the cards must still show that drafts change no bit of a kept row
 (`docs/new-engine.md`).
 
-The drafts are not built yet. They come first to the Qwen3.8 engine on the Strix Halo machine.
+The first drafts are those of an engine's own drafter (engine-abi "Drafts"), on the GB10 Inkling 2 engine
+(milestone 37, the DFlash2 drafter). The drafter, the job's loop, the verify pass in decode order and the rewind are
+built; stage f measures the speed and the cost of a verify block. The prompt-lookup drafts are not built.
 
-**Open:** what does a seed promise when drafts change the text of a sampled reply? The work that builds the drafts
-answers it.
+A seed promises the same tokens with drafts on and off. The job keeps a draft only when it equals the token that the
+plain draw gives at that position (11.2, purpose 0), so drafts never change the text of a sampled reply (decided
+2026-11-30, with the drafts of the GB10 Inkling 2 engine).
 
 **6.15 Objects.** Council requests can carry images, audio, video and MIDI. gogi's contract holds the text of the
 API: "Objects and keeps", "Outputs" and "Contexts". This section is how the nagaya implements it.
@@ -1706,6 +1731,10 @@ exists because its bits depend on the split of a pass. The test runs on the B70 
 
 The Strix Halo machine cannot run this test. The Qwen3.8 engine declares `segments_exact: true`
 (`crates/nagaya-mk-qwen38-gfx1151/src/spec.rs:463`), so the test cannot fail there for this reason.
+
+The GB10 Inkling 2 engine answers it for itself: its verify pass asks for decode rows (`Segment::decode_rows`), each
+row with the bits of the decode step at its position, so its drafts move no bit and are not a bit setting. Its gate is
+`crates/nagaya-mk-inkling2-sm121/tests/cuda_engine_drafts.rs` (above, "The exception for drafts").
 
 **6.16 Conditionings.** The store keeps the encoder output of each prompt. Variants with the same encoder share their
 conditionings. Reason: a conditioning is
@@ -1834,7 +1863,8 @@ bootstrap config. The code takes it as a start parameter, so the tests use a sho
 timeout, and the watchdog would end the process. This is not measured.
 
 **A long pass (engine-abi D8).** An engine can declare a bound for one pass
-that is longer than `max_quantum_ms`. Then the watchdog keeps a deadline for that pass alone.
+that is longer than `max_quantum_ms`. Then the watchdog keeps a deadline for that pass alone. The pass is one segment,
+or a batch of decode rows: several segments of one token each.
 
 - Before each pass, the group asks the engine for the bound of the pass (`pass_bound_ms`). A pass with no bound runs
   under the timeout, as before.
@@ -1889,9 +1919,9 @@ The nagaya runs the canary again before the engine is ready, with no tolerance. 
 nagaya exit with code 3, "do not restart" (10.4). After start, a mismatch marks the engine fatal (8.2), and the
 process continues with its other engines.
 
-Built for the Qwen3.8 engine and the two Beat This! engines (11.19). Each runs its canary at each load and compares it
-with a table of records. Any other engine gives an empty `canary_hash` and runs no canary. The process runs no canary
-through the `Engine` trait.
+Built for the Qwen3.8 engine, the Qwen4 engine (`mk-qwen4-gfx1151`), and the two Beat This! engines (11.19). Each runs
+its canary at each load and compares it with a table of records. Any other engine gives an empty `canary_hash` and runs
+no canary. The process runs no canary through the `Engine` trait.
 
 **The canary of the Beat This! engines.** Decided 2026-11-26.
 
@@ -4683,7 +4713,10 @@ of the engine identity and the bytes of the object. The object's content id name
 above leave these choices open, and each one is the simplest choice that a fake engine can check.
 
 - **The checks.** A text service checks each object part by the rules 1 to 4 of gogi "Contexts", in that order. Rule
-  2 reads the media types of the family. Rules 3 and 4 read the object store of the process.
+  2 reads the media types of the service: those of the family when the engine declares `tokens+rows`, and none when
+  it declares `tokens` only. Rules 3 and 4 read the object store of the process. Decided 2026-11-29. Reason: an
+  engine of tokens has no tower, so it refuses the rows of a media span, and a refused pass stops the process (8.5).
+  The identity lists the same types.
 - **The rendering.** A rendering lists its media spans. A span has its first position, its count of positions, and
   the media type and the content id of its part. The rendering of a text family lists none.
 - **The rows.** The family gives the rows and the `meta` record of each span. The service gets them before the job
@@ -5130,9 +5163,11 @@ model (milestone 35, engine-abi "Inkling 2"). Each rule below is **Proposed**. R
 - **On demand.** The factory describes an engine with no load (11.1): the identity and the limits come from the
   folder, sysfs and the Level Zero driver. The checkpoint digest reads every tensor, so the description of each start
   reads about 20 GB. An open that reports another identity than its description is an error.
-- **Images.** The served model lists `media.inputs` of `image/png` and `image/jpeg`. The process gives the family its
-  reader of objects, as for LFM3 (11.11, "Objects"). The engine runs the tower inside the pass (engine-abi "The images
-  of Inkling 2").
+- **Images.** The served model lists `media.inputs` of `image/png` and `image/jpeg` when its engine runs the tower,
+  as the B70 engine does. The GB10 engine declares `tokens` until it runs the tower (milestone 37 step 13), so that
+  model reads text only and an image part is a 400 ("Media through the council", "The checks"). The process gives the
+  family its reader of objects, as for LFM3 (11.11, "Objects"). The engine runs the tower inside the pass (engine-abi
+  "The images of Inkling 2").
 - **Reads.** A plain read follows "The plain read of the LFM3 family" (11.11). Reason: gogi puts the case in a user
   message of its own, and the template refuses an image in a message of the model. These rules fill the choices of
   the template:

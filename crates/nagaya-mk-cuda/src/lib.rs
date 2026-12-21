@@ -79,6 +79,51 @@ pub const INKLING2_BLOCK_PROFILE_CACHE_BF16_CUBIN: &[u8] = include_bytes!(concat
     "/megakernel_inkling2_block_profile_sm121_cache_bf16.cubin"
 ));
 
+/// Compiled `sm_121a` `.cubin`s with MXFP8 dense weights (`J`, `wo`, `head`).
+#[cfg(feature = "cuda")]
+pub const INKLING2_CACHE_F32_DENSE_MXFP8_CUBIN: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/megakernel_inkling2_sm121_cache_f32_dense_mxfp8.cubin"
+));
+#[cfg(feature = "cuda")]
+pub const INKLING2_CACHE_BF16_DENSE_MXFP8_CUBIN: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/megakernel_inkling2_sm121_cache_bf16_dense_mxfp8.cubin"
+));
+#[cfg(feature = "cuda")]
+pub const INKLING2_CACHE_E4M3_DENSE_MXFP8_CUBIN: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/megakernel_inkling2_sm121_cache_e4m3_dense_mxfp8.cubin"
+));
+#[cfg(feature = "cuda")]
+pub const INKLING2_BLOCK_CACHE_F32_DENSE_MXFP8_CUBIN: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/megakernel_inkling2_block_sm121_cache_f32_dense_mxfp8.cubin"
+));
+#[cfg(feature = "cuda")]
+pub const INKLING2_BLOCK_CACHE_BF16_DENSE_MXFP8_CUBIN: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/megakernel_inkling2_block_sm121_cache_bf16_dense_mxfp8.cubin"
+));
+#[cfg(feature = "cuda")]
+pub const INKLING2_BLOCK_CACHE_E4M3_DENSE_MXFP8_CUBIN: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/megakernel_inkling2_block_sm121_cache_e4m3_dense_mxfp8.cubin"
+));
+
+/// The drafter cubin (`MK_DRAFTER`): the DFlash2 drafter's ops (lane F), `OP_COPY`, `OP_MATMUL_BF16` without the block
+/// form, and `OP_EMBED`, in the producer shape. A trunk opcode traps there (DFlash2 design 4.3).
+#[cfg(feature = "cuda")]
+pub const INKLING2_DRAFTER_CUBIN: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/megakernel_inkling2_drafter_sm121.cubin"));
+
+/// The drafter cubin that records the time of each task (`MK_DRAFTER` and `MK_PROFILE`).
+#[cfg(feature = "cuda")]
+pub const INKLING2_DRAFTER_PROFILE_CUBIN: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/megakernel_inkling2_drafter_profile_sm121.cubin"
+));
+
 /// Compiled `sm_121a` `.cubin` for Inkling 2 profiling (`MK_PROFILE`).
 #[cfg(feature = "cuda")]
 pub const INKLING2_PROFILE_CUBIN: &[u8] =
@@ -137,7 +182,10 @@ mod tests {
     use std::mem::{align_of, offset_of, size_of};
 
     use super::*;
-    use crate::protocol::{self, BlockStats, ExpertPair, ExpertPairHeader, MkTaskDescriptor, MkTaskTable};
+    use crate::protocol::{
+        self, BlockStats, ExpertPair, ExpertPairHeader, MkTaskDescriptor, MkTaskTable, RowEntry, RowTable,
+        RowTableHeader,
+    };
     use crate::safetensors::SafeTensorsHeader;
 
     #[test]
@@ -203,6 +251,54 @@ mod tests {
     }
 
     #[test]
+    fn the_row_table_has_the_layout_that_the_kernel_checks() {
+        assert_eq!(size_of::<RowTableHeader>(), protocol::ROW_TABLE_HEADER_BYTES);
+        assert_eq!(offset_of!(RowTableHeader, positions), 0);
+        assert_eq!(offset_of!(RowTableHeader, rows), 8);
+        assert_eq!(size_of::<RowEntry>(), 32);
+        assert_eq!(offset_of!(RowEntry, k_plane), 0);
+        assert_eq!(offset_of!(RowEntry, v_plane), 8);
+        assert_eq!(offset_of!(RowEntry, conv), 16);
+        assert_eq!(offset_of!(RowEntry, plane_rows), 24);
+        assert_eq!(offset_of!(RowEntry, window), 28);
+        assert_eq!(size_of::<RowTable>(), 16 + 8 * 32);
+        assert_eq!(align_of::<RowTable>(), 16);
+        assert_eq!(offset_of!(RowTable, header), 0);
+        assert_eq!(offset_of!(RowTable, entries), 16);
+        assert_eq!(protocol::ROW_TABLE_MAX_ROWS, 8);
+        // The 4 conv rings of a run, `CONV_RING` (16) rows each, one after the other.
+        assert_eq!(protocol::CONV_RING, 16);
+        assert_eq!(protocol::ROW_CONV_OFFSET_K, 0);
+        assert_eq!(protocol::ROW_CONV_OFFSET_V, 65_536);
+        assert_eq!(protocol::ROW_CONV_OFFSET_ATTN, 131_072);
+        assert_eq!(protocol::ROW_CONV_OFFSET_MLP, 278_528);
+        const {
+            assert!(
+                protocol::PROJ_TABLE_ROWS < protocol::TABLE_POINTERS
+                    && protocol::PROJ_TABLE_ROWS > protocol::PROJ_TABLE_V_OUT
+            )
+        };
+        let header = include_str!(concat!(env!("OUT_DIR"), "/mk_protocol.h"));
+        for line in [
+            "#define MK_ROW_TABLE_BYTES 272\n",
+            "#define MK_ROW_TABLE_ALIGN 16\n",
+            "#define MK_ROW_TABLE_HEADER_BYTES 16\n",
+            "#define MK_ROW_TABLE_MAX_ROWS 8\n",
+            "#define MK_ROW_ENTRY_BYTES 32\n",
+            "#define MK_ROW_TABLE_OFF_entries 16\n",
+            "#define MK_ROW_HEADER_OFF_rows 8\n",
+            "#define MK_ROW_ENTRY_OFF_plane_rows 24\n",
+            "#define MK_ROW_ENTRY_OFF_window 28\n",
+            "#define MK_ROW_CONV_OFFSET_MLP 278528\n",
+            "#define MK_CONV_RING 16\n",
+            "#define MK_PROJ_TABLE_ROWS 15\n",
+            "#define FLAG_ROWS 4096u\n",
+        ] {
+            assert!(header.contains(line), "{line:?} is not in the header");
+        }
+    }
+
+    #[test]
     fn the_expert_pair_and_its_list_have_the_layout_that_the_kernel_checks() {
         assert_eq!(size_of::<ExpertPair>(), 136);
         assert_eq!(offset_of!(ExpertPair, expert), 0);
@@ -219,6 +315,86 @@ mod tests {
             "#define MK_EXPERT_PAIR_OFF_weight 72\n",
             "#define MK_EXPERT_PAIR_OFF_y_row 40\n",
             "#define MK_EXPERT_PAIR_HEADER_OFF_pairs 0\n",
+        ] {
+            assert!(header.contains(line), "{line:?} is not in the header");
+        }
+    }
+
+    /// The drafter's params block and ring (DFlash2 design 4.3, 5.1) have the layout that `ops_drafter.cuh` reads.
+    #[test]
+    fn the_drafter_params_and_ring_have_the_layout_that_the_kernel_checks() {
+        use protocol::DraftParams;
+        assert_eq!(size_of::<DraftParams>(), 64);
+        assert_eq!(align_of::<DraftParams>(), 64);
+        assert_eq!(offset_of!(DraftParams, tokens), 0);
+        assert_eq!(offset_of!(DraftParams, draft_pos), 32);
+        assert_eq!(offset_of!(DraftParams, draft_lo), 36);
+        assert_eq!(offset_of!(DraftParams, commit_pos0), 40);
+        assert_eq!(offset_of!(DraftParams, commit_rows), 44);
+        assert_eq!(offset_of!(DraftParams, commit_ring), 48);
+        assert_eq!(offset_of!(DraftParams, draft_ring), 56);
+        // 47.2 MB a slot: 5 layers x (K, V) x 8 heads x 2,304 rows x 128 x 2 bytes. The ring is a whole number of
+        // attention chunks, so a chunk of positions never crosses its end.
+        assert_eq!(protocol::DRAFT_RING_BYTES, 47_185_920);
+        assert_eq!(protocol::DRAFT_RING_ROWS % protocol::ATTN_CHUNK_KEYS, 0);
+        const { assert!(protocol::DRAFT_RING_ROWS >= 2048 + 7) };
+        const { assert!(protocol::DF_KV_TABLE_INV_FREQ < protocol::TABLE_POINTERS) };
+        let header = include_str!(concat!(env!("OUT_DIR"), "/mk_protocol.h"));
+        for line in [
+            "#define OP_DF_CTX 90u\n",
+            "#define OP_DF_KV 91u\n",
+            "#define MK_DRAFT_RING_ROWS 2304\n",
+            "#define MK_DRAFT_PARAMS_BYTES 64\n",
+            "#define MK_DRAFT_PARAMS_OFF_commit_pos0 40\n",
+            "#define MK_DRAFT_PARAMS_OFF_commit_ring 48\n",
+            "#define MK_DF_KV_TABLE_INV_FREQ 5\n",
+        ] {
+            assert!(header.contains(line), "{line:?} is not in the header");
+        }
+    }
+
+    /// The draft's result block and the ops of the block (DFlash2 design 4.2, stages c2 and c3) have the layout and
+    /// the numbers that `ops_drafter.cuh` reads.
+    #[test]
+    fn the_draft_result_and_the_block_ops_have_the_layout_that_the_kernel_checks() {
+        use protocol::DraftResult;
+        assert_eq!(size_of::<DraftResult>(), 64);
+        assert_eq!(align_of::<DraftResult>(), 64);
+        assert_eq!(offset_of!(DraftResult, tokens), 0);
+        assert_eq!(offset_of!(DraftResult, status), 28);
+        assert_eq!(offset_of!(DraftResult, confidence), 32);
+        // The attention: 9 chunks of the context ring and one of the block's own keys.
+        assert_eq!(
+            protocol::DF_ATTN_CHUNKS,
+            protocol::DRAFT_RING_ROWS / protocol::ATTN_CHUNK_KEYS + 1
+        );
+        // The top-16 chunks cover the unpadded vocabulary, and the last one is not empty.
+        const { assert!(protocol::DF_TOPK_CHUNK * protocol::DF_TOPK_CHUNKS >= 200_058) };
+        const { assert!(protocol::DF_TOPK_CHUNK * (protocol::DF_TOPK_CHUNKS - 1) < 200_058) };
+        assert_eq!(
+            protocol::FLAGS
+                .iter()
+                .filter(|(_, v)| v & protocol::FLAG_DF_SECOND != 0)
+                .count(),
+            1,
+            "no other flag shares the bit of FLAG_DF_SECOND"
+        );
+        let header = include_str!(concat!(env!("OUT_DIR"), "/mk_protocol.h"));
+        for line in [
+            "#define OP_DF_CONV 92u\n",
+            "#define OP_DF_QK 93u\n",
+            "#define OP_DF_ATTN 94u\n",
+            "#define OP_DF_SWIGLU 95u\n",
+            "#define OP_DF_TOPK 96u\n",
+            "#define OP_DF_SELECT 97u\n",
+            "#define MK_DRAFT_RESULT_BYTES 64\n",
+            "#define MK_DRAFT_RESULT_OFF_status 28\n",
+            "#define MK_DRAFT_RESULT_OFF_confidence 32\n",
+            "#define MK_DRAFT_BLOCK 8\n",
+            "#define MK_DRAFT_HEADS 32\n",
+            "#define MK_DF_TOPK_CHUNK 2048\n",
+            "#define MK_DF_TOPK_CHUNKS 98\n",
+            "#define MK_DF_ATTN_CHUNKS 10\n",
         ] {
             assert!(header.contains(line), "{line:?} is not in the header");
         }
@@ -297,7 +473,7 @@ mod tests {
 
     #[test]
     fn each_opcode_sits_in_the_range_of_its_lane() {
-        let lanes: [(&str, std::ops::RangeInclusive<u16>, &[&str]); 5] = [
+        let lanes: [(&str, std::ops::RangeInclusive<u16>, &[&str]); 6] = [
             ("dense, lane D", 40..=49, &["OP_MATMUL_BF16", "OP_PROJ", "OP_OUT_MIX"]),
             (
                 "MoE, lane M",
@@ -316,6 +492,20 @@ mod tests {
                 &["OP_EMBED", "OP_MIX", "OP_GATE_DOWN", "OP_GATE_UP", "OP_MIX_OUT"],
             ),
             ("attention, lane A", 80..=89, &["OP_ATTN"]),
+            (
+                "drafter, lane F",
+                90..=99,
+                &[
+                    "OP_DF_CTX",
+                    "OP_DF_KV",
+                    "OP_DF_CONV",
+                    "OP_DF_QK",
+                    "OP_DF_ATTN",
+                    "OP_DF_SWIGLU",
+                    "OP_DF_TOPK",
+                    "OP_DF_SELECT",
+                ],
+            ),
             ("shared", 0..=39, &["OP_NOP", "OP_COPY"]),
         ];
         let mut named = 0;
@@ -340,7 +530,7 @@ mod tests {
                 .any(|(_, range, names)| range.contains(value) && names.contains(name));
             assert!(in_lane || *value >= 230, "{name} = {value} is in no lane");
         }
-        assert_eq!(named, 16);
+        assert_eq!(named, 24);
     }
 
     #[test]

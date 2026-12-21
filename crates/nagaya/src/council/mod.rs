@@ -9,6 +9,7 @@ mod cartridges;
 pub use cartridges::Exported;
 pub mod control;
 pub mod decisions;
+pub mod drafts;
 pub mod ensemble;
 pub mod error;
 pub mod generations;
@@ -134,6 +135,13 @@ pub struct ServiceConfig {
     /// The speech path of a served model that also speaks (spec 11.11), from its family library. `None` writes text
     /// only.
     pub speech: Option<speech_out::SpeechOut>,
+    /// True when a generation drafts on an engine that declares `drafts` (engine-abi "Drafts"; spec 6.14: "Drafts are
+    /// a setting of the served model"). The default is true.
+    pub drafts: bool,
+    /// The highest temperature at which a sampled generation drafts. A greedy one (temperature 0 or `top_k` 1) always
+    /// drafts. Decided 2026-11-30: 0, so only greedy requests draft, until the speed gates of the GB10 engine measure
+    /// the threshold (DFlash2 design 1.7).
+    pub drafts_max_temperature: f64,
 }
 
 /// The sample settings that a generation takes when its request does not name them. Each engine has its own
@@ -180,6 +188,8 @@ impl ServiceConfig {
             spec_rules: SpecRules::default(),
             peers: Vec::new(),
             speech: None,
+            drafts: true,
+            drafts_max_temperature: 0.0,
         }
     }
 }
@@ -346,6 +356,9 @@ pub struct Service {
     objects: OnceLock<Arc<Mutex<nagaya_store::objects::ObjectStore>>>,
     /// The codes of each audio output that this service wrote, by content id (spec 11.11, "Codes").
     output_codes: Arc<CodesBook>,
+    /// The calibration and the rate of the drafts of the served model, when its engine declares `drafts`. Its jobs share
+    /// it; it starts from the prior at each attach.
+    drafts: Option<Arc<Mutex<drafts::DraftStats>>>,
 }
 
 /// The most `assistant` messages of a context whose records a build reads for a head note (spec 6.14, "The search").
@@ -550,6 +563,9 @@ impl Service {
             pool,
             clock,
         });
+        // The drafts of the served model start from the prior (engine-abi "Drafts").
+        let drafts = (shared.limits.drafts.is_some() && shared.limits.capabilities.contains(&Capability::Drafts))
+            .then(|| Arc::new(Mutex::new(drafts::DraftStats::new())));
         let service = Self {
             ports,
             family,
@@ -564,6 +580,7 @@ impl Service {
             config,
             objects: OnceLock::new(),
             output_codes: Arc::new(CodesBook::default()),
+            drafts,
         };
         // A family that speaks reads the codes of this service's outputs for an assistant audio part (spec 11.11).
         if service.config.speech.is_some() {
@@ -730,9 +747,33 @@ impl Service {
         Ok(Some((found.mime, bytes)))
     }
 
+    /// The media types that the service reads: those of the family when the engine takes tokens and rows, and a
+    /// cartridge where the service mounts one (`supports_cartridges`). An engine of tokens only has no tower: the family would prepare rows that the engine
+    /// refuses, and a refused pass stops the process (spec 8.5). So that service reads text only, its identity lists
+    /// no media type, and a media part is a 400 before any pass (the GB10 Inkling 2 engine until its tower).
+    pub fn media_inputs(&self) -> Vec<String> {
+        // `rows` is rows with no tokens (audio rows, latents): a media span needs its placeholder tokens, so the
+        // council gives media only to an engine of `tokens+rows` (engine-abi D2).
+        let mut inputs = match self.shared.limits.inputs {
+            nagaya_abi::Inputs::Tokens | nagaya_abi::Inputs::Rows => Vec::new(),
+            nagaya_abi::Inputs::TokensAndRows => self.family.media_inputs(),
+        };
+        if self.supports_cartridges() {
+            inputs.push(gogi_proto::objects::CARTRIDGE_MIME.to_owned());
+        }
+        inputs
+    }
+
     /// The family library of the served model. The text routes under `/nagaya/v1` use it (spec 11.4b).
     pub fn family(&self) -> &dyn Family {
         &*self.family
+    }
+
+    /// The calibration and the rate of the drafts of the served model, when its engine declares `drafts`.
+    pub fn draft_stats(&self) -> Option<drafts::DraftStats> {
+        self.drafts
+            .as_ref()
+            .map(|stats| stats.lock().expect("the lock of the draft stats is poisoned").clone())
     }
 
     /// The config of the service: its limits and its defaults.
@@ -1335,10 +1376,7 @@ impl Service {
     /// refuses each object part with a `400`. Rule 4 is a `404`. The result counts each distinct object once, for
     /// `usage.media.read`, and it is `None` when the request names no object.
     pub(crate) fn check_objects(&self, objects: &[gogi_proto::objects::Named]) -> Result<MediaRead, ServiceError> {
-        let mut inputs = self.family.media_inputs();
-        if self.supports_cartridges() {
-            inputs.push(gogi_proto::objects::CARTRIDGE_MIME.to_owned());
-        }
+        let inputs = self.media_inputs();
         let mut read: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
         for named in objects {
             let (at, object) = (&named.at, &named.object);

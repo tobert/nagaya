@@ -74,6 +74,7 @@ fn batcher_limits(exact: bool) -> Limits {
     let mut limits = with_close(FakeAlways::new().limits());
     limits.feed = (!exact).then(|| FeedRule {
         block: u64::from(limits.max_pass_inputs),
+        decode_rows_alone: false,
     });
     limits.segments_exact = exact;
     limits.max_segments = 8;
@@ -217,6 +218,7 @@ struct Decoder {
 impl Decoder {
     fn segment(&self) -> Segment {
         Segment {
+            decode_rows: false,
             control: Vec::new(),
             state: State::Slot(self.slot),
             inputs: SegmentInputs::Tokens(vec![7]),

@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use nagaya_abi::{
-    Arena, Beats, Control, Coverage, DeviceId, Embedding, Engine, Identity, Image, Limits, Parts, PassError,
+    Arena, Beats, Control, Coverage, DeviceId, Drafts, Embedding, Engine, Identity, Image, Limits, Parts, PassError,
     PassErrorKind, PassOut, PassStatus, Seal, Segment, Slots, Speech, SpeechFrames, Stages, Tap,
 };
 use serde::Serialize;
@@ -356,6 +356,10 @@ impl Engine for Watched {
 
     fn beats(&mut self) -> Option<&mut dyn Beats> {
         self.inner.beats()
+    }
+
+    fn drafts(&mut self) -> Option<&mut dyn Drafts> {
+        self.inner.drafts()
     }
 }
 

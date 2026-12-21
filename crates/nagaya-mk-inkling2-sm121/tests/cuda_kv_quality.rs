@@ -17,7 +17,8 @@
 //! - `NAGAYA_KVQ_DEPTHS`: the depths, comma separated (default `4096,32768,131072`). `NAGAYA_KVQ_WINDOW`: rows of a
 //!   window (default 16, at most 16). `NAGAYA_KVQ_STEPS`: greedy tokens (default 256).
 //! - `NAGAYA_KVQ_DEPTH_BUDGET_S`: the seconds of prefill after which a format stops before the next depth (default 1800).
-//! - `NAGAYA_KVQ_PARTS`: `windows`, `greedy` or `both` (default). `NAGAYA_KVQ_FORMATS`: a list of `bf16`, `e4m3`.
+//! - `NAGAYA_KVQ_PARTS`: `windows`, `greedy` or `both` (default). `NAGAYA_KVQ_FORMATS`: a list of `bf16`, `e4m3`, and
+//!   of a cache format with MXFP8 dense weights (`f32+mxfp8`, `bf16+mxfp8`, `e4m3+mxfp8`; the reference keeps bf16).
 //! - `NAGAYA_KVQ_MUTATE`: `self` compares f32 with f32 (the test then asserts exact agreement and KL 0); `shift`
 //!   compares each row with the next row (the loose bounds must then fail).
 //!
@@ -37,6 +38,9 @@ use std::time::{Duration, Instant};
 use kv_quality_support::{accuracy, argmax, measure_window};
 use nagaya_family_inkling2::Tokenizer;
 use nagaya_mk_cuda::attn::CacheFormat;
+use nagaya_mk_cuda::driver::CudaDevice;
+use nagaya_mk_cuda::repack::DenseFormat;
+use nagaya_mk_cuda::test_cards;
 use nagaya_mk_inkling2_sm121::pass::step::{Pass, PassConfig};
 use nagaya_mk_inkling2_sm121::pass::weights::DeviceWeights;
 use nagaya_mk_inkling2_sm121::spec::{self, LOGITS};
@@ -157,14 +161,23 @@ fn margin(logits: &[f32]) -> f32 {
 fn run_format(
     label: &str,
     format: CacheFormat,
+    dense: DenseFormat,
     plan: &Plan,
     reference: Option<&Reference>,
     shift: usize,
     exact: bool,
 ) -> (Reference, Vec<String>) {
     let dir = PathBuf::from(std::env::var_os("INKLING2_MODEL_DIR").expect("INKLING2_MODEL_DIR"));
-    let dev = common::gpu::open_cache(format);
-    let weights = DeviceWeights::load(&dev, &dir, |_| {}).unwrap_or_else(|e| panic!("{e}"));
+    let dev = if dense == DenseFormat::Bf16 {
+        common::gpu::open_cache(format)
+    } else {
+        let mut dev = CudaDevice::open_by_pci(&test_cards::card(), format.cubin_for(dense))
+            .expect("open the GPU with the cubin of the formats");
+        dev.load_block_cubin(format.block_cubin_for(dense))
+            .expect("load the block cubin");
+        dev
+    };
+    let weights = DeviceWeights::load_with_dense(&dev, &dir, dense, |_| {}).unwrap_or_else(|e| panic!("{e}"));
     let longest_prompt = plan.prompts.iter().map(|p| p.1.len()).max().unwrap_or(1) + plan.steps;
     let seq = if plan.windows_on {
         plan.depths.iter().max().unwrap() + plan.window
@@ -355,13 +368,16 @@ fn the_cache_formats_keep_the_f32_logits_at_depth() {
     let parts = std::env::var("NAGAYA_KVQ_PARTS").unwrap_or_else(|_| "both".to_owned());
     let (windows_on, greedy_on) = (parts != "greedy", parts != "windows");
     let mutate = std::env::var("NAGAYA_KVQ_MUTATE").unwrap_or_default();
-    let formats: Vec<(&str, CacheFormat)> = std::env::var("NAGAYA_KVQ_FORMATS")
+    let formats: Vec<(&str, CacheFormat, DenseFormat)> = std::env::var("NAGAYA_KVQ_FORMATS")
         .unwrap_or_else(|_| "bf16,e4m3".to_owned())
         .split(',')
         .map(|f| match f.trim() {
-            "bf16" => ("bf16", CacheFormat::Bf16),
-            "e4m3" => ("e4m3", CacheFormat::E4m3),
-            other => panic!("the format {other} is not bf16 or e4m3"),
+            "bf16" => ("bf16", CacheFormat::Bf16, DenseFormat::Bf16),
+            "e4m3" => ("e4m3", CacheFormat::E4m3, DenseFormat::Bf16),
+            "f32+mxfp8" => ("f32+mxfp8", CacheFormat::F32, DenseFormat::Mxfp8),
+            "bf16+mxfp8" => ("bf16+mxfp8", CacheFormat::Bf16, DenseFormat::Mxfp8),
+            "e4m3+mxfp8" => ("e4m3+mxfp8", CacheFormat::E4m3, DenseFormat::Mxfp8),
+            other => panic!("the format {other} is not bf16, e4m3, f32+mxfp8, bf16+mxfp8 or e4m3+mxfp8"),
         })
         .collect();
 
@@ -390,16 +406,17 @@ fn the_cache_formats_keep_the_f32_logits_at_depth() {
         prompts,
     };
     let total = Instant::now();
-    let (reference, _) = run_format("f32", CacheFormat::F32, &plan, None, 0, false);
+    let (reference, _) = run_format("f32", CacheFormat::F32, DenseFormat::Bf16, &plan, None, 0, false);
     let mut failures = Vec::new();
-    for (label, format) in &formats {
+    for (label, format, dense) in &formats {
         let (shift, run_as, exact) = match mutate.as_str() {
             "self" => (0, CacheFormat::F32, true),
             "shift" => (1, *format, false),
             "" => (0, *format, false),
             other => panic!("NAGAYA_KVQ_MUTATE is {other}; use self or shift"),
         };
-        let (_, f) = run_format(label, run_as, &plan, Some(&reference), shift, exact);
+        let dense = if mutate == "self" { DenseFormat::Bf16 } else { *dense };
+        let (_, f) = run_format(label, run_as, dense, &plan, Some(&reference), shift, exact);
         failures.extend(f);
     }
     eprintln!("KVQ total {:.1?}", total.elapsed());

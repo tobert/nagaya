@@ -32,7 +32,10 @@ impl Rows {
         );
         let fake = FakeAlways::new();
         let mut limits = fake.limits();
-        limits.feed = feed.then_some(FeedRule { block: 512 });
+        limits.feed = feed.then_some(FeedRule {
+            block: 512,
+            decode_rows_alone: false,
+        });
         limits.segments_exact = exact;
         limits.max_segments = max_segments;
         Self {
@@ -137,6 +140,7 @@ struct Decoder {
 impl Decoder {
     fn segment(&self) -> Segment {
         Segment {
+            decode_rows: false,
             control: Vec::new(),
             state: State::Slot(self.slot),
             inputs: SegmentInputs::Tokens(vec![7]),

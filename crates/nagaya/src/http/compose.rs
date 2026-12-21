@@ -89,15 +89,28 @@ fn run(
             "nothing ran: parts is empty; send a part or more".to_owned(),
         ));
     }
-    if super::lab::is_inkling2(dir) {
-        return Err(invalid(
-            "model",
-            format!(
-                "nothing ran: compose reads the checkpoints of the kind {}; {} is Inkling 2",
-                crate::lfm3::KIND,
-                served.service.model()
-            ),
-        ));
+    match super::lab::lab_kind(dir) {
+        super::lab::LabKind::Lfm3 => {}
+        super::lab::LabKind::Inkling2 => {
+            return Err(invalid(
+                "model",
+                format!(
+                    "nothing ran: compose reads the checkpoints of the kind {}; {} is Inkling 2",
+                    crate::lfm3::KIND,
+                    served.service.model()
+                ),
+            ));
+        }
+        super::lab::LabKind::Qwen4 => {
+            return Err(invalid(
+                "model",
+                format!(
+                    "nothing ran: compose reads the checkpoints of the kind {}; {} is Qwen4",
+                    crate::lfm3::KIND,
+                    served.service.model()
+                ),
+            ));
+        }
     }
     let lab = Unembedding::open(dir).map_err(|error| {
         ServiceError::internal(format!(

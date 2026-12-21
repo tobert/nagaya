@@ -558,13 +558,11 @@ impl Council {
             device: served.device.clone(),
             // spec 11.11, "Text questions of the LFM3 family": a stop token of the family ends a written answer.
             text_stop: service.family().describes().then(|| "stop_token".to_owned()),
-            // A family that reads media lists its types, and a model that speaks writes `audio/wav` beside its text
-            // (spec 11.11). Its replies hold text.
+            // A service lists the media types that it reads (`Service::media_inputs`: those of the family when the
+            // engine takes rows), and a model that speaks writes `audio/wav` beside its text (spec 11.11). Its replies
+            // hold text.
             media: {
-                let mut inputs = service.family().media_inputs();
-                if service.supports_cartridges() {
-                    inputs.push(gogi_proto::objects::CARTRIDGE_MIME.to_owned());
-                }
+                let inputs = service.media_inputs();
                 let outputs: Vec<String> = config.speech.iter().map(|_| speech_out::WAV.to_owned()).collect();
                 (!inputs.is_empty() || !outputs.is_empty()).then_some(gogi_proto::identity::Media {
                     inputs,

@@ -11,8 +11,9 @@
 mod common;
 
 use nagaya_mk_cuda::attn::{CacheFormat, KV_HEADS, row_offset};
-use nagaya_mk_inkling2_sm121::pass::slot::{CONV_BYTES, CONV_STREAM_WIDTHS, Slot, conv_offset};
-use nagaya_mk_inkling2_sm121::spec::{self, CONV_ROW, CONV_ROWS, RING_ROWS};
+use nagaya_mk_inkling2_sm121::pass::slot::{CONV_BYTES, CONV_RING_BYTES, CONV_STREAM_WIDTHS, Slot, conv_offset};
+use nagaya_mk_inkling2_sm121::rewind::conv_ring_row;
+use nagaya_mk_inkling2_sm121::spec::{self, CONV_ROW, CONV_ROWS, RING_ALLOC};
 
 const FORMATS: [CacheFormat; 3] = [CacheFormat::F32, CacheFormat::Bf16, CacheFormat::E4m3];
 
@@ -80,27 +81,28 @@ fn cells_are_position_major_on_the_host_and_head_major_on_the_device() {
 fn a_sliding_state_wraps_in_its_ring() {
     let dev = common::gpu::open();
     let format = CacheFormat::Bf16;
-    let seq = 3 * RING_ROWS;
+    let seq = 3 * RING_ALLOC;
     let mut slot = Slot::new(&dev, seq, 0, format).unwrap();
     let row = format.row_bytes();
-    // State 1 is a sliding layer. The range of 100 positions crosses the end of the ring.
-    let (state, from, n) = (1usize, RING_ROWS - 40, 100usize);
+    // State 1 is a sliding layer. The range of 100 positions crosses the end of the ring of RING_ALLOC rows.
+    assert_eq!(slot.runs[1].plane_rows, RING_ALLOC);
+    let (state, from, n) = (1usize, RING_ALLOC - 40, 100usize);
     assert_ne!(slot.runs[state].window, 0);
     let bytes = pattern(n * KV_HEADS * row, 2);
     slot.write_cells(state, true, from, n, &bytes).unwrap();
     slot.set_position(from + n).unwrap();
     assert_eq!(slot.read_cells(state, true, from, n).unwrap(), bytes);
-    // Position `RING_ROWS + 5` is in row 5, and position `RING_ROWS - 40 + 45` too is in row 5.
+    // Position `RING_ALLOC + 5` is in row 5, and position `RING_ALLOC - 40 + 45` too is in row 5.
     let plane = &slot.runs[state].v_plane;
     for h in [0usize, 7] {
-        let raw = plane.read(row_offset(h, 5, RING_ROWS, format), row).unwrap();
+        let raw = plane.read(row_offset(h, 5, RING_ALLOC, format), row).unwrap();
         assert_eq!(raw, bytes[(45 * KV_HEADS + h) * row..(45 * KV_HEADS + h + 1) * row]);
     }
     // More positions than the ring holds, and a read of positions that the ring lost, are refused.
-    let too_many = pattern((RING_ROWS + 1) * KV_HEADS * row, 3);
-    let e = slot.write_cells(state, true, 0, RING_ROWS + 1, &too_many).unwrap_err();
+    let too_many = pattern((RING_ALLOC + 1) * KV_HEADS * row, 3);
+    let e = slot.write_cells(state, true, 0, RING_ALLOC + 1, &too_many).unwrap_err();
     assert!(e.contains("holds the last"), "{e}");
-    slot.set_position(from + n + RING_ROWS).unwrap();
+    slot.set_position(from + n + RING_ALLOC).unwrap();
     assert!(slot.read_cells(state, true, from, 10).is_err(), "a read of a lost row");
     // A full state past the capacity of the slot is refused.
     let e = slot
@@ -109,35 +111,57 @@ fn a_sliding_state_wraps_in_its_ring() {
     assert!(e.contains("capacity of the slot"), "{e}");
 }
 
+/// The conv part is the 3 raw rows before the position, oldest first, of the four streams. A restore stages them in the
+/// ring rows 0 to 2, and `set_position` moves them to the ring rows of their positions (`p % 16`), also across the
+/// wrap of the ring and below position 0 (the zero history).
 #[test]
-fn the_conv_state_is_three_rows_of_the_four_streams() {
+fn the_conv_part_is_the_three_ring_rows_before_the_position() {
     let dev = common::gpu::open();
-    let slot = Slot::new(&dev, 256, 0, CacheFormat::F32).unwrap();
     // A row holds the streams in order; the value is a function of (row, column) that is easy to find again.
-    let value = |r: usize, c: usize| -> f32 { (r * 10_000 + c) as f32 };
+    let value = |r: usize, c: usize| -> f32 { (r * 10_000 + c + 1) as f32 };
     let mut host = Vec::with_capacity(CONV_BYTES);
     for r in 0..CONV_ROWS {
         for c in 0..CONV_ROW {
             host.extend_from_slice(&value(r, c).to_le_bytes());
         }
     }
-    slot.write_conv(2, &host).unwrap();
-    let run = &slot.runs[2];
-    let raw = run.conv.read(0, CONV_BYTES).unwrap();
-    let mut column = 0;
-    for (stream, width) in CONV_STREAM_WIDTHS.iter().enumerate() {
-        for r in 0..CONV_ROWS {
-            for c in [0usize, width - 1] {
-                let at = conv_offset(stream) + (r * width + c) * 4;
-                let got = f32::from_le_bytes(raw[at..at + 4].try_into().unwrap());
-                assert_eq!(got, value(r, column + c), "stream {stream} row {r} column {c}");
+    for position in [1usize, 2, 3, 15, 16, 17, 4_097] {
+        let mut slot = Slot::new(&dev, 8_192, 0, CacheFormat::F32).unwrap();
+        slot.write_conv(2, &host).unwrap();
+        assert_eq!(
+            slot.read_conv(2).unwrap(),
+            host,
+            "the staged rows read back before the position"
+        );
+        assert!(
+            slot.rewind(0).is_err(),
+            "a rewind waits for the position of the restore"
+        );
+        slot.set_position(position).unwrap();
+        assert_eq!(slot.read_conv(2).unwrap(), host, "position {position}");
+        let run = &slot.runs[2];
+        let raw = run.conv.read(0, CONV_RING_BYTES).unwrap();
+        let mut column = 0;
+        for (stream, width) in CONV_STREAM_WIDTHS.iter().enumerate() {
+            for r in 0..CONV_ROWS {
+                let ring_row = conv_ring_row(position as i64 - 3 + r as i64);
+                for c in [0usize, width - 1] {
+                    let at = conv_offset(stream) + (ring_row * width + c) * 4;
+                    let got = f32::from_le_bytes(raw[at..at + 4].try_into().unwrap());
+                    assert_eq!(
+                        got,
+                        value(r, column + c),
+                        "position {position} stream {stream} row {r} column {c}"
+                    );
+                }
             }
+            column += width;
         }
-        column += width;
+        // The other states stay zero, and the restored count is the floor of a rewind.
+        assert!(slot.read_conv(3).unwrap().iter().all(|b| *b == 0));
+        assert!(slot.rewind(position - 1).is_err());
+        assert!(slot.rewind(position).is_ok());
     }
-    assert_eq!(slot.read_conv(2).unwrap(), host);
-    // The other states stay zero.
-    assert!(slot.read_conv(3).unwrap().iter().all(|b| *b == 0));
 }
 
 #[test]
@@ -167,7 +191,7 @@ fn a_part_that_the_cache_cannot_hold_is_refused_and_writes_nothing() {
         // A short buffer is refused with its size.
         assert!(slot.write_cells(5, false, 0, 1, &bytes[1..]).is_err());
     }
-    let slot = Slot::new(&dev, 256, 0, CacheFormat::F32).unwrap();
+    let mut slot = Slot::new(&dev, 256, 0, CacheFormat::F32).unwrap();
     let mut conv = vec![0u8; CONV_BYTES];
     conv[8..12].copy_from_slice(&f32::NAN.to_le_bytes());
     assert!(slot.write_conv(0, &conv).is_err());

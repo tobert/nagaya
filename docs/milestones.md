@@ -18,6 +18,7 @@ This is the order:
 7. Milestone 37, Inkling 2 on GB10 (`sm_121`): started on 2026-11-22 on a DGX Spark.
 8. Milestone 29 steps 5 and 6, the merge and the latent swarm, on Inkling 2 (B70): started on 2026-11-29. The plan is
    in "Milestone 29 steps 5 and 6" below.
+9. Milestone 38, Qwen4-35B-A3B on `gfx1151`: done on 2026-12-05 on Strix Halo (`Qwen/Qwen4-35B-A3B-FP8`: text, 27-layer ViT vision, 1-layer MTP drafts, lab routes).
 
 Milestone 32, context records, starts in gogi and runs beside these. It changes the contract, so it must be done
 before the publication.
@@ -533,6 +534,11 @@ Do the steps in this order. Each step ends with the checks green.
     - Not changed in round 2: the memory check reads the whole process on the card. The ABI states its limits
      . A refused open in a swap still stops the process. An `open_problem` of the factory of
       Inkling 2 waits, on the route of milestone 34 step 1.
+    - Open (found 2026-11-29, review of `gb10-media-gate`): a cartridge part of a read, a decision or a speech output
+      passes the checks of objects, but only a build and a generation mount a cartridge (`render_cartridges`). The
+      family renders the part as an image placeholder with no record, the engine refuses the pass, and the refused
+      pass stops the process (spec 8.5). Fix: refuse a cartridge part outside a build and a generation with a 400, or
+      mount it on those routes too.
 
 **Speed.** Each finding about the speed of the engine goes into milestone 36, not into this milestone.
 
@@ -1189,6 +1195,29 @@ Do the steps in this order. Each step ends with the checks green.
 12. **Rows.** A ring of several slots, as LFM3's `model::batch`. The ops take 16 rows from wave A, so this step is
     work of the ring and the scheduler. Measure tokens each second at 1, 2, 4, 8 and 16 rows. The MTP head waits
     for @tobert's word (milestone 35 step 10).
+    - **The plan** (design of step 12, review 1, decided 2026-11-29): a batch of 2 to 8 decode rows, each one token on
+      its own slot. The weight ops run once over the rows; `OP_PROJ`, `OP_OUT_MIX` and the down op take the rows form
+      (`FLAG_ROWS`); the attention is one plain task of 1 row for each row. The cap is 8, because 16 rows at 5 cycles
+      pass the ring of 2,048 tasks. The binding has the rules ("A batch of decode rows").
+    - **Status:** stage A (the rows form of the ops), stage B1 (the batch pass, `cuda_pass_batch`,
+      `Held::check_batch`, the bound of a batch) and stage B2 (the bound of a batch in the ABI, the engine path, and
+      the switch: `max_segments` 8 and `decode_rows_alone`) are built and deployed. **Done on 2026-11-29.** The final
+      gate run on main (every matrix with `NAGAYA_FULL_MATRIX=1`, all pass and engine gates) passed 21 of 21 files.
+      The 1-row decode at 131,072 positions takes 40.7 ms (limit 42.0). `cuda_batch_rate` gives 96.2 tokens each
+      second at 8 rows and 4,096 positions (2.46x over 1 row), and 48.9 at 131,072 (1.79x); the binding has the
+      table. 16 rows are out of scope with one attention task for each row.
+    - **Known limits** (review of stage B2, 2026-11-29):
+      - A refused batch fails all of its jobs: `jobs::split` gives the error of a pass to each segment
+        (`crates/nagaya/src/jobs.rs`). It cannot happen today: the process joins only plain decode rows of distinct
+        jobs, and a job holds one slot. The process does not check that the slots are distinct, so a later change to
+        the joins must keep that true or split the refusal.
+      - The test that a reply of a shared pass keeps its head runs on the fake only, and its replies join only when
+        both are in decode at once. So it retries on a fresh nagaya up to 5 times. A deterministic join needs a hook
+        in the scheduler (a join window), which v0 sets to 0 ms.
+      - `fail_batch` is reached by a fault that a test asks for (`fail_next_batch_for_test`), after the zero of the
+        conv states and before the launch. A real failure of a launch needs a fault of the GPU.
+      - The conformance gate `decode_rows_alone_bits` checks the declaration of D11 rule 8 (`cuda_engine_conformance`
+        runs it at 2 rows).
 13. **Vision and the lab.** The vision tower, the taps and the control vectors.
 14. **Deploy and review.** Add `deploy/dgx-spark/` and a `nagaya.service` on the GB10 machine. Run `gogi-conformance`.
     Run kaibo review rounds with a cast of another model family.
@@ -1205,6 +1234,8 @@ tuning pass takes it.
 - **The tail of the finisher of `DOWN`.** Done for a block (2026-11-29): finisher items in the block form. At
   1 row the finisher of a tile is still in the block that arrives last.
 - **The `e4m3` attention at 49% of the peak, and `bf16` at 68%.** One step of 16 keys for each sync limits them.
+  Done for a decode step (2026-11-29): the 1-row path (`op_attn_decode_row`) reads `e4m3` at 185 GB/s at 65,536
+  positions. A block still reads at the old rate.
 - **The register knife edge.** Each cache cubin keeps a pair of attention instances, because one instance spills
  . The peak sits in `quant.cuh` and `ops_moe.cuh`.
   - Since 2026-11-29 a call of more than 16 rows runs in the block cubin, which has up to 255 registers ("The
@@ -1222,8 +1253,8 @@ tuning pass takes it.
   - At depth, 60 to 70% of a step is the latency of one step of 16 keys. The two syncs take 14%, the score MMA 15
     to 18%, and `expf` 5 to 8%.
   - A step of 32 keys spills. The next idea is a pipelined step with one sync, which saves 14% at most.
-- **The merge of the partials.** It takes 3.6 to 4.3 ms of a decode step at 524,288 positions. A tree across the
-  items of the split mode can cut it.
+- **The merge of the partials.** It took 3.6 to 4.3 ms of a decode step at 524,288 positions. Done for a decode
+  step (2026-11-29): at most 48 chunks. The split mode of 2 to 16 rows still merges up to 2,048 chunks in series.
 - **The digest at each open.** The digest of the checkpoint takes 15.9 s.
 - **The tail of 8% in the head.**
 - **The floor of 80% for the NVFP4 `UP` op.** The op runs at 82 to 88%, so the gate can flake.
@@ -1251,6 +1282,14 @@ tuning pass takes it.
   201.6 GB/s, on `main` too. The gate can flake.
 - **The tails of UP and DOWN.** About 3 ms of a decode step at 1 row. A finer cut of their items moved nothing at
   1 row (a sweep of each cut that divides 36).
+- **The MXFP8 dense weights (`dense = "mxfp8"`, 2026-11-29).**
+  - The plan counts the bytes of the `bf16` checkpoint for the weights (`spec::plan`), 1.06 GB over the 17.83 GB that
+    the engine takes. A refusal at open can thus refuse a config that fits. The plan can count the packed bytes from
+    the shapes of the header.
+  - No gate of the default list runs `PROJ` or `OUT_MIX` in an MXFP8 cubin, or proves that `mm_dense_shape_ok` traps
+    (a slice of 1,152, an `x` off 16 bytes). `cuda_kv_quality` and `cuda_dense_mxfp8` run them, with `--ignored`.
+  - The MXFP8 cubins have no block form, so a prefill runs `PROJ` and the matmul of `OUT_MIX` in the decode form.
+    The speed of a prefill is not measured.
 - **The host time of a call.** 0.5 ms in a release build, mostly the read of the logits. The descriptors take
   0.09 ms.
 - **A barrier in the arrivals of an empty pair** (a review of 2026-11-29). In the down op of the first form, an
@@ -1262,6 +1301,30 @@ tuning pass takes it.
   - The order of the lag 1 and lag 2 terms in the dynamic convolution of `PROJ`.
   - The order of the slices in the merge of `GATE_DOWN`. No host model gives that rounding.
 
+### Open: the `work` term of the plan is not a bound
+
+Found by review on 2026-11-30 (stage (a) of the draft head); older than the taps. `spec::limits` counts `work` as
+`max_block x 65,536` floats + `attn_scratch_bytes` + the ring (`NUM_SCOREBOARD_EVENTS x 4 + RING_DEV_BYTES`) + the
+taps. What the pass allocates is not itemized against it:
+- The ring allocates `SCOREBOARD_WORDS x 4` bytes (`nagaya-mk-cuda/src/ring.rs:143`), 8,192 more than the plan
+  counts, and `dev_stats` (`ring.rs:144`); the pass allocates its task tables (`128 x 1,024` bytes, `step.rs`).
+- The arena is the largest `StepLayout::new(rows, min(rows, 16)).total_bytes()` over 1 to `max_block` rows
+  (`pass/arena.rs`). The 134,217,728 bytes of `block_work` at 512 rows are a rule of thumb, and the arena's own test
+  bounds it only above (`< 220,000,000`). A review estimate from the layout is about 195 MB.
+- Nothing checks the sum after the open: the health checks read the free-byte floor and the weights.
+
+The host test that would make it exact (3 lines in the `spec.rs` tests, with the config of
+`limits_pass_abi_check_for_512k_slot`):
+
+```rust
+let arena = (1..=512).map(|r| StepLayout::new(r, r.min(MAX_LOGIT_ROWS)).total_bytes()).max().unwrap() as u64;
+let ring = (SCOREBOARD_WORDS * 4 + RING_DEV_BYTES + 131_072) as u64; // the ring and the tables
+assert!(bytes("work") >= arena + attn_scratch_bytes(524_288, 512) + ring);
+```
+
+Then itemize `work` from those same functions (and the ring's `dev_stats` for the grid of the card), so that the
+plan and the allocation share one source.
+
 ### The lanes
 
 - The lead session plans, reviews each diff, and owns the GPU (rule 10). Subagents write the code. Use a stronger model
@@ -1272,3 +1335,24 @@ tuning pass takes it.
 - The waves of step 9 can run in parallel lanes. One lane writes the ring of the pass and merges the ops.
 - The B70 engine lives on the B70 machine. Read its ops and milestone 36 before you write an op here. Its code for the
   Xe cards is not a model for this engine.
+
+## Milestone 38: Qwen4-35B-A3B on `gfx1151`
+
+Alibaba released `Qwen/Qwen4-35B-A3B` and `Qwen/Qwen4-35B-A3B-FP8` under Apache 2.0 on 2026-12-04. This milestone brings the `qwen4_moe` architecture to `gfx1151` unified memory (128 GB, 112 GiB pool) as a high-precision, long-context megakernel for offline persistent agents.
+
+**Checkpoint choice (Decided 2026-12-04):** Target official `Qwen/Qwen4-35B-A3B-FP8` (60.16 GB safetensors) rather than BF16 (113.65 GB) or 4-bit GGUFs. Reason: BF16 weights alone exceed the usable headroom of a 112 GiB pool once store and KV slots are counted, whereas official FP8 keeps all sensitive layers (`embed_tokens`, `lm_head`, Gated DeltaNet, full-attention QKV/O and QSA indexer, hyper-connections, router, shared experts, PLE projections, vision, MTP) in `BF16`/`F32`, quantizes only routed MoE experts (`[128, 128]` block `F8_E4M3`) and the 20B PLE n-gram table (scalar `F8_E4M3`, 20.48 GB), halves active bandwidth per token (~3.8B active params), and leaves >70 GiB for long-context slots when the PLE table stays mmap'd.
+
+**Crates and ABI.** `nagaya-family-qwen4` (`family = "qwen4"`) and `nagaya-mk-qwen4-gfx1151` (`kind = "mk-qwen4-gfx1151"`, feature `hip`). Rules are recorded as **Proposed** in `docs/engine-abi.md`, "Qwen4".
+
+Do the steps in this order. Each step ends with the workspace checks green:
+
+1. **Docs & crate scaffolding.** Done on 2026-12-04. Added `docs/engine-abi.md` "Qwen4", Milestone 38, and host-testable `nagaya-family-qwen4` (`tiktoken.model` BPE + `Qwen4ChatEncoder` segment encoder + reply parser) and `nagaya-mk-qwen4-gfx1151` (`spec.rs`, `formats.rs` FP8 E4M3 `[128, 128]` expansion, `ple.rs` n-gram hash/prime table, `safetensors.rs` strict sharded reader). Validated all 33 shards, `config.json`, and `tiktoken.model` against the downloaded checkpoint.
+2. **CPU oracle & fixtures.** Done on 2026-12-04. Captured five CPU oracle prompts (top-64 logits, logsumexp, intermediate layer residuals) and `Qwen4Tokenizer` / `Qwen4ChatEncoder` / `parse_assistant_response_ids` fixtures in `tools/qwen4_reference.py`, `tools/qwen4_oracle_fixture.py`, and `tools/qwen4_family_fixture.py`.
+3. **Complete family crate (`nagaya-family-qwen4`).** Done on 2026-12-04. Implemented `nagaya_council::family::Family` (council rendering, decision/raw reads, streaming `ReplyParser`, template id, noncharacter checks) gated bit-for-bit against the reference fixtures.
+4. **Host `f32` reference forward (`nagaya-mk-qwen4-gfx1151/src/host.rs`).** Done on 2026-12-04. Pure Rust text forward (PLE gather, hyper-connections, GDN with sigmoid output gate, QSA + 4x compressed indexer, MoE with FP8 `[128, 128]` dequant) verified against the CPU oracle.
+5. **HIP device ops & megakernel (`hip/`, `--features hip`).** Done on 2026-12-04; kernel perf passes 1–3 done on 2026-12-05. Persistent megakernel (`k_mega`, 189 VGPRs, 107 SGPRs, 0 B scratch, 0 VGPR spills, 9,424 B LDS) with exact F32 (`QWEN4_FAST_MM=0`: 197 tok/s prefill, 18.0 tok/s batch=1, 28.7 tok/s batch=2, `max_top64_diff <= 2.5e-5`) and load-time 16-row tiled 8-wave WMMA + fused MoE SwiGLU + one-shot MoE LDS staging (`QWEN4_FAST_MM=1`: 828.8 tok/s prefill, 21.0 tok/s batch=1, 34.9 tok/s batch=2, split bit-exact `0.0000e0`), `residual`/`fold` taps, device control vectors (`Add`/`Ablate`/`Clamp`), recorded canaries for both modes, and 8/8 passing `nagaya-conformance` gates.
+6. **Council integration & deploy.** Done on 2026-12-04. `Qwen4Factory` and `FamilyRegistry` wired under `--features hip`, example Strix Halo profile/unit updated (`2×32K + 2×256K` default slots), gated by `hip_qwen4_process` (**490 OK, 15 SKIP, 0 FAIL** in `gogi-conformance` with clean park-and-restart).
+7. **Vision, MTP drafts, and lab routes.** Done on 2026-12-05.
+   - **Lab routes & latent steps:** `project`, `trace`, `compose`, and `ensemble` with `fold`-tap latent steps (`LatentMap::from_fold`, `nagaya-mk-qwen4-gfx1151/src/lab.rs`, `tests/hip_lab.rs`) verified bit-exact on `gfx1151`.
+   - **MTP speculative drafting (`spec 6.14`):** Optional `mtp = true` 1-layer QSA + 256-expert FP8 MoE drafter (`mtp.*`, 0.85 GiB sealed arena, 4-slot recurrent rewind snapshots, device-side `argmax.hip`, `K = 3`, `rows_exact = true`, `block_cost = [1.0, 1.16, 1.22, 1.27]`, `draft_cost = 0.40`) passed 9/9 `nagaya-conformance` gates including `drafts_rewind_bits`, 64/64 exact token match at `T = 0` and `T = 0.7`, and **27.18 vs 20.77 tok/s (1.31x speedup)** in `tests/hip_drafts.rs`.
+   - **Vision & 3D M-RoPE (`[11, 11, 10]`):** Standalone 27-layer ViT (`hip/src/engine/vision.hip`, 0.83 GiB sealed arena + 98 MiB persistent workspace, `MAX_PIXELS = 1_048_576`, `HeldRows` split-image cache), 9-part context state (`mrope_pos`, `mrope_cursor`), and `nagaya-family-qwen4` image preprocessor (`png` + `zune-jpeg`, bicubic `smart_resize`). Verified against PyTorch `Qwen4MoeVisionModel` (`1.67e-6` host max diff, `7.39e-6` GPU exact F32 max diff, `0.999974` GPU WMMA cos_sim), bit-exact split image & multimodal park-and-restore (`0.0000e0`), and `655 ms` (`512×512`) / `4.13 s` (`1024×1024`) ViT+prefill latency in `tests/hip_vision.rs`.

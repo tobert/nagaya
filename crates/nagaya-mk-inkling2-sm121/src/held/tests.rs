@@ -7,6 +7,7 @@ const F32: CacheFormat = CacheFormat::F32;
 
 fn segment(slot: u32, from: u64, tokens: &[u32], logits: &[u64]) -> Segment {
     Segment {
+        decode_rows: false,
         control: Vec::new(),
         state: State::Slot(slot),
         inputs: SegmentInputs::Tokens(tokens.to_vec()),
@@ -109,6 +110,7 @@ fn a_pass_runs_on_from_the_token_count_and_never_goes_back() {
     let mut meta = segment(0, 3, &[1], &[]);
     meta.meta = vec![0; 16];
     let rows = Segment {
+        decode_rows: false,
         inputs: SegmentInputs::TokensAndRows {
             tokens: vec![1],
             rows: vec![0; 16],
@@ -116,6 +118,7 @@ fn a_pass_runs_on_from_the_token_count_and_never_goes_back() {
         ..segment(0, 3, &[1], &[])
     };
     let only_rows = Segment {
+        decode_rows: false,
         inputs: SegmentInputs::Rows(vec![0; 16]),
         ..segment(0, 3, &[1], &[])
     };
@@ -369,6 +372,7 @@ fn a_cache_holds_only_finite_values_in_its_format() {
 fn a_slot_runs_the_count_of_cycles_that_fed_it() {
     let mut held = Held::new(&[1024, 4096], MAX_EXTRA_RUNS, F32);
     let counted = |slot, from, n: usize, cycles| Segment {
+        decode_rows: false,
         cycles,
         ..segment(slot, from, &vec![1; n], &[])
     };
@@ -410,6 +414,7 @@ fn feed(held: &mut Held, slot: u32, n: usize, cycles: u8) {
     while at < n {
         let take = (n - at).min(512);
         let s = Segment {
+            decode_rows: false,
             cycles: Some(cycles),
             ..segment(slot, at as u64, &vec![1; take], &[])
         };
@@ -619,4 +624,318 @@ fn a_probe_is_checked_before_it_empties_its_slot() {
     // A slot past `u32` is not slot 0 of the probe segment.
     let e = held.check_probe(1 << 32, &[1], 512).unwrap_err();
     assert!(e.contains("the engine has 1 slots, not slot 4294967296"), "{e}");
+}
+
+#[test]
+fn a_batch_is_one_decode_token_on_each_of_2_to_8_slots_at_one_count_of_cycles() {
+    // Slot 2 is longer than the ring of a sliding state, so its sliding states keep a ring.
+    let mut held = Held::new(
+        &[1024, 1024, 4096, 1024, 1024, 1024, 1024, 1024, 1024],
+        DEFAULT_EXTRA_RUNS,
+        F32,
+    );
+    held.n[0] = 3;
+    held.cycles[0] = Some(3);
+    held.n[1] = 5;
+    held.cycles[1] = Some(3);
+    held.n[2] = 2000;
+    held.cycles[2] = Some(3);
+    let row = |slot: u32, at: u64| segment(slot, at, &[7], &[at]);
+    let blocks = held
+        .check_batch(&[row(0, 3), row(1, 5), row(3, 0), row(2, 2000)], 512)
+        .unwrap();
+    type Row = (usize, usize, Vec<u32>, Vec<usize>, usize);
+    let got: Vec<Row> = blocks
+        .iter()
+        .map(|b| (b.slot, b.pos0, b.tokens.clone(), b.logit_rows.clone(), b.cycles))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (0, 3, vec![7], vec![0], 3),
+            (1, 5, vec![7], vec![0], 3),
+            (3, 0, vec![7], vec![0], 3),
+            (2, 2000, vec![7], vec![0], 3)
+        ]
+    );
+    // The rows of the pass, in the order of the segments; the slot at position 0 starts from conv states of zeros, and
+    // a failure poisons every slot of the batch.
+    assert_eq!(batch_rows(&blocks), [(0, 7), (1, 7), (3, 7), (2, 7)]);
+    assert_eq!(zero_conv_slots(&blocks), [3]);
+    assert_eq!(failure_poisons(&blocks), [0, 1, 3, 2]);
+    // A count of none is the default, so it joins a row that names 3.
+    let mut three = row(3, 0);
+    three.cycles = Some(3);
+    assert!(held.check_batch(&[row(0, 3), three], 512).is_ok());
+    let eight: Vec<Segment> = [row(0, 3), row(1, 5), row(2, 2000)]
+        .into_iter()
+        .chain((3..8).map(|s| row(s, 0)))
+        .collect();
+    assert_eq!(held.check_batch(&eight, 512).unwrap().len(), 8);
+
+    let nine: Vec<Segment> = eight.iter().cloned().chain([row(8, 0)]).collect();
+    let mut one_cycle = row(3, 0);
+    one_cycle.cycles = Some(1);
+    let rows = Segment {
+        decode_rows: false,
+        inputs: SegmentInputs::TokensAndRows {
+            tokens: vec![7],
+            rows: vec![0; 16],
+        },
+        ..row(3, 0)
+    };
+    for (segments, max_block, why) in [
+        (nine, 512, "the pass has 9 segments; a batch has 2 to 8"),
+        (eight[..5].to_vec(), 4, "the pass has 5 segments; a batch has 2 to 4"),
+        (vec![row(0, 3)], 512, "the pass has 1 segment; a batch has 2 to 8"),
+        (vec![], 512, "the pass has 0 segments; a batch has 2 to 8"),
+        (vec![row(0, 3), row(0, 3)], 512, "segments 0 and 1 are both on slot 0"),
+        (
+            vec![row(2, 2000), row(1, 5), row(2, 2000)],
+            512,
+            "segments 0 and 2 are both on slot 2",
+        ),
+        (
+            vec![row(0, 3), segment(1, 5, &[7, 8], &[5])],
+            512,
+            "segment 1 has 2 tokens",
+        ),
+        (
+            vec![row(0, 3), segment(1, 5, &[7], &[])],
+            512,
+            "segment 1 asks for 0 logit rows",
+        ),
+        (
+            vec![row(0, 3), one_cycle],
+            512,
+            "segment 1 runs 1 cycles, and segment 0 runs 3",
+        ),
+        (vec![row(0, 3), row(1, 4)], 512, "segment 1: slot 1 holds 5 tokens"),
+        (vec![row(0, 3), row(9, 0)], 512, "segment 1: the engine has 9 slots"),
+        (vec![row(0, 3), rows], 512, "segment 1: the segment has rows"),
+    ] {
+        let error = held.check_batch(&segments, max_block).unwrap_err();
+        assert!(error.contains(why), "{why}: {error}");
+    }
+}
+
+#[test]
+fn a_pass_of_several_segments_names_the_batch_cap_of_the_config() {
+    let held = Held::new(&[1024; 4], DEFAULT_EXTRA_RUNS, F32);
+    let two = [segment(0, 0, &[7], &[0]), segment(1, 0, &[7], &[0])];
+    let e = held.check_pass(&two, 4).unwrap_err();
+    assert!(
+        e.contains("the pass has 2 segments; a block has one segment, and a batch has 2 to 4"),
+        "{e}"
+    );
+    let e = held.check_pass(&two, 512).unwrap_err();
+    assert!(e.contains("a batch has 2 to 8"), "{e}");
+}
+
+/// The bound that the engine declares for a pass (`Engine::pass_bound_ms`): a block by `bound::pass_bound_ms`, a batch
+/// by `bound::batch_bound_ms`, and none for a pass that the checks refuse.
+#[test]
+fn the_bound_of_a_pass_is_the_bound_of_its_block_or_of_its_batch() {
+    let deep = crate::spec::MAX_SLOT_TOKENS;
+    let mut held = Held::new(&[deep; 8], DEFAULT_EXTRA_RUNS, F32);
+    for s in 0..8 {
+        held.n[s] = (deep - 1) as u64;
+        held.cycles[s] = Some(3);
+    }
+    let row = |slot: u32| segment(slot, (deep - 1) as u64, &[7], &[(deep - 1) as u64]);
+    let eight: Vec<Segment> = (0..8).map(row).collect();
+    let positions = [deep - 1; 8];
+    let want = crate::bound::batch_bound_ms(&positions, 3);
+    assert!(want.is_some(), "8 rows at 1M positions are long");
+    assert_eq!(crate::bound::pass_bound_of(&held, &eight, 512), want);
+    // One such row alone is not long, and a batch of 2 of them is not either.
+    assert_eq!(crate::bound::pass_bound_of(&held, &eight[..1], 512), None);
+    assert_eq!(
+        crate::bound::pass_bound_of(&held, &eight[..2], 512),
+        crate::bound::batch_bound_ms(&positions[..2], 3)
+    );
+    // A batch that the checks refuse declares none: two rows on one slot.
+    assert_eq!(crate::bound::pass_bound_of(&held, &[row(0), row(0)], 512), None);
+    // A block: the bound of its rows at its first position.
+    let mut block = Held::new(&[deep], DEFAULT_EXTRA_RUNS, F32);
+    block.n[0] = (deep - 512) as u64;
+    block.cycles[0] = Some(3);
+    let ids = vec![7u32; 512];
+    let seg = segment(0, (deep - 512) as u64, &ids, &[(deep - 1) as u64]);
+    assert_eq!(
+        crate::bound::pass_bound_of(&block, &[seg], 512),
+        crate::bound::pass_bound_ms(deep - 512, 512, 3)
+    );
+    // A verify block of 8 rows in decode order at depth: each row reads its own depth, as the rows of a batch do. The
+    // block form would call it short.
+    let mut verify = Held::with_drafts(&[deep], DEFAULT_EXTRA_RUNS, F32);
+    let at = deep - 8;
+    verify.n[0] = at as u64;
+    verify.cycles[0] = Some(3);
+    let ids: Vec<u32> = (1..=8).collect();
+    let flagged = Segment {
+        decode_rows: true,
+        ..segment(0, at as u64, &ids, &(at as u64..deep as u64).collect::<Vec<_>>())
+    };
+    let rows: Vec<usize> = (at..deep).collect();
+    let want = crate::bound::batch_bound_ms(&rows, 3);
+    assert!(want.is_some() && crate::bound::pass_bound_ms(at, 8, 3).is_none());
+    assert_eq!(crate::bound::pass_bound_of(&verify, &[flagged], 512), want);
+}
+
+/// A rewind lowers the count of a slot after a block of drafts: by at most one block (8 rows) from the end of the
+/// farthest pass, never below a restored count, and never while a restore is open. The next pass runs on from the new
+/// count, and the reads stop at it.
+#[test]
+fn a_rewind_lowers_the_count_by_at_most_one_block_from_the_farthest_pass() {
+    let state = State::Slot(0);
+    let mut held = Held::new(&[4096], DEFAULT_EXTRA_RUNS, F32);
+    feed(&mut held, 0, 2000, 3);
+    let block = held
+        .check_pass(&[segment(0, 2000, &[1; 8], &[2000, 2007])], 512)
+        .unwrap();
+    held.ran(&block);
+    assert_eq!(
+        held.check_rewind(state, 2008),
+        Ok(0),
+        "a rewind to the count is a no-op"
+    );
+    assert!(held.check_rewind(state, 2009).unwrap_err().contains("only lowers"));
+    assert!(held.check_rewind(state, 1999).unwrap_err().contains("at most 8"));
+    assert_eq!(held.check_rewind(state, 2000), Ok(0));
+    held.rewind(0, 2003);
+    assert_eq!(held.n[0], 2003);
+    assert_eq!(held.cycles[0], Some(3), "a rewind keeps the count of cycles");
+    // The reads and the ring stop at the new count.
+    let row = held.row_bytes() as usize;
+    assert!(held.check_read(state, CELLS, 0, 2004, 2004 * row).is_err());
+    assert!(held.check_read(state, CELLS, 0, 2003, 2003 * row).is_ok());
+    assert_eq!(held.base(0, 4), 2003 - 1536);
+    // A second rewind stays within one block of the farthest pass, 2008.
+    assert!(held.check_rewind(state, 2000).is_ok());
+    assert!(held.check_rewind(state, 1999).is_err());
+    // The next pass runs on from the new count, and it moves the farthest pass only past 2008.
+    assert!(held.check_pass(&[segment(0, 2008, &[1], &[])], 512).is_err());
+    let next = held.check_pass(&[segment(0, 2003, &[1; 3], &[])], 512).unwrap();
+    held.ran(&next);
+    assert!(held.check_rewind(state, 2000).is_ok());
+    let far = held.check_pass(&[segment(0, 2006, &[1; 4], &[])], 512).unwrap();
+    held.ran(&far);
+    assert!(held.check_rewind(state, 2002).is_ok());
+    assert!(held.check_rewind(state, 2001).is_err());
+    assert!(held.check_rewind(State::Slot(1), 0).unwrap_err().contains("no Slot(1)"));
+}
+
+/// After a restore the ring holds the conv rows of the restored count only, so a rewind stays at or above it. An open
+/// restore (writes with no `set_n`) refuses a rewind, and a clear starts from the empty slot.
+#[test]
+fn a_rewind_stays_at_or_above_a_restore_and_refuses_an_open_one() {
+    let state = State::Slot(0);
+    let mut held = Held::new(&[4096], DEFAULT_EXTRA_RUNS, F32);
+    feed(&mut held, 0, 2000, 3);
+    restore(&mut held, 2000, 3);
+    assert!(held.check_rewind(state, 0).unwrap_err().contains("restore"));
+    held.check_set_n(state, 2000).unwrap();
+    held.set_n(0, 2000);
+    assert!(held.check_rewind(state, 1999).unwrap_err().contains("restored at 2000"));
+    let block = held.check_pass(&[segment(0, 2000, &[1; 5], &[])], 512).unwrap();
+    held.ran(&block);
+    assert!(held.check_rewind(state, 2000).is_ok());
+    assert!(held.check_rewind(state, 1999).is_err());
+    held.clear(0);
+    assert_eq!(held.check_rewind(state, 0), Ok(0));
+    feed(&mut held, 0, 6, 3);
+    assert_eq!(held.check_rewind(state, 0), Ok(0), "back to the empty slot");
+    held.rewind(0, 0);
+    assert_eq!((held.n[0], held.cycles[0]), (0, Some(3)));
+}
+
+/// The drafter's context follows the held record (DFlash2 design 5.3): a pass at 3 cycles leaves its rows pending, a
+/// batch row and a pass at other cycles do not and move the start after them, a restore starts the context at its count,
+/// and a clear starts it at 0.
+#[test]
+fn the_drafters_context_follows_every_event_of_the_held_record() {
+    let mut held = Held::with_drafts(&[4096, 4096], DEFAULT_EXTRA_RUNS, F32);
+    feed(&mut held, 0, 100, 3);
+    let drafts = held.drafts.as_mut().unwrap();
+    assert_eq!(
+        drafts.take_flush(),
+        Some(crate::drafter::context::Pending {
+            slot: 0,
+            pos0: 0,
+            rows: 100
+        })
+    );
+    // A batch of two rows (3 cycles): no taps, so no pending rows, and each slot's context starts after its row.
+    feed(&mut held, 1, 10, 3);
+    held.drafts.as_mut().unwrap().take_flush();
+    let blocks = held
+        .check_batch(&[segment(0, 100, &[1], &[100]), segment(1, 10, &[1], &[10])], 512)
+        .unwrap();
+    held.ran_batch(&blocks);
+    let drafts = held.drafts.as_ref().unwrap();
+    assert_eq!(
+        (drafts.pending(), drafts.draft_from(0), drafts.draft_from(1)),
+        (None, 101, 11)
+    );
+    // A pass at 1 cycle writes no taps.
+    held.clear(1);
+    feed(&mut held, 1, 20, 1);
+    assert_eq!(held.drafts.as_ref().unwrap().draft_from(1), 20);
+    // A restore of slot 0 starts its context at the restored count.
+    restore(&mut held, 3000, 1);
+    assert_eq!(held.check_set_n(State::Slot(0), 3000), Ok(0));
+    held.set_n(0, 3000);
+    assert_eq!(held.drafts.as_ref().unwrap().draft_from(0), 3000);
+    // A clear starts it at 0.
+    held.clear(0);
+    assert_eq!(held.drafts.as_ref().unwrap().draft_from(0), 0);
+    // An engine with no drafter keeps no context.
+    let mut plain = Held::new(&[4096], DEFAULT_EXTRA_RUNS, F32);
+    feed(&mut plain, 0, 10, 3);
+    assert!(plain.drafts.is_none());
+}
+
+/// A restore's writes drop the slot's pending rows: they described the context that the restore replaces.
+#[test]
+fn a_restore_drops_the_pending_rows_of_its_slot() {
+    let mut held = Held::with_drafts(&[4096], DEFAULT_EXTRA_RUNS, F32);
+    feed(&mut held, 0, 64, 3);
+    assert!(held.drafts.as_ref().unwrap().pending().is_some());
+    restore(&mut held, 64, 3);
+    assert_eq!(held.drafts.as_ref().unwrap().pending(), None);
+}
+
+fn decode_order(slot: u32, from: u64, tokens: &[u32]) -> Segment {
+    let positions: Vec<u64> = (from..from + tokens.len() as u64).collect();
+    Segment {
+        decode_rows: true,
+        ..segment(slot, from, tokens, &positions)
+    }
+}
+
+/// `Segment::decode_rows` (a verify pass of drafts): the engine honors it only with a drafter, for 1 to 8 rows, and the
+/// block carries it to the pass (`Pass::run_verify`). A refused segment changes nothing.
+#[test]
+fn decode_rows_need_a_drafter_and_1_to_8_rows_and_reach_the_block() {
+    let plain = Held::new(&[64, 64], DEFAULT_EXTRA_RUNS, F32);
+    let e = plain.check_pass(&[decode_order(0, 0, &[1, 2])], 512).unwrap_err();
+    assert!(e.contains("decode rows") && e.contains("drafter"), "{e}");
+    let held = Held::with_drafts(&[64, 64], DEFAULT_EXTRA_RUNS, F32);
+    for rows in 1..=8u32 {
+        let tokens: Vec<u32> = (1..=rows).collect();
+        let block = held.check_pass(&[decode_order(0, 0, &tokens)], 512).unwrap();
+        assert!(block.decode_rows, "{rows} rows");
+        assert_eq!(block.logit_rows, (0..rows as usize).collect::<Vec<_>>());
+    }
+    let nine: Vec<u32> = (1..=9).collect();
+    let e = held.check_pass(&[decode_order(0, 0, &nine)], 512).unwrap_err();
+    assert!(e.contains("9 rows") && e.contains("1 to 8"), "{e}");
+    let block = held.check_pass(&[segment(0, 0, &nine, &[8])], 512).unwrap();
+    assert!(!block.decode_rows, "a plain segment runs in its plain form");
+    // A verify pass runs alone: a batch refuses a row with decode rows.
+    let e = held
+        .check_batch(&[decode_order(0, 0, &[1]), segment(1, 0, &[2], &[0])], 512)
+        .unwrap_err();
+    assert!(e.contains("segment 0") && e.contains("alone"), "{e}");
 }

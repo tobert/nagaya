@@ -110,6 +110,32 @@ define_u16_table! {
     // `kernels/ops_attn.cuh`.
     OP_ATTN = 80;
 
+    // The drafter lane F, 90 to 99 (`kernels/ops_drafter.cuh`; DFlash2 design 4.2). Only the drafter cubin
+    // (`MK_DRAFTER`) runs these ops, and a trunk cubin traps on them, as on any opcode it does not know.
+    // `OP_DF_CTX`: the commit's context row `ctx = ((p0 + p1) + p2) + p3` from the 4 parts of `fc`, and its row factor
+    // (the `hidden_norm` applies in the prologue of the next matmul).
+    OP_DF_CTX = 90;
+    // `OP_DF_KV`: the commit's keys and values of the 5 layers: `k_norm`, RoPE at the position, the `bf16` round, and
+    // the store at ring row `p % DRAFT_RING_ROWS` of the slot that the params block names.
+    OP_DF_KV = 91;
+    // The block of a draft (stage c2): the 8 rows of the anchor and the 7 masks through the 5 layers.
+    // `OP_DF_CONV`: the 2-tap grouped conv of the rows of the block. The first half (no flag) reads the residual and
+    // applies its norm; the second half (`FLAG_DF_SECOND`) reads the output of `o_proj` or `down`, adds the residual
+    // and writes the row factor of the sum.
+    OP_DF_CONV = 92;
+    // `OP_DF_QK`: `q_norm` and `k_norm` per head, then RoPE at the position of the row, in place in the joined q, k, v.
+    OP_DF_QK = 93;
+    // `OP_DF_ATTN`: the block's attention over the context ring of the slot and the block's own keys, with no causal
+    // mask; items are kv head x 10 chunks, and the last item of a kv head merges its chunks in order.
+    OP_DF_ATTN = 94;
+    // `OP_DF_SWIGLU`: `silu(gate) * up` of the rows of the block.
+    OP_DF_SWIGLU = 95;
+    // The candidates of a draft (stage c3).
+    // `OP_DF_TOPK`: the 16 largest logits of each mask row over the unpadded vocabulary, sorted (value down, id up).
+    OP_DF_TOPK = 96;
+    // `OP_DF_SELECT`: the low-rank path selector's walk over the 7 steps, the drafts, their confidences, the status.
+    OP_DF_SELECT = 97;
+
     OP_HALT = 255;
 
     // Probe opcodes. They measure the GB10 in `tests/cuda_probe.rs`. An engine does not use them. Each has its own
@@ -297,6 +323,97 @@ pub const ATTN_PARTIAL_ROW_FLOATS: usize = 132;
 /// Pointers in a task table.
 pub const TABLE_POINTERS: usize = 16;
 
+/// The rows of the drafter's context ring of a slot (DFlash2 design 5.1): 9 chunks of `ATTN_CHUNK_KEYS`, at least the
+/// window of 2,048 positions plus the 7 rows past the count that a block can leave. Position `p` sits at row
+/// `p % DRAFT_RING_ROWS`.
+pub const DRAFT_RING_ROWS: usize = 2304;
+
+/// The layers of the drafter, and the heads and width of its keys and values (`config.json` of DFlash2).
+pub const DRAFT_LAYERS: usize = 5;
+pub const DRAFT_KV_HEADS: usize = 8;
+pub const DRAFT_HEAD_DIM: usize = 128;
+
+/// The `bf16` bytes of the context ring of one slot: `[layer][K | V][kv head][row][128]`.
+pub const DRAFT_RING_BYTES: usize = DRAFT_LAYERS * 2 * DRAFT_KV_HEADS * DRAFT_RING_ROWS * DRAFT_HEAD_DIM * 2;
+
+/// The slots of the task table of `OP_DF_KV`: the `k_norm` weight of each layer (`bf16`, 128), then the inverse
+/// frequencies of RoPE (`f64`, 64), which the host computes as `theta^(-2i / 128)`.
+pub const DF_KV_TABLE_K_NORM: usize = 0;
+pub const DF_KV_TABLE_INV_FREQ: usize = DRAFT_LAYERS;
+
+/// The rows of a draft's block: the anchor and 7 mask tokens (`dflash_config.block_size`).
+pub const DRAFT_BLOCK: usize = 8;
+/// The drafts of a block (the mask rows).
+pub const DRAFT_STEPS: usize = DRAFT_BLOCK - 1;
+/// The query heads of the drafter (4 for each kv head).
+pub const DRAFT_HEADS: usize = 32;
+/// The candidates of each step of the selector (`selector_top_k`) and its rank (`selector_rank`).
+pub const DRAFT_TOP_K: usize = 16;
+pub const DRAFT_RANK: usize = 256;
+
+/// The chunks of `OP_DF_ATTN` for each kv head: the 9 chunks of `ATTN_CHUNK_KEYS` positions that the window of a draft
+/// can touch, at multiples of the chunk (so a chunk is a run of ring rows), and one chunk of the 8 keys of the block. The
+/// count does not depend on the position, so neither does the list.
+pub const DF_ATTN_CHUNKS: usize = DRAFT_RING_ROWS / ATTN_CHUNK_KEYS + 1;
+/// The floats of one query row's partial of `OP_DF_ATTN`: the maximum, the sum, two spare words, 128 values.
+pub const DF_ATTN_PARTIAL_FLOATS: usize = 132;
+/// The dynamic shared bytes of `OP_DF_ATTN`: the 32 query rows of an item (`f32`, 128 each), then their scores against
+/// a chunk (`f32`, 256 each), then 16 bytes of flags.
+pub const DF_ATTN_SMEM_BYTES: usize = (4 * 8 * DRAFT_HEAD_DIM + 4 * 8 * ATTN_CHUNK_KEYS) * 4 + 16;
+
+/// The columns of one item of `OP_DF_TOPK`, and the items of a row: the chunks that cover the 200,058 logit columns.
+pub const DF_TOPK_CHUNK: usize = 2048;
+pub const DF_TOPK_CHUNKS: usize = 200_058usize.div_ceil(DF_TOPK_CHUNK);
+
+/// The slots of the task table of `OP_DF_CONV`: the base kernel (`bf16`, `[2 halves][2 taps][2304]`), the weight of the
+/// norm of the input (`bf16`, 2304; the first half), and the residual (`f32` rows of 2304; the second half).
+pub const DF_CONV_TABLE_BASE: usize = 0;
+pub const DF_CONV_TABLE_NORM: usize = 1;
+pub const DF_CONV_TABLE_RESIDUAL: usize = 2;
+/// The slots of the task table of `OP_DF_QK`: `q_norm` and `k_norm` (`bf16`, 128), and the inverse frequencies of RoPE
+/// (`f64`, 64).
+pub const DF_QK_TABLE_Q_NORM: usize = 0;
+pub const DF_QK_TABLE_K_NORM: usize = 1;
+pub const DF_QK_TABLE_INV_FREQ: usize = 2;
+/// The slots of the task table of `OP_DF_SELECT`: the predecessor and successor codebooks (`bf16`, `[vocab][256]`).
+pub const DF_SELECT_TABLE_PRED: usize = 0;
+pub const DF_SELECT_TABLE_SUCC: usize = 1;
+/// The bits of the status word of a [`DraftResult`]: a value of the walk (a candidate's logit, a score or a confidence)
+/// was not finite. The drafts of such a block mean nothing.
+pub const DRAFT_STATUS_NOT_FINITE: u32 = 1;
+
+/// The result of a draft (DFlash2 design 1.6, 4.2): the 7 drafts, the status word, and the 7 confidences, in one
+/// 64-byte readback. `OP_DF_SELECT` writes it.
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DraftResult {
+    pub tokens: [u32; DRAFT_STEPS],
+    /// 0, or the bits of `DRAFT_STATUS_*`.
+    pub status: u32,
+    /// The softmax probability of each chosen candidate among the 16 of its step.
+    pub confidence: [f32; DRAFT_STEPS],
+    pub reserved: u32,
+}
+
+/// The params block of a drafter launch (DFlash2 design 4.3): every position and ring address of a call. The host
+/// writes it before the launch, so a list depends on its shape only. 64 bytes at a 64-byte aligned address, `e` of an
+/// op that reads it. The draft fields are for stage c2; a commit reads `commit_*`.
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DraftParams {
+    /// The anchor token and the 7 mask tokens of the block.
+    pub tokens: [u32; 8],
+    /// The anchor's position `P`, and `lo`, the first context position that the draft reads.
+    pub draft_pos: u32,
+    pub draft_lo: u32,
+    /// The position of the first committed row, and the count of rows (it must equal the `rows` of the task).
+    pub commit_pos0: u32,
+    pub commit_rows: u32,
+    /// The context ring of the slot of the commit, and of the slot of the draft.
+    pub commit_ring: u64,
+    pub draft_ring: u64,
+}
+
 /// The task table of a task: 16 device pointers that stay the same for a slot and a run. The descriptor has room for
 /// the pointers `a` to `f` only, and a fused op of wave B needs more: planes of the residual, norm weights, the weight
 /// and the state of a convolution, biases, and an output for each segment. The host writes the table into device
@@ -311,6 +428,61 @@ pub const TABLE_POINTERS: usize = 16;
 pub struct MkTaskTable {
     pub ptr: [u64; TABLE_POINTERS],
 }
+
+/// The most rows of a table of rows.
+pub const ROW_TABLE_MAX_ROWS: usize = 8;
+
+/// The bytes of the header of a table of rows.
+pub const ROW_TABLE_HEADER_BYTES: usize = 16;
+
+/// The header of a [`RowTable`].
+///
+/// `positions` is the address of `rows` words of `u32`, the position of each row (written by the host before each launch).
+/// `rows` is the live count of rows, 1 to [`ROW_TABLE_MAX_ROWS`]; an op traps when it differs from the rows of its task.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowTableHeader {
+    pub positions: u64,
+    pub rows: u32,
+    pub reserved: u32,
+}
+
+/// The state of one row of a [`RowTable`]: the slot that the row decodes on.
+///
+/// `k_plane` and `v_plane` are the planes of the cache of the run (for `OP_PROJ`). `conv` is the address of the conv
+/// buffer of the run, which holds the 4 streams one after the other: the state of a stream is at `conv` plus its
+/// `ROW_CONV_OFFSET_*` bytes. `plane_rows` is the rows of a plane of the run, and `window` the window of the run (0 for a
+/// full run).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowEntry {
+    pub k_plane: u64,
+    pub v_plane: u64,
+    pub conv: u64,
+    pub plane_rows: u32,
+    pub window: u32,
+}
+
+/// The table of rows of an op with [`FLAG_ROWS`]. It is 272 bytes at a 16-byte aligned address. The address is in a slot
+/// of the task table of the op (`OP_PROJ` slot 15, `OP_OUT_MIX` slot 11, the down mode of the expert op slot 4).
+/// Row `r` of the task is the entry `r`.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowTable {
+    pub header: RowTableHeader,
+    pub entries: [RowEntry; ROW_TABLE_MAX_ROWS],
+}
+
+/// The slot of the task table of `OP_PROJ` that holds the address of the [`RowTable`] under [`FLAG_ROWS`].
+pub const PROJ_TABLE_ROWS: usize = 15;
+
+/// The byte offsets of the 4 conv rings in the conv buffer of a run (`RunSlot::conv`): k, v, attn, mlp. Each ring is
+/// [`CONV_RING`] rows of `f32`, and the widths are 1,024, 1,024, 2,304 and 2,304. A row of the rows form reads and writes
+/// the ring rows of its own position, as a block does.
+pub const ROW_CONV_OFFSET_K: usize = 0;
+pub const ROW_CONV_OFFSET_V: usize = CONV_RING * 1024 * 4;
+pub const ROW_CONV_OFFSET_ATTN: usize = 2 * CONV_RING * 1024 * 4;
+pub const ROW_CONV_OFFSET_MLP: usize = 2 * CONV_RING * 1024 * 4 + CONV_RING * 2304 * 4;
 
 /// The slot of the pointer to the amax of each expert (`f32`, 128 of them) in the table of `OP_EXPERT_NVFP4`.
 pub const EXPERT_TABLE_AMAX: usize = 0;
@@ -352,6 +524,7 @@ pub const DENSE_CONSTANTS: &[(&str, usize)] = &[
     ("OUT_MIX_TABLE_QUERY", OUT_MIX_TABLE_QUERY),
     ("OUT_MIX_FINISH_ROWS", OUT_MIX_FINISH_ROWS),
     ("GATE_UP_NORM_ROWS", GATE_UP_NORM_ROWS),
+    ("CONV_RING", CONV_RING),
 ];
 
 /// The most rows of one `OP_MATMUL_BF16` task. The op loops over tiles of 16 rows.
@@ -378,7 +551,7 @@ pub const PROJ_TABLE_REL_SCALE: usize = 8;
 /// The convolution weights (`bf16`): `[1024][4]` on a sliding layer, `[4][1024]` on a full layer.
 pub const PROJ_TABLE_K_CONV: usize = 9;
 pub const PROJ_TABLE_V_CONV: usize = 10;
-/// The conv states (`f32`, `[3][1024]`, the oldest row first). The op reads them and writes them after the block.
+/// The conv states (`f32`, rings `[CONV_RING][1024]`). The op reads the rows before the block and writes its last rows.
 pub const PROJ_TABLE_K_STATE: usize = 11;
 pub const PROJ_TABLE_V_STATE: usize = 12;
 /// The planes of the cache of the key and of the value (`f32` or `e4m3`, the layout of `src/attn.rs`).
@@ -389,7 +562,7 @@ pub const PROJ_TABLE_V_OUT: usize = 14;
 // as `OP_MIX` has it: the planes of the blocks, then `r` at the slot `depth - 1`.
 /// The row factors of the rows of the stack: the slots 5 to 9.
 pub const OUT_MIX_TABLE_STACK_RF: usize = 5;
-/// The weight of the attention convolution (`bf16`, `[2304][4]`) and its state (`f32`, `[3][2304]`, oldest row first).
+/// The weight of the attention convolution (`bf16`, `[2304][4]`) and its state (`f32`, a ring `[CONV_RING][2304]`).
 pub const OUT_MIX_TABLE_CONV: usize = 10;
 pub const OUT_MIX_TABLE_STATE: usize = 11;
 /// The norm weight of `h_e` (`f32`, 2304; 0 without `FLAG_NORM`).
@@ -398,6 +571,11 @@ pub const OUT_MIX_TABLE_NORM: usize = 12;
 pub const OUT_MIX_TABLE_OUT: usize = 13;
 /// The query of the mix of the MLP input (`f32`, 2304).
 pub const OUT_MIX_TABLE_QUERY: usize = 14;
+/// The rows of the ring of a conv state that `OP_PROJ` (k and v), `OP_OUT_MIX` and the DOWN mode of the expert ops keep:
+/// the raw row of position `p` is the row `p % CONV_RING`. An op reads the rows of `pos0 - 3 .. pos0` and writes the rows
+/// of its last `min(rows, CONV_RING)` positions, so a rewind of the token count by up to `CONV_RING - 3` rows needs no
+/// save of the state. A power of two: the kernels index with a mask.
+pub const CONV_RING: usize = 16;
 /// The rows that one finisher item of `OP_OUT_MIX` runs (the items after the 576 of the matmul).
 pub const OUT_MIX_FINISH_ROWS: usize = 2;
 /// The rows that one norm item of `OP_GATE_UP` runs (the items after the 36 of the gate, with `FLAG_NORM`).
@@ -429,6 +607,12 @@ define_u16_table! {
     // The cache of the attention holds bf16 values (2 bytes each), rounded to nearest even from the f32 value, with a unit
     // scale. A cache with `FLAG_F32` holds f32 values, and a cache with neither flag holds e4m3 values.
     FLAG_BF16 = 1 << 11;
+    // `OP_PROJ`, `OP_OUT_MIX` and the down mode of the expert op, in the rows form: each row is one token of its own
+    // context (its own slot, at its own position), and the op reads the table of rows ([`RowTable`]) for the state of
+    // each row. A row has the bits of a block of one token. Only the first cubins know it: a block cubin traps on it.
+    FLAG_ROWS = 1 << 12;
+    // `OP_DF_CONV` runs the second half of the conv (the output of a matmul, plus the residual).
+    FLAG_DF_SECOND = 1 << 13;
     FLAG_MXFP8 = 1 << 15;
 }
 

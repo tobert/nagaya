@@ -896,10 +896,12 @@ pub fn limits(config: &Config, weights: u64) -> Limits {
         control: Some(control),
         feed: Some(FeedRule {
             block: config.max_block as u64,
+            decode_rows_alone: false,
         }),
         // The engine runs cycles, not layer loops (engine-abi "Inkling 2").
         layer_loops: None,
         cycles: Some(cycles_limit(config.extra_runs)),
+        drafts: None,
     }
 }
 
@@ -1770,6 +1772,7 @@ impl Held {
 /// The segment of a probe: `ids` from position 0 of `slot`, with no logit row.
 pub fn probe_segment(slot: usize, ids: &[u32]) -> Segment {
     Segment {
+        decode_rows: false,
         control: Vec::new(),
         state: State::Slot(slot as u32),
         inputs: SegmentInputs::Tokens(ids.to_vec()),

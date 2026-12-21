@@ -223,6 +223,17 @@ impl RunPlan {
         kinds
     }
 
+    /// The tasks of the run for a batch of `n` decode rows: `task_kinds` with one `Attn` task for each row, in the order
+    /// of the rows. A batch has at most 8 rows, so `OP_OUT_MIX` never splits.
+    pub fn task_kinds_for_batch(&self, n: usize) -> Vec<TaskKind> {
+        let mut kinds = Vec::new();
+        for kind in self.task_kinds() {
+            let copies = if kind == TaskKind::Attn { n } else { 1 };
+            kinds.extend(std::iter::repeat_n(kind, copies));
+        }
+        kinds
+    }
+
     /// The buffers that the run reads, apart from the scratch of its ops.
     pub fn reads(&self) -> Vec<Buf> {
         // The stack of the attention mix ends with the input row. Layer 0 has no mix, and it reads the row alone.
@@ -253,6 +264,31 @@ fn blocks_before(layer: usize, cycle: usize) -> Vec<Buf> {
         out.push(Buf::B3);
     }
     out
+}
+
+/// Check that each visit of `TAP_VISITS` reads `Buf::Xw` and that the run before it writes `Buf::Xw`: the copy of a tap
+/// reads `Xw` after that run. `plans` are the runs of a pass at `TAP_CYCLES` cycles.
+pub fn check_tap_sources(plans: &[RunPlan]) -> Result<(), String> {
+    for v in crate::spec::TAP_VISITS {
+        if v >= plans.len() {
+            return Err(format!(
+                "the tap of visit {v} needs a pass of {} cycles, and the plan has {} runs",
+                crate::spec::TAP_CYCLES,
+                plans.len()
+            ));
+        }
+        let (before, visit) = (&plans[v - 1], &plans[v]);
+        if before.x_out != Buf::Xw || visit.x_in != Buf::Xw {
+            return Err(format!(
+                "the tap of visit {v} copies Buf::Xw, but run {} writes {:?} and visit {v} reads {:?}. Change the copy \
+                 of the taps with the plan of the runs",
+                v - 1,
+                before.x_out,
+                visit.x_in
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The runs of a pass of `cycles` cycles, in the order of `run_layers` of the host form.
@@ -330,6 +366,15 @@ pub fn runs(cycles: usize) -> Vec<RunPlan> {
 /// The count of tasks of a pass: the embedding, the runs, the output residual and the head.
 pub fn task_count(cycles: usize) -> usize {
     2 + 1 + runs(cycles).iter().map(|r| r.task_kinds().len()).sum::<usize>()
+}
+
+/// The count of tasks in the ring of a batch of `n` rows: the tasks of `task_kinds_for_batch`, the embedding, the output
+/// residual and the head, and the JOINs. `OP_OUT_MIX` reads the output of the `n` attention tasks of its run, and a task
+/// has room for two waits, so the graph puts `n - 2` JOINs before it (`nagaya_mk_cuda::graph`).
+pub fn batch_task_count(cycles: usize, n: usize) -> usize {
+    let plans = runs(cycles);
+    let tasks: usize = plans.iter().map(|r| r.task_kinds_for_batch(n).len()).sum();
+    3 + tasks + plans.len() * n.saturating_sub(2)
 }
 
 fn align(bytes: usize) -> usize {
@@ -496,6 +541,11 @@ pub enum ScratchKind {
 pub struct ScratchLayout {
     regions: Vec<(ScratchKind, usize, usize)>,
     total: usize,
+    /// The bytes of the scratch of a block at the start of the region of the attention, the rows of a batch that the
+    /// region holds after it, and the bytes of the region of one row.
+    attn_block_bytes: usize,
+    attn_rows: usize,
+    attn_row_bytes: usize,
 }
 
 impl ScratchLayout {
@@ -509,12 +559,15 @@ impl ScratchLayout {
         let head = MatmulShape::new(LOGIT_COLUMNS, HIDDEN)
             .expect("the shape of the head")
             .scratch_floats(max_rows.min(crate::spec::MAX_LOGIT_ROWS));
+        // The attention: the scratch of a block, then the region of each task of 1 row of a batch or of a verify block
+        // (`spec::attn_region_bytes`: the two parts do not overlap).
+        let attn_rows = max_rows.min(crate::pass::batch::MAX_BATCH_ROWS);
+        let attn_block_bytes = align(usize::try_from(attn_scratch_bytes(max_seq, max_rows)).expect("fits"));
+        let attn_row_bytes = align(usize::try_from(attn_scratch_bytes(max_seq, 1)).expect("fits"));
+        let attn = usize::try_from(crate::spec::attn_region_bytes(max_seq, max_rows)).expect("fits");
         let sizes = [
             (ScratchKind::Proj, proj),
-            (
-                ScratchKind::Attn,
-                usize::try_from(attn_scratch_bytes(max_seq, max_rows) / 4).expect("fits"),
-            ),
+            (ScratchKind::Attn, attn / 4),
             (ScratchKind::OutMix, nagaya_mk_cuda::outmix::scratch_floats(max_rows)),
             (ScratchKind::GateDown3, 16 + 3 * 24 * max_rows * 16),
             (ScratchKind::GateUp3, 4 + 3 * 36 * max_rows),
@@ -535,7 +588,13 @@ impl ScratchLayout {
             regions.push((kind, at, floats * 4));
             at = align(at + floats * 4);
         }
-        Self { regions, total: at }
+        Self {
+            regions,
+            total: at,
+            attn_block_bytes,
+            attn_rows,
+            attn_row_bytes,
+        }
     }
 
     /// The byte offset of the region of `kind` in the scratch.
@@ -555,6 +614,26 @@ impl ScratchLayout {
             .find(|(k, _, _)| *k == kind)
             .unwrap_or_else(|| panic!("the layout has no region {kind:?}"));
         (offset, bytes)
+    }
+
+    /// The offset and the bytes of the attention scratch of a block: the start of the region of `ScratchKind::Attn`.
+    pub fn attn_block(&self) -> (usize, usize) {
+        (self.offset(ScratchKind::Attn), self.attn_block_bytes)
+    }
+
+    /// The offset and the bytes of the attention scratch of the task of row `r` of a batch or of a verify block: after
+    /// the scratch of a block, the region of `ScratchKind::Attn` holds one region of a row for each row, one after the
+    /// other, each `ALIGN`-aligned.
+    pub fn attn_row(&self, r: usize) -> (usize, usize) {
+        assert!(
+            r < self.attn_rows,
+            "the layout has {} rows of attention, not row {r}",
+            self.attn_rows
+        );
+        (
+            self.offset(ScratchKind::Attn) + self.attn_block_bytes + r * self.attn_row_bytes,
+            self.attn_row_bytes,
+        )
     }
 
     /// The floats of the whole scratch.
@@ -818,6 +897,110 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_has_one_attention_task_for_each_row() {
+        use TaskKind::*;
+        for plan in runs(2) {
+            for n in 1..=8 {
+                let kinds = plan.task_kinds_for_batch(n);
+                let plain = plan.task_kinds();
+                assert_eq!(kinds.len(), plain.len() + n - 1, "run {}", plan.run);
+                let at = plain.iter().position(|k| *k == Attn).unwrap();
+                assert_eq!(&kinds[..at], &plain[..at]);
+                assert!(kinds[at..at + n].iter().all(|k| *k == Attn));
+                assert_eq!(&kinds[at + n..], &plain[at + 1..]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_task_counts_of_a_batch_are_those_of_the_design() {
+        // Review 1 of the design (P4): 1,106 tasks at 8 rows and 3 cycles, 1,706 at 5, both under the ring of 2,048.
+        assert_eq!(batch_task_count(3, 8), 1_106);
+        assert_eq!(batch_task_count(5, 8), 1_706);
+        assert_eq!(batch_task_count(3, 1), task_count(3));
+        assert_eq!(batch_task_count(3, 2), task_count(3) + 48);
+        assert!(batch_task_count(MAX_CYCLES, 8) < nagaya_mk_cuda::protocol::MAX_TASKS_PER_CARD);
+    }
+
+    #[test]
+    fn the_attention_rows_of_a_batch_are_disjoint_aligned_and_inside_the_attention_region() {
+        for (max_rows, seq) in [(1, 4096), (2, 4096), (8, 131_072), (16, 4096), (512, 4096), (8, 1)] {
+            let s = ScratchLayout::new(max_rows, seq);
+            let rows = max_rows.min(crate::pass::batch::MAX_BATCH_ROWS);
+            let (base, region) = (s.offset(ScratchKind::Attn), s.bytes(ScratchKind::Attn));
+            assert!(region >= usize::try_from(attn_scratch_bytes(seq, max_rows)).unwrap());
+            assert_eq!(region as u64, crate::spec::attn_region_bytes(seq, max_rows));
+            for r in 0..rows {
+                let (at, bytes) = s.attn_row(r);
+                assert_eq!(at % ALIGN, 0);
+                assert!(at >= base && at + bytes <= base + region, "{max_rows} rows, row {r}");
+                if r > 0 {
+                    let (prev, prev_bytes) = s.attn_row(r - 1);
+                    assert!(prev + prev_bytes <= at);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_attention_rows_of_a_batch_lie_past_the_scratch_of_a_block() {
+        // A block of 2 to 16 rows (the split mode) writes its partials from the start of the region, and a task of 1 row
+        // of a batch or of a verify block keeps its merge counters at the start of its own region. The counters start at
+        // 0 and only their merger sets them back, so a partial left in them by an earlier block stops the merge of that
+        // row. Thus no region of a row may share a byte with the scratch of a block.
+        for (max_rows, seq) in [
+            (16, 8_192),
+            (512, 131_072),
+            (8, 131_072),
+            (512, 4_096),
+            (2, 4_096),
+            (1, 4_096),
+        ] {
+            let s = ScratchLayout::new(max_rows, seq);
+            let block_end = s.offset(ScratchKind::Attn) + usize::try_from(attn_scratch_bytes(seq, max_rows)).unwrap();
+            let rows = max_rows.min(crate::pass::batch::MAX_BATCH_ROWS);
+            for r in 0..rows {
+                assert!(
+                    s.attn_row(r).0 >= block_end,
+                    "{max_rows} rows in slots of {seq}: row {r} starts at {}, inside the scratch of a block (to {block_end})",
+                    s.attn_row(r).0
+                );
+            }
+            let (last, last_bytes) = s.attn_row(rows - 1);
+            assert!(last + last_bytes <= s.offset(ScratchKind::Attn) + s.bytes(ScratchKind::Attn));
+        }
+    }
+
+    #[test]
+    fn the_region_of_a_batch_row_holds_its_attention_at_the_top_of_each_band() {
+        // The positions where a decode row of a full run has the most chunks (spec `attn_scratch_bytes`).
+        let band = nagaya_mk_cuda::attn::DECODE_MAX_CHUNKS * nagaya_mk_cuda::protocol::ATTN_CHUNK_KEYS;
+        for seq in [16_384, 65_536, 131_072, 262_144] {
+            let s = ScratchLayout::new(8, seq);
+            let plane = seq.next_multiple_of(nagaya_mk_cuda::protocol::ATTN_CHUNK_KEYS);
+            for p in (1..=seq / band).map(|j| band * j - 1).chain([seq - 1]) {
+                let shape =
+                    nagaya_mk_cuda::attn::AttnShape::new(1, p, 0, plane, nagaya_mk_cuda::attn::CacheFormat::F32)
+                        .unwrap();
+                for r in 0..8 {
+                    assert!(
+                        shape.scratch_floats() * 4 <= s.attn_row(r).1,
+                        "slot of {seq}: row {r} at {p} needs {} bytes, its region has {}",
+                        shape.scratch_floats() * 4,
+                        s.attn_row(r).1
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "has 2 rows of attention, not row 2")]
+    fn a_row_past_the_rows_of_the_layout_is_a_panic() {
+        ScratchLayout::new(2, 4096).attn_row(2);
+    }
+
+    #[test]
     #[should_panic(expected = "has no row factors")]
     fn the_row_factors_of_a_buffer_without_them_are_a_panic() {
         StepLayout::new(1, 1).rf(Buf::Logits);
@@ -849,5 +1032,20 @@ mod tests {
         let small = ScratchLayout::new(1, 4096);
         assert_eq!(small.offset(ScratchKind::Proj), 0);
         assert!(small.total_floats() < s.total_floats());
+    }
+
+    /// The copies of the taps read `Xw` after the runs before the visits of `TAP_VISITS`: the run before each visit must
+    /// write `Xw`, and the visit must read it (`Pass::build` refuses a plan that breaks this, with `check_tap_sources`).
+    #[test]
+    fn the_tap_visits_read_the_working_row_that_the_run_before_wrote() {
+        let plans = runs(crate::spec::TAP_CYCLES);
+        for v in crate::spec::TAP_VISITS {
+            assert_eq!(plans[v - 1].x_out, Buf::Xw, "run {} writes the tap of visit {v}", v - 1);
+            assert_eq!(plans[v].x_in, Buf::Xw, "visit {v} reads its tap");
+        }
+        assert_eq!(check_tap_sources(&plans), Ok(()));
+        let mut bad = plans.clone();
+        bad[4].x_out = Buf::B1;
+        assert!(check_tap_sources(&bad).unwrap_err().contains("run 4"));
     }
 }

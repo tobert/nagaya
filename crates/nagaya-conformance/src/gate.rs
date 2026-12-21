@@ -7,8 +7,8 @@
 use std::fmt;
 
 use nagaya_abi::{
-    CoverageSpan, Dtype, Engine, Inputs, Limits, Output, OutputsWanted, PartId, PartKind, PartLimits, PassOut,
-    PassStatus, Segment, SegmentInputs, State, WriteResult,
+    Capability, CoverageSpan, DraftError, Dtype, Engine, Inputs, Limits, Output, OutputsWanted, PartId, PartKind,
+    PartLimits, PassErrorKind, PassOut, PassStatus, Segment, SegmentInputs, State, WriteResult,
 };
 use nagaya_ledger::{Admission, Ledger, LedgerError, Profile};
 use nagaya_store::{EngineFacts, Put, Reason, Restored, Snapshot, Store, StoreError, Tensor, Tier, recipe_root};
@@ -1016,6 +1016,289 @@ pub fn segments_exact_bits<E: Engine>(make: &mut dyn FnMut() -> E) -> Outcome {
     }
 }
 
+/// The name of the gate of decode rows that keep their bits.
+const DECODE_ROWS_GATE: &str = "decode_rows_alone_bits";
+
+/// Check the declaration `decode_rows_alone` of a feed rule (engine-abi D11 rule 8, spec 8.3): each row of a shared
+/// pass of plain decode rows gives the bits of the same row in a pass alone.
+///
+/// The gate feeds a prefix of its own length to each of 2 to `max_segments` states (at most the states that the engine
+/// has) on two fresh engines, in passes alone. Then one engine runs a decode token on each state in a pass alone, and
+/// the other runs them in one pass. Each segment must give the outputs and the parts of its pass alone.
+pub fn decode_rows_alone_bits<E: Engine>(make: &mut dyn FnMut() -> E) -> Outcome {
+    let mut reference = make();
+    let limits = reference.limits();
+    if !limits.feed.is_some_and(|feed| feed.decode_rows_alone) {
+        return Outcome::NotApplicable("the feed rule does not declare decode_rows_alone".to_owned());
+    }
+    if !takes_tokens(&limits) {
+        return Outcome::NotApplicable("the gate makes token segments; this engine takes rows".to_owned());
+    }
+    if reference.parts().is_none() {
+        return Outcome::NotApplicable("the engine has no parts capability".to_owned());
+    }
+    let slots: u32 = limits.slots.iter().map(|class| class.count).sum();
+    let count = limits.max_segments.min(slots);
+    if count < 2 {
+        return Outcome::NotApplicable(format!(
+            "the engine takes {} segments and has {slots} states; the gate needs a pass of two",
+            limits.max_segments
+        ));
+    }
+    match decode_rows_alone_bits_inner(&mut reference, make, &limits, count) {
+        Ok(()) => Outcome::Pass,
+        Err(failure) => Outcome::Fail(failure),
+    }
+}
+
+fn decode_rows_alone_bits_inner<E: Engine>(
+    reference: &mut E,
+    make: &mut dyn FnMut() -> E,
+    limits: &Limits,
+    count: u32,
+) -> Result<(), Failure> {
+    let gate = DECODE_ROWS_GATE;
+    let mut shared = make();
+    // The prefix of state `i`: 1 to 3 tokens, so the rows sit at other positions.
+    let prefix = |i: u32| -> Vec<u32> { (0..1 + i % 3).map(|t| 3000 + 13 * i + 5 * t).collect() };
+    for engine in [&mut *reference, &mut shared] {
+        for i in 0..count {
+            run_pass(engine, &token_segment(State::Slot(i), 0, &prefix(i)), gate)?;
+        }
+    }
+    let decode = |i: u32| {
+        let at = prefix(i).len() as u64;
+        with_last_logit(token_segment(State::Slot(i), at, &[4000 + 7 * i]), limits)
+    };
+    let alone: Vec<Vec<Output>> = (0..count)
+        .map(|i| run_pass(reference, &decode(i), gate).map(|out| out.outputs))
+        .collect::<Result<_, _>>()?;
+    let segments: Vec<Segment> = (0..count).map(decode).collect();
+    let out = run_pass_of(&mut shared, &segments, gate)?;
+    let expected: usize = alone.iter().map(Vec::len).sum();
+    if out.outputs.len() != expected {
+        return Err(Failure::new(
+            gate,
+            format!(
+                "a pass of {count} decode rows gave {} outputs; the rows alone gave {expected}",
+                out.outputs.len()
+            ),
+        ));
+    }
+    let mut offset = 0;
+    for i in 0..count {
+        let wanted = &alone[i as usize];
+        let found = &out.outputs[offset..offset + wanted.len()];
+        offset += wanted.len();
+        let context = |failure: Failure| Failure {
+            message: format!("segment {i} of a pass of {count} decode rows: {}", failure.message),
+            ..failure
+        };
+        let rows = prefix(i).len() as u64 + 1;
+        compare_outputs(gate, wanted, found).map_err(context)?;
+        compare_state(gate, reference, &mut shared, State::Slot(i), limits, rows).map_err(context)?;
+    }
+    Ok(())
+}
+
+const DRAFTS_GATE: &str = "drafts_rewind_bits";
+
+/// The gate of drafts (engine-abi "Drafts"): a draft changes no state and gives `max_k` drafts with confidences in
+/// [0, 1]; after a verify pass of `max_k + 1` tokens, a rewind to each kept count leaves the state of a plain feed of
+/// the kept tokens, one token a pass; a rewind outside the last pass is refused and changes nothing. With
+/// `rows_exact`, each logit row of the verify pass has the bits of the decode step at its position.
+pub fn drafts_rewind_bits<E: Engine>(make: &mut dyn FnMut() -> E) -> Outcome {
+    let mut probe = make();
+    let limits = probe.limits();
+    let Some(drafts) = limits
+        .drafts
+        .clone()
+        .filter(|_| limits.capabilities.contains(&Capability::Drafts))
+    else {
+        return Outcome::NotApplicable("the engine does not declare drafts".to_owned());
+    };
+    if !takes_tokens(&limits) {
+        return Outcome::NotApplicable("the gate makes token segments; this engine takes rows".to_owned());
+    }
+    if probe.parts().is_none() || probe.drafts().is_none() {
+        return Outcome::NotApplicable("the engine has no parts or no drafts capability".to_owned());
+    }
+    drop(probe);
+    let result = (1..=drafts.max_k as usize + 1)
+        .try_for_each(|kept| drafts_rewind_inner(make, &limits, drafts.max_k as usize, drafts.rows_exact, kept));
+    match result {
+        Ok(()) => Outcome::Pass,
+        Err(failure) => Outcome::Fail(failure),
+    }
+}
+
+fn drafts_rewind_inner<E: Engine>(
+    make: &mut dyn FnMut() -> E,
+    limits: &Limits,
+    max_k: usize,
+    rows_exact: bool,
+    kept: usize,
+) -> Result<(), Failure> {
+    let gate = DRAFTS_GATE;
+    let state = State::Slot(0);
+    // Small token ids: a drafter refuses an anchor outside its vocabulary.
+    let prefix: Vec<u32> = vec![3, 4, 5];
+    let block: Vec<u32> = (0..max_k as u32 + 1).map(|t| 7 + 2 * t).collect();
+    let n = prefix.len() as u64;
+    let context = |failure: Failure| Failure {
+        message: format!(
+            "a block of {} rows rewound to {kept} kept: {}",
+            block.len(),
+            failure.message
+        ),
+        ..failure
+    };
+    let mut drafted = make();
+    let mut plain = make();
+    run_pass(&mut drafted, &token_segment(state, 0, &prefix), gate)?;
+    run_pass(&mut plain, &token_segment(state, 0, &prefix), gate)?;
+    // A draft changes no state.
+    let before = read_state(&mut drafted, state, limits, n, gate)?;
+    match drafted
+        .drafts()
+        .expect("the gate checked the capability")
+        .draft(state, block[0])
+    {
+        Ok(out) => {
+            if out.tokens.len() != max_k
+                || out.confidence.len() != max_k
+                || out.confidence.iter().any(|c| !(0.0..=1.0).contains(c))
+            {
+                return Err(Failure::new(
+                    gate,
+                    format!(
+                        "a draft gave {} tokens and the confidences {:?}; the engine declares {max_k} of each, in [0, 1]",
+                        out.tokens.len(),
+                        out.confidence
+                    ),
+                ));
+            }
+        }
+        Err(DraftError::Refused(why) | DraftError::Failed(why)) => {
+            return Err(Failure::new(
+                gate,
+                format!("a draft after a plain feed gave no drafts: {why}"),
+            ));
+        }
+    }
+    let after = read_state(&mut drafted, state, limits, n, gate)?;
+    compare_filled(gate, limits, &before, &after).map_err(|f| Failure {
+        message: format!("a draft changed the state: {}", f.message),
+        ..f
+    })?;
+    // The verify pass, with a logit row for each token when the engine gives logits, in decode order when the engine
+    // declares `rows_exact` (`Segment::decode_rows`). An engine without it refuses decode rows and changes nothing.
+    let mut verify = token_segment(state, n, &block);
+    if limits.max_logit_rows > 0 {
+        verify.outputs.logit_rows = verify.positions.clone();
+    }
+    if !rows_exact {
+        let flagged = Segment {
+            decode_rows: true,
+            ..verify.clone()
+        };
+        match drafted.pass(std::slice::from_ref(&flagged), &[]) {
+            Err(error) if matches!(error.kind, PassErrorKind::Refused) => {}
+            Err(error) => {
+                return Err(context(Failure::new(
+                    gate,
+                    format!(
+                        "a verify pass with decode rows on an engine whose drafts do not declare rows_exact gave {:?}, \
+                         not a refusal: {}",
+                        error.kind, error.message
+                    ),
+                )));
+            }
+            Ok(_) => {
+                return Err(context(Failure::new(
+                    gate,
+                    "a verify pass with decode rows ran on an engine whose drafts do not declare rows_exact; it must \
+                     be refused"
+                        .to_owned(),
+                )));
+            }
+        }
+        same_count(&mut drafted, state, n, "a refused verify pass with decode rows").map_err(context)?;
+        let after = read_state(&mut drafted, state, limits, n, gate)?;
+        compare_filled(gate, limits, &before, &after).map_err(|f| Failure {
+            message: format!(
+                "a refused verify pass with decode rows changed the state: {}",
+                f.message
+            ),
+            ..f
+        })?;
+    }
+    verify.decode_rows = rows_exact;
+    let rows = run_pass(&mut drafted, &verify, gate)?.outputs;
+    // A rewind below the pass or above its end is refused and changes nothing.
+    let high = n + block.len() as u64;
+    let before = read_state(&mut drafted, state, limits, high, gate)?;
+    for bad in [n - 1, high + 1] {
+        let result = drafted
+            .drafts()
+            .expect("the gate checked the capability")
+            .rewind(state, bad);
+        if result != WriteResult::Refused {
+            return Err(context(Failure::new(
+                gate,
+                format!("a rewind to {bad}, outside the pass from {n} to {high}, gave {result:?}, not refused"),
+            )));
+        }
+        same_count(&mut drafted, state, high, &format!("a refused rewind to {bad}")).map_err(context)?;
+        let after = read_state(&mut drafted, state, limits, high, gate)?;
+        compare_filled(gate, limits, &before, &after).map_err(context)?;
+    }
+    let to = n + kept as u64;
+    let result = drafted
+        .drafts()
+        .expect("the gate checked the capability")
+        .rewind(state, to);
+    if result != WriteResult::Ok {
+        return Err(context(Failure::new(gate, format!("a rewind to {to} gave {result:?}"))));
+    }
+    // The plain feed of the kept tokens, one token a pass, as decode steps.
+    let mut alone = Vec::new();
+    for (i, token) in block[..kept].iter().enumerate() {
+        let segment = with_last_logit(token_segment(state, n + i as u64, &[*token]), limits);
+        alone.extend(run_pass(&mut plain, &segment, gate)?.outputs);
+    }
+    compare_state(gate, &mut plain, &mut drafted, state, limits, to).map_err(context)?;
+    if rows_exact && limits.max_logit_rows > 0 {
+        let logits =
+            |outputs: &[Output]| -> Vec<Output> { outputs.iter().filter(|o| o.name == "logits").cloned().collect() };
+        let verified = logits(&rows);
+        compare_outputs(gate, &logits(&alone), &verified[..kept.min(verified.len())]).map_err(context)?;
+    }
+    // The slot goes on as the plain one does.
+    let next = with_last_logit(token_segment(state, to, &[2]), limits);
+    let left = run_pass(&mut drafted, &next, gate)?.outputs;
+    let right = run_pass(&mut plain, &next, gate)?.outputs;
+    compare_outputs(gate, &right, &left).map_err(context)?;
+    compare_state(gate, &mut plain, &mut drafted, state, limits, to + 1).map_err(context)
+}
+
+/// The token count of the slot of `state` is `n` after `what`, a call that must change nothing (the parts below a
+/// count cannot show a moved count).
+fn same_count<E: Engine>(engine: &mut E, state: State, n: u64, what: &str) -> Result<(), Failure> {
+    let State::Slot(slot) = state;
+    let Some(slots) = engine.slots() else {
+        return Ok(());
+    };
+    let high = slots.slot_high(slot);
+    if high != n {
+        return Err(Failure::new(
+            DRAFTS_GATE,
+            format!("{what} moved the token count of slot {slot} from {n} to {high}"),
+        ));
+    }
+    Ok(())
+}
+
 /// The segment for state `index`: its tokens and its length differ from the other segments.
 fn counted_segment(index: u32, limits: &Limits) -> Segment {
     let length = 1 + index % 2;
@@ -1103,6 +1386,7 @@ fn split_pass<E: Engine>(make: &mut dyn FnMut() -> E, limits: &Limits) -> Result
 
 fn token_segment(state: State, start: u64, tokens: &[u32]) -> Segment {
     Segment {
+        decode_rows: false,
         control: Vec::new(),
         state,
         inputs: SegmentInputs::Tokens(tokens.to_vec()),

@@ -11,8 +11,11 @@ use super::layout::{Buf, StepLayout};
 pub struct Arena<'d> {
     pub layout: StepLayout,
     pub buffer: Rc<Dev<'d>>,
-    /// The ids of the tokens of a step (`u32`).
+    /// The ids of the tokens of a step (`u32`). A batch of `n` rows puts the position of each row right after its `n`
+    /// ids, so one write sets both (`Arena::positions`).
     pub ids: Rc<Dev<'d>>,
+    /// The most rows of a step.
+    max_rows: usize,
 }
 
 impl<'d> Arena<'d> {
@@ -21,11 +24,12 @@ impl<'d> Arena<'d> {
         let layout = StepLayout::new(rows, logit_rows);
         let buffer = Dev::alloc(dev, layout.total_bytes())?;
         buffer.zero()?;
-        let ids = Dev::alloc(dev, rows * 4)?;
+        let ids = Dev::alloc(dev, ids_bytes(rows))?;
         Ok(Self {
             layout,
             buffer: Rc::new(buffer),
             ids: Rc::new(ids),
+            max_rows: rows,
         })
     }
 
@@ -39,18 +43,19 @@ impl<'d> Arena<'d> {
         let layout = StepLayout::new(max_rows, max_rows.min(max_logit_rows));
         let buffer = Dev::alloc(dev, bytes)?;
         buffer.zero()?;
-        let ids = Dev::alloc(dev, max_rows * 4)?;
+        let ids = Dev::alloc(dev, ids_bytes(max_rows))?;
         Ok(Self {
             layout,
             buffer: Rc::new(buffer),
             ids: Rc::new(ids),
+            max_rows,
         })
     }
 
     /// The layout of a step of `rows` rows with `logit_rows` rows of logits, over the same memory. The views of two
     /// shapes overlap, so a kernel reads no byte that its own step did not write.
     pub fn view(&self, rows: usize, logit_rows: usize) -> Result<Self, String> {
-        if rows == 0 || rows * 4 > self.ids.bytes() || logit_rows > rows {
+        if rows == 0 || rows > self.max_rows || logit_rows > rows {
             return Err(format!(
                 "the arena cannot hold a step of {rows} rows with {logit_rows} rows of logits. Open the pass for more rows"
             ));
@@ -68,7 +73,13 @@ impl<'d> Arena<'d> {
             layout,
             buffer: Rc::clone(&self.buffer),
             ids: Rc::clone(&self.ids),
+            max_rows: self.max_rows,
         })
+    }
+
+    /// The device address of the positions of a batch of `rows` rows (`u32` each), right after its ids.
+    pub fn positions(&self, rows: usize) -> u64 {
+        self.ids.ptr() + (rows * 4) as u64
     }
 
     /// The device address of `buf`.
@@ -85,4 +96,9 @@ impl<'d> Arena<'d> {
     pub fn row(&self, buf: Buf, row: usize, width: usize) -> u64 {
         self.addr(buf) + (row * width * 4) as u64
     }
+}
+
+/// The bytes of the ids of a step of up to `rows` rows, with room for the positions of a batch after them.
+fn ids_bytes(rows: usize) -> usize {
+    (rows + super::batch::MAX_BATCH_ROWS) * 4
 }

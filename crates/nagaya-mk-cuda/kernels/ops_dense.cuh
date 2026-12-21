@@ -40,10 +40,12 @@
 //   taps   The merge writes the raw taps to the scratch, `[rows][32]` for the key and again for the value.
 //   k, v   The merge writes the raw rows to the scratch, `[rows][1024]`. The item that merges the last tile of a head (the
 //          taps tile too, on a full layer) runs the finisher: for each row, the short convolution with the
-//          3 rows before it (the raw rows of the block, then the conv state), then the clip of the key to 22.627417 or the
+//          3 rows before it (the raw rows of the block, then the conv ring), then the clip of the key to 22.627417 or the
 //          rms of the value, written to the cache of the attention (see `cache_layout.cuh`): row `pos0 + row` of the head, modulo `layer` rows on a
 //          sliding layer, in f32 (FLAG_F32), bf16 (FLAG_BF16) or e4m3 with a unit scale (no flag).
-//          After the last row it pushes the last 3 raw rows into the conv state. A sliding layer has a fixed
+//          The conv state is a ring of MK_CONV_RING raw rows: position `p` is the row `p % MK_CONV_RING`. The rows
+//          before the block are those of `pos0 - 3 .. pos0`. After the last row the finisher writes the raw rows of the
+//          last `min(rows, MK_CONV_RING)` positions into the ring. A sliding layer has a fixed
 //          convolution (`[1024][4]`, tap 3 on the current row, divisor sqrt(5)). A full layer has a dynamic one
 //          (`[4][1024]` plus the 4 taps of the head, lag 0 on the current row, divisor 3).
 //
@@ -57,6 +59,11 @@
 // The scratch at `f`, in floats: one counter for each tile, then 64 counters (24 heads of q, 8 of k, 8 of v, 24 spare), then
 // the partials (`items * rows * 16`), then the raw keys `[rows][1024]`, the raw values `[rows][1024]`, the raw key taps
 // `[rows][32]` and the raw value taps `[rows][32]`. The counters start at 0, and the merger sets each back to 0.
+//
+// The rows form (FLAG_ROWS, the first cubins only): each of the 1 to 8 rows is one token of its own context. The slot
+// MK_PROJ_TABLE_ROWS of the table holds the address of a table of rows (`RowTable`): the position of the row, and its
+// conv ring, planes and plane rows. Row r reads and writes its own conv ring at its own position as a block of one token does, and writes
+// its own position in its own plane. The slots 11 to 14 keep the pointers of row 0, so that the checks stay true. pos0 is 0.
 //
 // The table slots are named in `src/protocol.rs` (`PROJ_TABLE_*`).
 
@@ -153,6 +160,27 @@ __device__ __forceinline__ float* pr_raw_taps(const MkTaskDescriptor& task, uint
     return pr_raw(task, 2) + stream * static_cast<uint64_t>(task.rows) * PR_TAPS;
 }
 
+// The rows form (FLAG_ROWS): each row of the task is one token of its own context, at its own position, with its own conv
+// state and planes, from the table of rows at the slot MK_PROJ_TABLE_ROWS. A row has the bits of a block of one token.
+// The block cubins trap on the flag (`pr_check`), so there the form is a constant false and its code is gone.
+#ifdef MK_BLOCK
+__device__ __forceinline__ bool pr_rows_form(const MkTaskDescriptor&) { return false; }
+#else
+__device__ __forceinline__ bool pr_rows_form(const MkTaskDescriptor& task) { return (task.flags & FLAG_ROWS) != 0; }
+#endif
+
+__device__ __forceinline__ const MkRowTable* pr_row_table(const MkTaskTable* table) {
+    return reinterpret_cast<const MkRowTable*>(table->ptr[MK_PROJ_TABLE_ROWS]);
+}
+
+// The position of row `r` of the task: row `r` of the block, or in the rows form the position of its own context.
+__device__ __forceinline__ uint32_t pr_position(const MkTaskDescriptor& task, const MkTaskTable* table, uint32_t r) {
+    if (pr_rows_form(task)) {
+        return __ldcg(reinterpret_cast<const uint32_t*>(pr_row_table(table)->positions) + r);
+    }
+    return task.pos0 + r;
+}
+
 // The finisher of one head of q: the scale, the L2 clip, and on a full layer the log scale, in place.
 __device__ __forceinline__ void pr_finish_q(const MkTaskDescriptor& task, const MkTaskTable* table, uint32_t head,
                                             bool full) {
@@ -174,7 +202,7 @@ __device__ __forceinline__ void pr_finish_q(const MkTaskDescriptor& task, const 
             const float f = fminf(PR_QK_CLIP / (sqrtf(total) + 1e-6f), 1.0f);
             v = v * f;
             if (full) {
-                v = v * pr_log_scale(task.pos0 + r);
+                v = v * pr_log_scale(pr_position(task, table, r));
             }
             q_out[static_cast<uint64_t>(r) * PR_Q_WIDTH + channel] = v;
         }
@@ -183,7 +211,9 @@ __device__ __forceinline__ void pr_finish_q(const MkTaskDescriptor& task, const 
 }
 
 // The finisher of one head of k or of v: the short convolution over the raw rows of the block and the conv state, then
-// the clip of a key or the rms of a value, written to the slot rows. Then the last 3 raw rows go into the conv state.
+// the clip of a key or the rms of a value, written to the slot rows. Then the last raw rows go into the conv ring.
+// In the rows form each row is a block of one token: its lags are the ring rows of its own conv ring at its own position,
+// it writes the row of its own plane at its own position, and it writes its raw row into the ring row of that position.
 __device__ __forceinline__ void pr_finish_kv(const MkTaskDescriptor& task, const MkTaskTable* table, bool key,
                                              uint32_t head, bool full) {
     const float* raw = pr_raw(task, key ? 0 : 1);
@@ -192,12 +222,21 @@ __device__ __forceinline__ void pr_finish_kv(const MkTaskDescriptor& task, const
     float* state = reinterpret_cast<float*>(table->ptr[key ? MK_PROJ_TABLE_K_STATE : MK_PROJ_TABLE_V_STATE]);
     uint8_t* out = reinterpret_cast<uint8_t*>(table->ptr[key ? MK_PROJ_TABLE_K_OUT : MK_PROJ_TABLE_V_OUT]);
     const uint32_t rows = task.rows;
+    const bool rows_form = pr_rows_form(task);
     const uint32_t rsel = worker_id() >> 7;
     const uint32_t channel = head * PR_HEAD_DIM + (worker_id() & (PR_HEAD_DIM - 1));
-    // The three rows before the block, oldest first.
-    const float s0 = __ldcg(state + channel);
-    const float s1 = __ldcg(state + PR_KV_WIDTH + channel);
-    const float s2 = __ldcg(state + 2 * PR_KV_WIDTH + channel);
+    // The three rows before the block, oldest first: the ring rows of the positions `pos0 - 3 .. pos0`. The unsigned
+    // wrap below position 0 gives the rows 13 to 15, which hold zeros until a pass reaches position 13. The rows form
+    // reads them again for each row, from its own ring at its own position.
+    const uint32_t pos0 = task.pos0;
+    float s0 = 0.0f;
+    float s1 = 0.0f;
+    float s2 = 0.0f;
+    if (!rows_form) {
+        s0 = __ldcg(state + ((pos0 - 3) & (MK_CONV_RING - 1)) * PR_KV_WIDTH + channel);
+        s1 = __ldcg(state + ((pos0 - 2) & (MK_CONV_RING - 1)) * PR_KV_WIDTH + channel);
+        s2 = __ldcg(state + ((pos0 - 1) & (MK_CONV_RING - 1)) * PR_KV_WIDTH + channel);
+    }
     float w[4];
     for (uint32_t i = 0; i < 4; ++i) {
         // A full layer stores `[lag][1024]`, and a sliding layer stores `[1024][tap]`.
@@ -207,14 +246,31 @@ __device__ __forceinline__ void pr_finish_kv(const MkTaskDescriptor& task, const
     for (uint32_t rb = 0; rb < rows; rb += 2, slot ^= 1) {
         const uint32_t r = rb + rsel;
         const bool valid = r < rows;
+        // The row of the block that the lags count from: a row of the rows form is the first row of its own block.
+        const uint32_t lr = rows_form ? 0 : r;
+        float* row_state = state;
+        uint8_t* row_out = out;
+        uint32_t row_position = task.pos0 + r;
+        uint32_t row_plane_rows = task.layer;
+        if (rows_form && valid) {
+            const MkRowTable* rt = pr_row_table(table);
+            const MkRowEntry& entry = rt->entries[r];
+            row_state = reinterpret_cast<float*>(entry.conv + (key ? MK_ROW_CONV_OFFSET_K : MK_ROW_CONV_OFFSET_V));
+            row_out = reinterpret_cast<uint8_t*>(key ? entry.k_plane : entry.v_plane);
+            row_position = pr_position(task, table, r);
+            row_plane_rows = entry.plane_rows;
+            s0 = __ldcg(row_state + ((row_position - 3) & (MK_CONV_RING - 1)) * PR_KV_WIDTH + channel);
+            s1 = __ldcg(row_state + ((row_position - 2) & (MK_CONV_RING - 1)) * PR_KV_WIDTH + channel);
+            s2 = __ldcg(row_state + ((row_position - 1) & (MK_CONV_RING - 1)) * PR_KV_WIDTH + channel);
+        }
         float result = 0.0f;
         if (valid) {
             const float x = __ldcg(raw + static_cast<uint64_t>(r) * PR_KV_WIDTH + channel);
             // The rows at the lags 1, 2 and 3: a row of the block, or a row of the state.
             float p[3];
             for (uint32_t lag = 1; lag <= 3; ++lag) {
-                p[lag - 1] = r >= lag ? __ldcg(raw + static_cast<uint64_t>(r - lag) * PR_KV_WIDTH + channel)
-                                      : (lag - r == 1 ? s2 : (lag - r == 2 ? s1 : s0));
+                p[lag - 1] = lr >= lag ? __ldcg(raw + static_cast<uint64_t>(r - lag) * PR_KV_WIDTH + channel)
+                                       : (lag - lr == 1 ? s2 : (lag - lr == 2 ? s1 : s0));
             }
             float sum;
             if (full) {
@@ -231,32 +287,75 @@ __device__ __forceinline__ void pr_finish_kv(const MkTaskDescriptor& task, const
                 sum = w[0] * p[2] + w[1] * p[1] + w[2] * p[0] + w[3] * x;
                 result = (sum + x) / __uint_as_float(0x400f1bbdu);
             }
+            if (rows_form) {
+                // The ring after a block of this one row: its raw row in the ring row of its position, which is none of
+                // the 3 rows read above (MK_CONV_RING > 3). Only this thread reads and writes these channels of this ring.
+                __stcg(row_state + (row_position & (MK_CONV_RING - 1)) * PR_KV_WIDTH + channel, x);
+            }
         }
         const float total = pr_head_sum(result * result, slot);
         if (valid) {
             const float f = key ? fminf(PR_QK_CLIP / (sqrtf(total) + 1e-6f), 1.0f)
                                 : 1.0f / sqrtf(total / static_cast<float>(PR_HEAD_DIM) + PR_EPS);
             // The row of the head in the plane of the cache: the layout of `cache_layout.cuh`, in the format of the task.
-            const uint32_t row = cache_row_of(task.pos0 + r, !full, task.layer);
-            cache_store(task.flags, out, head, row, task.layer, worker_id() & (PR_HEAD_DIM - 1), result * f);
+            const uint32_t row = cache_row_of(row_position, !full, row_plane_rows);
+            cache_store(task.flags, row_out, head, row, row_plane_rows, worker_id() & (PR_HEAD_DIM - 1), result * f);
         }
     }
     worker_sync();
-    // The conv state after the block: the last 3 of the three old rows and the raw rows.
-    if (rsel == 0) {
-        for (uint32_t j = 0; j < 3; ++j) {
-            const uint32_t index = rows + j;
-            const float v = index < 3 ? (index == 0 ? s0 : (index == 1 ? s1 : s2))
-                                      : __ldcg(raw + static_cast<uint64_t>(index - 3) * PR_KV_WIDTH + channel);
-            state[j * PR_KV_WIDTH + channel] = v;
-        }
+    // The conv ring after the block: the raw rows of the last `min(rows, MK_CONV_RING)` positions, each in the row of its
+    // position. The reads of the ring rows above are done: each worker read its rows before the barrier. The rows form
+    // has written the ring row of each row in the loop above.
+    static_assert(MK_WORKERS == 2 * PR_HEAD_DIM, "two workers for each channel of a head: rsel is 0 or 1");
+    for (uint32_t r = (rows > MK_CONV_RING ? rows - MK_CONV_RING : 0) + rsel; !rows_form && r < rows; r += 2) {
+        __stcg(state + ((pos0 + r) & (MK_CONV_RING - 1)) * PR_KV_WIDTH + channel,
+               __ldcg(raw + static_cast<uint64_t>(r) * PR_KV_WIDTH + channel));
     }
     worker_sync();
+}
+
+// The flag of the rows form that the cubin accepts: the block cubins have none, and a task with it traps there.
+#ifdef MK_BLOCK
+__device__ __forceinline__ uint32_t pr_rows_flag() { return 0u; }
+#else
+__device__ __forceinline__ uint32_t pr_rows_flag() { return FLAG_ROWS; }
+#endif
+
+// The checks of the table of rows: the live count equals the rows of the task, and each row has the pointers and the
+// plane that the op writes, and a position inside the plane of a full layer.
+__device__ __forceinline__ void pr_check_rows(const MkTaskDescriptor& task, const MkTaskTable* table, bool full) {
+    const uint64_t address = table->ptr[MK_PROJ_TABLE_ROWS];
+    if (address == 0 || (address & 15) != 0) {
+        __trap();
+    }
+    const MkRowTable* rt = pr_row_table(table);
+    if (rt->rows != task.rows || rt->positions == 0 || (rt->positions & 3) != 0) {
+        __trap();
+    }
+#pragma unroll 1
+    for (uint32_t r = 0; r < task.rows; ++r) {
+        const MkRowEntry& entry = rt->entries[r];
+        const uint32_t position = pr_position(task, table, r);
+        if (entry.conv == 0 || (entry.conv & 15) != 0 || entry.k_plane == 0 || (entry.k_plane & 15) != 0 ||
+            entry.v_plane == 0 || (entry.v_plane & 15) != 0 || entry.plane_rows == 0 || entry.plane_rows % 64 != 0 ||
+            (full && position >= entry.plane_rows)) {
+            __trap();
+        }
+        // Two rows on one slot would race on its state and its planes.
+#pragma unroll 1
+        for (uint32_t q = 0; q < r; ++q) {
+            if (rt->entries[q].conv == entry.conv || rt->entries[q].k_plane == entry.k_plane ||
+                rt->entries[q].v_plane == entry.v_plane) {
+                __trap();
+            }
+        }
+    }
 }
 
 // The checks of the task. Every field that the op reads is checked, and the op traps when one is wrong.
 __device__ __forceinline__ void pr_check(const MkTaskDescriptor& task, const MkTaskTable* table) {
     const bool full = (task.flags & FLAG_FULL_LAYER) != 0;
+    const bool rows_form = pr_rows_form(task);
     const uint32_t rows = task.rows;
     const uint32_t tiles = task.n / MM_TILE;
     const uint64_t scratch_floats = static_cast<uint64_t>(tiles) + PR_HEAD_COUNTERS +
@@ -265,9 +364,11 @@ __device__ __forceinline__ void pr_check(const MkTaskDescriptor& task, const MkT
                                     2 * static_cast<uint64_t>(rows) * PR_TAPS;
     if (worker_count() != MK_WORKERS || table == nullptr || rows == 0 || rows > MM_MAX_ROWS || task.kt != 768 ||
         task.k != 2304 || task.group_items != 3 || tiles != pr_tiles(full).end || task.items != tiles * 3 ||
-        task.item_bytes != MM_TILE * 768 * 2 || dynamic_smem_bytes() < MM_SMEM_BYTES ||
-        (task.flags & ~(FLAG_NORM | FLAG_FULL_LAYER | FLAG_F32 | FLAG_BF16)) != 0 || !cache_flags_ok(task.flags) ||
-        task.layer == 0 || task.layer % 64 != 0 || (full ? task.pos0 + rows > task.layer : rows > task.layer) ||
+        task.item_bytes != mm_item_bytes(768) || !mm_dense_shape_ok(768, task.a) ||
+        !mm_dense_shape_ok(768, table->ptr[MK_PROJ_TABLE_X_K]) || !mm_dense_shape_ok(768, table->ptr[MK_PROJ_TABLE_X_V]) || dynamic_smem_bytes() < MM_SMEM_BYTES ||
+        (task.flags & ~(FLAG_NORM | FLAG_FULL_LAYER | FLAG_F32 | FLAG_BF16 | pr_rows_flag())) != 0 || !cache_flags_ok(task.flags) ||
+        task.layer == 0 || task.layer % 64 != 0 ||
+        (rows_form ? (task.pos0 != 0 || rows > MK_ROW_TABLE_MAX_ROWS) : (full ? task.pos0 + rows > task.layer : rows > task.layer)) ||
         (table->ptr[MK_PROJ_TABLE_K_OUT] & 15) != 0 || (table->ptr[MK_PROJ_TABLE_V_OUT] & 15) != 0 || (task.flags & FLAG_NORM) == 0 || (task.a & 7) != 0 ||
         (task.b & 15) != 0 || (task.c & 3) != 0 || (task.e & 3) != 0 || (task.f & 3) != 0 || task.a == 0 ||
         task.c == 0 || task.e == 0 || task.f == 0 || scratch_floats > task.scale_bytes) {
@@ -282,6 +383,9 @@ __device__ __forceinline__ void pr_check(const MkTaskDescriptor& task, const MkT
         if (p == 0 || (is_row && (p & 7) != 0) || (p & 3) != 0) {
             __trap();
         }
+    }
+    if (rows_form) {
+        pr_check_rows(task, table, full);
     }
 }
 
@@ -336,7 +440,7 @@ __device__ __forceinline__ void pr_merge(const MkTaskDescriptor& task, const MkT
             const float f = fminf(PR_REL_CLIP / (sqrtf(total) + 1e-6f), 1.0f);
             v = v * f;
             if (full) {
-                v = v * pr_log_scale(task.pos0 + static_cast<uint32_t>(row));
+                v = v * pr_log_scale(pr_position(task, table, valid ? static_cast<uint32_t>(row) : 0u));
             }
             if (valid) {
                 rel_out[row * PR_REL_WIDTH + head * 16 + col] = v;

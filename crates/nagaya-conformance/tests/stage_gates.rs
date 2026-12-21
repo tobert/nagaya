@@ -6,7 +6,8 @@ use nagaya_abi::{
     Seal, SealError, Segment, SlotLimit, Slots, StageHandle, StageOut, Stages, State, Tap, WriteResult,
 };
 use nagaya_conformance::{
-    Outcome, feed_rule_bits, quantum_same_boundaries, run_all, segments_exact_bits, stage_path_bits,
+    Outcome, decode_rows_alone_bits, feed_rule_bits, quantum_same_boundaries, run_all, segments_exact_bits,
+    stage_path_bits,
 };
 
 fn slots() -> Vec<SlotLimit> {
@@ -298,4 +299,35 @@ fn feed_rule_bits_restores_through_the_store_and_checks_fits() {
         refuse_fits: true,
     };
     assert_fail(feed_rule_bits(&mut make), "fits refused");
+}
+
+/// The gate of `decode_rows_alone` (engine-abi D11 rule 8): a fake that keeps the bits of each decode row of a shared
+/// pass passes; a fake that declares the rule and keeps the pass count fails; an engine that does not declare it gets
+/// not applicable.
+#[test]
+fn the_gate_of_decode_rows_alone_passes_a_true_declaration_and_fails_a_false_one() {
+    let mut keeps = || FakeFeed::new(4, slots()).with_vocab(32).with_decode_rows_alone();
+    assert_eq!(decode_rows_alone_bits(&mut keeps), Outcome::Pass);
+    let mut false_claim = || {
+        FakeFeed::new(4, slots())
+            .with_vocab(32)
+            .declares_decode_rows_alone_falsely()
+    };
+    assert_fail(
+        decode_rows_alone_bits(&mut false_claim),
+        "of a pass of 2 decode rows: output logits",
+    );
+    assert!(matches!(
+        decode_rows_alone_bits(&mut || FakeFeed::new(4, slots()).with_vocab(32)),
+        Outcome::NotApplicable(_)
+    ));
+    assert!(matches!(
+        decode_rows_alone_bits(&mut FakeAlways::new),
+        Outcome::NotApplicable(_)
+    ));
+    // The whole suite passes the fake that keeps its bits, and the gate runs in it.
+    let suite = run_all(&mut keeps);
+    assert!(suite.passed(), "{suite}");
+    let gate = suite.gates.iter().find(|g| g.name == "decode_rows_alone_bits").unwrap();
+    assert_eq!(gate.outcome, Outcome::Pass);
 }

@@ -38,9 +38,11 @@ ExecStartPre=/usr/bin/mkdir -p /srv/nagaya/store
 ExecStartPre=%h/src/nagaya/deploy/wait-address.sh 192.0.2.12 120
 ExecStart=%h/src/nagaya/target/release/nagaya
 # The engine exports no arena, so the unit sets no fd store. Each restart loads the weights again.
-# SIGTERM: the running quantum ends, then the park runs (10 s by default). A second signal ends it now.
+# SIGTERM: the running quantum ends, then the park runs (10 s by default). A second signal ends it now. A long pass
+# of the GB10 engine (a deep block or a deep batch) can run to its ceiling of 60 s first (spec 7.4): 60 + 5 + 10 s,
+# with room.
 KillSignal=SIGTERM
-TimeoutStopSec=60
+TimeoutStopSec=90
 # Spec 10.4. Exit 1 is a crash: start again, but not in a tight loop. Exit 3 is a refusal that repeats on every
 # start, so the unit stays down. Exit 4 is a planned restart after a profile swap (spec 3.3), and it always restarts.
 Restart=on-failure

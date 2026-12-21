@@ -28,7 +28,10 @@ fn staged() -> Limits {
     limits.parts[2].stage = 1;
     limits.segments_exact = false;
     limits.max_pass_inputs = 8;
-    limits.feed = Some(FeedRule { block: 4 });
+    limits.feed = Some(FeedRule {
+        block: 4,
+        decode_rows_alone: false,
+    });
     limits.residual_row_bytes = 16;
     limits.memory.mandatory.push(MandatoryTerm {
         name: RESIDUAL_TERM.to_owned(),
@@ -59,13 +62,20 @@ fn the_fake_and_a_staged_engine_keep_the_rules() {
 fn a_feed_rule_needs_a_block_that_a_pass_holds_and_no_exact_segments() {
     let mut limits = FakeAlways::new().limits();
     limits.segments_exact = false;
-    limits.feed = Some(FeedRule { block: 0 });
+    limits.feed = Some(FeedRule {
+        block: 0,
+        decode_rows_alone: false,
+    });
     refused(&limits, "feed block");
     limits.feed = Some(FeedRule {
         block: u64::from(limits.max_pass_inputs) + 1,
+        decode_rows_alone: false,
     });
     refused(&limits, "feed block");
-    limits.feed = Some(FeedRule { block: 4 });
+    limits.feed = Some(FeedRule {
+        block: 4,
+        decode_rows_alone: false,
+    });
     limits.check().unwrap();
     limits.segments_exact = true;
     refused(&limits, "segments_exact");

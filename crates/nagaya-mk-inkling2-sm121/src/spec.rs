@@ -7,10 +7,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use nagaya_abi::{
-    BitClass, BitSetting, Capability, ChainLimits, CyclesLimit, Determinism, Dtype, FeedRule, Inputs, Kind, Lifetime,
-    Limits, MandatoryTerm, MemoryLimits, PartKind, PartLimits, SlotLimit, Tier,
+    BitClass, BitSetting, Capability, ChainLimits, CyclesLimit, Determinism, DraftLimits, Dtype, FeedRule, Inputs,
+    Kind, Lifetime, Limits, MandatoryTerm, MemoryLimits, PartKind, PartLimits, SlotLimit, Tier,
 };
-use nagaya_mk_cuda::attn::{AttnShape, CacheFormat, plane_bytes, sliding_ring_rows};
+use nagaya_mk_cuda::attn::{AttnShape, CacheFormat, DECODE_MAX_CHUNKS, plane_bytes, sliding_ring_rows};
 use nagaya_mk_cuda::protocol::{ATTN_CHUNK_KEYS, ATTN_SPLIT_ROWS, NUM_EXPERTS, NUM_SCOREBOARD_EVENTS, RING_DEV_BYTES};
 use nagaya_mk_cuda::safetensors::{SafeTensorsHeader, TensorMeta};
 
@@ -60,10 +60,19 @@ pub const INTERMEDIATE: usize = 1152;
 /// The rows of the ring of a sliding state: the window and the longest block, rounded up to a chunk of the attention.
 /// The projection writes a new row over the row that is one ring older, so the ring has no spill.
 pub const RING_ROWS: usize = sliding_ring_rows(WINDOW, MAX_BLOCK);
+/// The rows of a plane of a sliding state: the ring of `RING_ROWS` and a spare chunk, so that the rows of a block that
+/// a rewind takes back (`rewind::MAX_REWIND`) overwrite no row of the exported `RING_ROWS`. A
+/// chunk of the attention never crosses the end of a ring, so the spare is a whole chunk of 256 rows: 1,792 rows.
+pub const RING_ALLOC: usize = sliding_ring_rows(WINDOW, MAX_BLOCK + 8);
+/// The rows of the ring of each conv stream of a run. The raw row of position `p` lives in row `p % CONV_RING`
+/// (`rewind::conv_ring_row`), so a rewind needs no save of the conv state.
+pub const CONV_RING: usize = nagaya_mk_cuda::protocol::CONV_RING;
 /// The format of the cache when the config names none. An f32 cache is the oracle form (`CacheFormat`).
 pub const DEFAULT_CACHE: CacheFormat = CacheFormat::F32;
 pub const MAX_QUANTUM_MS: u32 = 5_000;
-pub const MAX_SEGMENTS: u32 = 1;
+/// The most segments of a pass: a block of one segment, or a batch of up to 8 decode rows (`pass::batch::MAX_BATCH_ROWS`),
+/// one on each slot. A config of fewer rows than 8 caps the batch at `max_block`.
+pub const MAX_SEGMENTS: u32 = 8;
 pub const MAX_LOGIT_ROWS: usize = 16;
 pub const LATENT_TOKEN: u32 = 199_999;
 
@@ -99,7 +108,7 @@ pub fn plane_rows(seq: usize, s: usize) -> usize {
     if is_full(state_layer(s)) {
         seq.next_multiple_of(ATTN_CHUNK_KEYS)
     } else {
-        RING_ROWS
+        RING_ALLOC
     }
 }
 
@@ -112,7 +121,7 @@ pub fn rounded(bytes: usize) -> usize {
 /// is always f32.
 pub fn slot_bytes(seq: usize, extra: usize, format: CacheFormat) -> u64 {
     (0..LAYERS + extra)
-        .map(|s| (rounded(plane_bytes(plane_rows(seq, s), format) * 2) + rounded(CONV_ROWS * CONV_ROW * 4)) as u64)
+        .map(|s| (rounded(plane_bytes(plane_rows(seq, s), format) * 2) + rounded(CONV_RING * CONV_ROW * 4)) as u64)
         .sum()
 }
 
@@ -128,9 +137,37 @@ pub fn attn_scratch_bytes(max_seq: usize, max_block: usize) -> u64 {
         return 0;
     }
     let plane = max_seq.next_multiple_of(ATTN_CHUNK_KEYS);
-    let shape = AttnShape::new(rows, max_seq - rows, 0, plane, CacheFormat::F32)
-        .expect("a block of the split mode fits a full run of the longest slot");
-    (shape.scratch_floats() as u64).saturating_mul(4)
+    let floats = |pos0: usize| {
+        AttnShape::new(rows, pos0, 0, plane, CacheFormat::F32)
+            .expect("a block of the split mode fits a full run of the longest slot")
+            .scratch_floats()
+    };
+    // A block of 2 or more rows has chunks of 256 keys, so its last position has the most chunks. A decode row of a
+    // full run widens its chunk by 256 keys every `DECODE_MAX_CHUNKS` chunks, so its count of chunks is a sawtooth in
+    // the position: the most (`DECODE_MAX_CHUNKS`) is at the top of the first band, and the last position of a longer
+    // slot can have fewer. A sliding row has at most the chunks of a full row at the same position.
+    let band_top = (DECODE_MAX_CHUNKS * ATTN_CHUNK_KEYS).min(max_seq) - 1;
+    let most = if rows == 1 {
+        floats(max_seq - 1).max(floats(band_top))
+    } else {
+        floats(max_seq - rows)
+    };
+    (most as u64).saturating_mul(4)
+}
+
+/// The bytes of the region of the attention in the scratch of a pass of up to `max_rows` rows in slots of up to
+/// `max_seq` positions: the scratch of a block, then one region of a task of 1 row for each row of a batch or of a
+/// verify block (at most `MAX_BATCH_ROWS`), each 256-byte aligned. `pass::layout::ScratchLayout` and the `work` of the
+/// limits both take it, so the memory that the limits declare is the memory that the pass takes.
+///
+/// The parts do not overlap. A block of 2 to 16 rows writes partials from the start of the region, and a task of 1 row
+/// keeps its merge counters at the start of its own region. The counters start at 0, and only their merger sets them
+/// back, so a partial that a block left in them would stop the merge of the row (found 2026-11-30, gb10-b2).
+pub fn attn_region_bytes(max_seq: usize, max_rows: usize) -> u64 {
+    let align = crate::pass::layout::ALIGN as u64;
+    let batch_rows = max_rows.min(crate::pass::batch::MAX_BATCH_ROWS) as u64;
+    let row = attn_scratch_bytes(max_seq, 1).next_multiple_of(align);
+    attn_scratch_bytes(max_seq, max_rows).next_multiple_of(align) + batch_rows * row
 }
 
 /// Supported Inkling 2 model variants.
@@ -246,6 +283,26 @@ pub fn parse_cache(name: &str) -> Result<CacheFormat, String> {
         .ok_or_else(|| format!("cache is `{name}`; it must be `f32`, `bf16` or `e4m3`"))
 }
 
+/// The default dense weight format: `bf16`.
+pub const DEFAULT_DENSE: nagaya_mk_cuda::repack::DenseFormat = nagaya_mk_cuda::repack::DenseFormat::Bf16;
+
+/// The name of a dense weight format in the config and in the identity: `bf16` or `mxfp8`.
+pub fn dense_name(format: nagaya_mk_cuda::repack::DenseFormat) -> &'static str {
+    match format {
+        nagaya_mk_cuda::repack::DenseFormat::Bf16 => "bf16",
+        nagaya_mk_cuda::repack::DenseFormat::Mxfp8 => "mxfp8",
+    }
+}
+
+/// The dense weight format that `name` names.
+pub fn parse_dense(name: &str) -> Result<nagaya_mk_cuda::repack::DenseFormat, String> {
+    use nagaya_mk_cuda::repack::DenseFormat;
+    [DenseFormat::Bf16, DenseFormat::Mxfp8]
+        .into_iter()
+        .find(|&format| dense_name(format) == name)
+        .ok_or_else(|| format!("dense is `{name}`; it must be `bf16` or `mxfp8`"))
+}
+
 /// Configuration for one `mk-inkling2-sm121` engine instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -255,9 +312,123 @@ pub struct Config {
     pub extra_runs: usize,
     /// The format of the values in the cache. It defines the reference bits, and it selects the cubin.
     pub cache: CacheFormat,
+    /// The format of the dense weights (`J`, `wo`, `head`). Defaults to `Bf16`.
+    pub dense: nagaya_mk_cuda::repack::DenseFormat,
+    /// Export the taps of the draft head: the pass copies 4 feature rows for each position at 3 cycles, and the plan counts
+    /// their region in the `work` term (`tap_bytes`). It moves no bit of a row, so it is not in the identity.
+    /// Decided 2026-11-30: these rows are internal to the engine, not ABI lab taps (`Limits.taps` stays empty;
+    /// docs/engine-abi.md, "The features of a drafter are not taps"), because the engine reads them itself per block row.
+    pub taps: bool,
+    /// The folder of the DFlash2 drafter (`incoai/Inkling-2-Mini-DFlash2`, the engine key `drafter`; DFlash2 design
+    /// 6.4). With it the engine loads the drafter, turns the taps on, declares `drafts` (`draft_limits`), and the plan
+    /// gains the term `drafter` (`drafter_bytes`). It moves no bit of a row, so it is not in the identity numbers; the
+    /// identity's `build` names it (`identity_build`; design 6.2).
+    pub drafter: Option<PathBuf>,
+}
+
+/// The most drafts of one call of `draft`: the drafter's block of 8 rows is the anchor and 7 masks (DFlash2 design
+/// 4.1). A verify pass of `DRAFT_MAX_K + 1` rows is the largest block in decode order (`Pass::run_verify`).
+pub const DRAFT_MAX_K: u32 = 7;
+
+/// The cost of a verify pass of 1 to 8 rows in decode order (`Segment::decode_rows`), every logit row read, in steps of
+/// 1 row of the same engine (taps on). **Measured** 2026-12-01 (stage f, `tests/cuda_verify_cost.rs`, the `e4m3` cache,
+/// `bf16` dense weights, 3 cycles, PG-19 text, medians of 9 calls through `Engine::pass` with the readback) at 4K
+/// positions, the depth class of the gate's 4K runs (whose texts reach under 1,400 positions; `docs/gb10-research.md`
+/// D1b). At depth a row costs more, since each row of a
+/// decode-order pass reads the keys again: 2.46 at 8 rows at 32K and 3.57 at 128K. The job takes one table, so `K` is
+/// a little too long at depth.
+pub const DRAFT_BLOCK_COST: [f32; 8] = [1.0, 1.294, 1.464, 1.640, 1.820, 1.929, 2.027, 2.159];
+
+/// The cost of one call of `draft`, in steps of 1 row of the same engine. **Measured** 2026-12-01 (stage f,
+/// `tests/cuda_verify_cost.rs`, as `DRAFT_BLOCK_COST`): 10.2 ms with a fused commit of the rows of the last verify pass
+/// (1 to 8), 0.353 steps of 28.85 ms at 4K. The drafter's time is flat with depth (10.2 to 10.3 ms to 128K), so it
+/// falls to 0.31 steps at 32K and 0.25 at 128K. Stage c3 read 0.330 against the step of a `Pass` with no engine around it.
+pub const DRAFT_COST: f32 = 0.353;
+
+/// The drafts of the engine with a drafter (engine-abi "Drafts"; DFlash2 design 6.1): 7 a call, at 3 cycles (the taps
+/// are visits 5, 23 and 41 of a 3-pass model), and each row of a verify pass with the bits of its decode step
+/// (`rows_exact`; decided 2026-11-30, gates `tests/cuda_pass_verify.rs` and `tests/cuda_engine_drafts.rs`).
+pub fn draft_limits() -> DraftLimits {
+    DraftLimits {
+        max_k: DRAFT_MAX_K,
+        cycles: vec![TAP_CYCLES as u8],
+        block_cost: DRAFT_BLOCK_COST.to_vec(),
+        draft_cost: DRAFT_COST,
+        rows_exact: true,
+    }
+}
+
+/// The bytes of the region of the taps for blocks of `max_rows` rows: 4 planes of rows of `f32`, then the row factors of
+/// the output row.
+pub const fn tap_bytes(max_rows: usize) -> usize {
+    4 * max_rows * HIDDEN * 4 + max_rows * 4
+}
+
+/// The byte offset of the tap `plane` (0 to 2: the visits of `TAP_VISITS`; 3: the output row `F`) in the region. A plane
+/// holds `max_rows` rows, so an offset does not depend on the rows of a call.
+pub const fn tap_plane_offset(plane: usize, max_rows: usize) -> usize {
+    plane * max_rows * HIDDEN * 4
+}
+
+/// The byte offset of the row factors of the output row, after the 4 planes.
+pub const fn tap_rf_offset(max_rows: usize) -> usize {
+    tap_plane_offset(4, max_rows)
+}
+
+/// The runs whose input row is a tap at 3 cycles: the visits 5, 23 and 41 of the model (the inputs of the layers 5, 11
+/// and 17 of the passes 0, 1 and 2). The tap is the working row that the run before it wrote.
+pub const TAP_VISITS: [usize; 3] = [5, 23, 41];
+
+/// The cycles that the taps serve: the visits above are those of a model that runs 3 passes.
+pub const TAP_CYCLES: usize = 3;
+
+/// What the last call of a pass was, for a read of its taps: its rows, its cycles, and whether the taps were on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TapCall {
+    pub rows: usize,
+    pub cycles: usize,
+    pub taps_on: bool,
+}
+
+/// Check a read of the taps of `rows` rows against the last call (`None`: no call yet, or the last call failed). The
+/// region holds what the last exporting call wrote, so any other read would return stale or unwritten rows.
+pub fn check_tap_read(last: Option<TapCall>, rows: usize) -> Result<(), String> {
+    let Some(call) = last else {
+        return Err(
+            "no call exported taps: the pass has run no call since the open, or the last call failed. Run a \
+                    call at 3 cycles with the taps on, then read its rows"
+                .to_owned(),
+        );
+    };
+    if !call.taps_on {
+        return Err(
+            "the last call ran with the taps off, so the region holds no rows of it. Turn them on with \
+                    Pass::use_taps(true) and run the call again"
+                .to_owned(),
+        );
+    }
+    if call.cycles != TAP_CYCLES {
+        return Err(format!(
+            "the last call ran {} cycles, and the taps are written only at {TAP_CYCLES}. Run the call at {TAP_CYCLES} \
+             cycles",
+            call.cycles
+        ));
+    }
+    if call.rows != rows {
+        return Err(format!(
+            "the last call exported {} rows, and the read names {rows}. Read the rows of the last call",
+            call.rows
+        ));
+    }
+    Ok(())
 }
 
 impl Config {
+    /// True when the pass exports its taps: the key `taps`, or a drafter, which reads them.
+    pub fn taps_on(&self) -> bool {
+        self.taps || self.drafter.is_some()
+    }
+
     /// Validate all config values.
     pub fn check(&self) -> Result<(), String> {
         if self.max_block == 0 || self.max_block > MAX_BLOCK {
@@ -279,6 +450,23 @@ impl Config {
                 "extra_runs is {}; it must be 24, 36 or 48 (for 3, 4 or 5 cycles)",
                 self.extra_runs
             ));
+        }
+        if self.drafter.is_some() {
+            let rows = DRAFT_MAX_K as usize + 1;
+            if self.max_block < rows {
+                return Err(format!(
+                    "max_block is {}; with a drafter it must be at least {rows}, a verify pass of the anchor and \
+                     {DRAFT_MAX_K} drafts",
+                    self.max_block
+                ));
+            }
+            if self.dense != nagaya_mk_cuda::repack::DenseFormat::Bf16 {
+                return Err(
+                    "the drafter runs with bf16 dense weights only (its cubin reads bf16 items); set `dense` to bf16, \
+                     or remove `drafter`"
+                        .to_owned(),
+                );
+            }
         }
         Ok(())
     }
@@ -429,25 +617,47 @@ pub fn cycles_limit(extra_runs: usize) -> CyclesLimit {
     }
 }
 
+/// The device bytes of the drafter of `config` (the plan's `drafter` term), or `None` with no drafter: its weights,
+/// a context ring for each slot, and its work for blocks of `max_block` rows (`drafter::memory`).
+pub fn drafter_bytes(config: &Config) -> Option<crate::drafter::memory::DrafterBytes> {
+    config
+        .drafter
+        .as_ref()
+        .map(|_| crate::drafter::memory::DrafterBytes::of(config.slots.len(), config.max_block))
+}
+
 /// Build `Limits` from `config` and measured weight byte sizes.
 pub fn limits(config: &Config, llm_weights: u64) -> Limits {
     let ring_bytes = (NUM_SCOREBOARD_EVENTS * 4 + RING_DEV_BYTES) as u64;
     let block_work = (config.max_block * BLOCK_WORK_FLOATS_PER_TOKEN * 4) as u64;
-    let work = block_work + attn_scratch_bytes(config.max_seq(), config.max_block) + ring_bytes;
-    let pinned = (RING_DEV_BYTES + 256 * 24 + STAGING_BYTES) as u64;
+    let taps = if config.taps_on() {
+        tap_bytes(config.max_block) as u64
+    } else {
+        0
+    };
+    let work = block_work + attn_region_bytes(config.max_seq(), config.max_block) + ring_bytes + taps;
+    let drafter = drafter_bytes(config);
+    // The drafter's ring keeps a pinned host copy of its descriptors, as the trunk's ring does.
+    let pinned = (RING_DEV_BYTES + 256 * 24 + STAGING_BYTES) as u64
+        + drafter.map_or(0, |_| crate::drafter::memory::PINNED_BYTES);
+    let mut capabilities = vec![
+        Capability::Parts,
+        Capability::Slots,
+        Capability::Coverage,
+        Capability::Close,
+        Capability::Cycles,
+    ];
+    let drafts = config.drafter.is_some().then(draft_limits);
+    if drafts.is_some() {
+        capabilities.push(Capability::Drafts);
+    }
     Limits {
-        capabilities: vec![
-            Capability::Parts,
-            Capability::Slots,
-            Capability::Coverage,
-            Capability::Close,
-            Capability::Cycles,
-        ],
+        capabilities,
         parts: parts(config.extra_runs, config.cache),
         inputs: Inputs::Tokens,
         devices: vec![0],
         stages: Vec::new(),
-        max_segments: MAX_SEGMENTS,
+        max_segments: MAX_SEGMENTS.min(config.max_block as u32),
         max_pass_inputs: config.max_block as u32,
         max_logit_rows: MAX_LOGIT_ROWS as u32,
         slots: slot_limits(&config.seqs(), config.extra_runs, config.cache),
@@ -457,12 +667,16 @@ pub fn limits(config: &Config, llm_weights: u64) -> Limits {
             std::num::NonZeroU32::new(crate::bound::MAX_LONG_QUANTUM_MS).expect("the ceiling is not 0"),
         ),
         memory: MemoryLimits {
-            mandatory: vec![
+            mandatory: [
                 term("weights", Tier::Device(0), llm_weights),
                 term("kv", Tier::Device(0), config.slots_bytes()),
                 term("work", Tier::Device(0), work),
                 term("pinned", Tier::Host, pinned),
-            ],
+            ]
+            .into_iter()
+            // The drafter's weights, its context rings and its work (DFlash2 design 6.3), in one term.
+            .chain(drafter.map(|d| term("drafter", Tier::Device(0), d.total())))
+            .collect(),
             elastic: Vec::new(),
         },
         chain: ChainLimits {
@@ -476,17 +690,21 @@ pub fn limits(config: &Config, llm_weights: u64) -> Limits {
         checkpoint_grain: None,
         residual_row_bytes: 0,
         control: None,
+        // The rows of a batch keep the bits of their pass alone (`tests/cuda_pass_batch.rs`; engine-abi, the GB10
+        // binding, "A batch of decode rows").
         feed: Some(FeedRule {
             block: config.max_block as u64,
+            decode_rows_alone: true,
         }),
         layer_loops: None,
         cycles: Some(cycles_limit(config.extra_runs)),
+        drafts,
     }
 }
 
-/// The bit settings of the identity (D11 rule 3). The block and the cache format define the reference bits.
+/// The bit settings of the identity (D11 rule 3). The block, cache format, and dense format define the reference bits.
 pub fn bit_settings(config: &Config) -> Vec<BitSetting> {
-    vec![
+    let mut settings = vec![
         BitSetting {
             name: "feed.block".to_owned(),
             value: config.max_block.to_string(),
@@ -497,12 +715,24 @@ pub fn bit_settings(config: &Config) -> Vec<BitSetting> {
             value: cache_name(config.cache).to_owned(),
             class: BitClass::ReferenceDefining,
         },
-    ]
+    ];
+    if config.dense != nagaya_mk_cuda::repack::DenseFormat::Bf16 {
+        settings.push(BitSetting {
+            name: "dense".to_owned(),
+            value: dense_name(config.dense).to_owned(),
+            class: BitClass::ReferenceDefining,
+        });
+    }
+    settings
 }
 
 /// Plan `Limits` from `config.model_dir` without reading weight bytes (spec 2.4).
 pub fn plan(config: &Config) -> Result<Limits, String> {
     config.check()?;
+    // The drafter's config.json and the header of its weights (DFlash2 design 6.4), before the trunk's files.
+    if let Some(dir) = &config.drafter {
+        crate::drafter::config::check_folder(dir)?;
+    }
     let _model = Model::read(&config.model_dir)?;
     let gen_path = config.model_dir.join("generation_config.json");
     let gen_text =
@@ -523,13 +753,58 @@ pub fn plan(config: &Config) -> Result<Limits, String> {
     Ok(lim)
 }
 
+/// The `build` facts of the identity (spec 12.1): what runs that moves no bit of an output. With a drafter they name it:
+/// `drafter_digest`, the digest of its folder (`identity::drafter_digest`), `drafter_k_slices`, the K slice of each K
+/// of the drafter's matmuls (`K:slice`, a part of the order of their sums), `drafter_attn_chunk`, the keys of a chunk
+/// of its attention, and with the feature `cuda` `drafter_cubin_blake3`, the BLAKE3 of the drafter cubin (design 6.2). A drafter changes no bit of a row (`rows_exact`; DFlash2
+/// design 6.2), so it stays out of `numbers` and of the identity digest, and a change of the drafter keeps the store.
+/// With no drafter the map is empty.
+pub fn identity_build(drafter_digest: Option<&str>) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    if let Some(digest) = drafter_digest {
+        map.insert("drafter_digest".to_owned(), digest.to_owned());
+        let slices: Vec<String> = [
+            HIDDEN,
+            crate::drafter::config::HEADS * HEAD_DIM,
+            crate::drafter::config::INTERMEDIATE,
+        ]
+        .iter()
+        .map(|&k| {
+            let kt = nagaya_mk_cuda::repack::k_slice(k).expect("each K of the drafter has a slice (drafter c1)");
+            format!("{k}:{kt}")
+        })
+        .collect();
+        map.insert("drafter_k_slices".to_owned(), slices.join(","));
+        map.insert("drafter_attn_chunk".to_owned(), ATTN_CHUNK_KEYS.to_string());
+        #[cfg(feature = "cuda")]
+        map.insert(
+            "drafter_cubin_blake3".to_owned(),
+            blake3::hash(nagaya_mk_cuda::INKLING2_DRAFTER_CUBIN)
+                .to_hex()
+                .to_string(),
+        );
+    }
+    map
+}
+
 /// Identity `numbers` map for `mk-inkling2-sm121` (spec 12.1).
 pub fn identity_numbers(config: &Config) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     map.insert("quant".to_owned(), QUANT_MODE.to_owned());
     map.insert("max_block".to_owned(), config.max_block.to_string());
     map.insert("ring_rows".to_owned(), RING_ROWS.to_string());
+    map.insert(
+        "attn_decode_chunks".to_owned(),
+        nagaya_mk_cuda::attn::DECODE_MAX_CHUNKS.to_string(),
+    );
+    // The layout of the device state that a rewind needs: the conv ring and the rows of a sliding plane. The parts that
+    // a snapshot holds do not change (`STATE_LAYOUT`), and the kernels that use the conv ring change `cubin_blake3`.
+    map.insert("conv_ring".to_owned(), CONV_RING.to_string());
+    map.insert("ring_alloc".to_owned(), RING_ALLOC.to_string());
     map.insert("cache".to_owned(), cache_name(config.cache).to_owned());
+    if config.dense != nagaya_mk_cuda::repack::DenseFormat::Bf16 {
+        map.insert("dense".to_owned(), dense_name(config.dense).to_owned());
+    }
     map.insert("cycles".to_owned(), DEFAULT_CYCLES.to_string());
     map.insert("extra_runs".to_owned(), config.extra_runs.to_string());
     map.insert("state".to_owned(), STATE_LAYOUT.to_string());
@@ -538,11 +813,13 @@ pub fn identity_numbers(config: &Config) -> BTreeMap<String, String> {
         map.insert("nvcc".to_owned(), nagaya_mk_cuda::NVCC_VERSION.to_owned());
         map.insert(
             "cubin_blake3".to_owned(),
-            blake3::hash(config.cache.cubin()).to_hex().to_string(),
+            blake3::hash(config.cache.cubin_for(config.dense)).to_hex().to_string(),
         );
         map.insert(
             "block_cubin_blake3".to_owned(),
-            blake3::hash(config.cache.block_cubin()).to_hex().to_string(),
+            blake3::hash(config.cache.block_cubin_for(config.dense))
+                .to_hex()
+                .to_string(),
         );
     }
     map
@@ -559,7 +836,10 @@ mod tests {
             slots: vec![SLOT_TOKENS],
             max_block: DEFAULT_MAX_BLOCK,
             extra_runs: DEFAULT_EXTRA_RUNS,
+            taps: false,
+            drafter: None,
             cache: DEFAULT_CACHE,
+            dense: nagaya_mk_cuda::repack::DenseFormat::Bf16,
         };
         assert!(base.check().is_ok());
         assert!(
@@ -605,6 +885,8 @@ mod tests {
         assert!(
             Config {
                 extra_runs: 12,
+                taps: false,
+                drafter: None,
                 ..base.clone()
             }
             .check()
@@ -613,6 +895,8 @@ mod tests {
         assert!(
             Config {
                 extra_runs: 36,
+                taps: false,
+                drafter: None,
                 ..base.clone()
             }
             .check()
@@ -621,11 +905,11 @@ mod tests {
         assert!(Config { extra_runs: 48, ..base }.check().is_ok());
     }
 
-    /// The bytes of the conv part of one state: 3 rows of 6,656 `f32` values.
-    const CONV_BYTES: u64 = 3 * 6_656 * 4;
-    /// The bytes of the two planes of a sliding state: 1,536 rows of 1,024 values, for the keys and the values.
-    const SLIDING_F32: u64 = 2 * 1_536 * 1_024 * 4;
-    const SLIDING_E4M3: u64 = 2 * 1_536 * 1_024;
+    /// The bytes of the conv rings of one state on the device: 16 rows of 6,656 `f32` values.
+    const CONV_BYTES: u64 = 16 * 6_656 * 4;
+    /// The bytes of the two planes of a sliding state: 1,792 rows of 1,024 values, for the keys and the values.
+    const SLIDING_F32: u64 = 2 * 1_792 * 1_024 * 4;
+    const SLIDING_E4M3: u64 = 2 * 1_792 * 1_024;
 
     #[test]
     fn the_state_plan_holds_eight_full_and_forty_sliding_states() {
@@ -647,36 +931,36 @@ mod tests {
         assert_eq!(plane_rows(409_600, 5), 409_600);
         assert_eq!(
             plane_rows(409_600, 0),
-            1_536,
-            "a ring of the window and a block of 512, with no spill"
+            1_792,
+            "a ring of the window, a block of 512 and a rewind of 8, in whole chunks of 256"
         );
-        assert_eq!(plane_rows(409_600, 24), 1_536, "state 24 is layer 6, a sliding layer");
+        assert_eq!(plane_rows(409_600, 24), 1_792, "state 24 is layer 6, a sliding layer");
         assert_eq!(plane_rows(1_000, 5), 1_024, "a full state rounds up to a chunk of 256");
         assert_eq!(plane_rows(409_600, 29), 409_600, "state 29 is layer 11, a full layer");
     }
 
     #[test]
     fn slot_bytes_are_exact_for_each_length_and_format() {
-        // Each full state holds two planes of `seq` rows of 1,024 values, and each sliding state two planes of 1,536
+        // Each full state holds two planes of `seq` rows of 1,024 values, and each sliding state two planes of 1,792
         // rows. A value is 4 bytes in an f32 cache and 1 byte in an e4m3 cache. Rows are 64-byte multiples.
         let formula =
             |seq: u64, per_value: u64, sliding: u64| 8 * (2 * seq * 1_024 * per_value) + 40 * sliding + 48 * CONV_BYTES;
-        assert_eq!(SLIDING_F32, 12_582_912);
-        assert_eq!(SLIDING_E4M3, 3_145_728);
-        assert_eq!(CONV_BYTES, 79_872);
+        assert_eq!(SLIDING_F32, 14_680_064);
+        assert_eq!(SLIDING_E4M3, 3_670_016);
+        assert_eq!(CONV_BYTES, 425_984);
         let f32_ = CacheFormat::F32;
         let e4m3 = CacheFormat::E4m3;
-        assert_eq!(slot_bytes(32_768, 24, f32_), 2_654_633_984);
-        assert_eq!(slot_bytes(409_600, 24, f32_), 27_350_695_936);
-        assert_eq!(slot_bytes(524_288, 24, f32_), 34_866_888_704);
-        assert_eq!(slot_bytes(32_768, 24, e4m3), 666_533_888);
-        assert_eq!(slot_bytes(409_600, 24, e4m3), 6_840_549_376);
-        assert_eq!(slot_bytes(524_288, 24, e4m3), 8_719_597_568);
+        assert_eq!(slot_bytes(32_768, 24, f32_), 2_755_133_440);
+        assert_eq!(slot_bytes(409_600, 24, f32_), 27_451_195_392);
+        assert_eq!(slot_bytes(524_288, 24, f32_), 34_967_388_160);
+        assert_eq!(slot_bytes(32_768, 24, e4m3), 704_118_784);
+        assert_eq!(slot_bytes(409_600, 24, e4m3), 6_878_134_272);
+        assert_eq!(slot_bytes(524_288, 24, e4m3), 8_757_182_464);
         // A bf16 cache has 2 bytes for each value: between the f32 and the e4m3 cache. Proposed.
         let bf16 = CacheFormat::Bf16;
-        assert_eq!(slot_bytes(32_768, 24, bf16), 1_329_233_920);
-        assert_eq!(slot_bytes(409_600, 24, bf16), 13_677_264_896);
-        assert_eq!(slot_bytes(524_288, 24, bf16), 17_435_361_280);
+        assert_eq!(slot_bytes(32_768, 24, bf16), 1_387_790_336);
+        assert_eq!(slot_bytes(409_600, 24, bf16), 13_735_821_312);
+        assert_eq!(slot_bytes(524_288, 24, bf16), 17_493_917_696);
         for seq in [32_768u64, 409_600, 524_288] {
             assert_eq!(slot_bytes(seq as usize, 24, bf16), formula(seq, 2, 2 * SLIDING_E4M3));
             assert_eq!(slot_bytes(seq as usize, 24, f32_), formula(seq, 4, SLIDING_F32));
@@ -693,6 +977,92 @@ mod tests {
         );
     }
 
+    /// The positions where a decode row of a full run has the most chunks: the top of each band of the widened chunk
+    /// (12,288 * j - 1), and the last position of the slot.
+    fn band_tops(seq: usize) -> Vec<usize> {
+        let band = nagaya_mk_cuda::attn::DECODE_MAX_CHUNKS * ATTN_CHUNK_KEYS;
+        (1..=seq / band).map(|j| band * j - 1).chain([seq - 1]).collect()
+    }
+
+    #[test]
+    fn the_scratch_of_a_decode_row_holds_the_most_chunks_at_any_position_of_the_slot() {
+        // Review of step 12: the chunk of a decode row of a full run widens by 256 keys every 12,288 * m positions, so
+        // the count of chunks is a sawtooth in the position, with 48 at the top of each band and fewer just past it.
+        for seq in [
+            1,
+            100,
+            4_096,
+            12_288,
+            12_289,
+            16_384,
+            65_536,
+            131_072,
+            262_144,
+            MAX_SLOT_TOKENS,
+        ] {
+            let bound = attn_scratch_bytes(seq, 1);
+            let plane = seq.next_multiple_of(ATTN_CHUNK_KEYS);
+            for p in band_tops(seq) {
+                let full = AttnShape::new(1, p, 0, plane, CacheFormat::F32).unwrap();
+                // A sliding plane holds `RING_ALLOC` rows on the device (the ring and the spare of a rewind).
+                let sliding = AttnShape::new(1, p, WINDOW, RING_ALLOC, CacheFormat::F32).unwrap();
+                for (what, shape) in [("full", full), ("sliding", sliding)] {
+                    assert!(
+                        (shape.scratch_floats() * 4) as u64 <= bound,
+                        "slot of {seq}: a {what} row at {p} needs {} bytes, the bound is {bound}",
+                        shape.scratch_floats() * 4
+                    );
+                }
+            }
+        }
+        // Past the first band the bound is 48 chunks, and a row at 12,287 uses all of it.
+        assert_eq!(attn_scratch_bytes(131_072, 1), (24 + 8 * 48 * 16 * 132) * 4);
+        assert_eq!(attn_scratch_bytes(16_384, 1), (24 + 8 * 48 * 16 * 132) * 4);
+        assert_eq!(attn_scratch_bytes(4_096, 1), (24 + 8 * 16 * 16 * 132) * 4);
+    }
+
+    #[test]
+    fn the_attention_region_holds_a_block_then_a_batch_of_decode_rows() {
+        // The scratch of a block, then the regions of the rows: the two do not overlap.
+        let row = (attn_scratch_bytes(131_072, 1)).next_multiple_of(256);
+        let block = |rows: usize| attn_scratch_bytes(131_072, rows).next_multiple_of(256);
+        assert_eq!(attn_region_bytes(131_072, 1), block(1) + row);
+        assert_eq!(attn_region_bytes(131_072, 4), block(4) + 4 * row);
+        assert_eq!(attn_region_bytes(131_072, 8), block(8) + 8 * row);
+        // More rows than a batch: the batch term stays at 8 rows.
+        assert_eq!(attn_region_bytes(131_072, 512), block(512) + 8 * row);
+        assert_eq!(attn_region_bytes(0, 4), 0);
+    }
+
+    /// The switch of the batch (milestone 37 step 12): a pass holds up to 8 decode rows, and the rows keep the bits of
+    /// their pass alone (`tests/cuda_pass_batch.rs`), so the feed rule declares `decode_rows_alone`.
+    #[test]
+    fn the_limits_declare_a_batch_of_8_decode_rows_that_keep_their_bits() {
+        let mut cfg = config_of(CacheFormat::F32);
+        let lim = limits(&cfg, 1_000);
+        assert_eq!(lim.max_segments, 8);
+        assert_eq!(MAX_SEGMENTS as usize, crate::pass::batch::MAX_BATCH_ROWS);
+        let feed = lim.feed.unwrap();
+        assert_eq!((feed.block, feed.decode_rows_alone), (256, true));
+        // A block of fewer rows than a batch caps the batch: the arena holds `max_block` rows.
+        cfg.max_block = 4;
+        assert_eq!(limits(&cfg, 1_000).max_segments, 4);
+        lim.check().unwrap();
+    }
+
+    #[test]
+    fn the_work_holds_the_attention_region_of_a_batch() {
+        // In short slots the regions of 4 decode rows are larger than the scratch of a block of 4 rows.
+        let mut cfg = config_of(CacheFormat::F32);
+        cfg.max_block = 4;
+        cfg.slots = vec![4_096, 4_096];
+        let lim = limits(&cfg, 1_000);
+        let work = lim.memory.mandatory[2].bytes;
+        let ring = (NUM_SCOREBOARD_EVENTS * 4 + RING_DEV_BYTES) as u64;
+        assert_eq!(work, 4 * 65_536 * 4 + attn_region_bytes(4_096, 4) + ring);
+        assert!(attn_region_bytes(4_096, 4) > attn_scratch_bytes(4_096, 4));
+    }
+
     #[test]
     fn attention_scratch_is_the_partials_of_the_split_mode() {
         // A block of 16 rows is 48 rows of the MMA: 3 tiles, so 24 groups. Each group holds a partial of
@@ -701,8 +1071,9 @@ mod tests {
         assert_eq!(attn_scratch_bytes(409_600, 512), (24 + 24 * 1_600 * 16 * 132) * 4);
         assert_eq!(attn_scratch_bytes(524_288, 512), 415_236_192);
         assert_eq!(attn_scratch_bytes(524_288, 512), (24 + 24 * 2_048 * 16 * 132) * 4);
-        // A decode row is 3 rows of the MMA: 1 tile, 8 groups. The 24 counters are the same for every row count.
-        assert_eq!(attn_scratch_bytes(524_288, 1), (24 + 8 * 2_048 * 16 * 132) * 4);
+        // A decode row is 3 rows of the MMA: 1 tile, 8 groups, at most `DECODE_MAX_CHUNKS` (48) chunks for each KV
+        // head. The 24 counters are the same for every row count.
+        assert_eq!(attn_scratch_bytes(524_288, 1), (24 + 8 * 48 * 16 * 132) * 4);
         // A block of 1 row in a slot of 1 position: one chunk.
         assert_eq!(attn_scratch_bytes(1, 512), (24 + 8 * 16 * 132) * 4);
     }
@@ -749,21 +1120,28 @@ mod tests {
             slots: vec![524_288],
             max_block: 512,
             extra_runs: 24,
+            taps: false,
+            drafter: None,
             cache: DEFAULT_CACHE,
+            dense: nagaya_mk_cuda::repack::DenseFormat::Bf16,
         };
         // The sums of the Inkling 2 Mini header, with each tensor rounded up to 64 bytes.
         let lim = limits(&cfg, 18_889_360_896);
         lim.check().unwrap();
         let bytes = |name: &str| lim.memory.mandatory.iter().find(|t| t.name == name).unwrap().bytes;
         assert_eq!(bytes("weights"), 18_889_360_896);
-        assert_eq!(bytes("kv"), 34_866_888_704);
-        // The work: 512 rows of 65,536 `f32` values, the scratch, and the ring. The tower of images has no reserve.
-        assert_eq!(bytes("work"), 134_217_728 + 415_236_192 + (2_049 * 4 + 262_144));
+        assert_eq!(bytes("kv"), 34_967_388_160);
+        // The work: 512 rows of 65,536 `f32` values, the scratch of the attention (a block of 16 rows at the end of the
+        // slot, aligned, then 8 regions of a decode row of 48 chunks), and the ring. The tower of images has no reserve.
+        assert_eq!(
+            bytes("work"),
+            134_217_728 + (415_236_352 + 8 * 3_244_288) + (2_049 * 4 + 262_144)
+        );
         assert_eq!(bytes("pinned"), 262_144 + 6_144 + 67_108_864);
         assert_eq!(lim.slots.len(), 1);
         assert_eq!(
             (lim.slots[0].count, lim.slots[0].tokens, lim.slots[0].bytes),
-            (1, 524_288, 34_866_888_704)
+            (1, 524_288, 34_967_388_160)
         );
         let cycles = lim.cycles.unwrap();
         assert_eq!((cycles.min, cycles.max, cycles.default), (1, 3, 3));
@@ -795,10 +1173,141 @@ mod tests {
         );
         let names: Vec<&str> = lim.memory.mandatory.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, vec!["weights", "kv", "work", "pinned"]);
-        // The work holds the block rows, the scratch of the attention and the ring, and no reserve for a tower.
+        // The work holds the block rows, the region of the attention and the ring, and no reserve for a tower.
         let work = lim.memory.mandatory[2].bytes;
         let ring = (NUM_SCOREBOARD_EVENTS * 4 + RING_DEV_BYTES) as u64;
-        assert_eq!(work, 256 * 65_536 * 4 + attn_scratch_bytes(409_600, 256) + ring);
+        assert_eq!(work, 256 * 65_536 * 4 + attn_region_bytes(409_600, 256) + ring);
+    }
+
+    /// A drafter (the engine key `drafter`) turns the taps on and declares `drafts`: 7 a call at 3 cycles, the cost
+    /// table of 1 to 8 rows, and `rows_exact` (DFlash2 design 6.1). The limits pass the rule of drafts, and nothing
+    /// else moves: the identity is the same with and without a drafter (design 6.2).
+    #[test]
+    fn a_drafter_declares_drafts_with_rows_exact_and_moves_no_identity_number() {
+        let plain = config_of(CacheFormat::E4m3);
+        let drafted = Config {
+            drafter: Some(PathBuf::from("drafter")),
+            ..plain.clone()
+        };
+        drafted.check().unwrap();
+        assert!(drafted.taps_on() && !plain.taps_on());
+        let (a, b) = (limits(&plain, 1_000), limits(&drafted, 1_000));
+        b.check().unwrap();
+        assert!(!a.capabilities.contains(&Capability::Drafts) && a.drafts.is_none());
+        assert_eq!(b.capabilities.last(), Some(&Capability::Drafts));
+        let d = b.drafts.clone().unwrap();
+        assert_eq!((d.max_k, d.cycles.clone(), d.rows_exact), (7, vec![3], true));
+        assert_eq!(d.block_cost.len(), 8);
+        // Measured 2026-12-01 (stage f, `tests/cuda_verify_cost.rs`, at 4K positions).
+        let measured: [f32; 8] = [1.0, 1.294, 1.464, 1.640, 1.820, 1.929, 2.027, 2.159];
+        for (rows, cost) in (1..=8).zip(measured) {
+            assert_eq!(d.cost(rows), f64::from(cost), "the cost of {rows} rows");
+        }
+        assert!(
+            d.block_cost.windows(2).all(|w| w[0] < w[1]),
+            "a block of more rows costs more"
+        );
+        assert_eq!(d.draft_cost, 0.353);
+        // The drafter reads the taps: the work holds their region. The drafter's own bytes are the term `drafter`,
+        // and its ring's descriptors join `pinned`. Nothing else of the limits moves.
+        let work = |l: &Limits| l.memory.mandatory[2].bytes;
+        assert_eq!(work(&b) - work(&a), tap_bytes(plain.max_block) as u64);
+        let bytes = |l: &Limits, name: &str| l.memory.mandatory.iter().find(|t| t.name == name).map(|t| t.bytes);
+        assert_eq!(bytes(&a, "drafter"), None);
+        assert_eq!(
+            bytes(&b, "drafter"),
+            Some(crate::drafter::memory::DrafterBytes::of(plain.slots.len(), plain.max_block).total())
+        );
+        assert_eq!(
+            bytes(&b, "pinned").unwrap() - bytes(&a, "pinned").unwrap(),
+            crate::drafter::memory::PINNED_BYTES
+        );
+        let same = Limits {
+            capabilities: a.capabilities.clone(),
+            drafts: None,
+            memory: a.memory.clone(),
+            ..b.clone()
+        };
+        assert_eq!(same, a);
+        assert_eq!(identity_numbers(&plain), identity_numbers(&drafted));
+        assert_eq!(bit_settings(&plain), bit_settings(&drafted));
+    }
+
+    /// The term `drafter` of the plan (DFlash2 design 6.3): on `device(0)`, for the engine's lifetime, the weights, a
+    /// context ring for each slot and the work of blocks of `max_block` rows. The open counts it with the other device
+    /// terms (`engine::device_bytes`), so a machine that cannot hold the drafter refuses the open.
+    #[test]
+    fn the_drafter_term_holds_its_weights_a_ring_a_slot_and_its_work() {
+        let drafted = |slots: usize, max_block: usize| Config {
+            drafter: Some(PathBuf::from("drafter")),
+            slots: vec![131_072; slots],
+            max_block,
+            ..config_of(CacheFormat::E4m3)
+        };
+        let term = |config: &Config| {
+            let lim = limits(config, 1_000);
+            let t = lim
+                .memory
+                .mandatory
+                .iter()
+                .find(|t| t.name == "drafter")
+                .cloned()
+                .unwrap();
+            assert_eq!((t.tier, t.lifetime), (Tier::Device(0), Lifetime::Engine));
+            t.bytes
+        };
+        assert_eq!(term(&drafted(4, 512)), 1_396_382_980);
+        assert_eq!(term(&drafted(1, 512)), 1_396_382_980 - 3 * 47_185_920);
+        assert_eq!(term(&drafted(4, 8)), 989_967_360 + 4 * 47_185_920 + 56_132_100);
+        assert_eq!(drafter_bytes(&drafted(4, 512)).unwrap().total(), 1_396_382_980);
+        assert_eq!(drafter_bytes(&config_of(CacheFormat::E4m3)), None);
+    }
+
+    /// The identity's `build` names the drafter (its digest, and with `cuda` the hash of its cubin), and stays empty
+    /// with no drafter. The numbers and the bit settings do not name it (`a_drafter_declares_drafts_...`).
+    #[test]
+    fn the_build_of_the_identity_names_the_drafter() {
+        assert!(identity_build(None).is_empty());
+        let build = identity_build(Some("blake3:ab"));
+        assert_eq!(build.get("drafter_digest").map(String::as_str), Some("blake3:ab"));
+        let keys: Vec<&str> = build.keys().map(String::as_str).collect();
+        let mut want = vec!["drafter_attn_chunk", "drafter_digest", "drafter_k_slices"];
+        if cfg!(feature = "cuda") {
+            want.insert(1, "drafter_cubin_blake3");
+        }
+        assert_eq!(keys, want);
+        assert_eq!(build["drafter_attn_chunk"], "256");
+        assert!(build["drafter_k_slices"].starts_with("2304:"), "{build:?}");
+    }
+
+    /// A drafter needs blocks of 8 rows (a verify pass of the anchor and 7 drafts) and `bf16` dense weights (its cubin
+    /// reads `bf16` items).
+    #[test]
+    fn a_drafter_needs_a_block_of_8_rows_and_bf16_dense_weights() {
+        let drafted = Config {
+            drafter: Some(PathBuf::from("drafter")),
+            ..config_of(CacheFormat::E4m3)
+        };
+        Config {
+            max_block: 8,
+            ..drafted.clone()
+        }
+        .check()
+        .unwrap();
+        let e = Config {
+            max_block: 7,
+            ..drafted.clone()
+        }
+        .check()
+        .unwrap_err();
+        assert!(e.contains("at least 8"), "{e}");
+        let e = Config {
+            dense: nagaya_mk_cuda::repack::DenseFormat::Mxfp8,
+            ..drafted
+        }
+        .check()
+        .unwrap_err();
+        assert!(e.contains("bf16"), "{e}");
     }
 
     #[test]
@@ -808,7 +1317,10 @@ mod tests {
             slots: vec![SLOT_TOKENS],
             max_block: 256,
             extra_runs: 36,
+            taps: false,
+            drafter: None,
             cache: DEFAULT_CACHE,
+            dense: nagaya_mk_cuda::repack::DenseFormat::Bf16,
         };
         let nums = identity_numbers(&cfg);
         let host: Vec<(&str, &str)> = nums
@@ -816,15 +1328,18 @@ mod tests {
             .filter(|(key, _)| !matches!(key.as_str(), "nvcc" | "cubin_blake3" | "block_cubin_blake3"))
             .map(|(key, value)| (key.as_str(), value.as_str()))
             .collect();
-        // The B70 identity holds the same keys, except `quant`, which only this engine has.
+        // The B70 identity holds the same keys, except `quant` and `attn_decode_chunks`, which only this engine has.
         assert_eq!(
             host,
             vec![
+                ("attn_decode_chunks", "48"),
                 ("cache", "f32"),
+                ("conv_ring", "16"),
                 ("cycles", "3"),
                 ("extra_runs", "36"),
                 ("max_block", "256"),
                 ("quant", QUANT_MODE),
+                ("ring_alloc", "1792"),
                 ("ring_rows", "1536"),
                 ("state", "3"),
             ]
@@ -840,7 +1355,10 @@ mod tests {
             slots: vec![SLOT_TOKENS, 409_600],
             max_block: 256,
             extra_runs: 24,
+            taps: false,
+            drafter: None,
             cache,
+            dense: nagaya_mk_cuda::repack::DenseFormat::Bf16,
         }
     }
 
@@ -857,6 +1375,24 @@ mod tests {
         let error = parse_cache("fp8").unwrap_err();
         assert!(error.contains("`fp8`") && error.contains("`bf16`"), "{error}");
         assert_eq!(DEFAULT_CACHE, CacheFormat::F32);
+    }
+
+    #[test]
+    fn dense_format_round_trips_and_updates_identity_when_mxfp8() {
+        use nagaya_mk_cuda::repack::DenseFormat;
+        assert_eq!(parse_dense(dense_name(DenseFormat::Bf16)), Ok(DenseFormat::Bf16));
+        assert_eq!(parse_dense(dense_name(DenseFormat::Mxfp8)), Ok(DenseFormat::Mxfp8));
+        assert!(parse_dense("nvfp4").unwrap_err().contains("`mxfp8`"));
+        let mut cfg = config_of(CacheFormat::E4m3);
+        assert!(!identity_numbers(&cfg).contains_key("dense"));
+        assert!(bit_settings(&cfg).iter().all(|s| s.name != "dense"));
+        cfg.dense = DenseFormat::Mxfp8;
+        assert_eq!(identity_numbers(&cfg).get("dense").map(String::as_str), Some("mxfp8"));
+        assert!(
+            bit_settings(&cfg)
+                .iter()
+                .any(|s| s.name == "dense" && s.value == "mxfp8")
+        );
     }
 
     #[test]
@@ -945,5 +1481,46 @@ mod tests {
             let cfg = config_of(format);
             assert_eq!(limits(&cfg, 1_000).parts, parts(cfg.extra_runs, format));
         }
+    }
+
+    /// The region of the taps and its place in the plan (`Pass::open_with_taps` allocates `tap_bytes(max_rows)`, and the
+    /// copy tasks write the planes at these offsets; `op_copy` checks no bound, so the numbers are pinned here).
+    #[test]
+    fn the_tap_region_and_its_work_term_are_pinned() {
+        assert_eq!(tap_bytes(512), 18_876_416);
+        assert_eq!(tap_bytes(1), 4 * 2304 * 4 + 4);
+        let planes: Vec<usize> = (0..4).map(|p| tap_plane_offset(p, 512)).collect();
+        assert_eq!(planes, vec![0, 4_718_592, 9_437_184, 14_155_776]);
+        assert_eq!(tap_rf_offset(512), 18_874_368);
+        assert_eq!(tap_rf_offset(512) + 512 * 4, tap_bytes(512));
+        let work = |taps: bool| {
+            let lim = limits(
+                &Config {
+                    taps,
+                    max_block: 512,
+                    ..config_of(CacheFormat::F32)
+                },
+                1_000,
+            );
+            lim.memory.mandatory.iter().find(|t| t.name == "work").unwrap().bytes
+        };
+        assert_eq!(work(true) - work(false), 18_876_416);
+    }
+
+    /// A read of the taps names the rows of the last call, and that call ran at 3 cycles with the taps on.
+    #[test]
+    fn a_tap_read_must_match_the_last_export() {
+        let ok = TapCall {
+            rows: 17,
+            cycles: TAP_CYCLES,
+            taps_on: true,
+        };
+        assert_eq!(check_tap_read(Some(ok), 17), Ok(()));
+        let err = |last: Option<TapCall>, rows| check_tap_read(last, rows).unwrap_err();
+        assert!(err(None, 17).contains("no call"));
+        assert!(err(Some(ok), 16).contains("17 rows"));
+        assert!(err(Some(TapCall { rows: 1, ..ok }), 17).contains("1 rows"));
+        assert!(err(Some(TapCall { cycles: 4, ..ok }), 17).contains("4 cycles"));
+        assert!(err(Some(TapCall { taps_on: false, ..ok }), 17).contains("taps off"));
     }
 }

@@ -553,12 +553,14 @@ pub fn up_table(amax: Option<u64>, qact: u64) -> Result<MkTaskTable, String> {
 }
 
 /// The down op of the experts for `tokens` tokens: `FLAG_PAIRS | FLAG_DOWN`. The input is `8 * tokens` quantized rows.
-/// An item covers `tiles_per_item` of the 36 tiles of a pair, and the count must divide 36.
+/// An item covers `tiles_per_item` of the 36 tiles of a pair, and the count must divide 36. `pos0` is the position of
+/// the first token, for the conv ring (the field `layer`; a pass patches it for each call).
 pub fn down(
     format: ExpertFormat,
     tokens: usize,
     tiles_per_item: usize,
     finisher_items: bool,
+    pos0: usize,
     a: &ExpertAddrs,
     denominator: f32,
 ) -> Result<MkTaskDescriptor, String> {
@@ -596,6 +598,7 @@ pub fn down(
         k: INTERMEDIATE as u32,
         kt: tokens as u32,
         pos0: tiles_per_item as u32,
+        layer: count("position of the first token", pos0)?,
         p0: 1.0,
         p1: denominator,
         ..Default::default()
@@ -683,6 +686,24 @@ pub fn head(rows: usize, f: u64, rf: u64, weights: u64, logits: u64, scratch: u6
     let shape = MatmulShape::new(crate::pass::layout::LOGIT_COLUMNS, HIDDEN)?;
     let mut desc = shape.descriptor(rows, f, weights, logits, scratch)?;
     desc.flags = FLAG_NORM | FLAG_SOFTCAP_30;
+    desc.e = rf;
+    Ok(desc)
+}
+
+/// The drafter's head (DFlash2 design 4.2): the trunk's unembedding over `rows` mask rows, with the norm of the drafter
+/// in the prologue (`FLAG_NORM`; the table holds the drafter's `norm.weight`) and no softcap. The selector caps the sum
+/// of each logit and its edge score (`after_correction`), so a cap here would cap twice.
+pub fn drafter_head(
+    rows: usize,
+    x: u64,
+    rf: u64,
+    weights: u64,
+    logits: u64,
+    scratch: u64,
+) -> Result<MkTaskDescriptor, String> {
+    let shape = MatmulShape::new(crate::pass::layout::LOGIT_COLUMNS, HIDDEN)?;
+    let mut desc = shape.descriptor(rows, x, weights, logits, scratch)?;
+    desc.flags = FLAG_NORM;
     desc.e = rf;
     Ok(desc)
 }
@@ -923,20 +944,25 @@ mod tests {
                 (36 / tu, tu, 2304, 2304, tokens)
             );
             assert_eq!(u.flags, FLAG_PAIRS | FLAG_UP);
-            let d = down(ExpertFormat::Mxfp8, tokens, td, false, &a, 1.25).unwrap();
+            let d = down(ExpertFormat::Mxfp8, tokens, td, false, 4_097 + tokens, &a, 1.25).unwrap();
             assert_eq!((u.p0, u.p1, d.p0, d.p1), (1.0, 1.5, 1.0, 1.25));
             assert_eq!(d.items as usize, bound * 36 / td);
             assert_eq!(d.pos0 as usize, td);
+            assert_eq!(
+                d.layer as usize,
+                4_097 + tokens,
+                "the position of the first token, for the conv ring"
+            );
             assert_eq!((d.rows as usize, d.k, d.n, d.item_bytes), (8 * tokens, 1152, 2304, 0));
             assert_eq!(d.opcode, OP_EXPERT_MXFP8);
             assert_eq!(d.flags & (FLAG_UP | FLAG_DOWN), FLAG_DOWN);
         }
         // A token has 8 pairs at most, so a decode step has 8 pairs of 4 up items or 12 down items: 32 and 96.
         assert_eq!(up(ExpertFormat::Nvfp4, 1, 1, 9, &a, 1.0).unwrap().items, 32);
-        assert_eq!(down(ExpertFormat::Nvfp4, 1, 3, false, &a, 1.0).unwrap().items, 96);
+        assert_eq!(down(ExpertFormat::Nvfp4, 1, 3, false, 0, &a, 1.0).unwrap().items, 96);
         // With finisher items, a task has one more item for each of the 36 tiles, and `group_items` is their count.
-        let plain = down(ExpertFormat::Nvfp4, 512, 3, false, &a, 1.0).unwrap();
-        let spread = down(ExpertFormat::Nvfp4, 512, 3, true, &a, 1.0).unwrap();
+        let plain = down(ExpertFormat::Nvfp4, 512, 3, false, 0, &a, 1.0).unwrap();
+        let spread = down(ExpertFormat::Nvfp4, 512, 3, true, 0, &a, 1.0).unwrap();
         assert_eq!((plain.group_items, spread.group_items), (0, 36));
         assert_eq!(spread.items, plain.items + 36);
         // A count of tiles that does not divide the 36 tiles of a pair is an error.
@@ -947,7 +973,7 @@ mod tests {
                     .contains("do not divide")
             );
             assert!(
-                down(ExpertFormat::Nvfp4, 1, bad, false, &a, 1.0)
+                down(ExpertFormat::Nvfp4, 1, bad, false, 0, &a, 1.0)
                     .unwrap_err()
                     .contains("do not divide")
             );
@@ -994,5 +1020,17 @@ mod tests {
         assert!(head(17, 16, 32, 64, 128, 256).is_ok());
         assert_eq!(head_table(8).unwrap().ptr[0], 8);
         assert!(proj_layout(true).rows() > proj_layout(false).rows());
+    }
+
+    /// The drafter's head is the trunk's unembedding without the softcap: the selector caps the sum of the logit and
+    /// the edge score (`after_correction`, DFlash2 design 4.2).
+    #[test]
+    fn the_drafter_head_norms_its_rows_and_has_no_softcap() {
+        let h = drafter_head(7, 16, 32, 64, 128, 256).unwrap();
+        assert_eq!(
+            (h.n, h.k, h.items, h.rows, h.flags, h.e, h.a, h.c),
+            (200_064, 2304, 37_512, 7, FLAG_NORM, 32, 16, 128)
+        );
+        assert!(drafter_head(0, 16, 32, 64, 128, 256).is_err());
     }
 }

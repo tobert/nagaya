@@ -216,6 +216,8 @@ pub struct CudaDevice {
     kernel: CUfunction,
     /// The block cubin and its kernel, when the engine loaded one ([`CudaDevice::load_block_cubin`]).
     block: Option<(CUmodule, CUfunction)>,
+    /// The drafter cubin and its kernel, when the engine loaded one ([`CudaDevice::load_drafter_cubin`]).
+    drafter: Option<(CUmodule, CUfunction)>,
     sm_count: u32,
     driver_version: i32,
     pci_address: String,
@@ -303,6 +305,7 @@ impl CudaDevice {
                 module,
                 kernel,
                 block: None,
+                drafter: None,
                 sm_count,
                 driver_version,
                 pci_address: matched_pci,
@@ -318,25 +321,58 @@ impl CudaDevice {
         if self.block.is_some() {
             return Err("this device has a block cubin already. Load one block cubin for each open".to_owned());
         }
+        self.block = Some(self.load_module(cubin, "the block cubin")?);
+        Ok(())
+    }
+
+    /// Load the drafter cubin: a third module with the same entry, built with `MK_DRAFTER` (DFlash2 design 4.3). It runs
+    /// the drafter's lists in the producer shape ([`CudaDevice::launch_drafter_megakernel_shared`]). The first cubin
+    /// stays loaded, and it runs every trunk launch.
+    pub fn load_drafter_cubin(&mut self, cubin: &[u8]) -> Result<(), String> {
+        if self.drafter.is_some() {
+            return Err("this device has a drafter cubin already. Load one drafter cubin for each open".to_owned());
+        }
+        self.drafter = Some(self.load_module(cubin, "the drafter cubin")?);
+        Ok(())
+    }
+
+    /// Load `cubin` as a module of the context and find its entry. `what` names it in an error.
+    fn load_module(&self, cubin: &[u8], what: &str) -> Result<(CUmodule, CUfunction), String> {
         self.set_current()?;
         unsafe {
             let mut module: CUmodule = ptr::null_mut();
             check(
                 cuModuleLoadData(&mut module, cubin.as_ptr().cast()),
-                "cuModuleLoadData(the block cubin)",
+                &format!("cuModuleLoadData({what})"),
             )?;
             let entry = CString::new(KERNEL_ENTRY).expect("kernel entry has no NUL byte");
             let mut kernel: CUfunction = ptr::null_mut();
             if let Err(err) = check(
                 cuModuleGetFunction(&mut kernel, module, entry.as_ptr()),
-                "cuModuleGetFunction(the block cubin)",
+                &format!("cuModuleGetFunction({what})"),
             ) {
                 let _ = cuModuleUnload(module);
                 return Err(err);
             }
-            self.block = Some((module, kernel));
+            Ok((module, kernel))
         }
-        Ok(())
+    }
+
+    /// Whether [`CudaDevice::load_drafter_cubin`] loaded a drafter cubin.
+    pub fn has_drafter_kernel(&self) -> bool {
+        self.drafter.is_some()
+    }
+
+    fn drafter_kernel(&self) -> Result<CUfunction, String> {
+        self.drafter.map(|(_, kernel)| kernel).ok_or_else(|| {
+            "this device has no drafter cubin. Call `load_drafter_cubin` after the open, before a drafter launch"
+                .to_owned()
+        })
+    }
+
+    /// Like [`Self::max_dynamic_shared_bytes`], for the kernel of the drafter cubin.
+    pub fn max_drafter_dynamic_shared_bytes(&self) -> Result<u32, String> {
+        self.max_dynamic_shared_bytes_of(self.drafter_kernel()?)
     }
 
     /// Whether [`CudaDevice::load_block_cubin`] loaded a block cubin.
@@ -660,6 +696,42 @@ impl CudaDevice {
         }
     }
 
+    /// Like [`Self::launch_megakernel_shared`], with the kernel of the drafter cubin, in blocks of `block_threads`
+    /// threads. The device must hold a drafter cubin ([`Self::load_drafter_cubin`]).
+    ///
+    /// # Safety
+    /// The same rules as [`Self::launch_megakernel`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_drafter_megakernel_shared(
+        &self,
+        grid_blocks: u32,
+        block_threads: u32,
+        shared_bytes: u32,
+        tasks_dev: CUdeviceptr,
+        num_tasks: u32,
+        scoreboard_dev: CUdeviceptr,
+        base_event: u32,
+        stats_dev: CUdeviceptr,
+        scratch_dev: CUdeviceptr,
+        profile_dev: CUdeviceptr,
+    ) -> Result<(), String> {
+        unsafe {
+            self.launch_kernel(
+                self.drafter_kernel()?,
+                grid_blocks,
+                block_threads,
+                shared_bytes,
+                tasks_dev,
+                num_tasks,
+                scoreboard_dev,
+                base_event,
+                stats_dev,
+                scratch_dev,
+                profile_dev,
+            )
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     unsafe fn launch_kernel(
         &self,
@@ -720,6 +792,9 @@ impl Drop for CudaDevice {
         unsafe {
             let _ = cuCtxSetCurrent(self.ctx);
             if let Some((module, _)) = self.block {
+                let _ = cuModuleUnload(module);
+            }
+            if let Some((module, _)) = self.drafter {
                 let _ = cuModuleUnload(module);
             }
             let _ = cuModuleUnload(self.module);

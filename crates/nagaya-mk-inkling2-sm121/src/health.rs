@@ -2,6 +2,7 @@
 
 use nagaya_mk_cuda::memory::Count;
 
+use crate::drafter::memory::DrafterBytes;
 use crate::spec::MAX_LOGIT_ROWS;
 
 /// The available bytes that the machine must still hold after an open: 2 GiB. On a GPU with unified memory the
@@ -9,14 +10,14 @@ use crate::spec::MAX_LOGIT_ROWS;
 /// `MemAvailable` of the host there, and the free bytes of the GPU on a discrete GPU (`nagaya_mk_cuda::memory`).
 pub const MIN_FREE_AFTER_BYTES: u64 = 2 << 30;
 
-/// The refusal of an open that left too little memory, or `None`. `counted` is the bytes of weights and slots that the
-/// open allocated. `count` says which count the two available figures are. They are not compared: another process
+/// The refusal of an open that left too little memory, or `None`. `counted` is the bytes of weights, slots and drafter
+/// that the open allocated. `count` says which count the two available figures are. They are not compared: another process
 /// frees and takes memory while the open reads the checkpoint, and a measured open saw the free bytes rise by 34 GB.
 pub fn after_open_problem(counted: u64, available_before: u64, available_after: u64, count: Count) -> Option<String> {
     let label = count.label();
     (available_after < MIN_FREE_AFTER_BYTES).then(|| {
         format!(
-            "the open took {counted} bytes of GPU memory for weights and slots, and the {label} is {available_after} \
+            "the open took {counted} bytes of GPU memory for weights, slots and a drafter, and the {label} is {available_after} \
              bytes after it, from {available_before} bytes before. The machine needs {MIN_FREE_AFTER_BYTES} bytes \
              available. Name fewer slots or slots of fewer positions in `slots`, or stop the programs that hold GPU \
              memory"
@@ -34,6 +35,22 @@ pub fn weights_problem(loaded: u64, planned: u64) -> Option<String> {
             loaded - planned
         )
     })
+}
+
+/// The refusal of an open whose drafter took more device bytes than the plan's `drafter` term counted, or `None`. Each
+/// part is compared, so the message names the part that grew (crash before you corrupt: the ledger admitted the plan).
+pub fn drafter_problem(allocated: DrafterBytes, planned: DrafterBytes) -> Option<String> {
+    let parts = [
+        ("weights", allocated.weights, planned.weights),
+        ("context rings", allocated.rings, planned.rings),
+        ("work", allocated.work, planned.work),
+    ];
+    let (name, got, want) = parts.into_iter().find(|(_, got, want)| got > want)?;
+    Some(format!(
+        "the drafter's {name} take {got} bytes of device memory, and the plan's `drafter` term counted {want} bytes. \
+         The admission of the engine would be too small by {} bytes. This is a defect of the plan: report it",
+        got - want
+    ))
 }
 
 /// The codes of the CUDA driver that leave the context unusable (`nagaya_mk_cuda::driver`: "the context cannot run
@@ -111,6 +128,30 @@ mod tests {
             message.contains("101") && message.contains("100") && message.contains("by 1 bytes"),
             "{message}"
         );
+    }
+
+    /// The drafter's allocations against the plan's `drafter` term: equal or less passes, and a part that grew is
+    /// named with its bytes.
+    #[test]
+    fn a_drafter_that_takes_more_than_its_term_is_refused_with_the_part() {
+        let plan = DrafterBytes {
+            weights: 100,
+            rings: 50,
+            work: 20,
+        };
+        assert_eq!(drafter_problem(plan, plan), None);
+        assert_eq!(drafter_problem(DrafterBytes { work: 19, ..plan }, plan), None);
+        let message = drafter_problem(DrafterBytes { rings: 53, ..plan }, plan).unwrap();
+        assert!(
+            message.contains("context rings take 53")
+                && message.contains("counted 50")
+                && message.contains("by 3 bytes"),
+            "{message}"
+        );
+        let message = drafter_problem(DrafterBytes { work: 21, ..plan }, plan).unwrap();
+        assert!(message.contains("work take 21"), "{message}");
+        let message = drafter_problem(DrafterBytes { weights: 101, ..plan }, plan).unwrap();
+        assert!(message.contains("weights take 101"), "{message}");
     }
 
     #[test]

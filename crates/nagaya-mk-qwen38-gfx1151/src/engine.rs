@@ -417,6 +417,10 @@ impl Engine for Qwen38Engine {
         if segments.is_empty() {
             return Err(self.failed("a pass needs at least one segment".to_owned()));
         }
+        // The engine declares no drafts, so it runs no verify pass in decode order.
+        if let Err(message) = nagaya_abi::refuse_decode_rows(segments) {
+            return Err(self.failed(format!("nothing ran: {message}")));
+        }
         if segments.len() > spec::MAX_SEGMENTS as usize {
             return Err(self.failed(format!(
                 "a pass holds {} segments, but the Qwen3.8 engine takes at most {}; split the pass",
@@ -714,6 +718,7 @@ mod tests {
     /// A segment that asks for `tokens` at `start`.
     fn token_segment(tokens: &[u32], start: u64) -> Segment {
         Segment {
+            decode_rows: false,
             control: Vec::new(),
             state: State::Slot(0),
             inputs: SegmentInputs::Tokens(tokens.to_vec()),

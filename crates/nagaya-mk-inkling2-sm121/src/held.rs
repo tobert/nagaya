@@ -12,9 +12,12 @@ use std::ops::Range;
 use nagaya_abi::{CoverageSpan, CyclesLimit, PartId, Segment, SegmentInputs, State};
 use nagaya_mk_cuda::attn::CacheFormat;
 
+use crate::drafter::context::DraftContext;
+use crate::pass::batch::MAX_BATCH_ROWS;
+use crate::rewind::Reach;
 use crate::spec::{
-    CONV_ROW, CONV_ROWS, CYCLE_LAYERS, KV_HEADS, LAYERS, LOGITS, MAX_LOGIT_ROWS, MAX_SEGMENTS, RING_ROWS, WINDOW,
-    cycles_limit, is_full, state_layer,
+    CONV_ROW, CONV_ROWS, CYCLE_LAYERS, DRAFT_MAX_K, KV_HEADS, LAYERS, LOGITS, MAX_LOGIT_ROWS, MAX_SEGMENTS, RING_ROWS,
+    TAP_CYCLES, WINDOW, cycles_limit, is_full, state_layer,
 };
 
 /// One part of the held state (engine-abi "Inkling 2", "The parts").
@@ -121,6 +124,9 @@ pub struct Block {
     pub logit_rows: Vec<usize>,
     /// The count of cycles of the pass: the count of the segment, or the default.
     pub cycles: usize,
+    /// Each row has the bits of the decode step at its position (`Segment::decode_rows`): the engine runs the block in
+    /// decode order (`Pass::run_verify`). 1 to `MAX_BATCH_ROWS` rows, on an engine with a drafter.
+    pub decode_rows: bool,
 }
 
 impl Block {
@@ -129,6 +135,33 @@ impl Block {
     pub fn zero_conv(&self) -> bool {
         self.pos0 == 0
     }
+}
+
+/// A count of segments in words: "1 segment", "3 segments".
+fn count_of_segments(n: usize) -> String {
+    if n == 1 {
+        "1 segment".to_owned()
+    } else {
+        format!("{n} segments")
+    }
+}
+
+/// The rows of a batch that `check_batch` gave, for `Pass::run_batch`: the slot and the token of each block, in order.
+pub fn batch_rows(blocks: &[Block]) -> Vec<(usize, u32)> {
+    blocks.iter().map(|b| (b.slot, b.tokens[0])).collect()
+}
+
+/// The slots of a batch whose row is at position 0: each one starts from conv states of zeros (`Block::zero_conv`),
+/// and the engine zeroes them before the launch.
+pub fn zero_conv_slots(blocks: &[Block]) -> Vec<usize> {
+    blocks.iter().filter(|b| b.zero_conv()).map(|b| b.slot).collect()
+}
+
+/// The slots that a failure of a batch poisons: every slot of the batch. A failed zero of one conv state comes after the
+/// zeros of the slots before it, and a launch writes the state of every row, so after either failure no slot of the
+/// batch is known to be good.
+pub fn failure_poisons(blocks: &[Block]) -> Vec<usize> {
+    blocks.iter().map(|b| b.slot).collect()
 }
 
 /// One write of a restore: the positions of a row part, and whether its bytes are all zeros.
@@ -140,9 +173,10 @@ pub struct Write {
 
 /// The token count and the writes of each slot, and the rules of the part calls. The engine applies the device side.
 ///
-/// A slot never goes back: the conv state holds only the last inputs, so a pass starts at the token count. A write
-/// puts the token count at 0, and `set_n` takes a count only when every part got rows that end at it (engine-abi "The
-/// first LFM3 binding", "No way back").
+/// A pass starts at the token count. A write puts the token count at 0, and `set_n` takes a count only when every part
+/// got rows that end at it (engine-abi "The first LFM3 binding", "No way back"). The one way back is `rewind`, after
+/// a block of drafts: by at most one block, because the conv state keeps a ring of the last `CONV_RING` raw rows
+/// (`crate::rewind`).
 #[derive(Clone, Debug)]
 pub struct Held {
     pub list: Vec<Part>,
@@ -164,6 +198,11 @@ pub struct Held {
     pub cycles: Vec<Option<usize>>,
     /// The counts of cycles that a pass can run.
     limit: CyclesLimit,
+    /// How far back a rewind can take each slot.
+    reach: Vec<Reach>,
+    /// The context of the drafter (`drafter::context`), when the engine has one. Each event of the held record above
+    /// (a clear, a write, `set_n`, a pass, a row of a batch) moves it, so no restore path can skip it.
+    pub drafts: Option<DraftContext>,
 }
 
 impl Held {
@@ -179,6 +218,16 @@ impl Held {
             ring_from: vec![0; seqs.len()],
             cycles: vec![None; seqs.len()],
             limit: cycles_limit(extra),
+            reach: vec![Reach::cleared(); seqs.len()],
+            drafts: None,
+        }
+    }
+
+    /// The same rules, with the context of a drafter for each slot (DFlash2 design 5.3).
+    pub fn with_drafts(seqs: &[usize], extra: usize, format: CacheFormat) -> Self {
+        Self {
+            drafts: Some(DraftContext::new(seqs.len())),
+            ..Self::new(seqs, extra, format)
         }
     }
 
@@ -240,8 +289,9 @@ impl Held {
     pub fn check_pass(&self, segments: &[Segment], max_block: usize) -> Result<Block, String> {
         let [segment] = segments else {
             return Err(format!(
-                "the pass has {} segments; the engine takes {MAX_SEGMENTS}",
-                segments.len()
+                "the pass has {}; a block has one segment, and a batch has 2 to {} (`Held::check_batch`)",
+                count_of_segments(segments.len()),
+                (MAX_SEGMENTS as usize).min(max_block)
             ));
         };
         let slot = self
@@ -273,6 +323,24 @@ impl Held {
         let n = tokens.len();
         if n == 0 || n > max_block {
             return Err(format!("the segment has {n} tokens; a block holds 1 to {max_block}"));
+        }
+        if segment.decode_rows {
+            // Decided 2026-11-30: a verify block of at most 8 rows gives each row the bits of its decode step
+            // (`Pass::run_verify`). The engine declares it (`rows_exact`) only with a drafter.
+            if self.drafts.is_none() {
+                return Err(
+                    "the segment asks for decode rows; the engine declares drafts with rows_exact only when it is \
+                     opened with a drafter (the engine key `drafter`)"
+                        .to_owned(),
+                );
+            }
+            let most = DRAFT_MAX_K as usize + 1;
+            if n > most {
+                return Err(format!(
+                    "the segment asks for decode rows over {n} rows; a verify pass in decode order has 1 to {most} \
+                     rows, the anchor and at most {DRAFT_MAX_K} drafts"
+                ));
+            }
         }
         if let Some(bad) = tokens.iter().find(|token| **token as usize >= LOGITS) {
             return Err(format!(
@@ -333,7 +401,68 @@ impl Held {
             tokens: tokens.clone(),
             logit_rows,
             cycles,
+            decode_rows: segment.decode_rows,
         })
+    }
+
+    /// Check a batch of decode rows before it changes anything, and give the block of each segment, in the order of the
+    /// segments (milestone 37 step 12, "A batch of decode rows"; the B70 rule of `nagaya_mk_inkling2_bmg::spec`). The
+    /// message says which rule breaks.
+    ///
+    /// - A batch has 2 to `MAX_BATCH_ROWS` segments, and no more than `max_block`: the arena holds one row of each.
+    /// - Each segment passes the checks of a pass alone (`check_pass`): its position is the token count of its slot,
+    ///   and its count of cycles is the one that fed the slot. It is one token, and it asks for the logits of its token.
+    /// - Each segment is on a slot of its own: two rows on one slot would race on its conv state and its planes, a ring
+    ///   of a sliding state too. The segments run one count of cycles.
+    pub fn check_batch(&self, segments: &[Segment], max_block: usize) -> Result<Vec<Block>, String> {
+        let most = MAX_BATCH_ROWS.min(max_block);
+        if !(2..=most).contains(&segments.len()) {
+            return Err(format!(
+                "the pass has {}; a batch has 2 to {most}, each one decode token on its own slot",
+                count_of_segments(segments.len())
+            ));
+        }
+        let mut blocks: Vec<Block> = Vec::with_capacity(segments.len());
+        for (i, segment) in segments.iter().enumerate() {
+            let block = self
+                .check_pass(std::slice::from_ref(segment), max_block)
+                .map_err(|why| format!("segment {i}: {why}"))?;
+            if block.tokens.len() != 1 {
+                return Err(format!(
+                    "segment {i} has {} tokens; each segment of a batch is one decode token",
+                    block.tokens.len()
+                ));
+            }
+            if block.decode_rows {
+                // A verify pass runs alone (a drafting job never joins a batch, decided 2026-11-30): a batch row writes
+                // no taps, so its slot would lose its drafter's context.
+                return Err(format!(
+                    "segment {i} asks for decode rows; a verify pass of drafts runs alone, not in a batch"
+                ));
+            }
+            if block.logit_rows != [0] {
+                return Err(format!(
+                    "segment {i} asks for {} logit rows; each segment of a batch gives the logits of its token",
+                    block.logit_rows.len()
+                ));
+            }
+            if let Some(j) = blocks.iter().position(|b| b.slot == block.slot) {
+                return Err(format!(
+                    "segments {j} and {i} are both on slot {}; a batch has one row on each slot",
+                    block.slot
+                ));
+            }
+            if let Some(first) = blocks.first()
+                && block.cycles != first.cycles
+            {
+                return Err(format!(
+                    "segment {i} runs {} cycles, and segment 0 runs {}; the rows of a batch run one count",
+                    block.cycles, first.cycles
+                ));
+            }
+            blocks.push(block);
+        }
+        Ok(blocks)
     }
 
     /// Check a probe of the oracle (8.3): `ids` from position 0 of `slot` at the default count, as if the slot were
@@ -348,9 +477,28 @@ impl Held {
         empty.check_pass(&[probe_segment(slot, ids)], max_block)
     }
 
-    /// Take a pass that ran: the slot holds the block's positions, and the writes before it are gone.
+    /// Take a pass that ran: the slot holds the block's positions, and the writes before it are gone. A pass at
+    /// `TAP_CYCLES` wrote the taps of its rows, which wait for their commit in the drafter's context.
     pub fn ran(&mut self, block: &Block) {
+        self.ran_with(block, block.cycles == TAP_CYCLES);
+    }
+
+    /// Take the rows of a batch that ran: each is a pass of one row with no taps (a batch list writes none).
+    pub fn ran_batch(&mut self, blocks: &[Block]) {
+        for block in blocks {
+            self.ran_with(block, false);
+        }
+    }
+
+    fn ran_with(&mut self, block: &Block, tapped: bool) {
+        if let Some(drafts) = &mut self.drafts {
+            drafts.ran(block.slot, block.pos0 as u64, block.tokens.len(), tapped);
+        }
         self.n[block.slot] = (block.pos0 + block.tokens.len()) as u64;
+        if block.zero_conv() {
+            self.reach[block.slot] = Reach::cleared();
+        }
+        self.reach[block.slot].ran(self.n[block.slot]);
         self.writes[block.slot].clear();
         self.pending[block.slot] = None;
         self.cycles[block.slot] = Some(block.cycles);
@@ -496,6 +644,9 @@ impl Held {
     /// Take a write that the device made: the slot holds no token until `set_n`. `zero` is true when its bytes are
     /// all zeros, the bytes of an inactive run.
     pub fn wrote(&mut self, slot: usize, id: PartId, rows: Option<Range<u64>>, zero: bool) {
+        if let Some(drafts) = &mut self.drafts {
+            drafts.wrote(slot);
+        }
         self.n[slot] = 0;
         self.cycles[slot] = None;
         self.writes[slot].insert(id, Write { rows, zero });
@@ -611,11 +762,20 @@ impl Held {
                 })
                 .max()
         });
+        if let Some(drafts) = &mut self.drafts {
+            if n == 0 {
+                drafts.cleared(slot);
+            } else if restored.is_some() {
+                drafts.restored(slot, n);
+            }
+        }
         if n == 0 {
             self.ring_from[slot] = 0;
             self.cycles[slot] = None;
+            self.reach[slot] = Reach::cleared();
         } else if let Some(cycles) = restored {
             self.cycles[slot] = Some(cycles);
+            self.reach[slot] = Reach::restored(n);
             if let Some(from) = from {
                 self.ring_from[slot] = from;
             }
@@ -628,11 +788,41 @@ impl Held {
     /// Empty a slot. It forgets the count, the restored start of the rings and the writes of a restore. The engine
     /// zeroes the conv state and the count on the card; the cache rows stay.
     pub fn clear(&mut self, slot: usize) {
+        if let Some(drafts) = &mut self.drafts {
+            drafts.cleared(slot);
+        }
         self.n[slot] = 0;
         self.ring_from[slot] = 0;
         self.writes[slot].clear();
         self.pending[slot] = None;
         self.cycles[slot] = None;
+        self.reach[slot] = Reach::cleared();
+    }
+
+    /// Check a rewind of the slot of `state` to `to` tokens, after a block of drafts, and give the slot. It refuses a
+    /// slot with an open restore and the bounds of [`Reach::check`]. The count of cycles stays.
+    pub fn check_rewind(&self, state: State, to: u64) -> Result<usize, String> {
+        let slot = self.slot(state).ok_or_else(|| format!("the engine has no {state:?}"))?;
+        if !self.writes[slot].is_empty() {
+            return Err(format!(
+                "slot {slot} has an open restore: parts got bytes and no set_n. Finish the restore with set_n first"
+            ));
+        }
+        self.reach[slot]
+            .check(self.n[slot], to)
+            .map_err(|why| format!("slot {slot}: {why}"))?;
+        Ok(slot)
+    }
+
+    /// True when `slot` has an open restore: parts got bytes and no `set_n` yet.
+    pub fn restoring(&self, slot: usize) -> bool {
+        !self.writes[slot].is_empty()
+    }
+
+    /// Take a rewind that `check_rewind` passed: the slot holds `to` tokens. The rows above it stay on the device,
+    /// and the next pass writes over them before it reads them.
+    pub fn rewind(&mut self, slot: usize, to: u64) {
+        self.n[slot] = to;
     }
 
     /// The first position of the rings of `slot`: 0, or the start of the restored rows. A test and the engine read it.
@@ -708,6 +898,7 @@ impl Held {
 /// The segment of a probe: `ids` from position 0 of `slot`, with no logit row.
 pub fn probe_segment(slot: usize, ids: &[u32]) -> Segment {
     Segment {
+        decode_rows: false,
         control: Vec::new(),
         state: State::Slot(slot as u32),
         inputs: SegmentInputs::Tokens(ids.to_vec()),

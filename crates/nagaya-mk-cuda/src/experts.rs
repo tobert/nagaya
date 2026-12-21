@@ -66,8 +66,8 @@ pub const ROUTE_TABLE_BIAS: usize = 0;
 /// the table are the same in `kernels/experts.cuh`. The slot 0 is `EXPERT_TABLE_AMAX`.
 pub const EXPERT_TABLE_QACT: usize = 1;
 
-/// The slots of the table of a down op (`FLAG_DOWN`): the residual, the weights of `mlp_conv`, the state of the
-/// convolution, and the output.
+/// The slots of the table of a down op (`FLAG_DOWN`): the residual, the weights of `mlp_conv`, the conv ring
+/// (`CONV_RING` rows of `n` floats; the field `layer` of the task is the position of its first token), and the output.
 pub const EXPERT_TABLE_RESIDUAL: usize = 2;
 pub const EXPERT_TABLE_CONV_WEIGHT: usize = 3;
 pub const EXPERT_TABLE_CONV_STATE: usize = 4;

@@ -282,6 +282,7 @@ fn replay(prompt: &[u32], sampled: &[u32], items: &[(ControlOp, f32)]) -> Replay
     for (position, token) in tokens.iter().enumerate() {
         let step = position + 1 >= prompt.len();
         let segment = Segment {
+            decode_rows: false,
             state: State::Slot(0),
             inputs: SegmentInputs::Tokens(vec![*token]),
             positions: vec![position as u64],

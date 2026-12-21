@@ -5,6 +5,7 @@ members = [
     "crates/nagaya-ledger",
     "crates/nagaya-sched",
     "crates/nagaya-mk-qwen38-gfx1151",
+    "crates/nagaya-mk-qwen4-gfx1151",
     "crates/nagaya-mk-hip",
     "crates/nagaya-mk-qwenimage21-gfx1151",
     "crates/nagaya-mk-bmg",
@@ -18,6 +19,7 @@ members = [
     "crates/nagaya-mk-inkling2-sm121",
     "crates/nagaya-jinja",
     "crates/nagaya-family-qwen38",
+    "crates/nagaya-family-qwen4",
     "crates/nagaya-family-gemma4",
     "crates/nagaya-family-qwen3tts",
     "crates/nagaya-family-sdxl",
@@ -55,6 +57,10 @@ debug = false
 opt-level = 3
 
 [profile.dev.package.nagaya-mk-inkling2-sm121]
+opt-level = 3
+
+# The host form of Qwen4 runs full 40-layer forward passes on CPU in its oracle tests.
+[profile.dev.package.nagaya-mk-qwen4-gfx1151]
 opt-level = 3
 
 # The CPU interpreter of Beat This! runs whole chunks of the model in its tests: about 130 GFLOP for 30 s of final0.

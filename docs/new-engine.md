@@ -214,6 +214,14 @@ reference move into the crate, one test for each file. Device memory is free onl
 engines do not fit (`crates/nagaya-mk-gemma4-bmg/tests/common/mod.rs`). Then port host code one part at a time,
 each with the gates green.
 
+**Design batched decode early in kernel performance passes (Decided 2026-12-05).** Introduce multi-segment batched
+decode (`nt = 2..16`) alongside single-token decode in the first performance pass rather than deferring batching to a
+late follow-up pass. Reason: optimizing `nt = 1` GEMV in isolation encourages row-major streaming loops that stall on
+weight bandwidth and re-read weights across rows, whereas designing for batched `nt >= 2` from the start drives
+read-once tiled weight layouts (e.g. load-time 16-row wave-packed tiles), LDS activation staging, and balanced wave
+occupancy that raise both single-token and batched throughput together. Even when a milestone schedules full batch
+tuning later, keep batched decode shapes in the plan and benchmarks from pass 1.
+
 ## 5. The build
 
 - **One feature for each engine.** The engine crate has a feature for its device: `hip`, `xe`. The `nagaya` crate

@@ -106,6 +106,7 @@ pub fn limits(weights: u64, in_channels: usize) -> Limits {
         feed: None,
         layer_loops: None,
         cycles: None,
+        drafts: None,
     }
 }
 

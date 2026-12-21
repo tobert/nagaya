@@ -34,6 +34,7 @@ pub mod profile;
 #[cfg(feature = "hip")]
 pub mod qwen38;
 pub mod qwen3tts;
+pub mod qwen4;
 pub mod qwenimage21;
 pub mod reprofile;
 pub mod rows;

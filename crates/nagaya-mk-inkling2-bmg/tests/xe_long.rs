@@ -330,6 +330,7 @@ fn the_tower_of_the_largest_image_runs_once() {
     let rows = image.bytes();
     let mut engine = card::open(Which::Mini, vec![16_384], DEFAULT_MAX_BLOCK);
     let segment = |from: usize, to: usize, logits: Vec<u64>| Segment {
+        decode_rows: false,
         control: Vec::new(),
         state: State::Slot(0),
         inputs: SegmentInputs::TokensAndRows {

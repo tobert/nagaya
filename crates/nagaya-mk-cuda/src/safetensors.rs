@@ -103,10 +103,35 @@ impl SafeTensorsHeader {
         let mut header_bytes = vec![0u8; header_len as usize];
         file.read_exact(&mut header_bytes)
             .map_err(|e| format!("cannot read header of `{}`: {e}", path.display()))?;
-        let data_start = 8 + header_len;
+        Self::from_header(&header_bytes, file_len, path)
+    }
+
+    /// Parse and validate the header of a whole safetensors file held in memory, `bytes`. `path` names the file in a
+    /// message. A caller that hashes the bytes it uploads reads the file once (the DFlash2 drafter's weights).
+    pub fn parse(bytes: &[u8], path: &Path) -> Result<Self, String> {
+        let file_len = bytes.len() as u64;
+        if file_len < 8 {
+            return Err(format!(
+                "safetensors file `{}` is truncated ({file_len} bytes, need at least 8)",
+                path.display()
+            ));
+        }
+        let header_len = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
+        if header_len > MAX_HEADER_BYTES || 8u64.saturating_add(header_len) > file_len {
+            return Err(format!(
+                "safetensors file `{}` has invalid header length {header_len} for file size {file_len}",
+                path.display()
+            ));
+        }
+        Self::from_header(&bytes[8..8 + header_len as usize], file_len, path)
+    }
+
+    /// The header from its JSON bytes and the length of the whole file.
+    fn from_header(header_bytes: &[u8], file_len: u64, path: &Path) -> Result<Self, String> {
+        let data_start = 8 + header_bytes.len() as u64;
         let data_len = file_len - data_start;
 
-        let raw: Entries = serde_json::from_slice(&header_bytes)
+        let raw: Entries = serde_json::from_slice(header_bytes)
             .map_err(|e| format!("invalid JSON header in `{}`: {e}", path.display()))?;
         let mut tensors = BTreeMap::new();
         for (name, value) in raw.0 {
@@ -194,6 +219,21 @@ impl SafeTensorsHeader {
         })
     }
 
+    /// The payload of the tensor `name` inside the bytes of the whole file, as [`SafeTensorsHeader::parse`] read them.
+    pub fn tensor_in<'a>(&self, bytes: &'a [u8], name: &str) -> Result<&'a [u8], String> {
+        let meta = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| format!("tensor `{name}` is missing from the safetensors header"))?;
+        let start = (self.data_start + meta.data_offset) as usize;
+        bytes.get(start..start + meta.nbytes as usize).ok_or_else(|| {
+            format!(
+                "tensor `{name}` passes the end of the {} bytes of the file",
+                bytes.len()
+            )
+        })
+    }
+
     /// Read the raw payload bytes of one tensor from `file`.
     pub fn read_tensor(&self, file: &mut File, name: &str) -> Result<Vec<u8>, String> {
         let meta = self
@@ -243,6 +283,25 @@ mod tests {
         // Two F4 values fill one byte.
         let packed = r#"{"p":{"dtype":"F4","shape":[4],"data_offsets":[0,2]}}"#;
         assert!(read("packed", packed, 2).is_ok());
+    }
+
+    /// The parse of the bytes in memory gives the header of the read from the file, and finds each payload.
+    #[test]
+    fn the_parse_of_bytes_in_memory_equals_the_read_of_the_file() {
+        let header = r#"{"a":{"dtype":"U8","shape":[2],"data_offsets":[0,2]},"b":{"dtype":"BF16","shape":[1],"data_offsets":[2,4]}}"#;
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend_from_slice(&[1, 2, 3, 4]);
+        let parsed = SafeTensorsHeader::parse(&bytes, Path::new("mem")).unwrap();
+        let read = read("parse", header, 4).unwrap();
+        assert_eq!((parsed.data_start, parsed.file_len), (read.data_start, read.file_len));
+        assert_eq!(parsed.tensors, read.tensors);
+        assert_eq!(parsed.tensor_in(&bytes, "b").unwrap(), &[3, 4]);
+        assert!(parsed.tensor_in(&bytes, "c").unwrap_err().contains("missing"));
+        let error = SafeTensorsHeader::parse(&bytes[..6], Path::new("mem")).unwrap_err();
+        assert!(error.contains("truncated"), "{error}");
+        let error = SafeTensorsHeader::parse(&bytes[..20], Path::new("mem")).unwrap_err();
+        assert!(error.contains("invalid header length"), "{error}");
     }
 
     #[test]

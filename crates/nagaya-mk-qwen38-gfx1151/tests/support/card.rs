@@ -58,6 +58,7 @@ pub fn ids(count: usize, seed: usize) -> Vec<u32> {
 /// A segment of `tokens` that continues the state at its first position `start`.
 pub fn segment(state: State, tokens: &[u32], start: u64, logits: bool, control: Vec<ControlItem>) -> Segment {
     Segment {
+        decode_rows: false,
         control,
         state,
         inputs: SegmentInputs::Tokens(tokens.to_vec()),

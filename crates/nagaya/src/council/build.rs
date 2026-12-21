@@ -8,8 +8,8 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 use nagaya_abi::{
-    ControlItem, Engine, Kind, LayerLoop, Limits, OutputsWanted, PassError, PassOut, PassStatus, Segment,
-    SegmentInputs, State, Tap, WriteResult,
+    ControlItem, DraftError, DraftOut, Engine, Kind, LayerLoop, Limits, OutputsWanted, PassError, PassOut, PassStatus,
+    Segment, SegmentInputs, State, Tap, WriteResult,
 };
 use nagaya_council::build::{BoundaryRecipe, Step, plan_chunks, plan_steps, range_recipe};
 use nagaya_council::family::{Boundary, MediaInput, MediaSpan};
@@ -69,6 +69,9 @@ pub struct Shared {
 
 /// The tap that gives the residual after each layer at each logit row (spec 13.1).
 pub const RESIDUAL_TAP: &str = "residual";
+
+/// The tap that gives the post-mixer folded hidden state at each logit row (docs/engine-abi.md "Qwen4").
+pub const FOLD_TAP: &str = "fold";
 
 /// The rows of each layer from the bytes of the tap `residual` (spec 11.17, "Rows of layers"). An engine whose tap has
 /// the condition `each run` gives the row after each run, and the council reads the row of each layer after its last
@@ -497,8 +500,8 @@ pub enum Want {
         /// The kind of the quanta (spec 5.2).
         kind: Kind,
     },
-    /// Feed tokens after the rows of the slot, and give the logit row and the residual tap of the last token (spec
-    /// 13.1). The feed takes one quantum of `kind` for each pass, and only its last pass names the tap.
+    /// Feed tokens after the rows of the slot, and give the logit row and the residual (or `fold`) tap of the last
+    /// token (spec 13.1). The feed takes one quantum of `kind` for each pass, and only its last pass names the tap.
     Tap {
         /// The tokens.
         tokens: Vec<u32>,
@@ -506,22 +509,46 @@ pub enum Want {
         kind: Kind,
         /// True when the last pass also names the tap `lens`.
         lens: bool,
+        /// True when the last pass asks for the `fold` tap instead of `residual`.
+        fold: bool,
     },
     /// Feed one latent row at the next position of the slot, and give its logit row (docs/lab.md, "Latent steps in a
-    /// request"). With `tap`, the pass also names the residual tap, and the work gets [`Got::Tapped`]. The slot gets
-    /// no more interval copies, because a recipe names tokens and a latent row is not a token.
+    /// request"). With `tap`, the pass also names the residual (or `fold`) tap, and the work gets [`Got::Tapped`]. The
+    /// slot gets no more interval copies, because a recipe names tokens and a latent row is not a token.
     Latent {
         /// The placeholder token of the position.
         token: u32,
         /// The `meta` record of the latent span, in the layout of the engine.
         meta: Vec<u8>,
-        /// The row of the width of the residual.
+        /// The row of the width of the residual or folded hidden state.
         row: Vec<f32>,
         /// The position of the row. It is the count of rows in the slot.
         position: usize,
         tap: bool,
+        /// True when `tap` asks for `fold` instead of `residual`.
+        fold: bool,
         /// The kind of the quantum (spec 5.2).
         kind: Kind,
+    },
+    /// Draft after `anchor`, the last sampled token, which the slot does not hold yet (engine-abi "Drafts"). It takes
+    /// one quantum of kind `decode`, and the work gets [`Got::Drafted`]. The slot holds only tokens that the reply
+    /// kept, so an interval copy can follow it.
+    Draft {
+        /// The token at the slot's count.
+        anchor: u32,
+    },
+    /// Feed the anchor and the drafts that the work checks in one pass, with the logit row of each (engine-abi
+    /// "Drafts"). It takes one quantum of kind `decode`, never shares its pass with another job, and makes no interval
+    /// copy: the rows of refused drafts are in the slot until [`Want::Truncate`]. The work gets [`Got::Rows`].
+    Verify {
+        /// The anchor, then the drafts.
+        tokens: Vec<u32>,
+    },
+    /// Lower the count of the slot to `to` after a [`Want::Verify`], past the rows of the refused drafts (engine-abi
+    /// "Drafts"). It takes one quantum of kind `copy`, and the work gets [`Got::Copied`].
+    Truncate {
+        /// The tokens that the slot keeps.
+        to: usize,
     },
     /// Keep a copy of the state of the slot in memory.
     Mark,
@@ -559,6 +586,10 @@ pub enum Got {
     Resumed(Vec<BoundaryRecipe>),
     /// The feed is complete. The row is there when the feed asked for it.
     Fed(Option<Vec<f32>>),
+    /// The drafts of a [`Want::Draft`], or why the engine gave none. Neither changed the slot.
+    Drafted(Result<DraftOut, DraftError>),
+    /// The logit row of each token of a [`Want::Verify`], in order.
+    Rows(Vec<Vec<f32>>),
     /// The feed of a [`Want::Tap`] is complete: the logit row of its last token, and the bytes of the outputs
     /// `residual` and, when the want named it, `lens`.
     Tapped {
@@ -566,7 +597,7 @@ pub enum Got {
         residual: Vec<u8>,
         lens: Option<Vec<u8>>,
     },
-    /// The mark or the rewind is complete.
+    /// The mark, the rewind or the truncate is complete.
     Copied,
     /// The owner woke a work that waited ([`Want::Wait`]).
     Woken,
@@ -625,8 +656,10 @@ struct Feeding {
     tokens: Vec<u32>,
     kind: Kind,
     base: usize,
-    /// True when the last pass names the residual tap.
+    /// True when the last pass names the residual or fold tap.
     tap: bool,
+    /// True when the last pass names `fold` instead of `residual`.
+    fold: bool,
     /// True when the last pass also names the tap `lens`.
     lens: bool,
     /// The `meta` record and the row bytes of a feed of one latent row.
@@ -646,6 +679,12 @@ enum Unit {
     },
     Mark,
     Rewind,
+    /// The drafts after the anchor ([`Want::Draft`]).
+    Draft(u32),
+    /// The verify pass of an anchor and its drafts ([`Want::Verify`]).
+    Verify(Vec<u32>),
+    /// The rewind of the slot past refused drafts ([`Want::Truncate`]).
+    Truncate(usize),
     Snapshot(RecipeId, Reason),
     /// An interval copy of the state after the last pass (spec 6.13).
     Interval,
@@ -740,6 +779,8 @@ pub struct ContextBody<T: Then> {
     /// The passes that began and have not ended, in order. On an engine with stages, a block can begin before the
     /// block before it ends (engine-abi D1).
     in_flight: VecDeque<Pending>,
+    /// The tokens of the slot before the last verify pass, until its truncate: a truncate stays inside that pass.
+    verified_from: Option<usize>,
     then: Option<T>,
     tx: Option<Sender<Result<Finished<T>, ServiceError>>>,
 }
@@ -816,6 +857,7 @@ impl<T: Then> ContextBody<T> {
             tracked: false,
             after_copy: None,
             in_flight: VecDeque::new(),
+            verified_from: None,
             then: Some(then),
             tx: Some(tx),
         }
@@ -1263,6 +1305,31 @@ impl<T: Then> ContextBody<T> {
                 self.units.push_back(Unit::Snapshot(recipe, reason));
                 Kind::Copy
             }
+            Want::Draft { anchor } => {
+                self.units.push_back(Unit::Draft(anchor));
+                Kind::Decode
+            }
+            Want::Verify { tokens } => {
+                let base = self.rows(engine)?;
+                let end = base + tokens.len();
+                let limits = &self.shared.limits;
+                let most = (limits.max_logit_rows.min(limits.max_pass_inputs) as usize).min(self.shared.chunk);
+                if tokens.is_empty() || tokens.len() > most {
+                    return Err(ServiceError::internal(format!(
+                        "a verify pass of {} tokens; a pass holds 1 to {most} tokens with a logit row for each",
+                        tokens.len()
+                    )));
+                }
+                if !slots::fits(engine, &self.shared.limits, self.slot(), end) {
+                    return Err(too_large(end));
+                }
+                self.units.push_back(Unit::Verify(tokens));
+                Kind::Decode
+            }
+            Want::Truncate { to } => {
+                self.units.push_back(Unit::Truncate(to));
+                Kind::Copy
+            }
             Want::Frame(frame) => {
                 self.units.push_back(Unit::Frame(frame));
                 Kind::Decode
@@ -1277,6 +1344,7 @@ impl<T: Then> ContextBody<T> {
                 row,
                 position,
                 tap,
+                fold,
                 kind,
             } => {
                 let base = self.rows(engine)?;
@@ -1305,15 +1373,21 @@ impl<T: Then> ContextBody<T> {
                     kind,
                     base,
                     tap,
+                    fold,
                     lens: false,
                     latent: Some((meta, rows)),
                 });
                 kind
             }
             Want::Feed { .. } | Want::Tap { .. } => {
-                let (tokens, logits, kind, tap, lens) = match want {
-                    Want::Feed { tokens, logits, kind } => (tokens, logits, kind, false, false),
-                    Want::Tap { tokens, kind, lens } => (tokens, true, kind, true, lens),
+                let (tokens, logits, kind, tap, fold, lens) = match want {
+                    Want::Feed { tokens, logits, kind } => (tokens, logits, kind, false, false, false),
+                    Want::Tap {
+                        tokens,
+                        kind,
+                        lens,
+                        fold,
+                    } => (tokens, true, kind, true, fold, lens),
                     _ => unreachable!("the arm holds a feed"),
                 };
                 if tokens.is_empty() {
@@ -1341,6 +1415,7 @@ impl<T: Then> ContextBody<T> {
                     kind,
                     base,
                     tap,
+                    fold,
                     lens,
                     latent: None,
                 });
@@ -1355,8 +1430,10 @@ impl<T: Then> ContextBody<T> {
         match unit {
             Unit::Build(step) => step.kind(),
             Unit::Feed { .. } => self.feeding.as_ref().expect("a pass belongs to a feed").kind,
-            Unit::Mount(_) | Unit::Mark | Unit::Rewind | Unit::Snapshot(..) | Unit::Interval => Kind::Copy,
-            Unit::Frame(_) | Unit::CodecEnd => Kind::Decode,
+            Unit::Mount(_) | Unit::Mark | Unit::Rewind | Unit::Truncate(_) | Unit::Snapshot(..) | Unit::Interval => {
+                Kind::Copy
+            }
+            Unit::Frame(_) | Unit::CodecEnd | Unit::Draft(_) | Unit::Verify(_) => Kind::Decode,
         }
     }
 
@@ -1405,12 +1482,13 @@ impl<T: Then> ContextBody<T> {
             let last = matches!(unit, Unit::Feed { row: true, .. });
             let feeding = self.feeding.as_ref();
             let tapped = last && feeding.is_some_and(|f| f.tap);
+            let folded = last && feeding.is_some_and(|f| f.fold);
             let lensed = last && feeding.is_some_and(|f| f.lens);
             let segment = self.begin(unit)?;
             let mut taps = Vec::new();
             if tapped {
                 taps.push(Tap {
-                    name: RESIDUAL_TAP.to_owned(),
+                    name: if folded { FOLD_TAP } else { RESIDUAL_TAP }.to_owned(),
                 });
             }
             if lensed {
@@ -1458,6 +1536,20 @@ impl<T: Then> ContextBody<T> {
             }
             Unit::Rewind => {
                 self.rewind(engine)?;
+                Some(Got::Copied)
+            }
+            Unit::Draft(anchor) => {
+                let state = self.state();
+                let drafts = engine
+                    .drafts()
+                    .ok_or_else(|| ServiceError::internal("a job asked for drafts, and its engine has none"))?;
+                let drafted = drafts.draft(state, anchor);
+                // The slot holds only kept tokens here, so an interval copy may follow, as after a plain pass.
+                return self.after(Some(Got::Drafted(drafted)), true, engine);
+            }
+            Unit::Verify(tokens) => Some(self.verify(tokens, engine)?),
+            Unit::Truncate(to) => {
+                self.truncate(to, engine)?;
                 Some(Got::Copied)
             }
             Unit::Snapshot(recipe, reason) => {
@@ -1526,6 +1618,7 @@ impl<T: Then> ContextBody<T> {
             None => self.inputs(pending.tokens.clone(), pending.from, to),
         };
         let segment = Segment {
+            decode_rows: false,
             control: self.items.clone(),
             state: self.state(),
             inputs,
@@ -1582,19 +1675,22 @@ impl<T: Then> ContextBody<T> {
                     .map_err(|error| ServiceError::internal(format!("the pass over tokens {from} to {to}: {error}")))?,
             };
             self.row = Some(row);
-            if self.feeding.as_ref().is_some_and(|feeding| feeding.tap) {
-                let mut taps = out.outputs.iter().filter(|output| output.name == RESIDUAL_TAP);
+            if let Some(feeding) = self.feeding.as_ref().filter(|feeding| feeding.tap) {
+                let tap_name = if feeding.fold { FOLD_TAP } else { RESIDUAL_TAP };
+                let mut taps = out.outputs.iter().filter(|output| output.name == tap_name);
                 let (Some(output), None) = (taps.next(), taps.next()) else {
                     return Err(ServiceError::internal(format!(
-                        "a pass over tokens {from} to {to} named the tap `{RESIDUAL_TAP}` and did not give one output \
-                         of it"
+                        "a pass over tokens {from} to {to} named the tap `{tap_name}` and did not give one output of \
+                         it"
                     )));
                 };
-                self.residual = Some(
+                self.residual = Some(if feeding.fold {
+                    output.bytes.clone()
+                } else {
                     layer_rows(&self.shared.limits, self.cycles, &output.bytes).map_err(|why| {
                         ServiceError::internal(format!("the tap `{RESIDUAL_TAP}` of tokens {from} to {to}: {why}"))
-                    })?,
-                );
+                    })?
+                });
             }
             if self.feeding.as_ref().is_some_and(|feeding| feeding.lens) {
                 let mut taps = out.outputs.iter().filter(|output| output.name == LENS_TAP);
@@ -1876,6 +1972,106 @@ impl<T: Then> ContextBody<T> {
         }
     }
 
+    /// The verify pass of an anchor and its drafts: one pass with a logit row for each token (engine-abi "Drafts"). The
+    /// slot then holds the rows of every token, the refused drafts too, until the truncate.
+    fn verify(&mut self, tokens: Vec<u32>, engine: &mut dyn Engine) -> Result<Got, ServiceError> {
+        if !self.in_flight.is_empty() {
+            return Err(ServiceError::internal(
+                "a verify pass began while another pass of the job was in flight",
+            ));
+        }
+        let from = self.fed.len();
+        let to = from + tokens.len();
+        self.verified_from = Some(from);
+        let (inputs, meta) = self.inputs(tokens.clone(), from, to);
+        let positions: Vec<u64> = (from as u64..to as u64).collect();
+        // On an engine whose drafts declare `rows_exact`, each row of the verify pass has the bits of the decode step at
+        // its position (spec 6.14, "Drafts"; engine-abi "Drafts"), also a block of one row (K = 0). The job drafts on
+        // another engine only when it has no feed rule (`drafting_for`): then the token count of a pass moves no bit
+        // (spec 6.14, engine-abi D11), so a plain verify pass has the bits of decode steps. Such an engine refuses
+        // decode rows.
+        let decode_rows = self.shared.limits.drafts.as_ref().is_some_and(|d| d.rows_exact);
+        let segment = Segment {
+            decode_rows,
+            control: self.items.clone(),
+            state: self.state(),
+            inputs,
+            positions: positions.clone(),
+            meta,
+            outputs: OutputsWanted { logit_rows: positions },
+            layer_loop: self.layer_loop,
+            cycles: self.cycles,
+        };
+        let out = match engine.pass(&[segment], &[]) {
+            Ok(out) if out.status == PassStatus::Ok => out,
+            Ok(out) => {
+                return Err(ServiceError::internal(format!(
+                    "a verify pass over tokens {from} to {to} ended with {:?}: {}",
+                    out.status,
+                    engine.last_error().unwrap_or_default()
+                )));
+            }
+            Err(error) => {
+                return Err(ServiceError::internal(format!(
+                    "a verify pass over tokens {from} to {to} failed: {} ({:?})",
+                    error.message, error.kind
+                )));
+            }
+        };
+        self.fed.extend_from_slice(&tokens);
+        let rows = out
+            .outputs
+            .iter()
+            .filter(|output| output.name == "logits")
+            .map(|output| logit_row(&output.bytes, self.shared.vocab))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| ServiceError::internal(format!("the verify pass over tokens {from} to {to}: {error}")))?;
+        if rows.len() != tokens.len() {
+            return Err(ServiceError::internal(format!(
+                "a verify pass over tokens {from} to {to} asked for {} logit rows and got {}",
+                tokens.len(),
+                rows.len()
+            )));
+        }
+        Ok(Got::Rows(rows))
+    }
+
+    /// Lower the count of the slot to `to` after a verify pass, past the rows of refused drafts (engine-abi "Drafts").
+    /// The interval tracker never heard the count of the verify pass, so it needs no retrack.
+    fn truncate(&mut self, to: usize, engine: &mut dyn Engine) -> Result<(), ServiceError> {
+        let slot = self.slot();
+        // Inside the last verify pass only: below it, the interval tracker would be ahead of the slot.
+        let from = self.verified_from.take();
+        if from.is_none_or(|from| to < from) || to > self.fed.len() {
+            return Err(ServiceError::internal(format!(
+                "a truncate of slot {slot} to {to} tokens, outside the last verify pass ({from:?} to {} tokens)",
+                self.fed.len()
+            )));
+        }
+        let state = self.state();
+        let drafts = engine
+            .drafts()
+            .ok_or_else(|| ServiceError::internal("a job asked for a truncate, and its engine has no drafts"))?;
+        match drafts.rewind(state, to as u64) {
+            WriteResult::Ok => {}
+            result => {
+                return Err(ServiceError::internal(format!(
+                    "the rewind of slot {slot} to {to} tokens gave {result:?}: {}; a job rewinds only inside its \
+                     last verify pass",
+                    engine.last_error().unwrap_or_default()
+                )));
+            }
+        }
+        self.fed.truncate(to);
+        let rows = self.rows(engine)?;
+        if rows != to {
+            return Err(ServiceError::internal(format!(
+                "slot {slot} holds {rows} rows after a rewind to {to}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Seal the context, read its parts, and put the snapshot in the store (spec 11.3c).
     fn snapshot(
         &mut self,
@@ -2098,6 +2294,7 @@ mod joinable_tests {
             kind,
             base: 0,
             tap,
+            fold: false,
             lens,
             latent: None,
         }
@@ -2170,6 +2367,18 @@ mod joinable_tests {
                 Some(feeding(Kind::Decode, false, false)),
             ),
             ("no unit", Kind::Decode, None, Some(feeding(Kind::Decode, false, false))),
+            (
+                "a verify pass of one token (a block with no draft)",
+                Kind::Decode,
+                Some(&Unit::Verify(vec![5])),
+                Some(feeding(Kind::Decode, false, false)),
+            ),
+            (
+                "a draft",
+                Kind::Decode,
+                Some(&Unit::Draft(5)),
+                Some(feeding(Kind::Decode, false, false)),
+            ),
         ] {
             assert!(!joinable_unit(kind, unit, feed.as_ref()), "{why}");
         }

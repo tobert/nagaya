@@ -60,10 +60,19 @@ impl CacheFormat {
     /// The cubin that holds only this format. It traps on a task of another format.
     #[cfg(feature = "cuda")]
     pub fn cubin(self) -> &'static [u8] {
-        match self {
-            CacheFormat::F32 => crate::INKLING2_CACHE_F32_CUBIN,
-            CacheFormat::E4m3 => crate::INKLING2_CACHE_E4M3_CUBIN,
-            CacheFormat::Bf16 => crate::INKLING2_CACHE_BF16_CUBIN,
+        self.cubin_for(crate::repack::DenseFormat::Bf16)
+    }
+
+    /// The cubin for this cache format and dense weight format.
+    #[cfg(feature = "cuda")]
+    pub fn cubin_for(self, dense: crate::repack::DenseFormat) -> &'static [u8] {
+        match (self, dense) {
+            (CacheFormat::F32, crate::repack::DenseFormat::Bf16) => crate::INKLING2_CACHE_F32_CUBIN,
+            (CacheFormat::E4m3, crate::repack::DenseFormat::Bf16) => crate::INKLING2_CACHE_E4M3_CUBIN,
+            (CacheFormat::Bf16, crate::repack::DenseFormat::Bf16) => crate::INKLING2_CACHE_BF16_CUBIN,
+            (CacheFormat::F32, crate::repack::DenseFormat::Mxfp8) => crate::INKLING2_CACHE_F32_DENSE_MXFP8_CUBIN,
+            (CacheFormat::E4m3, crate::repack::DenseFormat::Mxfp8) => crate::INKLING2_CACHE_E4M3_DENSE_MXFP8_CUBIN,
+            (CacheFormat::Bf16, crate::repack::DenseFormat::Mxfp8) => crate::INKLING2_CACHE_BF16_DENSE_MXFP8_CUBIN,
         }
     }
 
@@ -80,10 +89,23 @@ impl CacheFormat {
     /// The block cubin of this format: the kernel of a pass of many rows.
     #[cfg(feature = "cuda")]
     pub fn block_cubin(self) -> &'static [u8] {
-        match self {
-            CacheFormat::F32 => crate::INKLING2_BLOCK_CACHE_F32_CUBIN,
-            CacheFormat::E4m3 => crate::INKLING2_BLOCK_CACHE_E4M3_CUBIN,
-            CacheFormat::Bf16 => crate::INKLING2_BLOCK_CACHE_BF16_CUBIN,
+        self.block_cubin_for(crate::repack::DenseFormat::Bf16)
+    }
+
+    /// The block cubin for this cache format and dense weight format.
+    #[cfg(feature = "cuda")]
+    pub fn block_cubin_for(self, dense: crate::repack::DenseFormat) -> &'static [u8] {
+        match (self, dense) {
+            (CacheFormat::F32, crate::repack::DenseFormat::Bf16) => crate::INKLING2_BLOCK_CACHE_F32_CUBIN,
+            (CacheFormat::E4m3, crate::repack::DenseFormat::Bf16) => crate::INKLING2_BLOCK_CACHE_E4M3_CUBIN,
+            (CacheFormat::Bf16, crate::repack::DenseFormat::Bf16) => crate::INKLING2_BLOCK_CACHE_BF16_CUBIN,
+            (CacheFormat::F32, crate::repack::DenseFormat::Mxfp8) => crate::INKLING2_BLOCK_CACHE_F32_DENSE_MXFP8_CUBIN,
+            (CacheFormat::E4m3, crate::repack::DenseFormat::Mxfp8) => {
+                crate::INKLING2_BLOCK_CACHE_E4M3_DENSE_MXFP8_CUBIN
+            }
+            (CacheFormat::Bf16, crate::repack::DenseFormat::Mxfp8) => {
+                crate::INKLING2_BLOCK_CACHE_BF16_DENSE_MXFP8_CUBIN
+            }
         }
     }
 
@@ -105,6 +127,14 @@ impl CacheFormat {
         }
     }
 }
+
+/// The most chunks of a KV head in a decode step of a full run (1 row): 48 chunks of the 8 KV heads are 384 items, 8
+/// waves of the 48 SMs of a GB10. The chunk of such a step is the least multiple of `ATTN_CHUNK_KEYS` that keeps this
+/// count. A warp adds the keys of its slice of a chunk in series in `f32`, so the count bounds the error: at 524,288
+/// positions 12 chunks gave 4.1e-6 of the row maximum (over the bound of 4e-6), 48 give 6.2e-7, and the step at
+/// 409,600 positions takes 63.0 ms against 60.6 (2026-11-29). The chunk orders the sums, so the count is a number of
+/// the engine identity.
+pub const DECODE_MAX_CHUNKS: usize = 48;
 
 /// The rows of the ring of a sliding run: the least multiple of `ATTN_CHUNK_KEYS` that is at least
 /// `window + max_block - 1`. A chunk never crosses the end of the ring, and a block of `max_block` rows never writes a
@@ -221,14 +251,27 @@ impl AttnShape {
         (GROUP * self.rows - 16 * tile).min(16)
     }
 
+    /// The keys of one chunk for this shape: a multiple of `ATTN_CHUNK_KEYS` (256).
+    /// For 1-row full-attention decode, widen the chunk so each KV head has at most `DECODE_MAX_CHUNKS` chunks,
+    /// avoiding hundreds of serial partial-merge steps at 32K–512K context.
+    pub fn chunk_keys(&self) -> usize {
+        if self.rows == 1 && self.window == 0 {
+            let raw_chunks = (self.pos0 + 1).div_ceil(ATTN_CHUNK_KEYS);
+            let mult = raw_chunks.div_ceil(DECODE_MAX_CHUNKS).max(1);
+            mult * ATTN_CHUNK_KEYS
+        } else {
+            ATTN_CHUNK_KEYS
+        }
+    }
+
     /// The index of the first chunk that a row of the task reads.
     pub fn first_chunk(&self) -> usize {
-        lowest_key(self.pos0, self.window) / ATTN_CHUNK_KEYS
+        lowest_key(self.pos0, self.window) / self.chunk_keys()
     }
 
     /// The count of chunks that the task visits.
     pub fn chunks(&self) -> usize {
-        (self.pos0 + self.rows - 1) / ATTN_CHUNK_KEYS - self.first_chunk() + 1
+        (self.pos0 + self.rows - 1) / self.chunk_keys() - self.first_chunk() + 1
     }
 
     /// The count of work items: a chunk, a KV head and a tile in the split mode, and a KV head and a tile otherwise.
@@ -274,7 +317,7 @@ impl AttnShape {
             f: buffers.scratch,
             n: self.window as u32,
             k: self.plane_rows as u32,
-            kt: ATTN_CHUNK_KEYS as u32,
+            kt: self.chunk_keys() as u32,
             group_items: self.chunks() as u32,
             scale_bytes: self.format.row_bytes() as u32,
             pos0: self.pos0 as u32,
@@ -333,10 +376,21 @@ mod tests {
     #[test]
     fn the_chunks_of_a_decode_step_sit_on_absolute_positions() {
         let full = AttnShape::new(1, 65_535, 0, 65_536, CacheFormat::F32).unwrap();
-        assert_eq!((full.chunks(), full.first_chunk(), full.items()), (256, 0, 256 * 8));
+        // 256 chunks of 256 keys at most 48 chunks: 6 chunks of 256 keys in one, thus 43 chunks.
+        assert_eq!(full.chunk_keys(), 6 * ATTN_CHUNK_KEYS);
+        assert_eq!((full.chunks(), full.first_chunk(), full.items()), (43, 0, 43 * 8));
+        // Short full runs stay at 256-key chunks.
+        let short = AttnShape::new(1, 1023, 0, 1024, CacheFormat::F32).unwrap();
+        assert_eq!(
+            (short.chunk_keys(), short.chunks(), short.items()),
+            (ATTN_CHUNK_KEYS, 4, 32)
+        );
         // A sliding run at position 5,000 reads positions 3,977 to 5,000: chunks 15 to 19.
         let slide = AttnShape::new(1, 5000, 1024, 1536, CacheFormat::F32).unwrap();
-        assert_eq!((slide.first_chunk(), slide.chunks()), (15, 5));
+        assert_eq!(
+            (slide.chunk_keys(), slide.first_chunk(), slide.chunks()),
+            (ATTN_CHUNK_KEYS, 15, 5)
+        );
         // The rows of the first position of the block decide the first chunk, so a block reads one more chunk.
         let block = AttnShape::new(512, 8192, 1024, 1536, CacheFormat::F32).unwrap();
         assert!(!block.split());

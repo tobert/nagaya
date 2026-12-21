@@ -375,6 +375,8 @@ pub enum Capability {
     LayerLoops,
     /// Cycles: `segment.cycles`, the count of cycles of a model built to cycle (engine-abi "Inkling 2").
     Cycles,
+    /// Drafts: `draft` and `rewind` of the drafts of a model's own drafter (engine-abi "Drafts").
+    Drafts,
 }
 
 /// The largest ceiling of a long pass that an engine can declare, in milliseconds (engine-abi D8).
@@ -432,6 +434,34 @@ pub struct Limits {
     pub layer_loops: Option<LayerLoopLimit>,
     /// The counts of cycles that the engine runs, when it declares `cycles` (engine-abi "Inkling 2").
     pub cycles: Option<CyclesLimit>,
+    /// The drafts of the engine's drafter, when it declares `drafts` (engine-abi "Drafts").
+    pub drafts: Option<DraftLimits>,
+}
+
+/// The drafts that an engine's drafter makes, and what a block of them costs (engine-abi "Drafts"). A block is one
+/// verify pass of `1 + K` rows: the last sampled token and `K` drafts, `K` from 0 to `max_k`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DraftLimits {
+    /// The most drafts of one call of `draft`. A call gives exactly this many.
+    pub max_k: u32,
+    /// The counts of cycles at which the drafter drafts, when the engine declares `cycles`. Empty: any count, for an
+    /// engine with no cycles. The drafter of the GB10 Inkling 2 engine reads the taps of a 3-cycle pass, so it lists
+    /// `[3]`.
+    pub cycles: Vec<u8>,
+    /// The cost of a verify pass of `rows` rows, every logit row read, in decode steps: entry `rows - 1`, for rows 1
+    /// to `max_k + 1`. A pass of 1 row is a decode step.
+    pub block_cost: Vec<f32>,
+    /// The cost of one call of `draft`, in decode steps.
+    pub draft_cost: f32,
+    /// True when each row of a verify pass has the bits of the decode step at its position (spec 6.14, "Drafts").
+    pub rows_exact: bool,
+}
+
+impl DraftLimits {
+    /// The cost of a block of `rows` rows in decode steps, from the table. `rows` is 1 to `max_k + 1`.
+    pub fn cost(&self, rows: usize) -> f64 {
+        f64::from(self.block_cost[rows - 1])
+    }
 }
 
 /// The counts of cycles that an engine runs: layers `start` to `end - 1` run once in each cycle (engine-abi "Inkling
@@ -587,6 +617,11 @@ impl ControlLimit {
 pub struct FeedRule {
     /// The tokens of each pass from the start of a span. The last pass of a span holds the remainder.
     pub block: u64,
+    /// True when each row of a pass of plain decode rows (one token on each segment, no media) has the bits of the same
+    /// row in a pass alone (engine-abi D11, "Decode rows that keep their bits"). Then a reply whose decode rows shared
+    /// a pass keeps its decoded head (spec 6.14, "No head from a shared pass"). False for an engine whose rows depend
+    /// on the token count of a pass.
+    pub decode_rows_alone: bool,
 }
 
 /// The name of the mandatory host term that holds the residual buffers (engine-abi D1).
@@ -610,6 +645,7 @@ impl Limits {
         self.check_control()?;
         self.check_layer_loops()?;
         self.check_cycles()?;
+        self.check_drafts()?;
         if let Some(feed) = self.feed {
             if feed.block == 0 || feed.block > u64::from(self.max_pass_inputs) {
                 return Err(format!(
@@ -755,8 +791,9 @@ impl Limits {
     }
 
     /// Check the bound that `Engine::pass_bound_ms` declared for a pass of `segments`: the engine declares a ceiling,
-    /// the bound is more than `max_quantum_ms` and at most the ceiling, and the pass holds one segment (engine-abi
-    /// D8). The message says which rule breaks.
+    /// the bound is more than `max_quantum_ms` and at most the ceiling, and the pass holds one segment (a long block)
+    /// or is a batch of decode rows: several segments, each one token with no rows (engine-abi D8). The message says
+    /// which rule breaks.
     pub fn check_pass_bound(&self, segments: &[Segment], bound: NonZeroU32) -> Result<(), String> {
         let Some(ceiling) = self.max_long_quantum_ms else {
             return Err(format!(
@@ -776,11 +813,35 @@ impl Limits {
                  ({ceiling} ms)"
             ));
         }
-        if segments.len() != 1 {
+        if segments.is_empty() {
             return Err(format!(
-                "the engine declared a bound of {bound} ms for a pass of {} segments; a long pass holds one segment",
-                segments.len()
+                "the engine declared a bound of {bound} ms for a pass of no segments; a long pass holds one segment, \
+                 or one decode token in each segment of a batch"
             ));
+        }
+        // A batch of decode rows may declare a bound (decided 2026-11-29): each row reads its own cache, so a batch of
+        // deep rows can pass the quantum.
+        if segments.len() > 1 {
+            for (i, segment) in segments.iter().enumerate() {
+                match &segment.inputs {
+                    SegmentInputs::Tokens(tokens) if tokens.len() == 1 => {}
+                    SegmentInputs::Tokens(tokens) => {
+                        return Err(format!(
+                            "the engine declared a bound of {bound} ms for a pass of {} segments, and segment {i} has \
+                             {} inputs; a long pass holds one segment, or one decode token in each segment of a batch",
+                            segments.len(),
+                            tokens.len()
+                        ));
+                    }
+                    SegmentInputs::Rows(_) | SegmentInputs::TokensAndRows { .. } => {
+                        return Err(format!(
+                            "the engine declared a bound of {bound} ms for a pass of {} segments, and segment {i} has \
+                             rows; a long pass holds one segment, or one decode token in each segment of a batch",
+                            segments.len()
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -802,6 +863,84 @@ impl Limits {
             return Err(format!(
                 "the cycles are {l:?}; the limit holds 1 <= min <= default <= max, and start < end"
             ));
+        }
+        Ok(())
+    }
+
+    /// Check the decode rows of the segments of a pass (`Segment::decode_rows`, engine-abi "Drafts"): a segment with
+    /// them needs drafts that declare `rows_exact`, and 1 to `max_k + 1` tokens, a verify pass of the anchor and its
+    /// drafts. The message names the segment and the rule. An engine calls it before it changes anything.
+    pub fn check_segment_decode_rows(&self, segments: &[Segment]) -> Result<(), String> {
+        for (i, segment) in segments.iter().enumerate().filter(|(_, s)| s.decode_rows) {
+            let Some(drafts) = self.drafts.as_ref().filter(|d| d.rows_exact) else {
+                return Err(no_decode_rows(i));
+            };
+            let rows = match &segment.inputs {
+                SegmentInputs::Tokens(tokens) => tokens.len(),
+                SegmentInputs::TokensAndRows { tokens, .. } => tokens.len(),
+                SegmentInputs::Rows(_) => 0,
+            };
+            let most = drafts.max_k as usize + 1;
+            if !(1..=most).contains(&rows) {
+                return Err(format!(
+                    "segment {i} asks for decode rows over {rows} rows; a verify pass has 1 to {most} rows, the anchor \
+                     and at most {} drafts",
+                    drafts.max_k
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check the rule of drafts: the capability `drafts` and the limit come together, a block of `max_k + 1` rows is
+    /// one pass, the cost table has a finite positive cost for each block size, each count of cycles fits the limit
+    /// of cycles, and the engine has no stages (engine-abi "Drafts").
+    fn check_drafts(&self) -> Result<(), String> {
+        let declared = self.capabilities.contains(&Capability::Drafts);
+        let Some(l) = &self.drafts else {
+            if declared {
+                return Err("an engine that declares `drafts` gives limits().drafts".to_owned());
+            }
+            return Ok(());
+        };
+        if !declared {
+            return Err("an engine with limits().drafts declares the capability `drafts`".to_owned());
+        }
+        if self.capabilities.contains(&Capability::Stages) {
+            return Err("an engine with stages declares no drafts in v0: a verify pass runs whole".to_owned());
+        }
+        let rows = u64::from(l.max_k) + 1;
+        if l.max_k == 0 || rows > u64::from(self.max_logit_rows) || rows > u64::from(self.max_pass_inputs) {
+            return Err(format!(
+                "the drafts are at most {} a call; a block of max_k + 1 rows is 2 or more rows, at most max_logit_rows \
+                 ({}) and max_pass_inputs ({})",
+                l.max_k, self.max_logit_rows, self.max_pass_inputs
+            ));
+        }
+        if l.block_cost.len() as u64 != rows || l.block_cost.iter().any(|c| !(c.is_finite() && *c > 0.0)) {
+            return Err(format!(
+                "the cost table of the drafts is {:?}; it holds a finite cost above 0 for each block of 1 to {rows} rows",
+                l.block_cost
+            ));
+        }
+        if !(l.draft_cost.is_finite() && l.draft_cost >= 0.0) {
+            return Err(format!(
+                "the cost of a draft is {}; it is a finite count of decode steps, 0 or more",
+                l.draft_cost
+            ));
+        }
+        if !l.cycles.is_empty() {
+            let Some(limit) = &self.cycles else {
+                return Err(format!(
+                    "the drafts name the counts of cycles {:?}; the engine does not declare `cycles`",
+                    l.cycles
+                ));
+            };
+            for count in &l.cycles {
+                limit
+                    .check(*count)
+                    .map_err(|message| format!("the drafts name {count} cycles: {message}"))?;
+            }
         }
         Ok(())
     }
@@ -891,6 +1030,23 @@ pub enum PassStatus {
     Timeout,
 }
 
+/// The check of an engine that declares no drafts with `rows_exact`: a segment that asks for decode rows
+/// (`Segment::decode_rows`) is refused, and the message names it. It is [`Limits::check_segment_decode_rows`] for such
+/// an engine.
+pub fn refuse_decode_rows(segments: &[Segment]) -> Result<(), String> {
+    match segments.iter().position(|segment| segment.decode_rows) {
+        None => Ok(()),
+        Some(i) => Err(no_decode_rows(i)),
+    }
+}
+
+fn no_decode_rows(segment: usize) -> String {
+    format!(
+        "segment {segment} asks for decode rows (each row with the bits of a decode step); the engine does not declare \
+         `drafts` with `rows_exact`. Send the verify pass as a plain segment, or do not draft"
+    )
+}
+
 /// One segment in a pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Segment {
@@ -913,6 +1069,11 @@ pub struct Segment {
     /// The count of cycles (engine-abi "Inkling 2"). With none, the engine runs its default. An engine without
     /// `cycles` refuses a segment with a count.
     pub cycles: Option<u8>,
+    /// True when each row of the segment must have the bits of the decode step at its position: a verify pass of
+    /// drafts (spec 6.14, "Drafts"; engine-abi "Drafts"). The rows are 1 to `max_k + 1`. Only an engine whose drafts
+    /// declare `rows_exact` honors it; another engine refuses the segment (`Limits::check_segment_decode_rows`).
+    /// False: the engine runs the rows in its plain form, as a block of a prefill.
+    pub decode_rows: bool,
 }
 
 /// The operation of a control item (engine-abi "Control vectors"). Let `v` be the vector of a layer, `u` its unit
@@ -1583,6 +1744,37 @@ pub trait Image {
     }
 }
 
+/// The drafts of one call of [`Drafts::draft`]: `max_k` tokens and the confidence of each, in order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DraftOut {
+    /// The drafts: the token at each of the next `max_k` positions after the anchor.
+    pub tokens: Vec<u32>,
+    /// The confidence of each draft, from 0 to 1. The nagaya calibrates it; it is not a probability.
+    pub confidence: Vec<f32>,
+}
+
+/// A call of [`Drafts::draft`] that gave no drafts. Neither changes a byte of the slot's state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DraftError {
+    /// The engine refused the call and changed nothing. The message says why.
+    Refused(String),
+    /// The drafter failed. The engine reset the drafter's context of the slot; the next call drafts again.
+    Failed(String),
+}
+
+/// The drafts capability (engine-abi "Drafts"): an engine's own drafter, and the rewind of the rows of refused drafts.
+pub trait Drafts {
+    /// Lower the token count of the slot to `n` after a verify pass whose last drafts the job refused. `n` is at
+    /// least the count before that pass, at most the count after it, and the slot had no write, clear or restore
+    /// since. After it, every part read gives what a plain feed of the kept tokens gives. A refused call changes
+    /// nothing.
+    fn rewind(&mut self, state: State, n: u64) -> WriteResult;
+
+    /// Draft the `max_k` tokens after `anchor`, the token at the slot's count that the slot does not hold yet. It
+    /// changes no byte of the slot's state.
+    fn draft(&mut self, state: State, anchor: u32) -> Result<DraftOut, DraftError>;
+}
+
 /// The control capability (engine-abi "Control vectors").
 pub trait Control {
     /// Write one vector into table entry `index`: `layers` times `width` `f32` values, little-endian, in layer order.
@@ -1694,6 +1886,11 @@ pub trait Engine {
 
     /// The beats capability, when the engine has it (engine-abi "Beats").
     fn beats(&mut self) -> Option<&mut dyn Beats> {
+        None
+    }
+
+    /// The drafts capability, when the engine has it (engine-abi "Drafts").
+    fn drafts(&mut self) -> Option<&mut dyn Drafts> {
         None
     }
 }

@@ -148,6 +148,24 @@ fn protocol_header() -> String {
     .unwrap();
     offsets!(h, "MK_EXPERT_PAIR_HEADER_OFF_", protocol::ExpertPairHeader: pairs);
     offsets!(h, "MK_EXPERT_PAIR_OFF_", protocol::ExpertPair: expert, count, x_row, y_row, weight);
+    writeln!(h, "#define MK_ROW_TABLE_BYTES {}", size_of::<protocol::RowTable>()).unwrap();
+    writeln!(
+        h,
+        "#define MK_ROW_TABLE_HEADER_BYTES {}",
+        protocol::ROW_TABLE_HEADER_BYTES
+    )
+    .unwrap();
+    writeln!(h, "#define MK_ROW_TABLE_MAX_ROWS {}", protocol::ROW_TABLE_MAX_ROWS).unwrap();
+    writeln!(h, "#define MK_ROW_TABLE_ALIGN {}", align_of::<protocol::RowTable>()).unwrap();
+    writeln!(h, "#define MK_ROW_ENTRY_BYTES {}", size_of::<protocol::RowEntry>()).unwrap();
+    writeln!(h, "#define MK_PROJ_TABLE_ROWS {}", protocol::PROJ_TABLE_ROWS).unwrap();
+    writeln!(h, "#define MK_ROW_CONV_OFFSET_K {}", protocol::ROW_CONV_OFFSET_K).unwrap();
+    writeln!(h, "#define MK_ROW_CONV_OFFSET_V {}", protocol::ROW_CONV_OFFSET_V).unwrap();
+    writeln!(h, "#define MK_ROW_CONV_OFFSET_ATTN {}", protocol::ROW_CONV_OFFSET_ATTN).unwrap();
+    writeln!(h, "#define MK_ROW_CONV_OFFSET_MLP {}", protocol::ROW_CONV_OFFSET_MLP).unwrap();
+    offsets!(h, "MK_ROW_TABLE_OFF_", protocol::RowTable: header, entries);
+    offsets!(h, "MK_ROW_HEADER_OFF_", protocol::RowTableHeader: positions, rows);
+    offsets!(h, "MK_ROW_ENTRY_OFF_", protocol::RowEntry: k_plane, v_plane, conv, plane_rows, window);
     writeln!(h, "#define NO_EVENT {}u", protocol::NO_EVENT).unwrap();
     writeln!(h, "#define MK_CLAIM_BASE {}u", protocol::CLAIM_BASE).unwrap();
     writeln!(h, "#define MK_PROFILE_WORDS {}u", protocol::PROFILE_WORDS).unwrap();
@@ -159,6 +177,61 @@ fn protocol_header() -> String {
     writeln!(h, "#define MK_TABLE_POINTERS {}", protocol::TABLE_POINTERS).unwrap();
     offsets!(h, "MK_TABLE_OFF_", MkTaskTable: ptr);
     writeln!(h, "#define MK_EXPERT_TABLE_AMAX {}", protocol::EXPERT_TABLE_AMAX).unwrap();
+    writeln!(h, "#define MK_DRAFT_RING_ROWS {}", protocol::DRAFT_RING_ROWS).unwrap();
+    writeln!(h, "#define MK_DRAFT_LAYERS {}", protocol::DRAFT_LAYERS).unwrap();
+    writeln!(h, "#define MK_DRAFT_KV_HEADS {}", protocol::DRAFT_KV_HEADS).unwrap();
+    writeln!(h, "#define MK_DRAFT_HEAD_DIM {}", protocol::DRAFT_HEAD_DIM).unwrap();
+    writeln!(h, "#define MK_DF_KV_TABLE_K_NORM {}", protocol::DF_KV_TABLE_K_NORM).unwrap();
+    writeln!(h, "#define MK_DF_KV_TABLE_INV_FREQ {}", protocol::DF_KV_TABLE_INV_FREQ).unwrap();
+    writeln!(
+        h,
+        "#define MK_DRAFT_PARAMS_BYTES {}",
+        size_of::<protocol::DraftParams>()
+    )
+    .unwrap();
+    writeln!(
+        h,
+        "#define MK_DRAFT_PARAMS_ALIGN {}",
+        align_of::<protocol::DraftParams>()
+    )
+    .unwrap();
+    offsets!(h, "MK_DRAFT_PARAMS_OFF_", protocol::DraftParams: tokens, draft_pos, draft_lo, commit_pos0, commit_rows, commit_ring, draft_ring);
+    writeln!(
+        h,
+        "#define MK_DRAFT_RESULT_BYTES {}",
+        size_of::<protocol::DraftResult>()
+    )
+    .unwrap();
+    writeln!(
+        h,
+        "#define MK_DRAFT_RESULT_ALIGN {}",
+        align_of::<protocol::DraftResult>()
+    )
+    .unwrap();
+    offsets!(h, "MK_DRAFT_RESULT_OFF_", protocol::DraftResult: tokens, status, confidence);
+    for (name, value) in [
+        ("MK_DRAFT_BLOCK", protocol::DRAFT_BLOCK),
+        ("MK_DRAFT_STEPS", protocol::DRAFT_STEPS),
+        ("MK_DRAFT_HEADS", protocol::DRAFT_HEADS),
+        ("MK_DRAFT_TOP_K", protocol::DRAFT_TOP_K),
+        ("MK_DRAFT_RANK", protocol::DRAFT_RANK),
+        ("MK_DF_ATTN_CHUNKS", protocol::DF_ATTN_CHUNKS),
+        ("MK_DF_ATTN_PARTIAL_FLOATS", protocol::DF_ATTN_PARTIAL_FLOATS),
+        ("MK_DF_ATTN_SMEM_BYTES", protocol::DF_ATTN_SMEM_BYTES),
+        ("MK_DF_TOPK_CHUNK", protocol::DF_TOPK_CHUNK),
+        ("MK_DF_TOPK_CHUNKS", protocol::DF_TOPK_CHUNKS),
+        ("MK_DF_CONV_TABLE_BASE", protocol::DF_CONV_TABLE_BASE),
+        ("MK_DF_CONV_TABLE_NORM", protocol::DF_CONV_TABLE_NORM),
+        ("MK_DF_CONV_TABLE_RESIDUAL", protocol::DF_CONV_TABLE_RESIDUAL),
+        ("MK_DF_QK_TABLE_Q_NORM", protocol::DF_QK_TABLE_Q_NORM),
+        ("MK_DF_QK_TABLE_K_NORM", protocol::DF_QK_TABLE_K_NORM),
+        ("MK_DF_QK_TABLE_INV_FREQ", protocol::DF_QK_TABLE_INV_FREQ),
+        ("MK_DF_SELECT_TABLE_PRED", protocol::DF_SELECT_TABLE_PRED),
+        ("MK_DF_SELECT_TABLE_SUCC", protocol::DF_SELECT_TABLE_SUCC),
+        ("MK_DRAFT_STATUS_NOT_FINITE", protocol::DRAFT_STATUS_NOT_FINITE as usize),
+    ] {
+        writeln!(h, "#define {name} {value}").unwrap();
+    }
     writeln!(h, "#define MK_ATTN_CHUNK_KEYS {}", protocol::ATTN_CHUNK_KEYS).unwrap();
     writeln!(h, "#define MK_ATTN_SPLIT_ROWS {}", protocol::ATTN_SPLIT_ROWS).unwrap();
     writeln!(h, "#define MK_ATTN_SMEM_BYTES {}", protocol::ATTN_SMEM_BYTES).unwrap();
@@ -225,6 +298,8 @@ fn main() {
     // - The spin cubin has a small spin limit, so that a test can prove that a wait that never ends traps.
     // - A block cubin (`MK_BLOCK`) is the kernel of a pass of many rows: blocks of 256 threads in the flat shape, which
     //   can hold 255 registers for each thread. An engine loads it beside the cubin of its cache format.
+    // - The drafter cubin (`MK_DRAFTER`) runs the DFlash2 drafter's lists in its own ring. An engine with a drafter
+    //   loads it as a third module.
     let jobs: &[(&str, &[&str])] = &[
         ("megakernel_inkling2_sm121.cubin", &[]),
         ("megakernel_inkling2_profile_sm121.cubin", &["MK_PROFILE"]),
@@ -262,6 +337,39 @@ fn main() {
         (
             "megakernel_inkling2_block_profile_sm121_cache_bf16.cubin",
             &["MK_BLOCK", "MK_PROFILE", "MK_CACHE_BF16"],
+        ),
+        // The drafter cubin (`MK_DRAFTER`, DFlash2 design 4.3): the DFlash2 drafter's ops, the bf16 matmul and the
+        // embedding, in the producer shape. Its own cubin, so a drafter change moves no byte of a trunk cubin, whose
+        // hash is in the identity. The profile variant times each task.
+        ("megakernel_inkling2_drafter_sm121.cubin", &["MK_DRAFTER"]),
+        (
+            "megakernel_inkling2_drafter_profile_sm121.cubin",
+            &["MK_DRAFTER", "MK_PROFILE"],
+        ),
+        // MXFP8 dense cubins (`MK_DENSE_MXFP8`): J, wo, and head use block-scaled MXFP8 MMA.
+        (
+            "megakernel_inkling2_sm121_cache_f32_dense_mxfp8.cubin",
+            &["MK_CACHE_F32", "MK_DENSE_MXFP8"],
+        ),
+        (
+            "megakernel_inkling2_sm121_cache_bf16_dense_mxfp8.cubin",
+            &["MK_CACHE_BF16", "MK_DENSE_MXFP8"],
+        ),
+        (
+            "megakernel_inkling2_sm121_cache_e4m3_dense_mxfp8.cubin",
+            &["MK_CACHE_E4M3", "MK_DENSE_MXFP8"],
+        ),
+        (
+            "megakernel_inkling2_block_sm121_cache_f32_dense_mxfp8.cubin",
+            &["MK_BLOCK", "MK_CACHE_F32", "MK_DENSE_MXFP8"],
+        ),
+        (
+            "megakernel_inkling2_block_sm121_cache_bf16_dense_mxfp8.cubin",
+            &["MK_BLOCK", "MK_CACHE_BF16", "MK_DENSE_MXFP8"],
+        ),
+        (
+            "megakernel_inkling2_block_sm121_cache_e4m3_dense_mxfp8.cubin",
+            &["MK_BLOCK", "MK_CACHE_E4M3", "MK_DENSE_MXFP8"],
         ),
     ];
     std::thread::scope(|scope| {
