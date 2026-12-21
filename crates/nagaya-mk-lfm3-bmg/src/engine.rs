@@ -873,11 +873,13 @@ impl Lfm3Engine {
     /// of the encoder, or `[positions][out]` after the projector. The probe of the audio oracle uses it. It writes the
     /// rows of the projector to `bufs.rows`, sized for `MAX_CLIP_POSITIONS`, and it keeps the slots.
     pub fn audio_rows(&mut self, mel: &[f32], upto: Stage) -> Result<Vec<f32>, String> {
-        let Some((w, bufs, held)) = &mut self.audio else {
+        let Some((_, _, held)) = &mut self.audio else {
             return Err(format!("{} has no audio encoder", self.b.model.name()));
         };
         held.forget();
-        let (w, bufs) = (&*w, &*bufs);
+        let Some((w, bufs, _)) = &self.audio else {
+            unreachable!("the engine holds audio buffers checked above")
+        };
         let Some(e) = &self.b.audio else {
             unreachable!("the engine holds audio buffers only for a backbone with an audio encoder")
         };
