@@ -67,3 +67,38 @@ fn the_mel_rows_of_the_family_give_the_rows_of_transformers() {
         );
     }
 }
+
+/// A clip longer than 512 positions (4,104 mel frames = 513 positions) runs cleanly through `audio::encode` on
+/// `CpuCard` and yields finite projector rows of the expected shape.
+#[test]
+fn a_clip_past_512_positions_runs_through_the_cpu_form() {
+    use nagaya_mk_lfm3_bmg::weights::Upload;
+    if common::absent(Which::Omni) {
+        return;
+    }
+    let mut encoder = CpuEncoder::load(&common::model_dir(Which::Omni));
+    let frames = 4_104;
+    let mel: Vec<f32> = (0..frames * encoder.e.mel)
+        .map(|i| ((i % 97) as f32 - 48.0) * 0.01)
+        .collect();
+    let p = nagaya_mk_lfm3_bmg::audio::positions(frames);
+    assert_eq!(p, 513);
+    let out = encoder.cpu.alloc(p * encoder.e.out * 4);
+    encoder.cpu.put(encoder.bufs.mel, &mel);
+    let clip = nagaya_mk_lfm3_bmg::audio::Clip {
+        mel: encoder.bufs.mel,
+        frames,
+        out,
+    };
+    let tasks = nagaya_mk_lfm3_bmg::audio::encode(
+        &encoder.e,
+        &encoder.w,
+        &encoder.bufs,
+        clip,
+        nagaya_mk_lfm3_bmg::audio::Stage::Rows,
+    );
+    encoder.cpu.run(&tasks);
+    let rows = encoder.cpu.f32s(out, p * encoder.e.out);
+    assert_eq!(rows.len(), 513 * encoder.e.out);
+    assert!(rows.iter().all(|v| v.is_finite()), "all projector outputs are finite");
+}

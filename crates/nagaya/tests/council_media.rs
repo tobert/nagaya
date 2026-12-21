@@ -86,6 +86,7 @@ impl Omni {
         let seen = Seen::default();
         let factory = TermFactory {
             seen: Some(seen.clone()),
+            inputs: nagaya_abi::Inputs::TokensAndRows,
             ..factory
         };
         let mut fixture = Fixture::with_family(
@@ -150,7 +151,7 @@ fn replace_service(fixture: &mut Fixture) -> Service {
 
 /// A context of a system message, then a user message with text and an image, marked as a boundary.
 fn with_image(id: &str) -> Context {
-    serde_json::from_value(json!({"messages": [
+    serde_json::from_value(json!({"thinking": false, "messages": [
         {"role": "system", "content": "Respond with text."},
         {"role": "user", "content": [{"type": "text", "text": "What is in this picture?"},
                                      {"type": "object", "id": id, "mime": "image/png"}], "snap": true}]}))
@@ -383,29 +384,46 @@ fn a_raw_read_sends_the_rows_of_its_image() {
     );
 }
 
-/// The read plan of a family renders a case as text, so a decision with `case_media` is a 400 that names it, after
-/// the rules of gogi "Contexts" pass. This build reads no case media yet.
+fn case_spec() -> Value {
+    json!({
+        "name": "look",
+        "instructions": "Look at the picture.",
+        "input_label": "picture",
+        "questions": [{"id": "kind", "type": "choice", "instructions": "What is it.", "criteria": [
+            {"option": "cat", "means": "a cat"}, {"option": "dog", "means": "a dog"}]}]
+    })
+}
+
+/// A decision on `lfm3-omni` reads `case_media` through the object store, feeds `TokensAndRows` for its span, and
+/// counts the object read. An unheld object is a 404 that names `case_media[0]`.
 #[test]
-fn a_decision_with_case_media_is_a_400_that_names_it() {
-    let Some(omni) = Omni::start(TermFactory::toy()) else {
+fn a_decision_with_case_media_reads_the_image_and_refuses_an_unheld_object() {
+    let factory = TermFactory {
+        vocab: Some(125_033),
+        ..TermFactory::toy()
+    };
+    let Some(omni) = Omni::start(factory) else {
         return;
     };
+    let spec_id = omni.fixture.service.hold_spec(case_spec()).unwrap().spec_id.to_string();
     let id = omni.put(&png(256, 256, 0), "image/png");
     let decide = |media: Value| {
         let request: gogi_proto::decision::DecisionRequest = serde_json::from_value(json!({
-            "model": "lfm3-omni", "spec_id": id_of(b"no spec"), "case": "this picture",
+            "model": "lfm3-omni", "spec_id": spec_id, "case": "this picture",
             "case_media": media, "contexts": []}))
         .unwrap();
         omni.fixture.service.decide(&request)
     };
-    match decide(json!([{"id": id, "mime": "image/png"}])) {
-        Err(ServiceError::Invalid(invalid)) => {
-            assert_eq!(invalid.param.as_deref(), Some("case_media[0]"));
-            assert!(invalid.message.contains("case_media"), "{}", invalid.message);
-        }
-        other => panic!("a 400 that names case_media[0]: {other:?}"),
-    }
-    // An object that the server does not hold is the 404 of rule 4 first.
+    let response = decide(json!([{"id": id, "mime": "image/png"}])).unwrap();
+    assert_eq!(response.usage.media.as_ref().map(|m| m.read.objects), Some(1));
+    assert!(
+        omni.seen
+            .take()
+            .iter()
+            .any(|segment| matches!(segment.inputs, SegmentInputs::TokensAndRows { .. })),
+        "a pass of the decision reads the case image"
+    );
+    // An object that the server does not hold is the 404 of rule 4.
     let absent = id_of(b"not held");
     assert!(matches!(
         decide(json!([{"id": absent, "mime": "image/png"}])),
@@ -423,7 +441,7 @@ fn an_object_part_follows_the_rules_of_gogi_in_order() {
     let id = omni.put(&png(256, 256, 0), "image/png");
     let absent = id_of(b"not held");
     let part = |id: &str, mime: &str| -> Context {
-        serde_json::from_value(json!({"messages": [
+        serde_json::from_value(json!({"thinking": false, "messages": [
             {"role": "user", "content": [{"type": "text", "text": "Look."},
                                          {"type": "object", "id": id, "mime": mime}]}]}))
         .unwrap()
@@ -438,7 +456,7 @@ fn an_object_part_follows_the_rules_of_gogi_in_order() {
     };
     invalid(part("blake3:abc", "image/png"), "blake3:abc");
     invalid(
-        part(&absent, "video/mp4"),
+        part(&absent, "application/pdf"),
         "reads text and image/png, image/jpeg, audio/wav",
     );
     invalid(part(&id, "image/jpeg"), "it was put as image/png");
@@ -512,11 +530,29 @@ fn the_route_takes_object_parts_by_the_media_of_the_identity() {
             .unwrap()["media"]
             .clone()
     };
-    assert_eq!(
-        media("lfm3-omni"),
-        json!({"inputs": ["image/png", "image/jpeg", "audio/wav"], "outputs": []})
-    );
+    let mut inputs = json!(["image/png", "image/jpeg", "audio/wav"]);
+    if cfg!(feature = "video") {
+        inputs = json!(["image/png", "image/jpeg", "audio/wav", "video/mp4", "video/webm"]);
+    }
+    assert_eq!(media("lfm3-omni"), json!({"inputs": inputs, "outputs": []}));
     assert_eq!(media("lfm3"), Value::Null);
+    let (status, held) = send(&council, "POST", "/council/v2/specs", Some(case_spec()));
+    assert_eq!(status, StatusCode::OK, "{held}");
+    let spec_id = held["spec_id"].as_str().unwrap();
+    let (status, refused_case) = send(
+        &council,
+        "POST",
+        "/council/v2/decisions",
+        Some(json!({
+            "model": "lfm3",
+            "spec_id": spec_id,
+            "case": "this picture",
+            "case_media": [{"id": id, "mime": "image/png"}],
+            "contexts": []
+        })),
+    );
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused_case}");
+    assert_eq!(refused_case["error"]["param"], json!("case_media[0]"), "{refused_case}");
     let body = |model: &str, id: &str| {
         let mut context = serde_json::to_value(with_image(id)).unwrap();
         context["messages"][1]["snap"] = json!(false);

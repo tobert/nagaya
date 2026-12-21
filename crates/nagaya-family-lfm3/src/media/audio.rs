@@ -23,9 +23,9 @@ pub const FREQUENCIES: usize = N_FFT / 2 + 1;
 pub const BINS: usize = 128;
 /// The frames of one position: the audio encoder reduces the frames by 8.
 pub const STRIDE: usize = 8;
-/// The mel frames of the longest clip: the audio encoder takes at most 4,096, 512 positions or about 41 s
-/// (`nagaya-mk-lfm3-bmg` `audio::MAX_CLIP_FRAMES`, engine-abi "The longest clip").
-pub const MAX_FRAMES: usize = 4_096;
+/// The mel frames of the longest clip: the audio encoder takes at most 16,384, 2,048 positions or about 164 s
+/// (`nagaya-mk-lfm3-bmg` `audio::MAX_CLIP_FRAMES`, engine-abi "The longest clip"). **Proposed**.
+pub const MAX_FRAMES: usize = 16_384;
 /// The floor of the log mel values.
 const LOG_FLOOR: f64 = -12.0;
 /// The offset and the divisor of the normalization.
@@ -246,41 +246,87 @@ fn twiddles() -> &'static [(f64, f64); N_FFT] {
     })
 }
 
-/// The mel rows of a clip of f32 samples: the padding with zeros, then one row of [`BINS`] values for each frame.
-pub fn mel(samples: &[f32]) -> AudioRows {
-    let count = frames(samples.len());
-    let mut clip = samples.to_vec();
-    clip.resize(padded(samples.len()), 0.0);
-    let window = window();
-    let filters = mel_filters();
-    let table = twiddles();
-    let mut values = Vec::with_capacity(count * BINS);
+/// The row-major `FREQUENCIES × N_FFT` DFT twiddle table derived from [`twiddles`], so each inner loop indexes
+/// linearly without `% N_FFT` while preserving the exact `f64` sum order.
+fn dft_twiddles() -> &'static [(f64, f64)] {
+    static TABLE: OnceLock<Vec<(f64, f64)>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let base = twiddles();
+        let mut out = Vec::with_capacity(FREQUENCIES * N_FFT);
+        for k in 0..FREQUENCIES {
+            for n in 0..N_FFT {
+                out.push(base[(k * n) % N_FFT]);
+            }
+        }
+        out
+    })
+}
+
+/// Compute mel rows for a contiguous slice of frames starting at `start_frame`.
+fn fill_rows(
+    clip: &[f32],
+    start_frame: usize,
+    out: &mut [f32],
+    window: &[f32; N_FFT],
+    filters: &[f32],
+    table: &[(f64, f64)],
+) {
     let mut frame = [0.0f64; N_FFT];
     let mut power = [0.0f64; FREQUENCIES];
-    for t in 0..count {
-        let start = t * HOP;
+    for (local, row_out) in out.as_chunks_mut::<BINS>().0.iter_mut().enumerate() {
+        let start = (start_frame + local) * HOP;
         for (n, v) in frame.iter_mut().enumerate() {
             // torch multiplies the frame by the window in f32.
             *v = f64::from(clip[start + n] * window[n]);
         }
         for (k, p) in power.iter_mut().enumerate() {
+            let row = &table[k * N_FFT..(k + 1) * N_FFT];
             let (mut re, mut im) = (0.0f64, 0.0f64);
-            for (n, &x) in frame.iter().enumerate() {
-                let (c, s) = table[(k * n) % N_FFT];
+            for (&x, &(c, s)) in frame.iter().zip(row) {
                 re += x * c;
                 im -= x * s;
             }
             *p = re * re + im * im;
         }
-        for m in 0..BINS {
+        for (m, dst) in row_out.iter_mut().enumerate() {
             let sum: f64 = (0..FREQUENCIES)
                 .map(|f| f64::from(filters[f * BINS + m]) * power[f])
                 .sum();
             let log = sum.log10().max(LOG_FLOOR);
-            values.push(((log + OFFSET) / DIVISOR) as f32);
+            *dst = ((log + OFFSET) / DIVISOR) as f32;
         }
     }
+}
+
+/// The mel rows of a clip of f32 samples, splitting frames across up to `threads` scoped threads (clamped to `1..=4`)
+/// when the clip has at least 64 frames. Each frame uses the exact same `f64` sum order regardless of thread count.
+pub fn mel_with_threads(samples: &[f32], threads: usize) -> AudioRows {
+    let count = frames(samples.len());
+    let mut clip = samples.to_vec();
+    clip.resize(padded(samples.len()), 0.0);
+    let window = window();
+    let filters = mel_filters();
+    let table = dft_twiddles();
+    let mut values = vec![0.0f32; count * BINS];
+    let workers = if count >= 64 { threads.clamp(1, 4) } else { 1 };
+    if workers == 1 {
+        fill_rows(&clip, 0, &mut values, window, filters, table);
+    } else {
+        let chunk_frames = count.div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (i, chunk) in values.chunks_mut(chunk_frames * BINS).enumerate() {
+                let start_frame = i * chunk_frames;
+                let clip = &clip;
+                scope.spawn(move || fill_rows(clip, start_frame, chunk, window, filters, table));
+            }
+        });
+    }
     AudioRows { frames: count, values }
+}
+
+/// The mel rows of a clip of f32 samples: the padding with zeros, then one row of [`BINS`] values for each frame.
+pub fn mel(samples: &[f32]) -> AudioRows {
+    mel_with_threads(samples, 4)
 }
 
 /// Read a WAV and compute its mel rows.

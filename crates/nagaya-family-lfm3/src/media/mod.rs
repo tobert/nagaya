@@ -62,7 +62,7 @@ impl fmt::Display for MediaError {
             MediaError::Clip { frames } => write!(
                 f,
                 "is a clip of {frames} mel frames, about {:.1} s, and the audio encoder takes at most {} frames, \
-                 about 41 s. Send a shorter clip",
+                 about 164 s. Send a shorter clip",
                 (*frames - 1) as f64 * audio::HOP as f64 / f64::from(audio::RATE),
                 audio::MAX_FRAMES
             ),

@@ -3294,7 +3294,7 @@ rest, and holds a snapshot at each boundary. These notes fix the choices that th
 - A reply ends with `context_full` when the prompt and the reply reach `context_tokens`. When it also reaches
   `max_tokens`, it ends with `context_full` (gogi "Generations", `finish`).
 - `decision_context_tokens` is `context_tokens`: a decision reads its context in the slots of a build, and the job
-  takes the lowest slot that fits. **Proposed**. Reason: a
+  takes the lowest slot that fits. Decided 2026-11-17. Reason: a
   decision of LFM3 Omni uses its slots of 32,768 positions. The limit was 3,072, and one large image has 1,875
   positions. The same rule for each engine is the simplest one.
 - The other decision limits are those of the first Gemma 4 engine: `contexts_per_decision` 8, `case_bytes` 65536
@@ -4696,8 +4696,9 @@ above leaves these choices open. Each follows the checkpoint's own processors (`
 - **The decode gate.** The frames come from ffmpeg in the family, and from torchcodec in the reference. Both use
   ffmpeg's decoder, its color conversion and its resampler. With ffmpeg 9.0.2, both give the same bits
   of the frames and of the sound. So the decode gate is a gate of bits with the same ffmpeg build.
-- **Limits.** A pair of more than 2,048 positions is a 400 that names the part. So is a sound of more than 4,096 mel
-  frames, about 41 s. These are the limits of the engine's tower and encoder. The family checks them before its work.
+- **Limits.** A pair of more than 2,048 positions is a 400 that names the part. So is a sound of more than 16,384 mel
+  frames, about 164 s (**Proposed**: raised from 4,096 mel frames, about 41 s, to match the 2,048-position image span
+  bound). These are the limits of the engine's tower and encoder. The family checks them before its work.
 - **Types.** `media.inputs` lists `video/mp4` and `video/webm` in a build with the feature. A video with no video
   stream is a 400 that names the part. A video with no sound track gives frames only.
 
@@ -4748,13 +4749,12 @@ the simplest one that the suite and a fake can check.
   part in its context, is a 400 that names it.
 - A family with no media refuses `case_media` with a 400 that names `case_media[0]`, as the check of objects does.
 
-**The plain read of the LFM3 family.** **Proposed**.
+**The plain read of the LFM3 family.**
 Reason: a trial of 2026-11-17 on both LFM3 models. The layout of the first Gemma 4 engine puts every question in one
 spec turn. With it, a spec of 4 questions gave 236 right answers of 324 on 9 images, and 229 of 324 on 9 text cases.
 One question in each read gave 324 of 324 and 321 of 324.
 
-The owner chose the shape: the case first, one question in each read, and a held head after the case. The words of
-each turn are the proposal.
+Decided 2026-11-17: the case comes first, with one question in each read and a held head after the case.
 
 - **The case turn.** The read puts one user message after the context. It holds each object of `case_media` in its
   order, then one text part: the label, `:`, a line feed and the case.
@@ -4775,9 +4775,9 @@ each turn are the proposal.
 - **A queue read** does not change.
 - The Qwen3.8 library and the Gemma 4 library keep the old layout. The trial did not run on them.
 
-**Text questions of the LFM3 family.** **Proposed**.
-Reason: the owner asked for the capability `describe` on 2026-11-17. gogi gives the contract ("Specs",
-"Decisions"), but no server and no suite check has it. Each rule below is the simplest one that keeps gogi's words.
+**Text questions of the LFM3 family.**
+Decided 2026-11-17. Reason: gogi gives the contract ("Specs", "Decisions"), and each rule below is the simplest one
+that keeps gogi's words.
 
 - **Which.** A read writes each `text` question of the spec, in the order of the spec. `ask` names no `text`
   question, and it removes none.

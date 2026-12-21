@@ -22,9 +22,9 @@ use nagaya_mk_bmg::tasks;
 
 use crate::weights::{Upload, rounded};
 
-/// The most positions of one clip, and so the most rows of a span (engine-abi "The audio encoder of LFM3"). It is the
-/// largest feed block.
-pub const MAX_CLIP_POSITIONS: usize = 512;
+/// The most positions of one clip, and so the most rows of a span (engine-abi "The audio encoder of LFM3").
+/// **Proposed**: raised from 512 to 2,048 positions (about 164 s) to match the image span bound and fit card-1 VRAM.
+pub const MAX_CLIP_POSITIONS: usize = 2_048;
 
 /// The mel frames of one position: the three strides of 2 of the downsampler.
 pub const FRAMES_PER_POSITION: usize = 8;
@@ -627,6 +627,42 @@ pub struct Clip {
     pub mel: u64,
     pub frames: usize,
     pub out: u64,
+}
+
+/// The clip whose projector output `AudioBufs::rows` holds, and the count of the runs of the audio encoder.
+///
+/// A clip split across feed blocks, or referenced by multiple `ClipPart` spans of a video, carries the mel rows of
+/// the whole clip with each span. The encoder runs for the first of them, and later spans copy their rows from
+/// `AudioBufs::rows`.
+#[derive(Debug, Default)]
+pub struct HeldAudio {
+    /// The frame count and the BLAKE3 hash of the mel bytes.
+    clip: Option<(usize, [u8; 32])>,
+    runs: u64,
+}
+
+impl HeldAudio {
+    /// True when `AudioBufs::rows` holds the projector output of the clip of `frames` and `bytes`. If not, this
+    /// records the clip and counts a run, and the caller must run the audio encoder before reading `rows`.
+    pub fn holds(&mut self, frames: usize, bytes: &[u8]) -> bool {
+        let clip = Some((frames, *blake3::hash(bytes).as_bytes()));
+        if self.clip == clip {
+            return true;
+        }
+        self.clip = clip;
+        self.runs += 1;
+        false
+    }
+
+    /// `AudioBufs::rows` holds the output of no clip: another task wrote it.
+    pub fn forget(&mut self) {
+        self.clip = None;
+    }
+
+    /// The count of the clips that the audio encoder ran for.
+    pub fn runs(&self) -> u64 {
+        self.runs
+    }
 }
 
 /// The tasks of one clip, up to `upto`. They read the mel rows of `clip` and the weights, they use `bufs`, and they

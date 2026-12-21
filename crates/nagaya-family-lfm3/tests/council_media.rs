@@ -50,6 +50,36 @@ impl Objects for Map {
     }
 }
 
+/// An object store wrapper that counts reads per content id.
+struct CountingObjects {
+    inner: Map,
+    reads: std::sync::Mutex<HashMap<String, usize>>,
+}
+
+impl CountingObjects {
+    fn new(inner: Map) -> Self {
+        Self {
+            inner,
+            reads: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn count(&self, id: &str) -> usize {
+        self.reads.lock().unwrap().get(id).copied().unwrap_or(0)
+    }
+
+    fn total(&self) -> usize {
+        self.reads.lock().unwrap().values().sum()
+    }
+}
+
+impl Objects for CountingObjects {
+    fn bytes(&self, id: &str) -> Option<Vec<u8>> {
+        *self.reads.lock().unwrap().entry(id.to_owned()).or_insert(0) += 1;
+        self.inner.bytes(id)
+    }
+}
+
 /// A WAV of PCM in 16 bits at 16 kHz with `channels` channels.
 fn wav(channels: u16, samples: usize) -> Vec<u8> {
     let data: Vec<u8> = (0..samples * usize::from(channels))
@@ -783,4 +813,68 @@ fn a_wav_at_another_rate_resamples_and_a_wav_of_16_khz_mono_keeps_its_rows() {
     let want = nagaya_family_lfm3::media::audio::prepare(&objects().0[CLIP]).unwrap();
     let want: Vec<u8> = want.values.iter().flat_map(|v| v.to_le_bytes()).collect();
     assert_eq!(&rows[0].rows[..], &want[..]);
+}
+
+/// Audio rows are cached by content id across render, media_rows, and prepare, and evicted LRU past AUDIOS_KEPT (8).
+#[test]
+fn an_audio_clip_is_decoded_once_and_evicted_past_lru_cap() {
+    if absent_omni() {
+        return;
+    }
+    let dir = dir(OMNI_VARIABLE);
+    let mut map = HashMap::new();
+    let clip_ids: Vec<String> = (0..10u8)
+        .map(|i| {
+            let id = format!("blake3:{}", format!("{:02x}", i + 0x20).repeat(32));
+            map.insert(id.clone(), wav(1, 800 + usize::from(i) * 160));
+            id
+        })
+        .collect();
+    let counter = Arc::new(CountingObjects::new(Map(map)));
+    let fam = Lfm3Family::from_dir(&dir)
+        .unwrap()
+        .with_objects(Arc::clone(&counter) as Arc<dyn Objects>);
+    let ctx = |id: &str| -> Context {
+        serde_json::from_value(json!({
+            "thinking": false,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "Listen."},
+                {"type": "object", "id": id, "mime": "audio/wav"}
+            ]}]
+        }))
+        .unwrap()
+    };
+
+    // Repeated render + media_rows + prepare on the same audio object hits the store once.
+    let r1 = fam.render(&ctx(&clip_ids[0]), false).unwrap();
+    let rows1 = fam.media_rows(&r1).unwrap();
+    let p1 = fam.prepare(&ctx(&clip_ids[0]), false).unwrap();
+    assert_eq!(rows1.len(), 1);
+    assert_eq!(p1.inputs.len(), 1);
+    assert_eq!(
+        counter.count(&clip_ids[0]),
+        1,
+        "first clip read once across render/media_rows/prepare"
+    );
+    assert_eq!(counter.total(), 1);
+
+    // A second distinct clip misses once.
+    let _ = fam.render(&ctx(&clip_ids[1]), false).unwrap();
+    assert_eq!(counter.count(&clip_ids[1]), 1);
+    assert_eq!(counter.total(), 2);
+
+    // Fill cache to 8 total (ids 0..8), then touch id 0 so id 1 is least recently used.
+    for id in &clip_ids[2..8] {
+        let _ = fam.render(&ctx(id), false).unwrap();
+    }
+    assert_eq!(counter.total(), 8);
+    let _ = fam.render(&ctx(&clip_ids[0]), false).unwrap();
+    assert_eq!(counter.count(&clip_ids[0]), 1, "id 0 stays cached");
+
+    // Adding id 8 should evict id 1 (LRU), not id 0.
+    let _ = fam.render(&ctx(&clip_ids[8]), false).unwrap();
+    let _ = fam.render(&ctx(&clip_ids[0]), false).unwrap();
+    assert_eq!(counter.count(&clip_ids[0]), 1, "id 0 was refreshed and not evicted");
+    let _ = fam.render(&ctx(&clip_ids[1]), false).unwrap();
+    assert_eq!(counter.count(&clip_ids[1]), 2, "id 1 was evicted as LRU and re-read");
 }

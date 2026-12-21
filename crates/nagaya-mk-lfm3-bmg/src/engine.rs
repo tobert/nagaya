@@ -22,7 +22,7 @@ use nagaya_mk_bmg::safetensors::{MappedSafeTensors, SafeTensorsView};
 use nagaya_mk_bmg::tasks;
 use nagaya_mk_bmg::{IGC_REVISION, KERNEL_ENTRY, LFM3_KERNEL, OCLOC_VERSION};
 
-use crate::audio::{self, AudioBufs, AudioWeights, Clip, MAX_CLIP_POSITIONS, Stage};
+use crate::audio::{self, AudioBufs, AudioWeights, Clip, HeldAudio, MAX_CLIP_POSITIONS, Stage};
 use crate::device::{Device, OnCard};
 use crate::media::{self, MAX_IMAGE_PATCHES, PATCH_ROW, SpanKind};
 use crate::model::{self, Batch, Bufs, SlotMemory, TaskRing, bufs_bytes, scratch_floats};
@@ -58,8 +58,8 @@ pub struct Lfm3Engine {
     tower: Option<Tower>,
     slots: Vec<SlotMemory>,
     held: Held,
-    /// The weights and the buffers of the audio encoder of Omni (engine-abi "The audio encoder of LFM3").
-    audio: Option<(AudioWeights, AudioBufs)>,
+    /// The weights, the buffers, and the held clip of the audio encoder of Omni (engine-abi "The audio encoder of LFM3").
+    audio: Option<(AudioWeights, AudioBufs, HeldAudio)>,
     /// The depth decoder and the codec of Omni. The text model has none.
     speech: Option<speech::Speech>,
     /// The control table on the card and its limit (engine-abi "Control vectors").
@@ -319,6 +319,7 @@ impl Lfm3Engine {
             (Some(e), Some(w)) => Some((
                 w,
                 AudioBufs::new(&mut |bytes| device.zeros(card, bytes), e, MAX_CLIP_POSITIONS),
+                HeldAudio::default(),
             )),
             (None, None) => None,
             _ => unreachable!("the audio weights load when the backbone has an audio encoder"),
@@ -723,10 +724,13 @@ impl Lfm3Engine {
                         SpanKind::ClipPart { start, .. } => start,
                         _ => 0,
                     };
-                    let (w, bufs) = self
+                    let is_held = self
                         .audio
-                        .as_ref()
-                        .expect("check_pass refuses a clip when the model has no audio encoder");
+                        .as_mut()
+                        .expect("check_pass refuses a clip when the model has no audio encoder")
+                        .2
+                        .holds(frames, bytes);
+                    let (w, bufs, _) = self.audio.as_ref().expect("the audio encoder held the clip above");
                     let e = self.b.audio.as_ref().expect("the audio weights load with the encoder");
                     let media = self
                         .tower
@@ -734,18 +738,22 @@ impl Lfm3Engine {
                         .expect("Omni has a vision tower beside its audio encoder")
                         .bufs
                         .media;
-                    self.device.write(self.card(), bufs.mel, bytes);
-                    let mut tasks = audio::encode(
-                        e,
-                        w,
-                        bufs,
-                        Clip {
-                            mel: bufs.mel,
-                            frames,
-                            out: bufs.rows,
-                        },
-                        Stage::Rows,
-                    );
+                    let mut tasks = if is_held {
+                        Vec::with_capacity(1)
+                    } else {
+                        self.device.write(self.card(), bufs.mel, bytes);
+                        audio::encode(
+                            e,
+                            w,
+                            bufs,
+                            Clip {
+                                mel: bufs.mel,
+                                frames,
+                                out: bufs.rows,
+                            },
+                            Stage::Rows,
+                        )
+                    };
                     let row = (self.b.hidden * 4) as u64;
                     tasks.push(tasks::copy(
                         bufs.rows + (start + used.take.start) as u64 * row,
@@ -809,6 +817,12 @@ impl Lfm3Engine {
         self.tower.as_ref().map_or(0, |tower| tower.held.runs())
     }
 
+    /// The count of the clips that the audio encoder ran for. A gate reads it: a clip split across blocks or the
+    /// `ClipPart` spans of a video is one run.
+    pub fn audio_runs(&self) -> u64 {
+        self.audio.as_ref().map_or(0, |(_, _, held)| held.runs())
+    }
+
     fn read_f32(&self, at: u64, n: usize) -> Vec<f32> {
         f32_values(&self.device.read(self.card(), at, n * 4))
     }
@@ -857,10 +871,14 @@ impl Lfm3Engine {
 
     /// The rows of the audio encoder of one clip after `upto`, from its mel rows `[frames][mel]`: `[positions][hidden]`
     /// of the encoder, or `[positions][out]` after the projector. The probe of the audio oracle uses it. It writes the
-    /// rows of the projector to the residual buffer of the pass, as a span does, and it keeps the slots.
+    /// rows of the projector to `bufs.rows`, sized for `MAX_CLIP_POSITIONS`, and it keeps the slots.
     pub fn audio_rows(&mut self, mel: &[f32], upto: Stage) -> Result<Vec<f32>, String> {
-        let Some((w, bufs)) = &self.audio else {
+        let Some((_, _, held)) = &mut self.audio else {
             return Err(format!("{} has no audio encoder", self.b.model.name()));
+        };
+        held.forget();
+        let Some((w, bufs, _)) = &self.audio else {
+            unreachable!("the engine holds audio buffers checked above")
         };
         let Some(e) = &self.b.audio else {
             unreachable!("the engine holds audio buffers only for a backbone with an audio encoder")
@@ -874,16 +892,16 @@ impl Lfm3Engine {
         }
         let frames = mel.len() / e.mel;
         let positions = audio::positions(frames);
-        if positions > bufs.positions || positions > self.config.max_block {
+        if positions > bufs.positions {
             return Err(format!(
                 "a clip of {frames} frames takes {positions} positions, and the probe takes at most {}",
-                bufs.positions.min(self.config.max_block)
+                bufs.positions
             ));
         }
         let clip = Clip {
             mel: bufs.mel,
             frames,
-            out: self.bufs.x,
+            out: bufs.rows,
         };
         let tasks = audio::encode(e, w, bufs, clip, upto);
         let (at, width) = match upto {

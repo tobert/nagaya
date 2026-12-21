@@ -1370,12 +1370,15 @@ The audio encoder of Omni follows these rules.
 - **The entry.** The module `audio` of `nagaya-mk-lfm3-bmg` gives the tasks of one clip. The tasks read the mel rows
   of the clip on the card. They write `ceil(frames / 8)` rows of 2,048 values to an address that the caller names.
   The tasks go into the ring of the pass that reads the span, before the layers.
-- **The longest clip.** A clip has at most 4,096 frames, which is 512 positions or about 41 s. A longer clip is a
-  400 that names the part. Reason: a span of 512 positions fits the largest feed block (`max_block`).
+- **The longest clip.** A clip has at most 16,384 frames, which is 2,048 positions or about 164 s (**Proposed**). A
+  longer clip is a 400 that names the part. Reason: 2,048 positions matches the image span bound and fits `device(1)`
+  with 2.05 GiB spare; a span longer than `max_block` splits across passes reusing `bufs.rows`.
 - **The memory.** The engine of Omni loads the weights of the encoder and the projector at the open. It holds one
   set of buffers for the longest clip. The terms `weights` and `work` hold their bytes.
 - **One clip at a time.** The encoder holds no state between clips, as in the reference. Each conv layer starts
-  from a state of zeros, and the attention reads only the keys of its clip, at positions from 0.
+  from a state of zeros, and the attention reads only the keys of its clip, at positions from 0. `bufs.rows` holds the
+  projector output of the last clip (keyed by frame count and BLAKE3 hash of the mel bytes), so a clip split across
+  blocks or the `ClipPart` spans of a video runs the encoder once.
 - **The plane.** The tasks keep the plane of the downsampler with the channels last. The open puts the columns of
   `lin_out` in that order once. Thus each 1 x 1 convolution is a plain matmul.
 
