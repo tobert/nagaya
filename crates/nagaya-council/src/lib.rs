@@ -12,5 +12,6 @@ pub mod read;
 pub mod runs;
 pub mod sampler;
 pub mod soft;
+pub mod summarize;
 pub mod template_id;
 pub mod trace;

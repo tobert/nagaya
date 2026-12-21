@@ -1292,6 +1292,7 @@ dependencies = [
  "nagaya-abi",
  "nagaya-store",
  "safetensors",
+ "serde",
  "serde_json",
  "sha2",
 ]
