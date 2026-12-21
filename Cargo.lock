@@ -1237,6 +1237,7 @@ dependencies = [
  "nagaya-mk-beatthis-gfx1151",
  "nagaya-mk-bmg",
  "nagaya-mk-embeddinggemma2-bmg",
+ "nagaya-mk-embeddinggemma2-cpu",
  "nagaya-mk-gemma4-bmg",
  "nagaya-mk-inkling2-bmg",
  "nagaya-mk-inkling2-sm121",
@@ -1494,6 +1495,21 @@ dependencies = [
  "nagaya-mk-bmg",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "nagaya-mk-embeddinggemma2-cpu"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "libm",
+ "nagaya-abi",
+ "nagaya-conformance",
+ "nagaya-family-embeddinggemma2",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]

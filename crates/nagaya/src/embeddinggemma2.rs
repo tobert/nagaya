@@ -1,22 +1,28 @@
-//! The EmbeddingGemma 2 engine on one B70 card as a factory kind, and its embedding service (spec 11.10).
+//! The EmbeddingGemma 2 engines (`mk-embeddinggemma2-bmg` on one B70 card and `mk-embeddinggemma2-cpu` in the CPU
+//! group) as factory kinds, and their shared embedding service (spec 3.2c, 11.10).
 //!
-//! The config parse, the plan and the family need no card, so the host tests cover them. The factory opens the card
-//! only in a build with the feature `xe`. `Registry::compiled_in` registers the kind in that build only.
+//! The config parse, the plans, the family, and the CPU-group factory need no card and compile unconditionally. The B70
+//! factory opens the card only in a build with the feature `xe`. `Registry::compiled_in` always registers
+//! `mk-embeddinggemma2-cpu` and registers `mk-embeddinggemma2-bmg` when `xe` is enabled.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use nagaya_abi::Limits;
+use nagaya_abi::{Engine, Limits};
 use nagaya_family_embeddinggemma2::EmbeddingGemma2Family;
 use nagaya_mk_embeddinggemma2_bmg::Config;
+use nagaya_mk_embeddinggemma2_cpu::{Config as CpuConfig, EmbeddingGemma2CpuEngine, OpenFailure};
 
-use crate::admission::{GroupDevice, PlanError};
+use crate::admission::{Factory, GroupDevice, OpenError, OpenErrorKind, PlanError};
 use crate::embedding::{EmbedFamily, EmbeddingConfig, EmbeddingService};
 use crate::process::Ports;
 use crate::profile::PlacementProfile;
 
-/// The engine kind in a placement profile (spec 11.10).
+/// The B70 engine kind in a placement profile (spec 11.10).
 pub const KIND: &str = "mk-embeddinggemma2-bmg";
+
+/// The CPU-group engine kind in a placement profile (spec 3.2c, 11.10).
+pub const KIND_CPU: &str = "mk-embeddinggemma2-cpu";
 
 /// The variable that names the checkpoint directory when a table has no key `model_dir`.
 pub const MODEL_VARIABLE: &str = "EMBEDDINGGEMMA2_MODEL_DIR";
@@ -89,11 +95,16 @@ impl EmbedFamily for Family {
     }
 }
 
-/// The embedding service of each engine of this kind in the profile. The served model is the engine's name. The
-/// family opens from the checkpoint, so a service exists also while its engine is unloaded (spec 3.3a).
+/// The embedding service of each engine of either EmbeddingGemma 2 kind (`KIND` or `KIND_CPU`) in the profile. The
+/// served model is the engine's name. The family opens from the checkpoint, so a service exists also while its engine
+/// is unloaded (spec 3.3a).
 pub fn embedding_services(profile: &PlacementProfile, ports: &Ports) -> Result<Vec<EmbeddingService>, String> {
     let mut services = Vec::new();
-    for placement in profile.engines.iter().filter(|placement| placement.kind == KIND) {
+    for placement in profile
+        .engines
+        .iter()
+        .filter(|placement| placement.kind == KIND || placement.kind == KIND_CPU)
+    {
         let what = format!("the family table of `{}`", placement.name);
         let dir = model_dir(&placement.family, &what).map_err(|error| error.message)?;
         let family = EmbeddingGemma2Family::from_dir(&dir).map_err(|error| {
@@ -113,6 +124,69 @@ pub fn embedding_services(profile: &PlacementProfile, ports: &Ports) -> Result<V
         services.push(service);
     }
     Ok(services)
+}
+
+/// Read the config of the CPU-group engine.
+pub fn config_cpu(table: &toml::Table) -> Result<CpuConfig, PlanError> {
+    Ok(CpuConfig {
+        model_dir: model_dir(table, &format!("the config of `{KIND_CPU}`"))?,
+    })
+}
+
+/// The factory of the CPU-group EmbeddingGemma 2 engine (spec 3.2c, 11.10).
+pub struct EmbeddingGemma2CpuFactory;
+
+fn open_error(message: String) -> OpenError {
+    OpenError {
+        kind: OpenErrorKind::Other,
+        message,
+    }
+}
+
+impl Factory for EmbeddingGemma2CpuFactory {
+    /// The served model is the engine name (spec 2.3, "The check of a name").
+    fn served_names(&self, engine: &str, _config: &toml::Table) -> Option<Vec<String>> {
+        Some(vec![engine.to_owned()])
+    }
+
+    fn plan(&self, _table: &toml::Table, devices: &[GroupDevice]) -> Result<Limits, PlanError> {
+        Err(PlanError {
+            message: format!(
+                "the engine `{KIND_CPU}` runs in the CPU group, and its profile names {} devices: write `devices = []`",
+                devices.len()
+            ),
+        })
+    }
+
+    fn plan_cpu(&self, table: &toml::Table, threads: u32) -> Result<Limits, PlanError> {
+        let cfg = config_cpu(table)?;
+        nagaya_mk_embeddinggemma2_cpu::plan(&cfg, threads as usize).map_err(|message| PlanError { message })
+    }
+
+    fn open(&self, _table: &toml::Table, devices: &[GroupDevice]) -> Result<Box<dyn Engine>, OpenError> {
+        Err(open_error(format!(
+            "the engine `{KIND_CPU}` runs in the CPU group, and it got {} devices: write `devices = []`",
+            devices.len()
+        )))
+    }
+
+    fn open_cpu(&self, table: &toml::Table, threads: u32) -> Result<Box<dyn Engine>, OpenError> {
+        let cfg = config_cpu(table).map_err(|error| open_error(error.message))?;
+        let engine = EmbeddingGemma2CpuEngine::open(cfg, threads).map_err(|failure| match failure {
+            OpenFailure::Canary(refusal) => OpenError {
+                kind: OpenErrorKind::Canary,
+                message: refusal.to_string(),
+            },
+            OpenFailure::Other(message) => open_error(format!("`{KIND_CPU}` cannot open: {message}")),
+        })?;
+        let identity = Engine::identity(&engine);
+        tracing::info!(
+            "the EmbeddingGemma 2 CPU engine passed its canary at load canary_hash={} checkpoint={} target=cpu threads={threads}",
+            identity.canary_hash,
+            identity.checkpoint_digest
+        );
+        Ok(Box::new(engine))
+    }
 }
 
 #[cfg(feature = "xe")]
