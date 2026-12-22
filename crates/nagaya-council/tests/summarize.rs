@@ -5,11 +5,12 @@ use gogi_proto::identity::{Capability, Class, Media, ModelLimits, ModelStatus, S
 use gogi_proto::layer_loop::{LayerLoops, Loop as LayerLoop};
 use gogi_proto::message::{Content, Message, Part, Role, ToolCall};
 use nagaya_council::summarize::{
-    ChunkItem, DEFAULT_LFM3_LOOP, DEFAULT_TIMEOUT_MS, FlatPart, LoopSpec, MAX_CHUNK_TOKENS, MAX_FOCUS_BYTES,
-    MAX_INPUTS, MAX_WINDOW_S, MIN_WINDOW_S, PROMPT_SCHEMA_VERSION, RenditionInput, RenditionSpec, SINGLE_PASS_HEADROOM,
-    SummarizeInput, SummarizeReply, SummarizeRequest, SummarizeShape, SummarizeUsage, chunk_budget,
-    derive_rendition_id, fits_single_pass, flatten_context, is_text_object_mime, plan_chunks, read_text_object,
-    split_text_paragraphs, validate_request,
+    ChunkItem, DEFAULT_LFM3_LOOP, DEFAULT_TIMEOUT_MS, FlatPart, LoopSpec, MAX_CHUNK_TOKENS, MAX_CLAIMS,
+    MAX_FOCUS_BYTES, MAX_INPUTS, MAX_SOURCES_PER_CLAIM, MAX_WINDOW_S, MIN_WINDOW_S, PROMPT_SCHEMA_VERSION,
+    RenditionInput, RenditionSpec, SINGLE_PASS_HEADROOM, SourceSpan, SummarizeInput, SummarizeReply, SummarizeRequest,
+    SummarizeSections, SummarizeShape, SummarizeUsage, binary_yes_logprob, build_attributed_claim, chunk_budget,
+    derive_rendition_id, extract_claims, fits_single_pass, flatten_context, is_text_object_mime, plan_chunks,
+    read_text_object, split_text_paragraphs, validate_request,
 };
 use serde_json::{Map, json};
 
@@ -623,4 +624,153 @@ fn derive_rendition_id_is_sensitive_to_every_field_and_normalizes_neg_zero() {
         derive_rendition_id(&RenditionSpec { inputs: &ca, ..base }),
         derive_rendition_id(&RenditionSpec { inputs: &cb, ..base })
     );
+}
+
+#[test]
+fn extract_claims_splits_bullets_sections_and_brief_preserving_timestamps_and_cap() {
+    // Bullets: strips -, *, +, and numbered markers; deduplicates exact matches preserving order.
+    let bullets = "\
+- 00:00-00:31.2 sparse pad intro.
+* Bass enters at 00:31.2.
++ Synth lead doubles melody
+1. Breakdown drops percussion.
+2) Outro fades cleanly.
+- 00:00-00:31.2 sparse pad intro.
+";
+    assert_eq!(
+        extract_claims(SummarizeShape::Bullets, bullets, None),
+        vec![
+            "00:00-00:31.2 sparse pad intro.",
+            "Bass enters at 00:31.2.",
+            "Synth lead doubles melody",
+            "Breakdown drops percussion.",
+            "Outro fades cleanly.",
+        ]
+    );
+
+    // Bullets fallback when no bullet markers exist.
+    assert_eq!(
+        extract_claims(
+            SummarizeShape::Bullets,
+            "First sentence at 00:12.5. Second sentence e.g. chorus hits!",
+            None
+        ),
+        vec!["First sentence at 00:12.5.", "Second sentence e.g. chorus hits!",]
+    );
+
+    // Brief: preserves timestamps and abbreviations (e.g., i.e., vs.) without splitting mid-sentence.
+    let brief = "Track runs at 124 BPM from 00:00.0 to 03:15.4. Compare verse vs. chorus dynamics! Ends softly? Yes.";
+    assert_eq!(
+        extract_claims(SummarizeShape::Brief, brief, None),
+        vec![
+            "Track runs at 124 BPM from 00:00.0 to 03:15.4.",
+            "Compare verse vs. chorus dynamics!",
+            "Ends softly?",
+            "Yes.",
+        ]
+    );
+
+    // Sections: extracts across overview, key_points, timeline, open_questions in order, ignoring headings.
+    let sections = SummarizeSections {
+        overview: "## Overview\nBrief overview text. Second sentence.".into(),
+        key_points: "- Point one\n- Point two".into(),
+        timeline: "00:00-00:10 intro".into(),
+        open_questions: "None open.".into(),
+    };
+    assert_eq!(
+        extract_claims(SummarizeShape::Sections, "", Some(&sections)),
+        vec![
+            "Brief overview text.",
+            "Second sentence.",
+            "Point one",
+            "Point two",
+            "00:00-00:10 intro",
+            "None open.",
+        ]
+    );
+
+    // Cap at MAX_CLAIMS (32).
+    let many: String = (0..40).map(|i| format!("- claim {i}\n")).collect();
+    let capped = extract_claims(SummarizeShape::Bullets, &many, None);
+    assert_eq!(capped.len(), MAX_CLAIMS);
+    assert_eq!(capped[0], "claim 0");
+    assert_eq!(capped[MAX_CLAIMS - 1], format!("claim {}", MAX_CLAIMS - 1));
+}
+
+#[test]
+fn binary_yes_logprob_and_build_attributed_claim_rank_dedup_and_flag_ungrounded() {
+    // Log-space normalization is numerically stable and invariant to additive constant shifts.
+    let lp1 = binary_yes_logprob(-1.0, -3.0);
+    let lp2 = binary_yes_logprob(-1001.0, -1003.0);
+    assert!((lp1 - lp2).abs() < 1e-12);
+    assert!((lp1.exp() - (1.0 / (1.0 + (-2.0f64).exp()))).abs() < 1e-12);
+    assert_eq!(
+        binary_yes_logprob(f64::NEG_INFINITY, f64::NEG_INFINITY),
+        f64::NEG_INFINITY
+    );
+
+    // Deduplicate identical (input, start_s, end_s) by max gain, filter gain > 0.0, sort desc score then input/start/end, cap at MAX_SOURCES_PER_CLAIM.
+    let prior = -2.0;
+    let span_a = SourceSpan {
+        input: 0,
+        start_s: Some(-0.0),
+        end_s: Some(10.0),
+    };
+    let span_b = SourceSpan {
+        input: 1,
+        start_s: None,
+        end_s: None,
+    };
+    let span_c = SourceSpan {
+        input: 2,
+        start_s: Some(5.0),
+        end_s: Some(15.0),
+    };
+    let span_d = SourceSpan {
+        input: 0,
+        start_s: Some(10.0),
+        end_s: Some(20.0),
+    };
+    let claim = build_attributed_claim(
+        "pad intro".into(),
+        prior,
+        &[
+            (span_a.clone(), -1.5), // gain 0.5
+            (span_a.clone(), -0.5), // gain 1.5 (max for span_a!)
+            (span_b.clone(), -2.0), // gain 0.0 (must be filtered out!)
+            (span_c.clone(), -0.5), // gain 1.5 (tie with span_a; span_a wins by lower input index)
+            (span_d.clone(), -0.2), // gain 1.8 (highest)
+            (
+                SourceSpan {
+                    input: 3,
+                    start_s: Some(0.0),
+                    end_s: Some(5.0),
+                },
+                -1.9, // gain 0.1 (4th -> dropped by MAX_SOURCES_PER_CLAIM=3)
+            ),
+            (
+                SourceSpan {
+                    input: 4,
+                    start_s: None,
+                    end_s: None,
+                },
+                f64::NAN, // non-finite -> ignored
+            ),
+        ],
+    );
+    assert!(claim.grounded);
+    assert_eq!(claim.sources.len(), MAX_SOURCES_PER_CLAIM);
+    assert_eq!(claim.sources[0].input, 0);
+    assert_eq!(claim.sources[0].start_s, Some(10.0));
+    assert!((claim.sources[0].score - 1.8).abs() < 1e-12);
+    assert_eq!(claim.sources[1].input, 0);
+    assert_eq!(claim.sources[1].start_s.unwrap().to_bits(), 0.0f64.to_bits());
+    assert!((claim.sources[1].score - 1.5).abs() < 1e-12);
+    assert_eq!(claim.sources[2].input, 2);
+    assert!((claim.sources[2].score - 1.5).abs() < 1e-12);
+
+    // Zero or negative gain produces ungrounded claim with empty sources.
+    let ungrounded = build_attributed_claim("unsupported claim".into(), -1.0, &[(span_b, -1.0), (span_c, -2.5)]);
+    assert!(!ungrounded.grounded);
+    assert!(ungrounded.sources.is_empty());
 }

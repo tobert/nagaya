@@ -11,15 +11,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gogi_proto::Invalid;
 use gogi_proto::context::Context;
-use gogi_proto::decision::DecisionRequest;
+use gogi_proto::decision::{DecisionRequest, ReadAnswer};
 use gogi_proto::generation::GenerationRequest;
 use gogi_proto::identity::{Capability, Class, ServedModel};
 use gogi_proto::layer_loop::Loop as LayerLoop;
 use nagaya_council::summarize::{
-    AudioOutput, ChunkItem, FlatPart, PROMPT_SCHEMA_VERSION, RenditionInput, RenditionSpec, SummarizeInput,
-    SummarizeReply, SummarizeRequest, SummarizeSections, SummarizeShape, SummarizeUsage, ValidatedSummarize,
-    chunk_budget, derive_rendition_id, fits_single_pass, flatten_context, is_text_object_mime, plan_chunks,
-    read_text_object, split_text_paragraphs,
+    AudioOutput, ChunkItem, Claim, FlatPart, PROMPT_SCHEMA_VERSION, RenditionInput, RenditionSpec, SourceSpan,
+    SummarizeInput, SummarizeReply, SummarizeRequest, SummarizeSections, SummarizeShape, SummarizeUsage,
+    ValidatedSummarize, binary_yes_logprob, build_attributed_claim, chunk_budget, derive_rendition_id, extract_claims,
+    fits_single_pass, flatten_context, is_text_object_mime, plan_chunks, read_text_object, split_text_paragraphs,
 };
 use nagaya_family_lfm3::Lfm3Family;
 use nagaya_family_lfm3::media::window::{format_span_prefix, window_wav};
@@ -768,6 +768,198 @@ fn run_final_pass(
     })
 }
 
+fn cite_spec(claims: &[String]) -> Value {
+    let questions: Vec<Value> = claims
+        .iter()
+        .enumerate()
+        .map(|(j, claim)| {
+            json!({
+                "id": format!("c_{j}"),
+                "type": "noul",
+                "instructions": format!("The source material above directly supports this claim:\n\"{claim}\"")
+            })
+        })
+        .collect();
+    json!({
+        "name": "summarize_cite",
+        "instructions": "Determine whether the provided source material directly supports each summary claim.",
+        "input_label": "Evaluation task",
+        "questions": questions,
+    })
+}
+
+fn coalesce_text_items(items: &[PreparedItem]) -> Vec<PreparedItem> {
+    let mut out: Vec<PreparedItem> = Vec::with_capacity(items.len());
+    for item in items {
+        match (out.last_mut(), item) {
+            (
+                Some(PreparedItem::Text {
+                    input_index: prev_idx,
+                    text: prev_text,
+                    ..
+                }),
+                PreparedItem::Text { input_index, text, .. },
+            ) if *prev_idx == *input_index => {
+                if !prev_text.is_empty() && !text.is_empty() {
+                    prev_text.push_str("\n\n");
+                }
+                prev_text.push_str(text);
+            }
+            _ => out.push(item.clone()),
+        }
+    }
+    out
+}
+
+fn build_cite_sources(
+    served: &Served,
+    items: &[PreparedItem],
+    resolved_loop: Option<LayerLoop>,
+) -> Result<(Vec<SourceSpan>, Vec<Context>), ServiceError> {
+    let cfg = served.service.config();
+    let text_budget = (cfg.decision_context_tokens.min(cfg.context_tokens) / 2).clamp(16, 16_384);
+    let family = served.service.family();
+    let count_tokens = |s: &str| family.tokenize(s).map_or(s.len(), |t| t.len());
+    let coalesced = coalesce_text_items(items);
+    let mut spans = Vec::new();
+    let mut contexts = Vec::new();
+    for item in &coalesced {
+        match item {
+            PreparedItem::Text {
+                input_index,
+                label,
+                text,
+            } => {
+                for chunk in split_text_paragraphs(*input_index, text, text_budget, &count_tokens) {
+                    if let Some(sub_text) = chunk.text {
+                        let piece = PreparedItem::Text {
+                            input_index: *input_index,
+                            label: label.clone(),
+                            text: sub_text,
+                        };
+                        let ctx = build_context(std::slice::from_ref(&piece), None, resolved_loop, true)?;
+                        spans.push(SourceSpan {
+                            input: *input_index,
+                            start_s: None,
+                            end_s: None,
+                        });
+                        contexts.push(ctx);
+                    }
+                }
+            }
+            PreparedItem::Media {
+                input_index,
+                start_s,
+                end_s,
+                ..
+            } => {
+                let ctx = build_context(std::slice::from_ref(item), None, resolved_loop, true)?;
+                spans.push(SourceSpan {
+                    input: *input_index,
+                    start_s: *start_s,
+                    end_s: *end_s,
+                });
+                contexts.push(ctx);
+            }
+        }
+    }
+    Ok((spans, contexts))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_cite_claims(
+    served: &Served,
+    served_model: &ServedModel,
+    original_items: &[PreparedItem],
+    summary: &str,
+    sections: Option<&SummarizeSections>,
+    validated: &ValidatedSummarize,
+    ephemeral_set: &BTreeSet<(String, String)>,
+    deadline: Instant,
+) -> Result<(Vec<Claim>, usize, usize), ServiceError> {
+    let claim_texts = extract_claims(validated.shape, summary, sections);
+    if claim_texts.is_empty() {
+        return Ok((Vec::new(), 0, 0));
+    }
+    let (source_spans, source_contexts) = build_cite_sources(served, original_items, validated.resolved_loop)?;
+    if source_spans.is_empty() {
+        return Ok((Vec::new(), 0, 0));
+    }
+    let empty_ctx = build_context(&[], None, validated.resolved_loop, true)?;
+    let mut all_contexts = Vec::with_capacity(1 + source_contexts.len());
+    all_contexts.push(empty_ctx);
+    all_contexts.extend(source_contexts);
+
+    let cfg = served.service.config();
+    let max_q = cfg.spec_rules.questions_per_spec.max(1);
+    let max_ctx = cfg.contexts_per_decision.max(1);
+    let mut prompt_tokens = 0usize;
+    let mut completion_tokens = 0usize;
+    let mut claims = Vec::with_capacity(claim_texts.len());
+
+    for claim_batch in claim_texts.chunks(max_q) {
+        let spec_value = cite_spec(claim_batch);
+        let spec_id_str = gogi_proto::canon::content_id(spec_value.to_string().as_bytes());
+        let spec_id = gogi_proto::SpecId::parse(spec_id_str)
+            .map_err(|err| ServiceError::internal(format!("invalid in-memory cite spec id: {err}")))?;
+        let mut yes_lps: Vec<Vec<f64>> = Vec::with_capacity(all_contexts.len());
+        for ctx_chunk in all_contexts.chunks(max_ctx) {
+            let decision_req: DecisionRequest = serde_json::from_value(json!({
+                "model": served_model.model,
+                "spec_id": spec_id,
+                "case": "Evaluate each summary claim strictly against the source material in the conversation above.",
+                "contexts": ctx_chunk,
+                "pool": {"method": "loglinear"},
+                "class": validated.class,
+                "priority": validated.priority,
+            }))
+            .map_err(|err| ServiceError::internal(format!("cannot build cite decision request: {err}")))?;
+            let resp = served.service.decide_summarize(
+                &spec_id,
+                &spec_value,
+                &decision_req,
+                ephemeral_set,
+                deadline,
+                false,
+            )?;
+            prompt_tokens += resp.usage.prompt as usize;
+            completion_tokens += resp.usage.completion as usize;
+            for read in &resp.reads {
+                let mut row = Vec::with_capacity(claim_batch.len());
+                for j in 0..claim_batch.len() {
+                    let qid = format!("c_{j}");
+                    let lp = match read.answers.get(&qid) {
+                        Some(ReadAnswer::Noul(noul)) => {
+                            let lp_yes = noul.logprobs.get("yes").copied().unwrap_or(f64::NEG_INFINITY);
+                            let lp_no = noul.logprobs.get("no").copied().unwrap_or(f64::NEG_INFINITY);
+                            binary_yes_logprob(lp_yes, lp_no)
+                        }
+                        other => {
+                            return Err(ServiceError::internal(format!(
+                                "cite decision read returned unexpected answer for {qid}: {other:?}"
+                            )));
+                        }
+                    };
+                    row.push(lp);
+                }
+                yes_lps.push(row);
+            }
+        }
+        let prior_row = &yes_lps[0];
+        let source_rows = &yes_lps[1..];
+        for (j, claim_text) in claim_batch.iter().enumerate() {
+            let prior_yes_lp = prior_row[j];
+            let measurements: Vec<(SourceSpan, f64)> = source_spans
+                .iter()
+                .zip(source_rows.iter())
+                .map(|(span, row)| (span.clone(), row[j]))
+                .collect();
+            claims.push(build_attributed_claim(claim_text.clone(), prior_yes_lp, &measurements));
+        }
+    }
+    Ok((claims, prompt_tokens, completion_tokens))
+}
+
 /// Execute a validated summarize request against `served` on this node.
 pub fn run(
     council: &Council,
@@ -776,12 +968,6 @@ pub fn run(
     req: SummarizeRequest,
     validated: ValidatedSummarize,
 ) -> Result<SummarizeReply, ServiceError> {
-    if req.cite {
-        return Err(ServiceError::Invalid(Invalid::param(
-            "cite",
-            "nothing ran: cite provenance scoring is not built yet; send cite: false",
-        )));
-    }
     if req.audio_out && council.objects().is_none() {
         return Err(ServiceError::Invalid(Invalid::param(
             "audio_out",
@@ -923,6 +1109,7 @@ pub fn run(
 
     let final_instruction = summarize_instruction(validated.shape, req.focus.as_deref());
     let context_tokens = served.service.config().context_tokens;
+    let cite_items = req.cite.then(|| prepared_items.clone());
     let mut active_items = prepared_items;
     let mut prompt_tokens = 0usize;
     let mut completion_tokens = 0usize;
@@ -1051,6 +1238,24 @@ pub fn run(
     prompt_tokens += p;
     completion_tokens += c;
 
+    let claims = if let Some(original_items) = cite_items.as_deref() {
+        let (attributed, cite_p, cite_c) = run_cite_claims(
+            served,
+            served_model,
+            original_items,
+            &summary,
+            sections.as_ref(),
+            &validated,
+            &ephemeral_set,
+            deadline,
+        )?;
+        prompt_tokens += cite_p;
+        completion_tokens += cite_c;
+        Some(attributed)
+    } else {
+        None
+    };
+
     let audio = if req.audio_out {
         let (audio_out, sp_p, sp_c) = run_spoken_briefing(council, served, served_model, &summary, &validated)?;
         prompt_tokens += sp_p;
@@ -1068,7 +1273,7 @@ pub fn run(
         shape: validated.shape,
         summary,
         sections,
-        claims: None,
+        claims,
         audio,
         record_id,
         usage: SummarizeUsage {

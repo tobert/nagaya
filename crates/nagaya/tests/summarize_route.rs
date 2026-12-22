@@ -143,11 +143,21 @@ struct FakeOmni {
     loop24: bool,
     speaking: bool,
     tokens_and_rows: bool,
+    cite_oracle: bool,
+    slot_tokens: HashMap<SlotId, Vec<u32>>,
     codec_frames: HashMap<SlotId, usize>,
 }
 
 impl FakeOmni {
-    fn new(rec: SharedRec, loop24: bool, speaking: bool, tokens_and_rows: bool, slots: u32, vocab: usize) -> Self {
+    fn new(
+        rec: SharedRec,
+        loop24: bool,
+        speaking: bool,
+        tokens_and_rows: bool,
+        cite_oracle: bool,
+        slots: u32,
+        vocab: usize,
+    ) -> Self {
         let slot_limits = vec![nagaya_abi::SlotLimit {
             bytes: 65_536,
             count: slots,
@@ -160,8 +170,33 @@ impl FakeOmni {
             loop24,
             speaking,
             tokens_and_rows,
+            cite_oracle,
+            slot_tokens: HashMap::new(),
             codec_frames: HashMap::new(),
         }
+    }
+
+    fn cite_override(&self, slot: SlotId, position: u64) -> Option<(f32, f32)> {
+        let history = self.slot_tokens.get(&slot)?;
+        let len = (position as usize + 1).min(history.len());
+        let bytes: Vec<u8> = history[..len].iter().map(|&t| (t & 0xff) as u8).collect();
+        let text = String::from_utf8_lossy(&bytes);
+        let (source_text, question_text) = text.split_once("Evaluation task")?;
+        if source_text.contains("(empty)") {
+            return Some((0.0, 4.0));
+        }
+        if question_text.contains("Point one") && source_text.contains("alpha_pad") {
+            return Some((8.0, 0.0));
+        }
+        if question_text.contains("00:00-00:10 intro") {
+            if source_text.contains("beta_strong") {
+                return Some((12.0, 0.0));
+            }
+            if source_text.contains("alpha_pad") {
+                return Some((5.0, 0.0));
+            }
+        }
+        Some((0.0, 6.0))
     }
 }
 
@@ -194,6 +229,7 @@ impl Engine for FakeOmni {
 
     fn pass(&mut self, segments: &[Segment], taps: &[nagaya_abi::Tap]) -> Result<PassOut, PassError> {
         let mut stripped = Vec::with_capacity(segments.len());
+        let mut overrides = Vec::new();
         {
             let mut rec = self.rec.lock().unwrap();
             for s in segments {
@@ -201,13 +237,44 @@ impl Engine for FakeOmni {
                 rec.segments.push(s.clone());
                 let mut copy = s.clone();
                 copy.layer_loop = None;
+                let fed_tokens: &[u32] = match &copy.inputs {
+                    SegmentInputs::Tokens(tokens) => tokens,
+                    SegmentInputs::TokensAndRows { tokens, .. } => tokens,
+                    SegmentInputs::Rows(_) => &[],
+                };
+                if self.cite_oracle {
+                    let State::Slot(slot) = copy.state;
+                    let history = self.slot_tokens.entry(slot).or_default();
+                    if let Some(&first_pos) = copy.positions.first() {
+                        history.truncate(first_pos as usize);
+                    }
+                    history.extend_from_slice(fed_tokens);
+                    for &row in &copy.outputs.logit_rows {
+                        overrides.push(self.cite_override(slot, row));
+                    }
+                }
                 if let SegmentInputs::TokensAndRows { tokens, .. } = &copy.inputs {
                     copy.inputs = SegmentInputs::Tokens(tokens.clone());
                 }
                 stripped.push(copy);
             }
         }
-        self.inner.pass(&stripped, taps)
+        let mut out = self.inner.pass(&stripped, taps)?;
+        if self.cite_oracle {
+            let yes_id = gogi_toy::read::option_letter(0) as usize;
+            let no_id = gogi_toy::read::option_letter(1) as usize;
+            for (output, maybe_pair) in out.outputs.iter_mut().filter(|o| o.name == "logits").zip(overrides) {
+                if let Some((yes_logit, no_logit)) = maybe_pair {
+                    let y = yes_id * 4;
+                    let n = no_id * 4;
+                    if y + 4 <= output.bytes.len() && n + 4 <= output.bytes.len() {
+                        output.bytes[y..y + 4].copy_from_slice(&yes_logit.to_le_bytes());
+                        output.bytes[n..n + 4].copy_from_slice(&no_logit.to_le_bytes());
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn last_error(&self) -> Option<String> {
@@ -299,6 +366,7 @@ struct FakeOmniFactory {
     loop24: bool,
     speaking: bool,
     tokens_and_rows: bool,
+    cite_oracle: bool,
     slots: u32,
     vocab: usize,
 }
@@ -310,6 +378,7 @@ impl Factory for FakeOmniFactory {
             self.loop24,
             self.speaking,
             self.tokens_and_rows,
+            self.cite_oracle,
             self.slots,
             self.vocab,
         )
@@ -322,6 +391,7 @@ impl Factory for FakeOmniFactory {
             self.loop24,
             self.speaking,
             self.tokens_and_rows,
+            self.cite_oracle,
             self.slots,
             self.vocab,
         )))
@@ -391,6 +461,14 @@ impl Family for DescribingToy {
     }
 
     fn decision_read(&self, input: &DecisionInput<'_>) -> Result<Box<dyn ReadPlan>, FamilyError> {
+        let has_text = input
+            .spec
+            .questions
+            .iter()
+            .any(|q| matches!(q.kind, gogi_proto::spec::QuestionKind::Text { .. }));
+        if !has_text {
+            return self.toy.decision_read(input);
+        }
         Ok(Box::new(FourSectionPlan {
             inner: self.toy.decision_read(input)?,
             wrote: 0,
@@ -464,6 +542,29 @@ fn start_rig(
     describes: bool,
     slots: u32,
 ) -> AppRig {
+    start_rig_inner(
+        family,
+        loop24,
+        speaking,
+        tokens_and_rows,
+        false,
+        context_tokens,
+        describes,
+        slots,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_rig_inner(
+    family: Arc<dyn Family>,
+    loop24: bool,
+    speaking: bool,
+    tokens_and_rows: bool,
+    cite_oracle: bool,
+    context_tokens: usize,
+    describes: bool,
+    slots: u32,
+) -> AppRig {
     let rec: SharedRec = Arc::default();
     let dir = tempfile::tempdir().unwrap();
     let mut registry = Registry::new();
@@ -474,6 +575,7 @@ fn start_rig(
             loop24,
             speaking,
             tokens_and_rows,
+            cite_oracle,
             slots,
             vocab: gogi_toy::VOCAB,
         }),
@@ -931,6 +1033,7 @@ async fn real_lfm3_family_multi_window_wav_writes_no_temp_objects() {
             loop24: true,
             speaking: true,
             tokens_and_rows: true,
+            cite_oracle: false,
             slots: 4,
             vocab,
         }),
@@ -994,6 +1097,35 @@ async fn real_lfm3_family_multi_window_wav_writes_no_temp_objects() {
         audio_spans >= 3,
         "expected at least 3 audio span segments, got {audio_spans}"
     );
+    // Also verify cite: true works on real Lfm3Family across the 3 ephemeral WAV windows.
+    let (st_cite, cite_body) = send_json(
+        &app,
+        "POST",
+        "/nagaya/v1/analysis/summarize",
+        Some(json!({
+            "model": "lfm3-omni",
+            "inputs": [{"type": "object", "id": wav_id, "mime": "audio/wav", "label": "mix"}],
+            "shape": "brief",
+            "max_tokens": 8,
+            "window_s": 6.0,
+            "beats": [4.5, 9.5, 14.0],
+            "cite": true
+        })),
+    )
+    .await;
+    assert_eq!(st_cite, StatusCode::OK, "{cite_body}");
+    assert!(cite_body["claims"].is_array(), "{cite_body}");
+    assert!(cite_body.get("record_id").is_none(), "{cite_body}");
+    for claim in cite_body["claims"].as_array().unwrap() {
+        for src in claim["sources"].as_array().unwrap() {
+            assert_eq!(src["input"], 0, "{cite_body}");
+            assert!(src["start_s"].is_number() && src["end_s"].is_number(), "{cite_body}");
+            assert!(src["score"].as_f64().unwrap() > 0.0, "{cite_body}");
+        }
+    }
+    let (st_specs, specs_body) = send_json(&app, "GET", "/council/v2/specs", None).await;
+    assert_eq!(st_specs, StatusCode::OK);
+    assert_eq!(specs_body["specs"].as_array().unwrap().len(), 0);
     // Verify only the single uploaded WAV sits in the object store.
     let objects_dir = temp.path().join("objects");
     let count = walk_files(&objects_dir);
@@ -1001,6 +1133,117 @@ async fn real_lfm3_family_multi_window_wav_writes_no_temp_objects() {
         count, 1,
         "expected only 1 stored object file (no temp objects), found {count}"
     );
+}
+
+#[tokio::test]
+async fn cite_attributes_claims_ranks_sources_flags_ungrounded_and_persists_nothing() {
+    let rig = start_rig_inner(
+        Arc::new(DescribingToy { toy: ToyFamily::new() }),
+        false,
+        false,
+        false,
+        true,
+        4096,
+        true,
+        4,
+    );
+    let (st, body) = send_json(
+        &rig.app,
+        "POST",
+        "/nagaya/v1/analysis/summarize",
+        Some(json!({
+            "model": "lfm3-test",
+            "inputs": [
+                {"type": "text", "text": "alpha_pad notes", "label": "notes"},
+                {"type": "text", "text": "beta_strong arrangement", "label": "mix"}
+            ],
+            "shape": "sections",
+            "cite": true,
+            "keep_record": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(body.get("record_id").is_none(), "{body}");
+
+    let claims = body["claims"].as_array().expect("claims array present");
+    assert_eq!(claims.len(), 4, "{body}");
+
+    let by_text = |needle: &str| {
+        claims
+            .iter()
+            .find(|c| c["text"].as_str() == Some(needle))
+            .unwrap_or_else(|| panic!("missing claim `{needle}` in {claims:?}"))
+    };
+
+    let overview = by_text("Brief overview text.");
+    assert_eq!(overview["grounded"], false, "{overview}");
+    assert_eq!(overview["sources"].as_array().unwrap().len(), 0, "{overview}");
+
+    let point = by_text("Point one");
+    assert_eq!(point["grounded"], true, "{point}");
+    let p_sources = point["sources"].as_array().unwrap();
+    assert_eq!(p_sources.len(), 1, "{point}");
+    assert_eq!(p_sources[0]["input"], 0, "{point}");
+    assert!(p_sources[0]["score"].as_f64().unwrap() > 0.0, "{point}");
+
+    let intro = by_text("00:00-00:10 intro");
+    assert_eq!(intro["grounded"], true, "{intro}");
+    let i_sources = intro["sources"].as_array().unwrap();
+    assert_eq!(i_sources.len(), 2, "{intro}");
+    assert_eq!(i_sources[0]["input"], 1, "{intro}");
+    assert_eq!(i_sources[1]["input"], 0, "{intro}");
+    assert!(
+        i_sources[0]["score"].as_f64().unwrap() > i_sources[1]["score"].as_f64().unwrap(),
+        "{intro}"
+    );
+
+    let open = by_text("None open.");
+    assert_eq!(open["grounded"], false, "{open}");
+    assert_eq!(open["sources"].as_array().unwrap().len(), 0, "{open}");
+
+    let (st_specs, specs_body) = send_json(&rig.app, "GET", "/council/v2/specs", None).await;
+    assert_eq!(st_specs, StatusCode::OK);
+    assert_eq!(
+        specs_body["specs"].as_array().unwrap().len(),
+        0,
+        "in-memory cite specs must not persist"
+    );
+    let contexts_dir = rig._dir.path().join("contexts");
+    let rec_files = if contexts_dir.exists() {
+        std::fs::read_dir(&contexts_dir)
+            .unwrap()
+            .filter(|e| e.as_ref().is_ok_and(|e| e.path().is_file()))
+            .count()
+    } else {
+        0
+    };
+    assert_eq!(
+        rec_files, 0,
+        "keep_record: false with cite: true must write 0 context records"
+    );
+
+    // Verify cite: true also works alongside Map-Reduce on an oversized text input.
+    let small = start_rig_inner(Arc::new(ToyFamily::new()), false, false, false, true, 512, false, 4);
+    let long_text = "alpha beta gamma delta epsilon zeta eta theta iota kappa.\n\n".repeat(12);
+    let (st_mr, mr_body) = send_json(
+        &small.app,
+        "POST",
+        "/nagaya/v1/analysis/summarize",
+        Some(json!({
+            "model": "lfm3-test",
+            "inputs": [{"type": "text", "text": long_text}],
+            "shape": "brief",
+            "max_tokens": 16,
+            "cite": true,
+            "keep_record": false
+        })),
+    )
+    .await;
+    assert_eq!(st_mr, StatusCode::OK, "{mr_body}");
+    assert!(mr_body["usage"]["chunks"].as_u64().unwrap() >= 2, "{mr_body}");
+    assert!(mr_body["claims"].is_array(), "{mr_body}");
+    assert!(mr_body.get("record_id").is_none(), "{mr_body}");
 }
 
 fn walk_files(dir: &std::path::Path) -> usize {
