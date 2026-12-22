@@ -214,21 +214,37 @@ to `ObjectStore`).
 - **Mobile voice briefings:** Set `audio_out: true` on `lfm3-omni` to get both markdown text and a playable
   `audio/wav` summary in one round trip.
 
-## Live trial (2026-12-21, pre-`v2` threshold baseline)
+## Live trial (2026-12-22, `v3`)
 
-Verified live on `b70host` (`lfm3` + `lfm3-omni`, build `2b91664a`) with beat analysis from `gfx1151host` (`beatthis-gpu`).
-These numbers precede the `v2` grounding threshold (`P(yes | source) > 0.5` and `score >= 0.05`) and heading-cleaning
-polish. Persisted specs stayed unchanged (`5,445` before and after), and repeated text calls produced identical
-`rendition_id`, `summary`, and `claims` bits:
+Verified live on `b70host` (`lfm3` + `lfm3-omni`, build `51883c15`) with beat analysis from `gfx1151host` (`beatthis-gpu`).
+Persisted specs stayed unchanged (`5,445` before and after), cluster conflicts were `0`, and repeated text calls
+produced identical `rendition_id`, `summary`, `sections`, and `claims` bits with no doubled `## Overview` headings.
+Running `cite: true` unlooped and dropping the trailing newline after the final input recovered `lfm3` text grounding
+from `0/28` (observed in the initial `v2` live run on `b6b365ea`) to `16/32`:
 
 | Workload | Model | Latency | Windows | Claims (grounded / total) | Positive gain range | Notes |
 |---|---|---:|---:|---:|---:|---|
-| Text + `loop: true` + `sections` + `cite: true` | `lfm3` | 8,544 / 8,557 ms | 0 | 19 / 20 | 0.4537–3.9377 | Bit-identical repeat |
-| Text + `loop: true` + `sections` + `cite: true` | `lfm3-omni` | 7,762 / 7,641 ms | 0 | 10 / 10 | 0.0050–2.7589 | Bit-identical repeat |
-| Image (256×256 PNG) + `bullets` + `cite: true` | `lfm3-omni` | 874 ms | 1 | 5 / 5 | 0.0079–1.9622 | All 4 quadrant colors named |
-| 195 s WAV (22.05 kHz) + 139 downbeats + `cite: true` | `lfm3-omni` | 6,168 ms | 7 | 5 / 5 | 0.0072–1.9881 | `beatthis-gpu`: 412 ms (391 beats / 139 downbeats); resampled & windowed in memory; opening pad claim ranked `[0.0, 30.0]` first |
-| 6 s synthetic MP4 + `cite: true` | `lfm3-omni` | 1,856 ms | 1 | 4 / 4 | 0.0063–3.7748 | Audio tones + SMPTE bars identified |
-| Mixed (PNG + 8 s WAV + text) + `loop: true` + `cite: true` + `audio_out: true` | `lfm3-omni` | 6,099 ms | 2 | 3 / 3 | 0.0331–0.2601 | Spoken `audio/wav`: 17.84 s (856,364 B RIFF/WAVE) |
+| Text + `loop: true` + `sections` + `cite: true` | `lfm3` | 9,431 / 8,985 ms | 0 | 16 / 32 | 0.4861–2.5508 | Bit-identical repeat; no doubled `## Overview` |
+| Text + `loop: true` + `sections` + `cite: true` | `lfm3-omni` | 5,885 / 5,432 ms | 0 | 11 / 12 | 8.4861–12.4691 | Bit-identical repeat; no doubled `## Overview` |
+| Image (256×256 PNG) + `bullets` + `cite: true` | `lfm3-omni` | 1,147 ms | 1 | 5 / 5 | — | Single-window image |
+| 195 s WAV (22.05 kHz) + 293 downbeats + `cite: true` | `lfm3-omni` | 5,180 ms | 7 | 4 / 5 | — | `beatthis-gpu`: 394 ms (318 beats / 293 downbeats, queried on `gfx1151host` directly because `b70host` serves no `beatthis-gpu`) |
+| 6 s synthetic MP4 + `cite: true` | `lfm3-omni` | 1,630 ms | 1 | 3 / 3 | — | Single-window video + audio |
+| Mixed (PNG + 8 s WAV + text) + `loop: true` + `cite: true` + `audio_out: true` | `lfm3-omni` | 28,552 ms | 2 | 3 / 3 | — | Spoken `audio/wav`: 129.68 s (vs. 17.84 s on the 2026-12-21 `2b91664a` run) |
+
+### Labeled grounding calibration (2026-12-22, unlooped `v3` rule)
+
+Evaluated 30 labeled claims against `(empty)` vs. source with `ln P(yes | source) > -ln 2` and `score >= 0.05`
+(no layer loop, no trailing newline): **29 / 30 correct** (`TP = 11`, `FP = 1`, `TN = 18`, `FN = 0`):
+
+- `lfm3` text: **9 / 9** (`TP = 3`, `TN = 6`)
+- `lfm3-omni` text: **9 / 9** (`TP = 3`, `TN = 6`)
+- `lfm3-omni` PNG: **5 / 5** (`TP = 2`, `TN = 3`)
+- `lfm3-omni` WAV: **2 / 3** (`TP = 1`, `FP = 1`, `TN = 1`; the single false positive was `"Water boils at 100 degrees Celsius at sea level."`, `prior = -7.7187`, `src = -0.0001`, `gain = +7.7186`)
+- `lfm3-omni` MP4: **4 / 4** (`TP = 2`, `TN = 2`)
+
+Prior pre-`v2` baseline (2026-12-21, `b70host` build `2b91664a`): text `lfm3` `8,544 / 8,557 ms` (`19/20`), text
+`lfm3-omni` `7,762 / 7,641 ms` (`10/10`), PNG `874 ms` (`5/5`), 195 s WAV `6,168 ms` (`5/5`, `beatthis-gpu` `412 ms`),
+MP4 `1,856 ms` (`4/4`), mixed + `audio_out` `6,099 ms` (`3/3`, `17.84 s`).
 
 ## Open
 

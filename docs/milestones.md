@@ -1381,9 +1381,13 @@ Do the steps in this order. Each step ends with the workspace checks green:
    `nagaya/src/summarize.rs`): claim extraction, log-space binary log-probability gain vs. empty-input baseline via
    batched in-memory `decide_summarize` (`PoolMethod::Loglinear`), max-gain deduplication, ranking, and ungrounded
    flagging; pure unit, fake-engine route, real `Lfm3Family`, and mutation tests.
-5. **Card trial, music workflow integration, and review.** Live card trial baseline ran on 2026-12-21 on `b70host` +
-   `gfx1151host` (`2b91664a`); metrics in `docs/summarize.md` ("Live trial"). On 2026-12-22: promoted working specs to
-   normative contract, moved section cleaning to `nagaya-council` (`v2`), tightened `cite: true` grounding
-   (`P(yes | source) > 0.5` and `score >= 0.05`), added refcounted immutable `EphemeralMediaGuard` and bounded
-   `VideoWindow` slicing, and completed the `kaibo` (`gpt-plan` / `gpt-6.2-sol`) review round (`docs/reviews.md`).
-   Live `v2` verification and labeled calibration follow deployment.
+5. **Card trial, music workflow integration, and review.** Done on 2026-12-22 (`51883c15`, `docs/summarize.md` "Live
+   trial"). Promoted working specs to normative contract, moved section cleaning to `nagaya-council`, tightened
+   `cite: true` grounding (`P(yes | source) > 0.5` and `score >= 0.05`), added refcounted immutable
+   `EphemeralMediaGuard` and bounded `VideoWindow` slicing, and completed the `kaibo` (`gpt-plan` / `gpt-6.2-sol`)
+   review round (`docs/reviews.md`). Live `v2` verification caught a grounding collapse on `lfm3` with `loop: true`
+   (`0/28`), fixed in `v3` (`51883c15`) by running `cite` unlooped, dropping the trailing newline after the final
+   input, and filtering punctuation-only claims. Live `v3` verification passed on `b70host` + `gfx1151host` (`0`
+   cluster conflicts, `5,445` persisted specs unchanged, bit-identical repeats, `lfm3` text `16/32`, `lfm3-omni` text
+   `11/12`, PNG `5/5`, 195 s WAV `4/5`, MP4 `3/3`, mixed + `audio_out` `3/3`) and labeled calibration scored `29/30`
+   (`TP = 11`, `FP = 1`, `TN = 18`, `FN = 0`).
