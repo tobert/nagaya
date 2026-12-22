@@ -472,7 +472,7 @@ fn derive_rendition_id_is_sensitive_to_every_field_and_normalizes_neg_zero() {
         questions_per_spec: 16,
     };
 
-    assert_eq!(PROMPT_SCHEMA_VERSION, "v2");
+    assert_eq!(PROMPT_SCHEMA_VERSION, "v3");
     assert_eq!(POSTERIOR_YES_LOGPROB_FLOOR, -std::f64::consts::LN_2);
     assert_eq!(MIN_GROUNDED_SCORE, 0.05);
 
@@ -732,6 +732,28 @@ fn extract_claims_splits_bullets_sections_and_brief_preserving_timestamps_and_ca
     assert_eq!(capped.len(), MAX_CLAIMS);
     assert_eq!(capped[0], "claim 0");
     assert_eq!(capped[MAX_CLAIMS - 1], format!("claim {}", MAX_CLAIMS - 1));
+
+    // Punctuation/symbol-only lines are ignored across all shapes while alphanumeric claims stay.
+    let junk_bullets = "- **\n- ---\n- ...\n- *\n- **Tempo:** 120 BPM\n";
+    assert_eq!(
+        extract_claims(SummarizeShape::Bullets, junk_bullets, None),
+        vec!["**Tempo:** 120 BPM"]
+    );
+    let junk_sections = SummarizeSections {
+        overview: "**\n---\n00:00–00:30: Analog pad intro.".into(),
+        key_points: "- **\n- ...".into(),
+        timeline: "***".into(),
+        open_questions: "*".into(),
+    };
+    assert_eq!(
+        extract_claims(SummarizeShape::Sections, "", Some(&junk_sections)),
+        vec!["00:00–00:30: Analog pad intro."]
+    );
+    let junk_brief = "**\n...\n---\nBrief claim here.";
+    assert_eq!(
+        extract_claims(SummarizeShape::Brief, junk_brief, None),
+        vec!["Brief claim here."]
+    );
 }
 
 #[test]

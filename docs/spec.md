@@ -5300,8 +5300,11 @@ and `lfm3-omni`, 11.11). `docs/summarize.md` holds the full design and rationale
     chunks of at most `min(16_384, context_tokens / 2)` tokens, maps in waves of up to `min(slots,
     replies_per_generation)` parallel contexts, then synthesizes the tagged digests (recursing if needed).
   - `cite: true` extracts at most 32 unique claims (bullet lines for `bullets` with sentence fallback when none exist;
-    section lines/sentences for `sections`; bullet/sentence lines for `brief`) and scores each via in-memory `noul`
-    decisions (with explicit grounding criteria) over the held input or window snapshots vs. an `(empty)` baseline.
+    section lines/sentences for `sections`; bullet/sentence lines for `brief`), skipping punctuation-only lines with no
+    alphanumeric character, and scores each via unlooped in-memory `noul` decisions (clearing `loop`, matching
+    `audio_out` speech synthesis, so layer loops do not distort binary `yes`/`no` calibration, with explicit grounding
+    criteria) over the held input or window snapshots vs. an `(empty)` baseline. Input items omit a trailing newline
+    after the final item in the user turn while keeping `\n` separators between items.
     When inputs yield no non-empty source spans, every extracted claim returns `grounded: false` with empty `sources`.
     Otherwise a source supports a claim only when `ln P(yes | source) > -ln 2` (`P(yes | source) > 0.5`) and
     `score = ln P(yes | source) - ln P(yes | empty) >= 0.05`. Claims return up to 3 supporting `(input, start_s?,
@@ -5312,7 +5315,7 @@ and `lfm3-omni`, 11.11). `docs/summarize.md` holds the full design and rationale
     `audio/wav`.
 - **The reply and `rendition_id`.** `{"model", "rendition_id", "shape", "summary", "sections"?, "claims"?, "audio"?,
   "record_id"?, "usage"}`. `rendition_id` is `blake3:` with derive-key `nagaya summarize rendition v1` over the engine
-  identity digest, prompt-schema version (`v2`), `shape`, `focus`, resolved `loop`, `window_s`, `beats`, each input's
+  identity digest, prompt-schema version (`v3`), `shape`, `focus`, resolved `loop`, `window_s`, `beats`, each input's
   `ContentId` (or BLAKE3 of raw text/context), `mime`, and `label`, `max_tokens`, `cite`, `audio_out`, any ffmpeg
   decoder/resampler versions used, and effective service limits (`context_tokens`, `decision_context_tokens`,
   `text_tokens`, `questions_per_spec`). Equal `rendition_id` inputs yield identical deterministic rendition content

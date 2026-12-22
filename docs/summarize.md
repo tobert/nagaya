@@ -174,10 +174,13 @@ to `ObjectStore`).
 ## Provenance and grounding (`cite: true`)
 
 - Split the finished `summary` into at most 32 unique claims (bullet lines for `"bullets"` with sentence fallback
-  when no bullets exist, section lines/sentences for `"sections"`, bullet/sentence lines for `"brief"`).
-- Using in-memory `noul` decisions (with explicit grounding `criteria`) over the held input or window snapshots
-  against an `(empty)` baseline, compute each claim's normalized `ln P(yes | source)` and log-probability gain
-  `score = ln P(yes | source) - ln P(yes | empty)`.
+  when no bullets exist, section lines/sentences for `"sections"`, bullet/sentence lines for `"brief"`), skipping
+  punctuation-only lines with no alphanumeric character.
+- Using unlooped in-memory `noul` decisions (clearing `loop`, matching `audio_out` speech synthesis, so layer loops do
+  not distort binary `yes`/`no` calibration, with explicit grounding `criteria`) over the held input or window
+  snapshots against an `(empty)` baseline, compute each claim's normalized `ln P(yes | source)` and log-probability gain
+  `score = ln P(yes | source) - ln P(yes | empty)`. Input items omit a trailing newline after the final item while
+  keeping `\n` separators between items.
 - When inputs yield no non-empty source spans, every extracted claim returns `grounded: false` with empty `sources`.
 - Otherwise a source qualifies only when `ln P(yes | source) > -ln 2` (`P(yes | source) > 0.5`) and `score >= 0.05`.
 - Keep up to 3 supporting sources per claim sorted by descending `score` (ties broken by input order and start time).
@@ -188,7 +191,7 @@ to `ObjectStore`).
 
 - `rendition_id` is `blake3:` with derive-key `"nagaya summarize rendition v1"` over:
   - the engine `Identity` digest,
-  - the prompt-schema version (`v2`),
+  - the prompt-schema version (`v3`),
   - `shape`, `focus`, resolved `loop`, `window_s`, and `beats`,
   - each input's `ContentId` (or BLAKE3 of raw text/context bytes), `mime`, and `label`,
   - `max_tokens`, `cite`, `audio_out`,

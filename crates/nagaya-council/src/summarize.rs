@@ -51,7 +51,7 @@ pub const MAX_CHUNK_TOKENS: usize = 16_384;
 pub const RENDITION_DERIVE_KEY: &str = "nagaya summarize rendition v1";
 
 /// Prompt schema version folded into `rendition_id`.
-pub const PROMPT_SCHEMA_VERSION: &str = "v2";
+pub const PROMPT_SCHEMA_VERSION: &str = "v3";
 
 /// Minimum posterior log-probability `ln P(yes | source)` required for a claim to count as supported (`P > 0.5`).
 pub const POSTERIOR_YES_LOGPROB_FLOOR: f64 = -std::f64::consts::LN_2;
@@ -961,7 +961,7 @@ fn push_unique_claim(out: &mut Vec<String>, seen: &mut std::collections::HashSet
         return;
     }
     let trimmed = claim.trim();
-    if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+    if !trimmed.is_empty() && trimmed.chars().any(char::is_alphanumeric) && seen.insert(trimmed.to_owned()) {
         out.push(trimmed.to_owned());
     }
 }

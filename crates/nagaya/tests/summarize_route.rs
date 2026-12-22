@@ -1091,7 +1091,17 @@ async fn audio_out_seals_wav_even_with_loop_true_and_refuses_text_only_model() {
     assert_eq!(err_body["error"]["param"], "audio_out");
 
     // Speech-phase timeout: text completes, speech frame runs and exceeds deadline -> 504 with no sealed WAV.
-    let slow_rig = start_rig_with_delay(Arc::new(ToyFamily::new()), true, true, false, false, 250, 4096, false, 4);
+    let slow_rig = start_rig_with_delay(
+        Arc::new(ToyFamily::new()),
+        true,
+        true,
+        false,
+        false,
+        250,
+        4096,
+        false,
+        4,
+    );
     let (st_to, b_to) = send_json(
         &slow_rig.app,
         "POST",
@@ -1499,6 +1509,138 @@ async fn cite_attributes_claims_ranks_sources_flags_ungrounded_and_persists_noth
         assert_eq!(c["grounded"], false, "{c}");
         assert_eq!(c["sources"].as_array().unwrap().len(), 0, "{c}");
     }
+}
+
+#[tokio::test]
+async fn cite_runs_unlooped_and_omits_trailing_newline_after_final_input() {
+    let rig = start_rig_inner(
+        Arc::new(DescribingToy::new([
+            "Brief overview text.",
+            "- Point one",
+            "00:00-00:10 intro",
+            "None open.",
+        ])),
+        true,
+        false,
+        false,
+        true,
+        4096,
+        true,
+        4,
+    );
+    let (st, body) = send_json(
+        &rig.app,
+        "POST",
+        "/nagaya/v1/analysis/summarize",
+        Some(json!({
+            "model": "lfm3-test",
+            "inputs": [
+                {"type": "text", "text": "alpha_pad notes", "label": "notes"},
+                {"type": "text", "text": "beta_strong arrangement", "label": "mix"}
+            ],
+            "shape": "sections",
+            "loop": true,
+            "cite": true,
+            "keep_record": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+
+    let segments = rig.rec.lock().unwrap().segments.clone();
+    let decode_seg = |s: &Segment| -> String {
+        let toks: &[u32] = match &s.inputs {
+            SegmentInputs::Tokens(t) => t,
+            SegmentInputs::TokensAndRows { tokens, .. } => tokens,
+            SegmentInputs::Rows(_) => &[],
+        };
+        let bytes: Vec<u8> = toks.iter().map(|&t| (t & 0xff) as u8).collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    let expected_loop = LayerLoop {
+        start: 6,
+        end: 10,
+        count: 2,
+    };
+    // Synthesis/describe passes run with the requested layer loop.
+    assert!(
+        segments.iter().any(|s| s.layer_loop == Some(expected_loop)),
+        "expected summary synthesis segment with loop {expected_loop:?}"
+    );
+    // All cite decision segments (those reading `Evaluation task`, and the `(empty)` baseline) run unlooped.
+    let mut saw_cite_loop_none = 0usize;
+    let mut slot_buf: HashMap<SlotId, Vec<u32>> = HashMap::new();
+    let mut seen_texts: Vec<String> = Vec::new();
+    for s in &segments {
+        let State::Slot(slot) = s.state;
+        let toks: &[u32] = match &s.inputs {
+            SegmentInputs::Tokens(t) => t,
+            SegmentInputs::TokensAndRows { tokens, .. } => tokens,
+            SegmentInputs::Rows(_) => &[],
+        };
+        let buf = slot_buf.entry(slot).or_default();
+        if let Some(&pos) = s.positions.first() {
+            buf.truncate(pos as usize);
+        }
+        buf.extend_from_slice(toks);
+        let text = String::from_utf8_lossy(&buf.iter().map(|&t| (t & 0xff) as u8).collect::<Vec<_>>()).into_owned();
+        if text.contains("Evaluation task") || text.contains("(empty)") {
+            assert_eq!(
+                s.layer_loop, None,
+                "cite decision segment must run unlooped (loop cleared), saw {:?} for {:?}",
+                s.layer_loop, text
+            );
+            saw_cite_loop_none += 1;
+        }
+        seen_texts.push(text);
+    }
+    assert!(
+        saw_cite_loop_none >= 3,
+        "expected >=3 unlooped cite segments (empty + 2 sources), got {saw_cite_loop_none}"
+    );
+
+    // Multi-input rendering keeps `\n` between item 0 and item 1, but omits trailing `\n` after item 1.
+    let joined_inputs = seen_texts
+        .iter()
+        .find(|s| s.contains("alpha_pad notes") && s.contains("beta_strong arrangement"))
+        .unwrap_or_else(|| panic!("expected slot history containing both inputs; saw: {seen_texts:?}"));
+    assert!(
+        joined_inputs.contains("alpha_pad notes\n[input 1 (mix)]"),
+        "expected newline separator between inputs: {joined_inputs:?}"
+    );
+    assert!(
+        !joined_inputs.contains("beta_strong arrangement\n"),
+        "expected no trailing newline after final input: {joined_inputs:?}"
+    );
+
+    // Single-input rendering omits trailing `\n` after the sole input.
+    rig.rec.lock().unwrap().segments.clear();
+    let (st_one, b_one) = send_json(
+        &rig.app,
+        "POST",
+        "/nagaya/v1/analysis/summarize",
+        Some(json!({
+            "model": "lfm3-test",
+            "inputs": [{"type": "text", "text": "solo_body", "label": "solo"}],
+            "shape": "brief",
+            "cite": false
+        })),
+    )
+    .await;
+    assert_eq!(st_one, StatusCode::OK, "{b_one}");
+    let one_seg = rig
+        .rec
+        .lock()
+        .unwrap()
+        .segments
+        .iter()
+        .map(decode_seg)
+        .find(|s| s.contains("solo_body"))
+        .expect("expected segment containing solo_body");
+    assert!(
+        !one_seg.contains("solo_body\n"),
+        "expected no trailing newline after single input: {one_seg:?}"
+    );
 }
 
 fn walk_files(dir: &std::path::Path) -> usize {

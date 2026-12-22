@@ -316,7 +316,9 @@ fn item_header(input_index: usize, label: Option<&str>, prefix: Option<&str>) ->
 
 fn items_to_parts(items: &[PreparedItem]) -> Vec<Value> {
     let mut parts = Vec::new();
-    for item in items {
+    for (idx, item) in items.iter().enumerate() {
+        let is_last = idx + 1 == items.len();
+        let sep = if is_last { "" } else { "\n" };
         match item {
             PreparedItem::Text {
                 input_index,
@@ -324,7 +326,7 @@ fn items_to_parts(items: &[PreparedItem]) -> Vec<Value> {
                 text,
             } => {
                 let header = item_header(*input_index, label.as_deref(), None);
-                parts.push(json!({"type": "text", "text": format!("{header}{text}\n")}));
+                parts.push(json!({"type": "text", "text": format!("{header}{text}{sep}")}));
             }
             PreparedItem::Media {
                 input_index,
@@ -337,7 +339,9 @@ fn items_to_parts(items: &[PreparedItem]) -> Vec<Value> {
                 let header = item_header(*input_index, label.as_deref(), prefix.as_deref());
                 parts.push(json!({"type": "text", "text": header}));
                 parts.push(json!({"type": "object", "id": id, "mime": mime}));
-                parts.push(json!({"type": "text", "text": "\n"}));
+                if !is_last {
+                    parts.push(json!({"type": "text", "text": "\n"}));
+                }
             }
         }
     }
@@ -371,7 +375,9 @@ fn has_ephemeral(items: &[PreparedItem], ephemeral_set: &BTreeSet<(String, Strin
 
 fn items_to_record_parts(items: &[PreparedItem], ephemeral_set: &BTreeSet<(String, String)>) -> Vec<Value> {
     let mut parts = Vec::new();
-    for item in items {
+    for (idx, item) in items.iter().enumerate() {
+        let is_last = idx + 1 == items.len();
+        let sep = if is_last { "" } else { "\n" };
         match item {
             PreparedItem::Text {
                 input_index,
@@ -379,7 +385,7 @@ fn items_to_record_parts(items: &[PreparedItem], ephemeral_set: &BTreeSet<(Strin
                 text,
             } => {
                 let header = item_header(*input_index, label.as_deref(), None);
-                parts.push(json!({"type": "text", "text": format!("{header}{text}\n")}));
+                parts.push(json!({"type": "text", "text": format!("{header}{text}{sep}")}));
             }
             PreparedItem::Media {
                 input_index,
@@ -398,11 +404,13 @@ fn items_to_record_parts(items: &[PreparedItem], ephemeral_set: &BTreeSet<(Strin
                     } else {
                         format!("[windowed {mime} {source_id} {span}]")
                     };
-                    parts.push(json!({"type": "text", "text": format!("{header}{placeholder}\n")}));
+                    parts.push(json!({"type": "text", "text": format!("{header}{placeholder}{sep}")}));
                 } else {
                     parts.push(json!({"type": "text", "text": header}));
                     parts.push(json!({"type": "object", "id": id, "mime": mime}));
-                    parts.push(json!({"type": "text", "text": "\n"}));
+                    if !is_last {
+                        parts.push(json!({"type": "text", "text": "\n"}));
+                    }
                 }
             }
         }
@@ -923,7 +931,9 @@ fn run_cite_claims(
     if claim_texts.is_empty() {
         return Ok((Vec::new(), 0, 0));
     }
-    let (source_spans, source_contexts) = build_cite_sources(served, original_items, validated.resolved_loop)?;
+    // Layer loops apply to summary synthesis; run `noul` citation verification unlooped (matching `audio_out`
+    // speech synthesis) so loop passes do not distort binary yes/no calibration.
+    let (source_spans, source_contexts) = build_cite_sources(served, original_items, None)?;
     if source_spans.is_empty() {
         let ungrounded = claim_texts
             .into_iter()
@@ -935,7 +945,7 @@ fn run_cite_claims(
             .collect();
         return Ok((ungrounded, 0, 0));
     }
-    let empty_ctx = build_context(&[], None, validated.resolved_loop, true)?;
+    let empty_ctx = build_context(&[], None, None, true)?;
     let mut all_contexts = Vec::with_capacity(1 + source_contexts.len());
     all_contexts.push(empty_ctx);
     all_contexts.extend(source_contexts);
