@@ -345,8 +345,26 @@ model in the whole cluster, so two served models never share a name. A name is a
   "kept_by"}]}`, sorted by `model`. It removes an entry when the clash ends, and the key when no entry is left.
 - It does not list its copy, and it forwards each request for the name to the keeper (11.1a). Its engine stays as it
   is, and its `engine:<name>` key stays.
-- Replicas behind one name are a later design.
 - An engine name is unique in one profile only (2.4). Two nodes can each have an engine `gemma` (3.3b).
+
+**Shared aliases and ordered failover (**Proposed**, 2026-12-21).** Primary `model` names remain globally unique
+across the cluster. An alias that equals any served model's primary `model` name is still refused at
+`PUT /nagaya/v1/profile` and at cold start, and treated as a clash in gossip.
+
+- Two or more served models (across peers or within one profile) may declare the same **alias** (for example,
+  `aliases = ["embeddinggemma2"]` on `embeddinggemma-2`, `embeddinggemma-2-b70host`, `embeddinggemma-2-gfx1151host`
+  and `embeddinggemma-2-sm121host`). That is not a clash: `model:conflict` is not written, no clash error is logged,
+  and `PUT /nagaya/v1/profile` and cold start accept it.
+- Each engine still publishes its full configured `aliases` in its `engine:<name>` gossip entry so peers always see
+  every standby.
+- From each gossip view (and locally when standalone), every node deterministically picks the single **active holder**
+  for each shared alias `A` by minimum `(tier, entry.model, node)` in byte order, where `tier` is:
+  - `0`: live, non-duplicate node with `status == ready`
+  - `1`: live, non-duplicate node with `status != ready` (`loading`, `draining`, `unloaded`)
+  - `2`: live node marked `duplicate`
+  - `3`: departed (`!live`) node retained from `previous`
+- Only the active holder retains `A` in its `ServedModel.aliases` in `GET /council/v2/identity` (preserving unique
+  names and aliases across `identity.models`, and answering requests to `A` with `"model": holder.model`).
 
 **The check of a name.** Reason: the ledger knows no served model name
 before an engine opens, and the rule above needs the names of a new profile.
@@ -380,7 +398,10 @@ adds the entries does not count a pooled budget twice. On the Strix Halo machine
 (4.2).
 
 The placement profile is one TOML file. Each `[[engines]]` entry has `name`, `kind`, `devices`, `config`, an optional
-`family` table (11.3) and `share`. An entry can also have `residency` and `pinned` (3.3a).
+`family` table (11.3), an optional `aliases = ["<name>", ...]` list (**Proposed**, 2026-12-21), and `share`. An entry
+can also have `residency` and `pinned` (3.3a). Each alias obeys the rules of an engine name (1 to 128 bytes of ASCII
+letters, digits, `.`, `_` and `-`), has no duplicates within one engine, and must not equal its own engine's primary
+`model` name.
 Each `[[budgets]]` entry has `tiers` and `bytes`, and a tier is
 `host` or `device(i)`. The `[store]` table has `nvme`, an optional `host` (4.1a), an optional `interval_copies`
 (6.13), 0 by default, and an optional `objects` (6.15). An entry with `devices = []` is a CPU engine, and a profile with
@@ -2817,6 +2838,12 @@ it sends, or how a forward fails.
 
 - **The node of a model.** The coordinator finds the live node whose `served` entries name `model`, as a `model` or
   an alias (2.3). A model of this node never forwards, unless another node keeps its name (2.3).
+- **Shared alias failover (**Proposed**, 2026-12-21).** Requests naming a shared alias `A` route to its active holder
+  (2.3): locally when the active holder is on this node, or forwarded to the winning peer when the active holder is on
+  a peer (even if this node also holds an unloaded or lower-priority standby declaring `A`). When the active holder
+  unloads or its node leaves the live set, the next `ready` holder in `(entry.model, node)` byte order automatically
+  takes over `A`. When no holder is `ready`, the tier-1/2/3 winner keeps `A` so requests receive `503
+  model_unavailable` rather than `400`.
 - **Not ready.** The coordinator reads the status of the model from gossip first. A model that is not `ready` gets
   the 503 `model_unavailable` at once, as a local model does (3.3).
 - **The job routes.** These routes carry `model`, and they forward: `POST /council/v2/contexts`, `decisions`,

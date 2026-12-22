@@ -406,7 +406,8 @@ fn serve(
                 return Some(ExitCode::Crash);
             }
             node.check_name();
-            node.observe_cluster(&cluster, &local_models);
+            let current_local: Vec<_> = council.served_by_engine().into_values().flatten().collect();
+            node.observe_cluster(&cluster, &current_local);
             // An internal error of a route, or of a profile change, stops the process (spec 8.5, 11.5).
             if council.failure().is_some() || process.ports().failure().is_some() {
                 return Some(ExitCode::Crash);
@@ -484,16 +485,22 @@ fn serve(
 fn clash_at_start(node: &Node, node_name: &str, local: &[gogi_proto::identity::ServedModel]) -> Option<String> {
     let peers = nagaya::cluster::ClusterState::observe(&Default::default(), &node.gossip().view(), node_name, &[]);
     local.iter().find_map(|model| {
-        std::iter::once(&model.model)
-            .chain(&model.aliases)
-            .find_map(|name| peers.served_by_peer(name).map(|peer| (name, peer)))
-            .map(|(name, peer)| {
+        if let Some(peer) = peers.raw_served_by_peer(&model.model) {
+            return Some(format!(
+                "cannot start: the served model name `{}` of model `{}` is served by node {} (spec 2.3); give the \
+                 model another name in the profile, for example with the host name in it",
+                model.model, model.model, peer.node
+            ));
+        }
+        model.aliases.iter().find_map(|alias| {
+            peers.primary_served_by_peer(alias).map(|peer| {
                 format!(
-                    "cannot start: the served model name `{name}` of model `{}` is served by node {} (spec 2.3); give \
-                     the model another name in the profile, for example with the host name in it",
+                    "cannot start: the alias `{alias}` of model `{}` is the primary model name served by node {} \
+                     (spec 2.3); remove the alias or pick another name",
                     model.model, peer.node
                 )
             })
+        })
     })
 }
 

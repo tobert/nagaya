@@ -95,7 +95,8 @@ fn compare(old: &EnginePlacement, new: &EnginePlacement) -> Action {
         && old.devices == new.devices
         && old.config == new.config
         && old.family == new.family
-        && old.lab == new.lab;
+        && old.lab == new.lab
+        && old.aliases == new.aliases;
     if !opens_the_same {
         Action::Reload
     } else if old.residency != new.residency || old.pinned != new.pinned {
@@ -195,35 +196,68 @@ impl Changer {
         self
     }
 
-    /// The refusal of a profile whose plans add a served model name that a live peer serves, or `None` (spec 2.3,
-    /// "The check of a name"). A name is added when no engine of the active profile gives it.
+    /// The refusal of a profile whose plans add a primary served model name that a live peer serves (as a primary or
+    /// alias), or an alias that equals a live peer's primary model name, or `None` (spec 2.3, "The check of a name").
+    /// Shared aliases are allowed (spec 2.3, "Shared aliases and ordered failover").
     fn clash(&self, process: &Process, active: &PlacementProfile, planned: &Admitted) -> Option<String> {
         let state = self.cluster.as_ref()?.state();
-        let names = |admitted: &Admitted| -> Vec<String> {
+        let primaries = |admitted: &Admitted| -> Vec<String> {
             admitted
                 .engines
                 .iter()
                 .flat_map(|engine| engine.served.clone().unwrap_or_default())
                 .collect()
         };
-        let new = names(planned);
-        if new.iter().all(|name| state.served_by_peer(name).is_none()) {
+        let aliases = |admitted: &Admitted| -> Vec<String> {
+            admitted
+                .engines
+                .iter()
+                .flat_map(|engine| engine.aliases.clone())
+                .collect()
+        };
+        let new_primaries = primaries(planned);
+        let new_aliases = aliases(planned);
+        let primary_hit = new_primaries
+            .iter()
+            .any(|name| state.raw_served_by_peer(name).is_some());
+        let alias_hit = new_aliases
+            .iter()
+            .any(|alias| state.primary_served_by_peer(alias).is_some());
+        if !primary_hit && !alias_hit {
             return None;
         }
-        let old = names(
-            &process
-                .check_profile(active)
-                .unwrap_or_else(|error| panic!("the active profile does not pass its own check: {error}")),
-        );
-        new.iter().filter(|name| !old.contains(name)).find_map(|name| {
-            state.served_by_peer(name).map(|peer| {
-                format!(
-                    "the profile adds the served model name `{name}`, which node {} serves (spec 2.3); give the model \
-                     another name, for example with the host name in it",
-                    peer.node
-                )
+        let old_admitted = process
+            .check_profile(active)
+            .unwrap_or_else(|error| panic!("the active profile does not pass its own check: {error}"));
+        let old_primaries = primaries(&old_admitted);
+        let old_aliases = aliases(&old_admitted);
+        if let Some(refusal) = new_primaries
+            .iter()
+            .filter(|name| !old_primaries.contains(name))
+            .find_map(|name| {
+                state.raw_served_by_peer(name).map(|peer| {
+                    format!(
+                        "the profile adds the served model name `{name}`, which node {} serves (spec 2.3); give the \
+                         model another name, for example with the host name in it",
+                        peer.node
+                    )
+                })
             })
-        })
+        {
+            return Some(refusal);
+        }
+        new_aliases
+            .iter()
+            .filter(|alias| !old_aliases.contains(alias))
+            .find_map(|alias| {
+                state.primary_served_by_peer(alias).map(|peer| {
+                    format!(
+                        "the profile adds the alias `{alias}`, which is the primary model name served by node {} (spec \
+                         2.3); remove the alias or pick another name",
+                        peer.node
+                    )
+                })
+            })
     }
 
     /// True while a change in place runs.

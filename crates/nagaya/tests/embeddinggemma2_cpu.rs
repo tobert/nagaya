@@ -103,6 +103,7 @@ fn cpu_profile_admits_and_serves_council_embeddings() {
             config: cfg.clone(),
             family: cfg,
             lab: toml::Table::new(),
+            aliases: Vec::new(),
             share: 1,
             residency: Residency::Resident,
             pinned: true,

@@ -63,6 +63,8 @@ pub struct SpeechConfig {
     pub context_positions: u64,
     /// The bytes of one position of a snapshot.
     pub snapshot_bytes: u64,
+    /// Optional aliases of the served model from `[[engines]]` (spec 2.3, 2.4).
+    pub aliases: Vec<String>,
 }
 
 impl SpeechConfig {
@@ -78,7 +80,14 @@ impl SpeechConfig {
             repetition_penalty: 1.05,
             context_positions: 0,
             snapshot_bytes: 0,
+            aliases: Vec::new(),
         }
+    }
+
+    /// Set the configured aliases of the served speech model.
+    pub fn with_aliases(mut self, aliases: Vec<String>) -> Self {
+        self.aliases = aliases;
+        self
     }
 }
 

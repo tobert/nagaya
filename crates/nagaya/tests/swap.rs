@@ -20,6 +20,7 @@ fn engine(name: &str) -> EnginePlacement {
         config: toml::Table::new(),
         family: toml::Table::new(),
         lab: toml::Table::new(),
+        aliases: Vec::new(),
         share: 1,
         residency: Default::default(),
         pinned: false,

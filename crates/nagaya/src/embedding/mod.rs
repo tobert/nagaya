@@ -44,6 +44,8 @@ pub struct EmbeddingConfig {
     pub inputs_per_request: u32,
     /// The vector lengths that a request can ask for, largest first. The first is the length of a vector of the engine.
     pub dimensions: Vec<u32>,
+    /// Optional aliases of the served model from `[[engines]]` (spec 2.3, 2.4).
+    pub aliases: Vec<String>,
 }
 
 impl EmbeddingConfig {
@@ -56,7 +58,14 @@ impl EmbeddingConfig {
             context_tokens: 2048,
             inputs_per_request: 64,
             dimensions: vec![768, 512, 256, 128],
+            aliases: Vec::new(),
         }
+    }
+
+    /// Set the configured aliases of the served embedding model.
+    pub fn with_aliases(mut self, aliases: Vec<String>) -> Self {
+        self.aliases = aliases;
+        self
     }
 }
 

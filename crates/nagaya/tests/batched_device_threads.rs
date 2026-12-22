@@ -197,6 +197,7 @@ fn engine(name: &str, devices: Vec<u32>, residency: Residency) -> EnginePlacemen
         config,
         family: toml::Table::new(),
         lab: toml::Table::new(),
+        aliases: Vec::new(),
         share: 1,
         residency,
         pinned: false,

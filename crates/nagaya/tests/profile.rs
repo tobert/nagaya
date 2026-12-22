@@ -42,6 +42,7 @@ fn example_profile() -> PlacementProfile {
                 config: "slots = 2\n".parse::<toml::Table>().unwrap(),
                 family: toml::Table::new(),
                 lab: toml::Table::new(),
+                aliases: Vec::new(),
                 share: 1,
                 residency: Residency::Resident,
                 pinned: true,
@@ -53,6 +54,7 @@ fn example_profile() -> PlacementProfile {
                 config: toml::Table::new(),
                 family: toml::Table::new(),
                 lab: toml::Table::new(),
+                aliases: Vec::new(),
                 share: 3,
                 residency: Residency::OnDemand,
                 pinned: false,
@@ -305,4 +307,55 @@ fn a_profile_from_a_peer_checks_the_engine_name_too() {
     value["engines"][0]["name"] = serde_json::json!("a b");
     let error = serde_json::from_value::<PlacementProfile>(value).unwrap_err();
     assert!(error.to_string().contains("engine name"), "{error}");
+}
+
+#[test]
+fn aliases_parse_round_trip_and_omit_when_empty() {
+    let empty = PlacementProfile::parse(EXAMPLE).unwrap();
+    assert!(empty.engines[0].aliases.is_empty());
+    let serialized = empty.to_toml().unwrap();
+    assert!(
+        !serialized.contains("aliases"),
+        "empty aliases should be omitted:\n{serialized}"
+    );
+
+    let with_aliases = EXAMPLE.replacen(
+        "pinned = true",
+        "pinned = true\naliases = [\"embeddinggemma2\", \"eg.2_alt-1\"]",
+        1,
+    );
+    let parsed = PlacementProfile::parse(&with_aliases).unwrap();
+    assert_eq!(parsed.engines[0].aliases, vec!["embeddinggemma2", "eg.2_alt-1"]);
+    let round_trip = parsed.to_toml().unwrap();
+    assert!(round_trip.contains("aliases"), "{round_trip}");
+    assert_eq!(PlacementProfile::parse(&round_trip).unwrap(), parsed);
+}
+
+#[test]
+fn aliases_refuse_invalid_names_and_duplicates() {
+    for bad in ["", "a b", "a:b", "caf\u{e9}", "a/b"] {
+        let text = EXAMPLE.replacen("pinned = true", &format!("pinned = true\naliases = [\"{bad}\"]"), 1);
+        let error = PlacementProfile::parse(&text).unwrap_err().to_string();
+        assert!(error.contains("alias"), "{bad:?}: {error}");
+        assert!(error.contains("qwen"), "{bad:?}: {error}");
+    }
+    let too_long = "a".repeat(MAX_ENGINE_NAME_BYTES + 1);
+    let text = EXAMPLE.replacen(
+        "pinned = true",
+        &format!("pinned = true\naliases = [\"{too_long}\"]"),
+        1,
+    );
+    let error = PlacementProfile::parse(&text).unwrap_err().to_string();
+    assert!(error.contains("alias") && error.contains("qwen"), "{error}");
+
+    let dup = EXAMPLE.replacen(
+        "pinned = true",
+        "pinned = true\naliases = [\"shared\", \"other\", \"shared\"]",
+        1,
+    );
+    let error = PlacementProfile::parse(&dup).unwrap_err().to_string();
+    assert!(
+        error.contains("alias") && error.contains("shared") && error.contains("qwen"),
+        "{error}"
+    );
 }

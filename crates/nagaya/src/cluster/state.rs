@@ -62,6 +62,14 @@ pub struct Clash {
 pub struct ClusterState {
     /// The served models of the peers that the identity lists, by `model`. A model whose node left stays here.
     models: BTreeMap<String, PeerModel>,
+    /// The configured (unfiltered) aliases of each peer model in `models`, keyed by `entry.model`.
+    raw_aliases: BTreeMap<String, Vec<String>>,
+    /// The single active holder `(model, node)` for each alias across local models, live peers, and departed peers.
+    alias_winners: BTreeMap<String, (String, String)>,
+    /// The local node name from the last `observe` call.
+    own: String,
+    /// True once `observe` has populated this state from a gossip view.
+    observed: bool,
     /// The servers of the live peers, in the order of their names.
     servers: Vec<PeerServer>,
     /// The `model` of each local served model whose name a peer keeps, with the keeper.
@@ -83,6 +91,17 @@ struct Candidate {
     entry: ServedModel,
 }
 
+/// The tier used to break ties among holders of a shared alias (spec 2.3):
+/// 0 = live, !duplicate, Ready; 1 = live, !duplicate, !Ready; 2 = live, duplicate; 3 = !live.
+fn alias_tier(live: bool, duplicate: bool, status: ModelStatus) -> u8 {
+    match (live, duplicate, status) {
+        (true, false, ModelStatus::Ready) => 0,
+        (true, false, _) => 1,
+        (true, true, _) => 2,
+        (false, _, _) => 3,
+    }
+}
+
 impl ClusterState {
     /// The state after `view`. `own` is the name of this node, and `local` holds its served models. A model of a peer
     /// that left the live set stays from `previous`, with the status `unloaded` (spec 11.1a).
@@ -93,6 +112,8 @@ impl ClusterState {
         }
         let peers: Vec<&NodeView> = view.live.iter().filter(|node| !node.is_self).collect();
         let mut state = ClusterState {
+            own: own.to_owned(),
+            observed: true,
             live: peers.iter().map(|node| node.id.clone()).collect(),
             view: view.clone(),
             ..ClusterState::default()
@@ -126,13 +147,26 @@ impl ClusterState {
                 }
             }
         }
-        // The node with the lower name keeps a name (spec 2.3). The sort is stable, so this node comes first among
-        // nodes of its own name, and its own engines keep their profile order.
+        // Pass 1: primary and primary-vs-alias clashes (spec 2.3). The sort is stable, so this node comes first among
+        // nodes of its own name, and its own engines keep their profile order. Two entries may share an alias without
+        // clashing as long as neither declares that name as a primary `model`.
         candidates.sort_by(|left, right| left.node.cmp(&right.node));
-        let mut taken: BTreeMap<String, String> = BTreeMap::new();
+        let mut taken_primary: BTreeMap<String, String> = BTreeMap::new();
+        let mut taken_alias_first: BTreeMap<String, String> = BTreeMap::new();
+        let mut surviving_local: Vec<Candidate> = Vec::new();
         for candidate in candidates {
-            let names = names_of(&candidate.entry);
-            if let Some(keeper) = names.iter().find_map(|name| taken.get(name)).cloned() {
+            let clash_keeper = taken_primary
+                .get(&candidate.entry.model)
+                .or_else(|| taken_alias_first.get(&candidate.entry.model))
+                .or_else(|| {
+                    candidate
+                        .entry
+                        .aliases
+                        .iter()
+                        .find_map(|alias| taken_primary.get(alias))
+                })
+                .cloned();
+            if let Some(keeper) = clash_keeper {
                 if candidate.node == own || keeper == own {
                     state.clashes.push(Clash {
                         model: candidate.entry.model.clone(),
@@ -145,29 +179,109 @@ impl ClusterState {
                 }
                 continue;
             }
-            for name in names {
-                taken.insert(name, candidate.node.clone());
+            taken_primary.insert(candidate.entry.model.clone(), candidate.node.clone());
+            for alias in &candidate.entry.aliases {
+                taken_alias_first
+                    .entry(alias.clone())
+                    .or_insert_with(|| candidate.node.clone());
             }
             if let Some(model) = candidate.model {
+                state
+                    .raw_aliases
+                    .insert(model.entry.model.clone(), model.entry.aliases.clone());
                 state.models.insert(model.entry.model.clone(), model);
+            } else {
+                surviving_local.push(candidate);
             }
         }
-        // A model whose node left stays listed as `unloaded`, unless a live node has its name now (spec 11.1a).
+        // A model whose node left stays listed as `unloaded`, unless a live node claims its primary name or its
+        // alias as a primary name (spec 11.1a). Its raw aliases are restored so it can still participate in failover
+        // if all higher-tier holders leave.
         let live_names: BTreeSet<&str> = peers.iter().map(|node| node.name.as_str()).collect();
         for (model, kept) in &previous.models {
             if live_names.contains(kept.node.as_str()) {
                 continue;
             }
-            if names_of(&kept.entry).iter().any(|name| taken.contains_key(name)) {
+            let raw = previous
+                .raw_aliases
+                .get(model)
+                .cloned()
+                .unwrap_or_else(|| kept.entry.aliases.clone());
+            if taken_primary.contains_key(&kept.entry.model)
+                || taken_alias_first.contains_key(&kept.entry.model)
+                || raw.iter().any(|alias| taken_primary.contains_key(alias))
+            {
                 continue;
             }
             let mut gone = kept.clone();
             gone.live = false;
             gone.entry.status = ModelStatus::Unloaded;
+            gone.entry.aliases.clone_from(&raw);
+            state.raw_aliases.insert(model.clone(), raw);
             state.models.insert(model.clone(), gone);
+        }
+        // Pass 2: shared alias failover winner selection across surviving local models, live peers, and departed
+        // peers. Minimum `(tier, entry.model, node)` keeps each alias.
+        let mut best: BTreeMap<String, (u8, String, String)> = BTreeMap::new();
+        let mut consider = |alias: &str, tier: u8, model: &str, node: &str| {
+            let key = (tier, model.to_owned(), node.to_owned());
+            let replace = best.get(alias).is_none_or(|current| key < *current);
+            if replace {
+                best.insert(alias.to_owned(), key);
+            }
+        };
+        for candidate in &surviving_local {
+            let tier = alias_tier(true, false, candidate.entry.status);
+            for alias in &candidate.entry.aliases {
+                consider(alias, tier, &candidate.entry.model, &candidate.node);
+            }
+        }
+        for model in state.models.values() {
+            let tier = alias_tier(model.live, model.duplicate, model.entry.status);
+            if let Some(raw) = state.raw_aliases.get(&model.entry.model) {
+                for alias in raw {
+                    consider(alias, tier, &model.entry.model, &model.node);
+                }
+            }
+        }
+        state.alias_winners = best
+            .into_iter()
+            .map(|(alias, (_, model, node))| (alias, (model, node)))
+            .collect();
+        for model in state.models.values_mut() {
+            let raw = state
+                .raw_aliases
+                .get(&model.entry.model)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            model.entry.aliases = raw
+                .iter()
+                .filter(|alias| {
+                    state
+                        .alias_winners
+                        .get(*alias)
+                        .is_some_and(|(winner_model, winner_node)| {
+                            winner_model == &model.entry.model && winner_node == &model.node
+                        })
+                })
+                .cloned()
+                .collect();
         }
         state.clashes.sort();
         state
+    }
+
+    /// True once `observe` has populated this state from a gossip view.
+    pub fn observed(&self) -> bool {
+        self.observed
+    }
+
+    /// True when the local model `model` keeps `alias` in the resolved cluster view.
+    pub fn local_keeps_alias(&self, model: &str, alias: &str) -> bool {
+        match self.alias_winners.get(alias) {
+            Some((winner_model, winner_node)) => winner_node == &self.own && winner_model == model,
+            None => true,
+        }
     }
 
     /// The served models of the peers that the identity lists, in byte order of `model`.
@@ -178,6 +292,25 @@ impl ClusterState {
     /// The peer model that `name` names, as a `model` or an alias.
     pub fn holder(&self, name: &str) -> Option<&PeerModel> {
         self.models.values().find(|model| model.entry.is_named(name))
+    }
+
+    /// The served model of a live peer whose primary `model` name is `name` (spec 2.3).
+    pub fn primary_served_by_peer(&self, name: &str) -> Option<&PeerModel> {
+        self.models
+            .values()
+            .find(|model| model.live && model.entry.model == name)
+    }
+
+    /// The served model of a live peer that `name` names as a primary `model` or as a raw configured alias (spec 2.3).
+    pub fn raw_served_by_peer(&self, name: &str) -> Option<&PeerModel> {
+        self.models.values().find(|model| {
+            model.live
+                && (model.entry.model == name
+                    || self
+                        .raw_aliases
+                        .get(&model.entry.model)
+                        .is_some_and(|aliases| aliases.iter().any(|alias| alias == name)))
+        })
     }
 
     /// The served model of a live peer that `name` names, as a `model` or an alias (spec 2.3). A model whose node left
@@ -222,13 +355,6 @@ impl ClusterState {
     pub fn problems(&self) -> &[String] {
         &self.problems
     }
-}
-
-/// The names of a served model: its `model` and its aliases.
-fn names_of(entry: &ServedModel) -> Vec<String> {
-    std::iter::once(entry.model.clone())
-        .chain(entry.aliases.iter().cloned())
-        .collect()
 }
 
 /// The status of a served model whose engine has this state in gossip. `fatal` gives `unloaded` (spec 11.1).
@@ -529,5 +655,255 @@ mod tests {
         let state = ClusterState::observe(&ClusterState::default(), &view(vec![own("host-a"), bad]), "host-a", &[]);
         assert!(listed(&state).is_empty());
         assert_eq!(state.problems().len(), 2, "{:?}", state.problems());
+    }
+
+    fn aliases_of(state: &ClusterState, model: &str) -> Vec<String> {
+        state
+            .models()
+            .find(|m| m.entry.model == model)
+            .map(|m| m.entry.aliases.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn shared_alias_picks_lowest_model_then_node_without_clash() {
+        let v = view(vec![
+            own("host-z"),
+            node(
+                "host-c",
+                4,
+                "e",
+                "ready",
+                &[gossip_entry("eg2-c", &["embeddinggemma2"])],
+            ),
+            node(
+                "host-a",
+                2,
+                "e",
+                "ready",
+                &[gossip_entry("eg2-a", &["embeddinggemma2"])],
+            ),
+            node(
+                "host-b",
+                3,
+                "e",
+                "ready",
+                &[gossip_entry("eg2-b", &["embeddinggemma2"])],
+            ),
+        ]);
+        let state = ClusterState::observe(&ClusterState::default(), &v, "host-z", &[]);
+        assert!(state.clashes().is_empty(), "{:?}", state.clashes());
+        assert!(state.lost().is_empty(), "{:?}", state.lost());
+        assert_eq!(state.models().count(), 3);
+        assert_eq!(aliases_of(&state, "eg2-a"), ["embeddinggemma2"]);
+        assert!(aliases_of(&state, "eg2-b").is_empty());
+        assert!(aliases_of(&state, "eg2-c").is_empty());
+        assert_eq!(state.holder("embeddinggemma2").unwrap().entry.model, "eg2-a");
+        // primary_served_by_peer matches primary only; raw_served_by_peer sees standbys too.
+        assert!(state.primary_served_by_peer("eg2-b").is_some());
+        assert!(state.primary_served_by_peer("embeddinggemma2").is_none());
+        assert!(state.raw_served_by_peer("embeddinggemma2").is_some());
+
+        // Tie-break by model name beats lower node name.
+        let v2 = view(vec![
+            own("host-z"),
+            node(
+                "host-a",
+                2,
+                "e",
+                "ready",
+                &[gossip_entry("zz-model", &["embeddinggemma2"])],
+            ),
+            node(
+                "host-b",
+                3,
+                "e",
+                "ready",
+                &[gossip_entry("aa-model", &["embeddinggemma2"])],
+            ),
+        ]);
+        let s2 = ClusterState::observe(&ClusterState::default(), &v2, "host-z", &[]);
+        assert_eq!(s2.holder("embeddinggemma2").unwrap().entry.model, "aa-model");
+        assert!(aliases_of(&s2, "zz-model").is_empty());
+    }
+
+    #[test]
+    fn shared_alias_local_standby_loses_to_ready_peer_and_wins_when_peer_unloads() {
+        let mut local_unloaded = entry("eg2-a", &["embeddinggemma2"]);
+        local_unloaded.status = ModelStatus::Unloaded;
+        let v = view(vec![
+            own("host-a"),
+            node(
+                "host-b",
+                2,
+                "e",
+                "ready",
+                &[gossip_entry("eg2-b", &["embeddinggemma2"])],
+            ),
+        ]);
+        let state = ClusterState::observe(&ClusterState::default(), &v, "host-a", &[local_unloaded]);
+        assert!(state.clashes().is_empty());
+        assert!(state.lost().is_empty());
+        assert!(!state.local_keeps_alias("eg2-a", "embeddinggemma2"));
+        assert_eq!(aliases_of(&state, "eg2-b"), ["embeddinggemma2"]);
+
+        // When host-b also unloads, both are tier 1 so eg2-a wins by model order.
+        let v_unloaded = view(vec![
+            own("host-a"),
+            node(
+                "host-b",
+                2,
+                "e",
+                "unloaded",
+                &[gossip_entry("eg2-b", &["embeddinggemma2"])],
+            ),
+        ]);
+        let mut local_still_unloaded = entry("eg2-a", &["embeddinggemma2"]);
+        local_still_unloaded.status = ModelStatus::Unloaded;
+        let s2 = ClusterState::observe(&state, &v_unloaded, "host-a", &[local_still_unloaded]);
+        assert!(s2.local_keeps_alias("eg2-a", "embeddinggemma2"));
+        assert!(aliases_of(&s2, "eg2-b").is_empty());
+    }
+
+    #[test]
+    fn shared_alias_respects_all_four_tiers_and_departed_raw_aliases() {
+        // Tier 2 (duplicate live node) loses to tier 1 (non-duplicate unloaded), beats tier 3 (departed).
+        // eg2-x < eg2-y tests tier-2 tie-breaking; eg2-a < eg2-b < eg2-x ensures departed eg2-a regains its raw alias
+        // once all live nodes leave (even though eg2-a had its alias stripped in s2 and s3).
+        let mut twin = node(
+            "host-d",
+            5,
+            "e",
+            "ready",
+            &[gossip_entry("eg2-x", &["embeddinggemma2"])],
+        );
+        twin.id = "host-d:2:127.0.0.1:5".to_owned();
+        let v1 = view(vec![
+            own("host-z"),
+            node(
+                "host-a",
+                2,
+                "e",
+                "ready",
+                &[gossip_entry("eg2-a", &["embeddinggemma2"])],
+            ),
+            node(
+                "host-b",
+                3,
+                "e",
+                "loading",
+                &[gossip_entry("eg2-b", &["embeddinggemma2"])],
+            ),
+            node(
+                "host-d",
+                4,
+                "e",
+                "ready",
+                &[gossip_entry("eg2-y", &["embeddinggemma2"])],
+            ),
+            twin,
+        ]);
+        let s1 = ClusterState::observe(&ClusterState::default(), &v1, "host-z", &[]);
+        // eg2-a (tier 0) wins over eg2-b (tier 1) and eg2-x/eg2-y (tier 2).
+        assert_eq!(aliases_of(&s1, "eg2-a"), ["embeddinggemma2"]);
+        assert!(aliases_of(&s1, "eg2-b").is_empty());
+        assert!(aliases_of(&s1, "eg2-x").is_empty());
+        assert!(aliases_of(&s1, "eg2-y").is_empty());
+
+        // host-a leaves -> eg2-a becomes tier 3 (departed) and stays listed with status unloaded.
+        // eg2-b (tier 1) beats eg2-x (tier 2) and eg2-a (tier 3).
+        let mut twin2 = node(
+            "host-d",
+            5,
+            "e",
+            "ready",
+            &[gossip_entry("eg2-x", &["embeddinggemma2"])],
+        );
+        twin2.id = "host-d:2:127.0.0.1:5".to_owned();
+        let v2 = view(vec![
+            own("host-z"),
+            node(
+                "host-b",
+                3,
+                "e",
+                "loading",
+                &[gossip_entry("eg2-b", &["embeddinggemma2"])],
+            ),
+            node(
+                "host-d",
+                4,
+                "e",
+                "ready",
+                &[gossip_entry("eg2-y", &["embeddinggemma2"])],
+            ),
+            twin2,
+        ]);
+        let s2 = ClusterState::observe(&s1, &v2, "host-z", &[]);
+        assert_eq!(aliases_of(&s2, "eg2-b"), ["embeddinggemma2"]);
+        assert!(aliases_of(&s2, "eg2-a").is_empty());
+        assert!(!s2.holder("eg2-a").unwrap().live);
+        assert_eq!(s2.holder("eg2-a").unwrap().entry.status, ModelStatus::Unloaded);
+
+        // host-b leaves too -> eg2-x (tier 2, lower model than eg2-y) beats departed eg2-a and eg2-b (tier 3).
+        let mut twin3 = node(
+            "host-d",
+            5,
+            "e",
+            "ready",
+            &[gossip_entry("eg2-x", &["embeddinggemma2"])],
+        );
+        twin3.id = "host-d:2:127.0.0.1:5".to_owned();
+        let v3 = view(vec![
+            own("host-z"),
+            node(
+                "host-d",
+                4,
+                "e",
+                "ready",
+                &[gossip_entry("eg2-y", &["embeddinggemma2"])],
+            ),
+            twin3,
+        ]);
+        let s3 = ClusterState::observe(&s2, &v3, "host-z", &[]);
+        assert_eq!(aliases_of(&s3, "eg2-x"), ["embeddinggemma2"]);
+        assert!(aliases_of(&s3, "eg2-a").is_empty());
+        assert!(aliases_of(&s3, "eg2-b").is_empty());
+
+        // All live nodes leave -> departed eg2-a (tier 3, lowest model) regains the alias using its raw alias.
+        let s4 = ClusterState::observe(&s3, &view(vec![own("host-z")]), "host-z", &[]);
+        assert_eq!(aliases_of(&s4, "eg2-a"), ["embeddinggemma2"]);
+        assert!(aliases_of(&s4, "eg2-b").is_empty());
+        assert!(aliases_of(&s4, "eg2-x").is_empty());
+        assert_eq!(s4.holder("embeddinggemma2").unwrap().entry.model, "eg2-a");
+        assert_eq!(
+            s4.holder("embeddinggemma2").unwrap().entry.status,
+            ModelStatus::Unloaded
+        );
+    }
+
+    #[test]
+    fn shared_alias_still_clashes_with_a_primary_model_name() {
+        let v = view(vec![
+            own("host-a"),
+            node(
+                "host-b",
+                3,
+                "e",
+                "ready",
+                &[gossip_entry("eg2-b", &["embeddinggemma2"])],
+            ),
+            node(
+                "host-c",
+                4,
+                "e",
+                "ready",
+                &[gossip_entry("eg2-c", &["embeddinggemma2"])],
+            ),
+        ]);
+        let local = [entry("embeddinggemma2", &[])];
+        let state = ClusterState::observe(&ClusterState::default(), &v, "host-a", &local);
+        assert_eq!(state.models().count(), 0);
+        assert_eq!(state.clashes().len(), 2, "{:?}", state.clashes());
+        assert!(state.lost().is_empty());
     }
 }

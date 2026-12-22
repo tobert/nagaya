@@ -436,6 +436,8 @@ pub struct AdmittedEngine {
     /// The served model names of the engine from `served_names`, or `None` when its kind cannot tell them before the
     /// open (spec 2.3, "The check of a name").
     pub served: Option<Vec<String>>,
+    /// The configured aliases of the engine from `[[engines]]` (spec 2.3, 2.4).
+    pub aliases: Vec<String>,
 }
 
 /// The result of admitting a profile.
@@ -883,6 +885,7 @@ pub fn plan_all(
             limits: limits.clone(),
             arena_parts,
             served: factory.served_names(&engine.name, &engine.config),
+            aliases: engine.aliases.clone(),
         });
         engines.push(EnginePlan {
             name: engine.name.clone(),
@@ -892,6 +895,7 @@ pub fn plan_all(
         });
     }
     check_devices(profile, &planned, inventory).map_err(AdmitError::Device)?;
+    check_names(&planned)?;
     let needed: usize = planned.iter().map(|engine| engine.arena_parts.len()).sum();
     if let Some(ceiling) = fd_ceiling
         && needed > ceiling
@@ -903,6 +907,55 @@ pub fn plan_all(
         engines,
         planned,
     })
+}
+
+/// Check primary served model names and aliases within a single profile (spec 2.3, 2.4):
+/// - no two engines share a primary `model` name;
+/// - no alias equals its own engine's primary `model` name;
+/// - no engine's alias equals another engine's primary `model` name.
+///
+/// Two engines in the same profile *may* share an alias.
+fn check_names(planned: &[AdmittedEngine]) -> Result<(), AdmitError> {
+    let mut primaries: BTreeMap<&str, &str> = BTreeMap::new();
+    for engine in planned {
+        let Some(names) = &engine.served else {
+            continue;
+        };
+        for name in names {
+            if let Some(first) = primaries.insert(name.as_str(), engine.name.as_str()) {
+                return Err(AdmitError::Plan {
+                    engine: engine.name.clone(),
+                    message: format!(
+                        "the primary served model name `{name}` is already served by engine `{first}` (spec 2.3); give \
+                         each engine its own primary model name"
+                    ),
+                });
+            }
+        }
+    }
+    for engine in planned {
+        for alias in &engine.aliases {
+            if engine.served.as_ref().is_some_and(|names| names.contains(alias)) {
+                return Err(AdmitError::Plan {
+                    engine: engine.name.clone(),
+                    message: format!(
+                        "alias `{alias}` equals the engine's own primary model name (spec 2.3, 2.4); remove the alias \
+                         or pick another name"
+                    ),
+                });
+            }
+            if let Some(owner) = primaries.get(alias.as_str()) {
+                return Err(AdmitError::Plan {
+                    engine: engine.name.clone(),
+                    message: format!(
+                        "alias `{alias}` equals the primary served model name of engine `{owner}` (spec 2.3); remove \
+                         the alias or rename the model"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Admit the engines of `profile` that `loaded` names, as a swap does (spec 3.3a). With `commit` false, the ledger

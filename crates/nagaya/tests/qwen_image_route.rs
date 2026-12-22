@@ -211,6 +211,7 @@ impl Fixture {
                 config: toml::Table::new(),
                 family: toml::Table::new(),
                 lab: toml::Table::new(),
+                aliases: Vec::new(),
                 share: 1,
                 residency: Residency::Resident,
                 pinned: false,

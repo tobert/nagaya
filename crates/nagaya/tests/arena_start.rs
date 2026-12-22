@@ -33,6 +33,7 @@ fn engine(name: &str, kind: &str, arena: &str) -> EnginePlacement {
         config,
         family: toml::Table::new(),
         lab: toml::Table::new(),
+        aliases: Vec::new(),
         share: 1,
         residency: Default::default(),
         pinned: false,

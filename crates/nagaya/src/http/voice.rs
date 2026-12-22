@@ -470,7 +470,7 @@ pub fn served_model(service: &SpeechService, status: gogi_proto::identity::Model
     let config = service.config();
     ServedModel {
         model: config.model.clone(),
-        aliases: Vec::new(),
+        aliases: config.aliases.clone(),
         status,
         weight_hash: identity
             .as_ref()

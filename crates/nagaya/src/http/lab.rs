@@ -233,10 +233,10 @@ struct ExportRequest {
 async fn cartridges(State(council): Shared, Extension(id): Id, body: Body) -> Response {
     let result = async {
         let request: ExportRequest = parse(&bytes(body).await?, "cartridges")?;
-        let served = council
-            .models
-            .iter()
-            .find(|served| served.service.model() == request.model || served.aliases.contains(&request.model))
+        let resolved = council.local_model_named(&request.model);
+        let served = resolved
+            .as_deref()
+            .and_then(|target| council.models.iter().find(|served| served.service.model() == target))
             .cloned()
             .ok_or_else(|| {
                 Failure::from(invalid(
@@ -1103,10 +1103,10 @@ impl Council {
     /// The served model of a lab route and its model folder. A model that this node does not serve, or one whose
     /// engine kind the lab does not read, is a 400 that names `model`. Its status does not matter.
     pub(super) fn lab_model(&self, name: &str) -> Result<(Arc<Served>, PathBuf), Failure> {
-        let served = self
-            .models
-            .iter()
-            .find(|served| served.service.model() == name || served.aliases.iter().any(|alias| alias == name))
+        let resolved = self.local_model_named(name);
+        let served = resolved
+            .as_deref()
+            .and_then(|target| self.models.iter().find(|served| served.service.model() == target))
             .ok_or_else(|| {
                 Failure::from(invalid(
                     "model",

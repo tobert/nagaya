@@ -117,6 +117,10 @@ pub struct EnginePlacement {
     /// An entry with no lab table writes no key.
     #[serde(skip_serializing_if = "toml::Table::is_empty")]
     pub lab: toml::Table,
+    /// Optional aliases of the served model (spec 2.3, 2.4). Shared aliases fail over across holders in deterministic
+    /// `(tier, model, node)` order. An entry with no alias writes no key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
     /// The engine's share of the spare memory (D9).
     pub share: u64,
     /// When the engine is loaded (spec 3.3a). The default is `resident`, and a resident entry writes no key.
@@ -142,6 +146,8 @@ struct PlacementInput {
     family: toml::Table,
     #[serde(default)]
     lab: toml::Table,
+    #[serde(default)]
+    aliases: Vec<String>,
     share: u64,
     #[serde(default)]
     residency: Residency,
@@ -173,6 +179,22 @@ impl TryFrom<PlacementInput> for EnginePlacement {
                 input.name
             ));
         }
+        let mut seen_aliases = std::collections::BTreeSet::new();
+        for alias in &input.aliases {
+            check_engine_name(alias).map_err(|_| {
+                format!(
+                    "alias `{alias}` of engine `{}` is not valid; use letters, digits, `.`, `_` and `-`, 1 to \
+                     {MAX_ENGINE_NAME_BYTES} bytes",
+                    input.name
+                )
+            })?;
+            if !seen_aliases.insert(alias.as_str()) {
+                return Err(format!(
+                    "engine `{}` declares the alias `{alias}` more than once; remove the duplicate",
+                    input.name
+                ));
+            }
+        }
         Ok(EnginePlacement {
             name: input.name,
             kind: input.kind,
@@ -180,6 +202,7 @@ impl TryFrom<PlacementInput> for EnginePlacement {
             config: input.config,
             family: input.family,
             lab: input.lab,
+            aliases: input.aliases,
             share: input.share,
             residency: input.residency,
             pinned: input.pinned,

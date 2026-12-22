@@ -1131,7 +1131,7 @@ pub fn served_model(service: &ImageService, status: gogi_proto::identity::ModelS
     let config = service.config();
     ServedModel {
         model: config.model.clone(),
-        aliases: Vec::new(),
+        aliases: config.aliases.clone(),
         status,
         weight_hash: identity
             .as_ref()

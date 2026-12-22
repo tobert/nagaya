@@ -57,6 +57,7 @@ fn engine(name: &str, residency: Residency) -> EnginePlacement {
         config: toml::Table::new(),
         family: toml::Table::new(),
         lab: toml::Table::new(),
+        aliases: Vec::new(),
         share: 1,
         residency,
         pinned: false,
