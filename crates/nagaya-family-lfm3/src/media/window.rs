@@ -504,12 +504,7 @@ pub fn split_windowed_video(windowed: WindowedVideo, duration_s: f64, max_positi
         ..
     } = windowed;
 
-    for (k, ((time, pair), runs)) in times
-        .into_iter()
-        .zip(pairs.into_iter())
-        .zip(pair_audio.into_iter())
-        .enumerate()
-    {
+    for (k, ((time, pair), runs)) in times.into_iter().zip(pairs).zip(pair_audio).enumerate() {
         let p_start = pair_starts[k];
         let p_end = if k + 1 < n {
             pair_starts[k + 1].max(p_start)

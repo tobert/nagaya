@@ -1091,7 +1091,7 @@ async fn audio_out_seals_wav_even_with_loop_true_and_refuses_text_only_model() {
     assert_eq!(err_body["error"]["param"], "audio_out");
 
     // Speech-phase timeout: text completes, speech frame runs and exceeds deadline -> 504 with no sealed WAV.
-    let slow_rig = start_rig_with_delay(Arc::new(ToyFamily::new()), true, true, false, false, 40, 4096, false, 4);
+    let slow_rig = start_rig_with_delay(Arc::new(ToyFamily::new()), true, true, false, false, 250, 4096, false, 4);
     let (st_to, b_to) = send_json(
         &slow_rig.app,
         "POST",
@@ -1101,7 +1101,7 @@ async fn audio_out_seals_wav_even_with_loop_true_and_refuses_text_only_model() {
             "inputs": [{"type": "text", "text": "voice briefing"}],
             "audio_out": true,
             "max_tokens": 16,
-            "timeout_ms": 20
+            "timeout_ms": 120
         })),
     )
     .await;
