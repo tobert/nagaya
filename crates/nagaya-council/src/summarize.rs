@@ -761,6 +761,215 @@ fn put_opt_f64(hasher: &mut blake3::Hasher, v: Option<f64>) {
     }
 }
 
+/// Maximum number of claims extracted and scored when `cite == true`.
+pub const MAX_CLAIMS: usize = 32;
+
+/// Maximum number of supporting sources returned per attributed claim.
+pub const MAX_SOURCES_PER_CLAIM: usize = 3;
+
+/// Metadata for one candidate source span `(input, start_s?, end_s?)` scored during provenance attribution.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SourceSpan {
+    pub input: usize,
+    pub start_s: Option<f64>,
+    pub end_s: Option<f64>,
+}
+
+fn norm_zero(x: f64) -> f64 {
+    if x == 0.0 { 0.0 } else { x }
+}
+
+fn opt_f64_cmp(a: Option<f64>, b: Option<f64>) -> std::cmp::Ordering {
+    match (a, b) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (Some(x), Some(y)) => x.total_cmp(&y),
+    }
+}
+
+fn strip_bullet_marker(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("+ "))
+    {
+        let cleaned = rest.trim();
+        return (!cleaned.is_empty()).then_some(cleaned);
+    }
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0 {
+        let after_digits = &trimmed[digits..];
+        let mut chars = after_digits.chars();
+        if matches!(chars.next(), Some('.' | ')')) && chars.next().is_some_and(char::is_whitespace) {
+            let cleaned = chars.as_str().trim();
+            return (!cleaned.is_empty()).then_some(cleaned);
+        }
+    }
+    None
+}
+
+fn is_abbreviation(candidate: &str) -> bool {
+    let lower = candidate.to_ascii_lowercase();
+    lower.ends_with("e.g.") || lower.ends_with("i.e.") || lower.ends_with("vs.")
+}
+
+fn split_sentences(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut start = 0usize;
+        let mut iter = trimmed.char_indices().peekable();
+        while let Some((idx, ch)) = iter.next() {
+            if matches!(ch, '.' | '!' | '?') && iter.peek().is_some_and(|&(_, next)| next.is_ascii_whitespace()) {
+                let end = idx + ch.len_utf8();
+                let candidate = trimmed[start..end].trim();
+                if !candidate.is_empty() && !is_abbreviation(candidate) {
+                    out.push(candidate.to_owned());
+                    start = end;
+                }
+            }
+        }
+        let tail = trimmed[start..].trim();
+        if !tail.is_empty() {
+            out.push(tail.to_owned());
+        }
+    }
+    out
+}
+
+fn push_unique_claim(out: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, claim: String) {
+    if out.len() >= MAX_CLAIMS {
+        return;
+    }
+    let trimmed = claim.trim();
+    if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+        out.push(trimmed.to_owned());
+    }
+}
+
+/// Extract deduplicated claim strings from a finished summary (at most [`MAX_CLAIMS`]).
+pub fn extract_claims(shape: SummarizeShape, summary: &str, sections: Option<&SummarizeSections>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    match shape {
+        SummarizeShape::Bullets => {
+            for line in summary.lines() {
+                if let Some(item) = strip_bullet_marker(line) {
+                    push_unique_claim(&mut out, &mut seen, item.to_owned());
+                }
+            }
+            if out.is_empty() {
+                for sentence in split_sentences(summary) {
+                    push_unique_claim(&mut out, &mut seen, sentence);
+                }
+            }
+        }
+        SummarizeShape::Sections => {
+            let bodies: Vec<&str> = match sections {
+                Some(sec) => vec![
+                    sec.overview.as_str(),
+                    sec.key_points.as_str(),
+                    sec.timeline.as_str(),
+                    sec.open_questions.as_str(),
+                ],
+                None => vec![summary],
+            };
+            for body in bodies {
+                for line in body.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() || trimmed.starts_with('#') {
+                        continue;
+                    }
+                    if let Some(item) = strip_bullet_marker(trimmed) {
+                        push_unique_claim(&mut out, &mut seen, item.to_owned());
+                    } else {
+                        for sentence in split_sentences(trimmed) {
+                            push_unique_claim(&mut out, &mut seen, sentence);
+                        }
+                    }
+                }
+            }
+        }
+        SummarizeShape::Brief => {
+            for line in summary.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                if let Some(item) = strip_bullet_marker(trimmed) {
+                    push_unique_claim(&mut out, &mut seen, item.to_owned());
+                } else {
+                    for sentence in split_sentences(trimmed) {
+                        push_unique_claim(&mut out, &mut seen, sentence);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Compute normalized binary log-probability `ln P(yes | {yes, no})` in log space.
+pub fn binary_yes_logprob(lp_yes: f64, lp_no: f64) -> f64 {
+    let max = lp_yes.max(lp_no);
+    if !max.is_finite() {
+        return f64::NEG_INFINITY;
+    }
+    let lse = max + ((lp_yes - max).exp() + (lp_no - max).exp()).ln();
+    lp_yes - lse
+}
+
+/// Rank and deduplicate supporting sources for one claim against the empty-input baseline prior.
+pub fn build_attributed_claim(claim_text: String, prior_yes_lp: f64, measurements: &[(SourceSpan, f64)]) -> Claim {
+    let mut best: std::collections::BTreeMap<(usize, Option<u64>, Option<u64>), ClaimSource> =
+        std::collections::BTreeMap::new();
+    for (span, source_yes_lp) in measurements {
+        let gain = norm_zero(source_yes_lp - prior_yes_lp);
+        if !gain.is_finite() {
+            continue;
+        }
+        let start_s = span.start_s.map(norm_zero);
+        let end_s = span.end_s.map(norm_zero);
+        let key = (span.input, start_s.map(f64::to_bits), end_s.map(f64::to_bits));
+        match best.get_mut(&key) {
+            Some(existing) if gain > existing.score => {
+                existing.score = gain;
+            }
+            None => {
+                best.insert(
+                    key,
+                    ClaimSource {
+                        input: span.input,
+                        start_s,
+                        end_s,
+                        score: gain,
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+    let mut sources: Vec<ClaimSource> = best.into_values().filter(|s| s.score > 0.0).collect();
+    sources.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.input.cmp(&b.input))
+            .then_with(|| opt_f64_cmp(a.start_s, b.start_s))
+            .then_with(|| opt_f64_cmp(a.end_s, b.end_s))
+    });
+    sources.truncate(MAX_SOURCES_PER_CLAIM);
+    Claim {
+        text: claim_text,
+        grounded: !sources.is_empty(),
+        sources,
+    }
+}
+
 /// Derive the deterministic `blake3:<64-hex>` rendition key for `spec`.
 pub fn derive_rendition_id(spec: &RenditionSpec<'_>) -> String {
     let mut hasher = blake3::Hasher::new_derive_key(RENDITION_DERIVE_KEY);
