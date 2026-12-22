@@ -159,6 +159,19 @@ pub fn plan(table: &toml::Table, devices: &[GroupDevice]) -> Result<Limits, Plan
     spec::plan(&config).map_err(|message| PlanError { message })
 }
 
+/// The problem that an open of this engine would meet on its card now, or `None` (spec 3.3b). Reads `config.json`,
+/// tensor headers, and `/proc/self/fdinfo`, and no weight bytes.
+pub fn open_problem(table: &toml::Table, devices: &[GroupDevice], freed_bytes: u64) -> Option<String> {
+    if let Err(error) = check_devices(devices) {
+        return Some(error.message);
+    }
+    let config = match config(table) {
+        Ok(config) => config,
+        Err(error) => return Some(error.message),
+    };
+    spec::open_problem(&config, &devices[0].pci_address, devices[0].memory_bytes, freed_bytes)
+}
+
 /// The served model names of an engine of this kind: its engine name (spec 11.18).
 pub fn served_names(engine: &str, _config: &toml::Table) -> Option<Vec<String>> {
     Some(vec![engine.to_owned()])
@@ -249,6 +262,11 @@ mod factory {
         /// The served model is the engine name (spec 11.18).
         fn served_names(&self, engine: &str, config: &toml::Table) -> Option<Vec<String>> {
             super::served_names(engine, config)
+        }
+
+        /// The problem that an open on the card of the group would meet now (spec 3.3b). It reads no weights.
+        fn open_problem(&self, table: &toml::Table, devices: &[GroupDevice], freed_bytes: u64) -> Option<String> {
+            super::open_problem(table, devices, freed_bytes)
         }
 
         /// The identity and the limits of an open on the card of the group, from the model folder, sysfs and the

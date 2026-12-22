@@ -13,10 +13,11 @@ pub const MERGE: usize = 2;
 pub const PATCH_VALUES: usize = PATCH_PX * PATCH_PX * 3;
 /// The placeholder of an image token, `<|unused_200054|>` (`image_token_id` of the config).
 pub const IMAGE_TOKEN: u32 = 200_054;
-/// The sides of an image in px that the family accepts (engine-abi "Sizes"): up to the 4,096 px of the model card. A
-/// side below 40 px pads to 40 px, as the reference pads it. The largest image has `MAX_TOKENS` tokens, 103 by 103.
+/// The sides of an image in px that the family accepts (spec 11.18, engine-abi "Sizes"): up to 2,048 px so that
+/// single-pass tower time stays well below the 30 s watchdog. A side below 40 px pads to 40 px, as the reference pads
+/// it. The largest image has `MAX_TOKENS` tokens, 52 by 52.
 pub const MIN_SIDE: usize = 1;
-pub const MAX_SIDE: usize = 4096;
+pub const MAX_SIDE: usize = 2048;
 pub const MAX_TOKENS: usize = MAX_SIDE.div_ceil(TOKEN_PX) * MAX_SIDE.div_ceil(TOKEN_PX);
 /// The most patch lines or columns of one image.
 pub const MAX_PATCH_SIDE: usize = MERGE * MAX_SIDE.div_ceil(TOKEN_PX);
@@ -47,8 +48,8 @@ impl Grid {
     }
 }
 
-/// The grid of an image of `width x height` px (`image_processing_inkling2.py:87`). A side past 4,096 px is refused,
-/// at the bound of the model card. The council never resizes an image.
+/// The grid of an image of `width x height` px (`image_processing_inkling2.py:87`). A side past `MAX_SIDE` px is
+/// refused. The council never resizes an image.
 pub fn grid(width: usize, height: usize) -> Result<Grid, String> {
     if !(MIN_SIDE..=MAX_SIDE).contains(&width) || !(MIN_SIDE..=MAX_SIDE).contains(&height) {
         return Err(format!(

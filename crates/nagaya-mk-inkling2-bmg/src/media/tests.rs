@@ -27,15 +27,15 @@ fn the_record_of_the_family_is_the_span_of_the_engine() {
     assert_eq!((spans[0].count(), spans[0].positions()), (18, 12..30));
     // 4 patches of 1,200 f32 values for each token.
     assert_eq!(spans[1].bytes(), 192 * 4 * 1200 * 4);
-    // The largest image of the size rule, 103 by 103 tokens.
+    // The largest image of the size rule, 52 by 52 tokens.
     let largest = record(
         Grid {
-            rows: 103,
-            columns: 103,
+            rows: 52,
+            columns: 52,
         },
         0,
     );
-    assert_eq!(decode(&largest).unwrap()[0].count(), 10_609);
+    assert_eq!(decode(&largest).unwrap()[0].count(), 2_704);
 }
 
 #[test]
@@ -56,21 +56,21 @@ fn a_record_that_breaks_the_rule_of_an_image_is_refused_by_name() {
     bad(&|m| m[52] = 5, "5 by 6 patches");
     bad(&|m| m[56] = 0, "4 by 0 patches");
     bad(
-        &|m| m[52..56].copy_from_slice(&208u32.to_le_bytes()),
-        "208 by 6 patches",
+        &|m| m[52..56].copy_from_slice(&106u32.to_le_bytes()),
+        "106 by 6 patches",
     );
     bad(&|m| m[36] = 7, "with 7 positions; it has 6");
     bad(
         &|m| m[40..48].copy_from_slice(&u64::MAX.to_le_bytes()),
         "past the last position",
     );
-    // 206 patches is the side of 4,096 px.
+    // 104 patches is the side of 2,048 px.
     let mut side = good.clone();
-    side[20..24].copy_from_slice(&206u32.to_le_bytes());
-    side[4..8].copy_from_slice(&309u32.to_le_bytes());
+    side[20..24].copy_from_slice(&104u32.to_le_bytes());
+    side[4..8].copy_from_slice(&156u32.to_le_bytes());
     assert_eq!(
         decode(&side).unwrap()[0].grid().unwrap(),
-        Grid { rows: 103, columns: 3 }
+        Grid { rows: 52, columns: 3 }
     );
 }
 

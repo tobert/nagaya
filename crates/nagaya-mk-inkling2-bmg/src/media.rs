@@ -11,7 +11,7 @@
 use std::ops::Range;
 
 pub use nagaya_family_inkling2::media::{Grid, IMAGE_KIND, IMAGE_TOKEN, PATCH_VALUES, RECORD_BYTES};
-use nagaya_family_inkling2::processor::{MAX_PATCH_SIDE, MERGE};
+use nagaya_family_inkling2::processor::{MAX_PATCH_SIDE, MAX_SIDE, MERGE};
 
 use crate::host::ops::HIDDEN;
 
@@ -142,7 +142,7 @@ pub fn decode(meta: &[u8]) -> Result<Vec<Span>, String> {
         if !side.contains(&grid_h) || !side.contains(&grid_w) || grid_h % MERGE != 0 || grid_w % MERGE != 0 {
             return Err(format!(
                 "media record {i} is an image of {grid_h} by {grid_w} patches; each side is an even count of 2 to \
-                 {MAX_PATCH_SIDE} patches, because a token holds 2 by 2 patches and a side has at most 4,096 px"
+                 {MAX_PATCH_SIDE} patches, because a token holds 2 by 2 patches and a side has at most {MAX_SIDE} px"
             ));
         }
         let grid = Grid {

@@ -3,24 +3,24 @@
 use super::*;
 
 #[test]
-fn the_grid_counts_tokens_of_40_px_and_refuses_sides_outside_1_to_4096_px() {
+fn the_grid_counts_tokens_of_40_px_and_refuses_sides_outside_1_to_2048_px() {
     assert_eq!(grid(213, 118), Ok(Grid { rows: 3, columns: 6 }));
     assert_eq!(grid(637, 479), Ok(Grid { rows: 12, columns: 16 }));
     assert_eq!(grid(40, 40), Ok(Grid { rows: 1, columns: 1 }));
     assert_eq!(grid(41, 40), Ok(Grid { rows: 1, columns: 2 }));
     assert_eq!(grid(920, 880).map(Grid::tokens), Ok(506));
-    assert_eq!(grid(4096, 40).map(Grid::tokens), Ok(103));
-    // The largest image of the rule: 103 by 103 tokens, with no cap of tokens (engine-abi "Sizes").
-    assert_eq!(grid(4096, 4096).map(Grid::tokens), Ok(MAX_TOKENS));
-    assert_eq!(MAX_TOKENS, 10_609);
-    assert_eq!(grid(4032, 3024).map(Grid::tokens), Ok(7_676));
+    assert_eq!(grid(2048, 40).map(Grid::tokens), Ok(52));
+    // The largest image of the rule: 52 by 52 tokens, with no cap of tokens (engine-abi "Sizes").
+    assert_eq!(grid(2048, 2048).map(Grid::tokens), Ok(MAX_TOKENS));
+    assert_eq!(MAX_TOKENS, 2_704);
+    assert_eq!(grid(1920, 1080).map(Grid::tokens), Ok(1_296));
     // A small image pads to 40 px, as the reference pads it (engine-abi "Sizes").
     assert_eq!(grid(1, 1), Ok(Grid { rows: 1, columns: 1 }));
     assert_eq!(grid(8, 8), Ok(Grid { rows: 1, columns: 1 }));
     assert_eq!(grid(39, 40), Ok(Grid { rows: 1, columns: 1 }));
-    for (w, h) in [(0, 40), (40, 0), (4097, 40), (40, 4097)] {
+    for (w, h) in [(0, 40), (40, 0), (2049, 40), (40, 2049)] {
         let e = grid(w, h).unwrap_err();
-        assert!(e.contains("1 to 4096 px"), "{e}");
+        assert!(e.contains("1 to 2048 px"), "{e}");
     }
     let g = Grid { rows: 3, columns: 6 };
     assert_eq!((g.tokens(), g.patches(), g.meta_grid()), (18, 72, [1, 6, 12]));

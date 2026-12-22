@@ -163,12 +163,12 @@ fn the_tasks_of_one_image_follow_the_host_form_and_write_only_the_buffers_and_th
 
 #[test]
 fn the_buffers_hold_the_largest_image_of_the_size_rule() {
-    assert_eq!(MAX_TOKENS, 10_609);
-    assert_eq!(tower_rows(MAX_TOKENS), 42_437);
-    assert_eq!(Bufs::bytes(MAX_TOKENS), 5 * 42_437 * 1024 * 4 + 42_437 * 4096 * 4);
-    assert_eq!(Bufs::bytes(MAX_TOKENS), 1_564_397_568);
-    assert_eq!(rows_bytes(MAX_TOKENS), 203_692_800);
-    assert_eq!(out_bytes(MAX_TOKENS), 97_772_544);
+    assert_eq!(MAX_TOKENS, 2_704);
+    assert_eq!(tower_rows(MAX_TOKENS), 10_817);
+    assert_eq!(Bufs::bytes(MAX_TOKENS), 5 * 10_817 * 1024 * 4 + 10_817 * 4096 * 4);
+    assert_eq!(Bufs::bytes(MAX_TOKENS), 398_757_888);
+    assert_eq!(rows_bytes(MAX_TOKENS), 51_916_800);
+    assert_eq!(out_bytes(MAX_TOKENS), 24_920_064);
     let mut count = Count::default();
     let b = Bufs::new(&mut |bytes| count.alloc(bytes), MAX_TOKENS);
     assert_eq!(count.bytes, Bufs::bytes(MAX_TOKENS));
@@ -206,8 +206,8 @@ fn the_axes_hold_the_taps_and_the_weights_of_the_host_form_for_each_line_and_col
         }
     }
     let largest = Grid {
-        rows: 103,
-        columns: 103,
+        rows: 52,
+        columns: 52,
     };
     assert_eq!(axes(largest).len(), AXES_BYTES);
 }
@@ -216,7 +216,7 @@ fn the_axes_hold_the_taps_and_the_weights_of_the_host_form_for_each_line_and_col
 /// rows of a block (engine-abi "The choices of the pass", "The memory terms").
 #[test]
 fn the_buffers_of_a_pass_hold_the_largest_image_and_the_media_rows_of_a_block() {
-    assert_eq!(PassBufs::bytes(512), 1_870_588_096);
+    assert_eq!(PassBufs::bytes(512), 480_316_672);
     assert_eq!(PassBufs::bytes(512) - PassBufs::bytes(1), (511 * HIDDEN * 4) as u64);
     for block in [1, 7, 512] {
         let mut count = Count::default();

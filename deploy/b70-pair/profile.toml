@@ -74,8 +74,8 @@ jlens = "/srv/nagaya/lens/lfm3.jlens.safetensors"
 
 # Inkling 2 Mini on card 0 (docs/spec.md 11.18). The engine name is the served name. One kind serves Mini and the
 # research model, so the config names the snapshot folder. Two slots of 32,768 positions and the reserve of 3 cycles.
-# It plans 18,881,368,064 bytes of weights, 6,315,900,928 bytes of slots and the work: 25,543,784,132 bytes of its
-# card. It does not fit beside `lfm3`, so it is on demand, and its load names `lfm3` in `unload`. An engine on demand
+# It plans 18,881,368,064 bytes of weights, 6,315,900,928 bytes of slots (in F32 KV; less in BF16 default), and the
+# work (capped at 2,048 px images: 24,153,512,708 bytes total in F32 KV). It does not fit beside `lfm3`, so it is on demand, and its load names `lfm3` in `unload`. An engine on demand
 # has no family table: the family reads `INKLING2_MODEL_DIR` of the unit (spec 3.3a). The owner decides its place at
 # the deploy.
 [[engines]]

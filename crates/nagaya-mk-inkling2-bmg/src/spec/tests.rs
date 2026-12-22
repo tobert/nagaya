@@ -1229,3 +1229,46 @@ fn a_batch_is_decode_rows_of_their_own_slots_with_one_count_and_one_list() {
         assert!(error.contains(why), "{why}: {error}");
     }
 }
+
+#[test]
+fn open_memory_problem_enforces_headroom_unload_credit_and_residency() {
+    use nagaya_mk_bmg::vram::CardMemory;
+
+    let total = 32u64 << 30;
+    assert_eq!(MIN_FREE_AFTER_BYTES, 512 << 20);
+    let planned = 24u64 << 30;
+
+    // Fits when unload frees enough to stay under total - MIN_FREE_AFTER_BYTES.
+    let current = CardMemory {
+        vram: 10u64 << 30,
+        resident: 10u64 << 30,
+    };
+    assert_eq!(open_memory_problem(planned, current, total, 4u64 << 30), None);
+
+    // Refuses when buffers are already spilled to system memory.
+    let spilled = CardMemory {
+        vram: 10u64 << 30,
+        resident: 9u64 << 30,
+    };
+    let err_spill = open_memory_problem(planned, spilled, total, 4u64 << 30).unwrap();
+    assert!(err_spill.contains("system memory"), "{err_spill}");
+
+    // Refuses when used_after_unload + planned + MIN_FREE_AFTER_BYTES exceeds device memory.
+    let tight = CardMemory {
+        vram: 8u64 << 30,
+        resident: 8u64 << 30,
+    };
+    let err_short = open_memory_problem(planned, tight, total, 0).unwrap();
+    assert!(
+        err_short.contains("short") && err_short.contains("slots") && err_short.contains("cache") && err_short.contains("unload"),
+        "{err_short}"
+    );
+
+    // Exactly inside the 512 MiB headroom floor is refused (31.5 GiB usable on a 32 GiB card).
+    let at_edge = CardMemory {
+        vram: 0,
+        resident: 0,
+    };
+    assert_eq!(open_memory_problem((31u64 << 30) + (512 << 20), at_edge, total, 0), None);
+    assert!(open_memory_problem((31u64 << 30) + (512 << 20) + 1, at_edge, total, 0).is_some());
+}

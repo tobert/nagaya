@@ -139,14 +139,14 @@ fn a_jpeg_decodes_within_2_of_pillow_and_its_grid_is_the_grid_of_the_processor()
 }
 
 #[test]
-fn a_side_past_4096_px_is_refused_from_the_header_and_a_small_one_pads() {
-    for (w, h) in [(4097, 40), (40, 4097)] {
+fn a_side_past_2048_px_is_refused_from_the_header_and_a_small_one_pads() {
+    for (w, h) in [(2049, 40), (40, 2049)] {
         let e = media::grid(&png_of(w, h), "image/png").unwrap_err();
         let MediaError::Size(why) = &e else {
             panic!("{w} x {h}: {e:?}");
         };
-        assert!(why.contains("1 to 4096 px"), "{why}");
-        assert!(why.ends_with("4096 px or less."), "{why}");
+        assert!(why.contains("1 to 2048 px"), "{why}");
+        assert!(why.ends_with("2048 px or less."), "{why}");
         assert!(media::prepare(&png_of(w, h), "image/png").is_err());
     }
     // A small image pads to 40 px, as the reference pads it: one token.
@@ -155,7 +155,7 @@ fn a_side_past_4096_px_is_refused_from_the_header_and_a_small_one_pads() {
         (8, 8, 1),
         (39, 40, 1),
         (40, 40, 1),
-        (4096, 40, 103),
+        (2048, 40, 52),
         (41, 81, 6),
     ] {
         assert_eq!(media::grid(&png_of(w, h), "image/png").unwrap().tokens(), tokens);
@@ -361,15 +361,15 @@ fn an_image_that_the_family_cannot_read_is_a_400_that_names_its_part() {
     }
     let fam = family_with(&[
         (SMALL, png_of(213, 118)),
-        (WIDE, png_of(4097, 40)),
+        (WIDE, png_of(2049, 40)),
         (JUNK, b"not a png".to_vec()),
     ]);
     let user = |content: Value| context(json!({"thinking": false, "messages": [{"role": "user", "content": content}]}));
     let cases: Vec<(&str, Context, &str)> = vec![
         (
-            "a side of 4,097 px",
+            "a side of 2,049 px",
             user(json!([{"type": "text", "text": "hi"}, image(WIDE, "image/png")])),
-            "1 to 4096 px",
+            "1 to 2048 px",
         ),
         (
             "bytes that are no PNG",
@@ -661,10 +661,10 @@ fn a_case_image_that_the_family_cannot_read_is_a_400_that_names_it() {
     };
     let cases: [Case; 5] = [
         (
-            "a side of 4,097 px",
+            "a side of 2,049 px",
             &[(SMALL, "image/png"), (WIDE, "image/png")],
             "case_media[1]",
-            "1 to 4096 px",
+            "1 to 2048 px",
         ),
         (
             "bytes that are no PNG",

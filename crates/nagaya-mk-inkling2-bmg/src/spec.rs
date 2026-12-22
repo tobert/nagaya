@@ -1100,6 +1100,70 @@ pub fn text_facts(dir: &Path) -> Result<TextFacts, String> {
     })
 }
 
+/// Headroom left free on the card after an Inkling 2 open so the driver does not spill buffers into system memory.
+/// On a 32 GiB B70 card this leaves 31.5 GiB usable.
+pub const MIN_FREE_AFTER_BYTES: u64 = 512 << 20;
+
+/// Device bytes required on card 0 by a planned [`Limits`] (`weights`, `vision`, `kv`, `work`, and `control`).
+/// `work` already includes `ring_device_bytes(config.max_seq())`.
+pub fn device_bytes(limits: &Limits) -> u64 {
+    limits
+        .memory
+        .mandatory
+        .iter()
+        .filter(|term| term.tier == Tier::Device(0))
+        .map(|term| term.bytes)
+        .sum()
+}
+
+/// Check whether a planned open of `planned` device bytes fits `device_memory_bytes` given this process's current
+/// `xe` card memory and `freed_bytes` released by unloads, keeping [`MIN_FREE_AFTER_BYTES`] free.
+pub fn open_memory_problem(
+    planned: u64,
+    current: nagaya_mk_bmg::vram::CardMemory,
+    device_memory_bytes: u64,
+    freed_bytes: u64,
+) -> Option<String> {
+    if current.resident < current.vram {
+        return Some(format!(
+            "cannot open `{KIND}`: {} bytes of this process's buffers are already in system memory \
+             (drm-resident-vram0 {} < drm-total-vram0 {}). Unload engines or reduce `slots` before loading",
+            current.vram - current.resident,
+            current.resident,
+            current.vram
+        ));
+    }
+    let used_after = current.vram.saturating_sub(freed_bytes);
+    let needed = used_after
+        .saturating_add(planned)
+        .saturating_add(MIN_FREE_AFTER_BYTES);
+    if needed > device_memory_bytes {
+        let short = needed - device_memory_bytes;
+        return Some(format!(
+            "cannot open `{KIND}`: {short} bytes short on the card (planned {planned} bytes, currently used {} bytes, \
+             unload frees up to {freed_bytes} bytes, headroom floor {MIN_FREE_AFTER_BYTES} bytes, card total \
+             {device_memory_bytes} bytes). Reduce `slots`, switch `cache` to `bf16`, or pass another engine in \
+             `unload`",
+            current.vram
+        ));
+    }
+    None
+}
+
+/// Check before a swap whether opening `config` on `pci` fits `device_memory_bytes` after `freed_bytes` are unloaded
+/// (spec 3.3b). Reads `config.json`, tensor headers, and `/proc/self/fdinfo`, and no weight bytes.
+pub fn open_problem(config: &Config, pci: &str, device_memory_bytes: u64, freed_bytes: u64) -> Option<String> {
+    let limits = match plan(config) {
+        Ok(limits) => limits,
+        Err(error) => return Some(error),
+    };
+    let current = match nagaya_mk_bmg::vram::card_memory(pci) {
+        Ok(memory) => memory,
+        Err(error) => return Some(error),
+    };
+    open_memory_problem(device_bytes(&limits), current, device_memory_bytes, freed_bytes)
+}
+
 /// The limits of a config, from `config.json` and the tensor headers. It reads no weight bytes (spec 2.4).
 pub fn plan(config: &Config) -> Result<Limits, String> {
     config.check()?;

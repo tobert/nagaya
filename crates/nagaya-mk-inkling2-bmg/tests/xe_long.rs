@@ -12,7 +12,7 @@
 //!
 //! The ids are seeded, and not repeated prose: repeated text puts the routes of the experts near a tie (engine-abi
 //! "A route near a tie"). The test also measures the speed: the time of each block and of 8 decode steps at several
-//! positions. A second test measures the tower of the largest image, 4,096 by 4,096 px.
+//! positions. A second test measures the tower of the largest image, 2,048 by 2,048 px.
 //!
 //! A resume block can hold a flip too. The resume points of this gate hold none in the card run of 2026-11-21.
 //!
@@ -298,7 +298,7 @@ fn a_long_context_follows_the_host_form() {
     }
 }
 
-/// The time of the tower of the largest image: 4,096 by 4,096 px, 10,609 positions, in blocks of 512 from position
+/// The time of the tower of the largest image: 2,048 by 2,048 px, 2,704 positions, in blocks of 512 from position
 /// 0. The tower runs once, in the pass of the first block. The test prints that time against `max_quantum_ms`, and
 /// it checks that the logits after the image are finite. A second feed of the same image reads the held projector
 /// rows (`media::HeldRows`), so its tower does not run, and it gives the same bits.
@@ -307,7 +307,7 @@ fn the_tower_of_the_largest_image_runs_once() {
     if common::model_absent(Which::Mini) {
         return;
     }
-    let side = 4_096;
+    let side = 2_048;
     // A synthetic image of seeded pixels: the time of the tower does not depend on the pixels.
     let mut state = 0x2545_F491_4F6C_DD1Du64;
     let bytes: Vec<u8> = (0..side * side * 3)
@@ -326,7 +326,7 @@ fn the_tower_of_the_largest_image_runs_once() {
     .unwrap();
     let n = image.positions();
     eprintln!("the image: {n} positions, a grid of {:?}", image.grid);
-    assert_eq!(n, 10_609, "an image of 4,096 by 4,096 px has 10,609 tokens");
+    assert_eq!(n, 2_704, "an image of 2,048 by 2,048 px has 2,704 tokens");
     let rows = image.bytes();
     let mut engine = card::open(Which::Mini, vec![16_384], DEFAULT_MAX_BLOCK);
     let segment = |from: usize, to: usize, logits: Vec<u64>| Segment {
