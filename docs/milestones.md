@@ -1391,3 +1391,19 @@ Do the steps in this order. Each step ends with the workspace checks green:
    cluster conflicts, `5,445` persisted specs unchanged, bit-identical repeats, `lfm3` text `16/32`, `lfm3-omni` text
    `11/12`, PNG `5/5`, 195 s WAV `4/5`, MP4 `3/3`, mixed + `audio_out` `3/3`) and labeled calibration scored `29/30`
    (`TP = 11`, `FP = 1`, `TN = 18`, `FN = 0`).
+
+## Milestone 40: preflight refusals and Inkling 2 operational bounds
+
+Done on 2026-12-22:
+
+1. **Summarize `v4` spoken briefing cap (`de01da72`).** Cap `audio_out: true` frames proportionally to summary length
+   via `(words * 8 + 50).clamp(100, 500)` (`8.0..=40.0 s` at `12.5 fps`, flushing `CodecEnd` cleanly), leaving plain
+   `/council/v2/generations` speech mode uncapped, and bump `PROMPT_SCHEMA_VERSION = "v4"`.
+2. **Preflight `PassErrorKind::Refused` returns `400` (`292f4e7f`).** Return `400 invalid_request` (`"nothing ran: ..."`)
+   and log `Ran::Refused` when nothing ran and no state changed (`!joined_batch`, `stage == 0`, no pass in flight,
+   `fed.len() == kept`). Keep `500` and `spec 8.5` hard exit for post-mutation, mid-pipeline, joined-batch, and
+   device/internal faults.
+3. **Inkling 2 `2,048 px` image cap and BMG `open_problem` (`a06b3bfd`).** Cap family-wide `MAX_SIDE = 2048`
+   (`52 × 52 = 2,704` tokens, `104` patches/side), keeping `ROPE_POSITIONS = 207` for kernel ABI compatibility and
+   shrinking `PassBufs::bytes(512)` from `1,870,588,096` B to `480,316,672` B. Wire `Inkling2Factory::open_problem` on
+   BMG with `512 MiB` headroom (`31.5 GiB` usable on a `32 GiB` card) returning `409 Conflict` under `spec 3.3b`.

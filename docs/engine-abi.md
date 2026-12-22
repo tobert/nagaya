@@ -1032,8 +1032,10 @@ The rules:
 4. An engine with a feed rule declares `segments_exact: false` and no checkpoint grain (spec 6.13).
 5. Its `determinism` stays `always`. The rule fixes the split, so the same identity and inputs give the same bits in
    any process.
-6. A pass that writes rows that the store keeps has one segment. Segments whose rows no one keeps may share a pass,
-   such as reads and branch blocks. Their outputs fall under the tolerance of the served model.
+  6. A pass that writes rows that the store keeps has one segment. Segments whose rows no one keeps may share a pass,
+     such as reads and branch blocks. Their outputs fall under the tolerance of the served model.
+
+  Rules 5 and 6 remain normative (Decided 2026-12-22).
 7. A slot can hold a span in part, when its last pass held fewer than `block` tokens. A job that continues the span
    feeds that last pass again, with the new tokens after it.
 8. **Decode rows that keep their bits** (decided 2026-11-29). `feed.decode_rows_alone` is true when each row of a
@@ -1668,7 +1670,8 @@ engine declares no `layer_loops`.
 - Reason: a fixed part keeps `limits().parts` static and the ABI as it is. Zeros on a read cost no write to the
   card. A snapshot of 1 cycle still holds the reserve rows, as zeros.
 - The identity names `state` 2, the layout of these parts. Thus a snapshot of the parts before `cycles` does not
-  share a recipe with one after.
+  share a recipe with one after. Snapshot state v2 (`cycles` `u32[1]` fixed part plus active reserve parts) is
+  normative (Decided 2026-12-22).
 
 **The weights on the card.** Expanded to `bf16`, the experts take about 49 GB, which is more than the 32 GiB of the
 card. Thus the experts stay in the format of the checkpoint: NVFP4 in layers 0 to 19, and MXFP8 in layers 20 to 23.
@@ -1757,11 +1760,11 @@ of cells and 10 rings.
   - It is still useful. It refused the slot of 262,144 positions, and its second case sees a buffer that the
     driver moved to system memory. The ledger sees neither, because it holds targets, not a measurement (4.1).
 - **A refused open in a swap stops the process.** The swap does not expect an open to fail, so it panics
-  (`crates/nagaya/src/process/staged.rs:1864`). The factory of Inkling 2 keeps the default `open_problem`,
-  which answers none (`crates/nagaya/src/admission.rs:150`). Thus the load route cannot refuse such a load first
-  (spec 3.3b).
-  - Milestone 34 step 1 holds the repair: the load route refuses a load that the memory check of the engine
-    refuses. It is built for the Qwen3.8 engine. An `open_problem` of the factory of Inkling 2 is still to do.
+  (`crates/nagaya/src/process/staged.rs:1864`).
+  - Milestone 34 step 1 added `Factory::open_problem` for Qwen3.8, and Milestone 40 wired
+    `Inkling2Factory::open_problem` on BMG (Decided 2026-12-22). Before a swap starts, `spec::open_problem` reads
+    `/proc/self/fdinfo`, refuses if any buffers are already spilled to system memory, and reserves `512 MiB` headroom
+    (`31.5 GiB` usable on a `32 GiB` B70 card), returning `409 Conflict` under `spec 3.3b`.
 
 **Positions.** The model has no rotary embedding.
 
@@ -1809,10 +1812,10 @@ come from transformers `inkling2` at `046bdb8cc2`.
 - **The meta of a span.** It is the record of "The LFM3 vision binding": the kind 1, the count of positions, the
   first position, then `grid_t = 1`, `grid_h = 2 * rows`, `grid_w = 2 * columns` and 0. The grid counts patches.
   Reason: one reader and one rule serve both engines, because the span has `grid_t * grid_h * grid_w / 4` positions.
-- **Sizes.** The family accepts each side of 1 to 4,096 px. A side past 4,096 px is a 400 that names the part, and
-  the council never resizes an image. Thus an image has at most 103 by 103 = 10,609 image tokens. Decided
-  2026-11-21. The model card says: "For optimal
-  performance, each image dimension should be between 40px to 4096px".
+- **Sizes.** The family accepts each side of 1 to 2,048 px (`MAX_SIDE = 2048`, `MAX_PATCH_SIDE = 104`,
+  `52 × 52 = 2,704` image tokens; Decided 2026-12-22). A side past 2,048 px is a 400 that names the part, and
+  the council never resizes an image. Capping at 2,048 px keeps single-pass tower execution well below the 30 s
+  watchdog without sliced tower quanta.
 - A side below 40 px pads to 40 px, as the reference pads it. Thus a small image has one token. Decided
   2026-11-21. Reason: the 40 px of the model card is advice for quality, and the reference accepts a small image.
 
@@ -1868,8 +1871,9 @@ family library. It is the oracle of the family and of the device ops.
   `OP_LAYERNORM`, `OP_GELU`, `OP_SCALE_ADD` and their `bf16` weights. The open uploads the norms and the layer
   scales as `f32`, and each value is exact.
 - **The rotary table.** At its open, the engine computes the cosine and the sine of each angle on the host, with the
-  rules of the host form. The table holds 207 positions by 16 frequencies. Reason: the op then gives the bits of
-  the host form. 207 is the class row and the 206 patch lines of a side of 4,096 px.
+  rules of the host form. The table stays at 207 positions by 16 frequencies (`INKLING2_VISION_POSITIONS = 207`) for
+  `OP_INKLING2_VISION_ROPE` kernel ABI compatibility while `MAX_SIDE` is capped at 2,048 px (`MAX_PATCH_SIDE = 104`).
+  Reason: the op then gives the bits of the host form without recompiling the OpenCL kernel or changing `Identity`.
 - **The position embedding.** For each patch line and each patch column, the host computes two taps and their two
   bilinear weights. It uses the rules of the host form (`vision::axes`) at the plan of a span. The op reads them, so
   it gives the bits of the host form. Reason: the division of the card is not correctly rounded. With weights of its
@@ -1878,10 +1882,9 @@ family library. It is the oracle of the family and of the device ops.
 - **The attention** is `OP_VISION_ATTN` of LFM3 under a new opcode, with 16 heads of 64 values and the scale 1/8.
 - **One image at a time.** The tower runs over each image of the pass alone, in the order of the spans, on one set
   of buffers. Thus a call with two images gives each image the bits of a call with that image alone.
-- **The buffers.** They hold the largest image of the sizes rule: 42,436 patches and the class row. The tower
-  uses its six buffers again between its steps, so they take 1,564,397,568 bytes of `work`. The patch rows and the
-  projector rows of that image take 301,465,344 bytes more. Reason: the family refuses no image of the range of the
-  model card, so the engine must not refuse one either.
+- **The buffers.** They hold the largest image of the sizes rule (`2,048 × 2,048 px`, `10,816` patches plus the
+  class row). With the 2,048 px cap, `PassBufs::bytes(512)` shrinks from `1,870,588,096` B to `480,316,672` B
+  (saving 1.39 GB VRAM).
 - **The weights** of the tower and the rotary table take 636,825,472 bytes (`vision::WEIGHTS_BYTES`).
 - **The merge.** The class row and the patch rows are one buffer. The projector reads the rows after the class row
   as `T` rows of 4,096 values, so the merge needs no op.
@@ -1892,8 +1895,8 @@ is the rule of "The LFM3 vision binding" or of its code, and the docs leave the 
 - **Inputs.** The engine declares `tokens+rows`. Both models hold the tower, so both declare it. A segment of tokens
   alone, with no `meta`, is a text block, as for LFM3.
 - **The records.** The engine reads the record of "The meta of a span" with the kind 1 only. `grid_t` is 1, and the
-  fourth word is 0. `grid_h` and `grid_w` are even, from 2 to 206 patches, and the count of positions is
-  `grid_h * grid_w / 4`. Another record is refused, and the message names the record.
+  fourth word is 0. `grid_h` and `grid_w` are even, from 2 to `MAX_PATCH_SIDE` (104) patches, and the count of
+  positions is `grid_h * grid_w / 4`. Another record is refused, and the message names the record.
 - **The rows of a segment.** They are the rows of each span whole, in the order of the records. A span of `T`
   positions has `4 * T` rows of 1,200 `f32` values.
 - **Placeholders.** Each position of a span in the block holds the placeholder 200,054. Each placeholder in the
@@ -1908,8 +1911,8 @@ is the rule of "The LFM3 vision binding" or of its code, and the docs leave the 
   puts the projector rows of the block's positions into the media rows of the block. In the first launch of the pass,
   after the norm of the embedding, a copy puts the media rows over the rows of the placeholders.
 - **The memory terms.** The term `vision` holds the weights of the tower, 636,825,472 bytes. The term `work` adds
-  the buffers of the tower, the patch rows, the taps and the projector rows of the largest image. It also adds the
-  media rows of a block, 2,304 `f32` values for each position. For a block of 512 that is 1,870,588,096 bytes more.
+  the buffers of the tower, the patch rows, the taps and the projector rows of the largest image (`2,048 × 2,048 px`),
+  plus the media rows of a block (2,304 `f32` values per position). For a block of 512 that is `480,316,672` bytes.
 - **The time of a large image.** The card gate `tests/xe_long.rs` measured an image of 4,096 by 4,096 px, 10,609
   tokens, on 2026-11-21. Its tower takes about 56,780 ms in the pass of its first block, and a later block takes
   843 ms. The bound `max_quantum_ms` is 5,000 ms, so that pass is a long pass (D8, "A long pass with a declared
@@ -1931,18 +1934,9 @@ is the rule of "The LFM3 vision binding" or of its code, and the docs leave the 
   - The card gate `crates/nagaya/tests/xe_inkling2_long_pass.rs` runs a cold image of 4,096 px through the process,
     with the watchdog at its defaults. It passed on card 0 on 2026-11-22,. The pass of 10,631 tokens
     declared 88,200 ms, and the route showed 57,309 ms elapsed with `overdue` false. The generation took 75,073 ms.
-- **The tower in quanta of its own** (from ChatGPT through kaibo `gpt-plan`, 2026-11-21; accepted 2026-11-22 under
-  D8). The family keeps the bound of 4,096 px. The tower runs in quanta before the pass that reads its rows. Each
-  quantum fits `max_quantum_ms`.
-  - The engine chooses the slices, and it keeps the state of a tower that is not done. A slice can be a few layers,
-    or the queries of one layer in parts. A slice must not cut the image, because the attention of the tower reads
-    the whole image.
-  - The scheduler runs each slice at the class of the job. A pass reads the projector rows only after the tower is
-    done. The state of a tower that is not done goes when its job ends. The result of `pass` does not change.
-  - Reason: a call that runs the whole tower still holds the card for 57 s. Slices let other ready quanta run
-    between them.
-  - Not built. The card gate of the change runs the largest image with no held rows. A test of the process checks
-    the order of the quanta and the end of a job.
+- **The tower in quanta of its own** (deferred; Decided 2026-12-22). With `MAX_SIDE = 2,048 px`, a single-pass
+  tower finishes well below the 30 s watchdog (predicted ~3.7 s + slowest text block ~2.0 s, bound `8,564 ms` from the
+  2026-11-21 calibration), so sliced tower quanta are not needed. Revisit only if the cap rises above 2,048 px.
 
 ### The first Inkling 2 binding
 

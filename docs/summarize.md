@@ -169,7 +169,10 @@ to `ObjectStore`).
     the joined digests still exceed `context_tokens`).
 - **Spoken briefing (`audio_out: true`):** Runs one short synthesis pass in `audio/wav` output mode (`speech` or
   `interleaved`, matching `spec 11.11`, "The generation modes") from the finished `summary`, enforcing `timeout_ms` via
-  `Service::speak_with_deadline`, and returns the sealed output object's `ContentId` and duration.
+  `Service::speak_with_deadline` and capping generated frames proportionally to summary word count via
+  `(words * 8 + 50).clamp(100, 500)` (`8.0..=40.0 s` at `12.5 fps`, flushing `CodecEnd` cleanly; Decided 2026-12-22),
+  and returns the sealed output object's `ContentId` and duration. Plain `/council/v2/generations` speech mode stays
+  uncapped.
 
 ## Provenance and grounding (`cite: true`)
 
@@ -191,7 +194,7 @@ to `ObjectStore`).
 
 - `rendition_id` is `blake3:` with derive-key `"nagaya summarize rendition v1"` over:
   - the engine `Identity` digest,
-  - the prompt-schema version (`v3`),
+  - the prompt-schema version (`v4`),
   - `shape`, `focus`, resolved `loop`, `window_s`, and `beats`,
   - each input's `ContentId` (or BLAKE3 of raw text/context bytes), `mime`, and `label`,
   - `max_tokens`, `cite`, `audio_out`,
@@ -246,9 +249,9 @@ Prior pre-`v2` baseline (2026-12-21, `b70host` build `2b91664a`): text `lfm3` `8
 `lfm3-omni` `7,762 / 7,641 ms` (`10/10`), PNG `874 ms` (`5/5`), 195 s WAV `6,168 ms` (`5/5`, `beatthis-gpu` `412 ms`),
 MP4 `1,856 ms` (`4/4`), mixed + `audio_out` `6,099 ms` (`3/3`, `17.84 s`).
 
-## Open
+## Decided (2026-12-22)
 
-- Whether `POST /nagaya/v1/analysis/summarize` should cache finished JSON replies in a small host/store table keyed by
-  `rendition_id`, or leave caching to kaijutsu.
-- Porting KV cartridge span export (`docs/lab.md`, "`cartridges`") to LFM3 with RoPE key rotation so `record_id` can
-  also be mounted as a distilled KV cartridge.
+- **Reply caching:** Keep `POST /nagaya/v1/analysis/summarize` stateless per call; caching finished JSON replies
+  keyed by `rendition_id` belongs exclusively in kaijutsu's shadow cache.
+- **LFM3 KV cartridges:** Deferred / not pursued. LFM3's `theta = 1e6` RoPE and 18 gated short-conv layers break
+  splice bit-exactness, and `snap: true` prefix snapshots on LFM3 are already fast and bit-exact.

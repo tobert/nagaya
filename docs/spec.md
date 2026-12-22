@@ -2173,6 +2173,11 @@ continue in a bad state. An event that does not fit the scheduler's state, such 
 an error that its caller sees. A cancel of a job that already ended is not an error, because a client can race the
 end of a job.
 
+A preflight `PassErrorKind::Refused` returns `400 invalid_request` (`"nothing ran: ..."`) and logs `Ran::Refused`
+only when nothing ran and no state changed: single-segment, unjoined (`!joined_batch`), `stage == 0`, no pass in
+flight, and `fed.len() == kept` (Decided 2026-12-22). Post-mutation, mid-pipeline (`stage > 0`), joined-batch, and
+device or internal faults remain `500` and stop the process.
+
 ## 9. Observability
 
 The nagaya follows kaijutsu's conventions (kaijutsu `docs/telemetry.md`).
@@ -5198,10 +5203,15 @@ model (milestone 35, engine-abi "Inkling 2"). Reason: each is the rule of the LF
   folder, sysfs and the Level Zero driver. The checkpoint digest reads every tensor, so the description of each start
   reads about 20 GB. An open that reports another identity than its description is an error.
 - **Images.** The served model lists `media.inputs` of `image/png` and `image/jpeg` when its engine runs the tower,
-  as the B70 engine does. The GB10 engine declares `tokens` until it runs the tower (milestone 37 step 13), so that
-  model reads text only and an image part is a 400 ("Media through the council", "The checks"). The process gives the
+  as the B70 engine does. The family caps each image side at `1..=2,048 px` (`52 × 52 = 2,704` tokens, `104`
+  patches/side; Decided 2026-12-22) so single-pass tower execution stays well below the 30 s watchdog without sliced
+  tower quanta. The GB10 engine declares `tokens` until it runs the tower (milestone 37 step 13), so that model
+  reads text only and an image part is a 400 ("Media through the council", "The checks"). The process gives the
   family its reader of objects, as for LFM3 (11.11, "Objects"). The engine runs the tower inside the pass (engine-abi
   "The images of Inkling 2").
+- **Load memory check.** On BMG, `Inkling2Factory::open_problem` checks `/proc/self/fdinfo` before a swap starts
+  (3.3b), leaving `512 MiB` headroom (`31.5 GiB` usable on a `32 GiB` card; Decided 2026-12-22) and returning
+  `409 Conflict` rather than letting the driver spill buffers into system memory.
 - **Reads.** A plain read follows "The plain read of the LFM3 family" (11.11). Reason: gogi puts the case in a user
   message of its own, and the template refuses an image in a message of the model. These rules fill the choices of
   the template:
@@ -5311,16 +5321,19 @@ and `lfm3-omni`, 11.11). `docs/summarize.md` holds the full design and rationale
     end_s?, score)` entries sorted by descending `score` and a `grounded` flag. Nested media within a `context` input
     attributes to that `context` input's index.
   - `audio_out: true` runs a short `audio/wav` generation from `summary` (11.11, "The generation modes") enforcing the
-    shared scheduler deadline (`timeout_ms`); refused with 400 naming `audio_out` when `media.outputs` lacks
-    `audio/wav`.
+    shared scheduler deadline (`timeout_ms`) and capping spoken frames proportionally to summary length via
+    `(words * 8 + 50).clamp(100, 500)` (`8.0..=40.0 s` at `12.5 fps`, flushing `CodecEnd` cleanly; Decided
+    2026-12-22). Plain `/council/v2/generations` speech mode stays uncapped. Refused with 400 naming `audio_out` when
+    `media.outputs` lacks `audio/wav`.
 - **The reply and `rendition_id`.** `{"model", "rendition_id", "shape", "summary", "sections"?, "claims"?, "audio"?,
   "record_id"?, "usage"}`. `rendition_id` is `blake3:` with derive-key `nagaya summarize rendition v1` over the engine
-  identity digest, prompt-schema version (`v3`), `shape`, `focus`, resolved `loop`, `window_s`, `beats`, each input's
+  identity digest, prompt-schema version (`v4`), `shape`, `focus`, resolved `loop`, `window_s`, `beats`, each input's
   `ContentId` (or BLAKE3 of raw text/context), `mime`, and `label`, `max_tokens`, `cite`, `audio_out`, any ffmpeg
   decoder/resampler versions used, and effective service limits (`context_tokens`, `decision_context_tokens`,
   `text_tokens`, `questions_per_spec`). Equal `rendition_id` inputs yield identical deterministic rendition content
   (`summary`, `sections`, `claims`, `audio`); retention and timing fields (`record_id`, `usage.ms`) are excluded from
-  `rendition_id`. `usage` gives `{"windows", "chunks", "prompt_tokens", "completion_tokens", "ms"}`.
+  `rendition_id`. The server stays stateless per call; reply caching lives exclusively in kaijutsu's shadow cache
+  (Decided 2026-12-22). `usage` gives `{"windows", "chunks", "prompt_tokens", "completion_tokens", "ms"}`.
 - **Retention.** `keep_record: false` (default) writes no entry in the context-record book (6.17). `keep_record: true`
   saves the final synthesis context (preserving resolved `loop`; sanitized inputs on single-pass with any multi-window
   ephemeral media replaced by `[windowed <mime> <source_id> <span?>]` text markers, or tagged chunk digests on
