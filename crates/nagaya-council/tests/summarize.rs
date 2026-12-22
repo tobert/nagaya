@@ -6,11 +6,12 @@ use gogi_proto::layer_loop::{LayerLoops, Loop as LayerLoop};
 use gogi_proto::message::{Content, Message, Part, Role, ToolCall};
 use nagaya_council::summarize::{
     ChunkItem, DEFAULT_LFM3_LOOP, DEFAULT_TIMEOUT_MS, FlatPart, LoopSpec, MAX_CHUNK_TOKENS, MAX_CLAIMS,
-    MAX_FOCUS_BYTES, MAX_INPUTS, MAX_SOURCES_PER_CLAIM, MAX_WINDOW_S, MIN_WINDOW_S, PROMPT_SCHEMA_VERSION,
-    RenditionInput, RenditionSpec, SINGLE_PASS_HEADROOM, SourceSpan, SummarizeInput, SummarizeReply, SummarizeRequest,
-    SummarizeSections, SummarizeShape, SummarizeUsage, binary_yes_logprob, build_attributed_claim, chunk_budget,
-    derive_rendition_id, extract_claims, fits_single_pass, flatten_context, is_text_object_mime, plan_chunks,
-    read_text_object, split_text_paragraphs, validate_request,
+    MAX_FOCUS_BYTES, MAX_INPUTS, MAX_SOURCES_PER_CLAIM, MAX_WINDOW_S, MIN_GROUNDED_SCORE, MIN_WINDOW_S,
+    POSTERIOR_YES_LOGPROB_FLOOR, PROMPT_SCHEMA_VERSION, RenditionInput, RenditionSpec, SINGLE_PASS_HEADROOM,
+    SourceSpan, SummarizeInput, SummarizeReply, SummarizeRequest, SummarizeSections, SummarizeShape, SummarizeUsage,
+    binary_yes_logprob, build_attributed_claim, chunk_budget, clean_section_body, derive_rendition_id, extract_claims,
+    fits_single_pass, flatten_context, is_text_object_mime, parse_sections_markdown, plan_chunks, read_text_object,
+    render_sections, split_text_paragraphs, validate_request,
 };
 use serde_json::{Map, json};
 
@@ -467,6 +468,10 @@ fn derive_rendition_id_is_sensitive_to_every_field_and_normalizes_neg_zero() {
         ffmpeg_versions: &ff,
     };
 
+    assert_eq!(PROMPT_SCHEMA_VERSION, "v2");
+    assert_eq!(POSTERIOR_YES_LOGPROB_FLOOR, -std::f64::consts::LN_2);
+    assert_eq!(MIN_GROUNDED_SCORE, 0.05);
+
     let id = derive_rendition_id(&base);
     assert!(id.starts_with("blake3:"));
     assert_eq!(id.len(), 7 + 64);
@@ -498,7 +503,7 @@ fn derive_rendition_id_is_sensitive_to_every_field_and_normalizes_neg_zero() {
     assert_ne!(
         id,
         derive_rendition_id(&RenditionSpec {
-            prompt_schema_version: "v2",
+            prompt_schema_version: "v1",
             ..base
         })
     );
@@ -770,7 +775,69 @@ fn binary_yes_logprob_and_build_attributed_claim_rank_dedup_and_flag_ungrounded(
     assert!((claim.sources[2].score - 1.5).abs() < 1e-12);
 
     // Zero or negative gain produces ungrounded claim with empty sources.
-    let ungrounded = build_attributed_claim("unsupported claim".into(), -1.0, &[(span_b, -1.0), (span_c, -2.5)]);
+    let ungrounded = build_attributed_claim(
+        "unsupported claim".into(),
+        -1.0,
+        &[(span_b.clone(), -1.0), (span_c.clone(), -2.5)],
+    );
     assert!(!ungrounded.grounded);
     assert!(ungrounded.sources.is_empty());
+
+    // Positive gain whose posterior is still "no" (<= -ln 2) must be rejected.
+    let posterior_no = build_attributed_claim("rejected claim".into(), -4.0, &[(span_b.clone(), -1.0)]);
+    assert!(!posterior_no.grounded);
+    assert!(posterior_no.sources.is_empty());
+
+    // Positive gain above -ln 2 but below MIN_GROUNDED_SCORE (0.05) must be rejected.
+    let tiny_gain = build_attributed_claim("noisy claim".into(), -0.20, &[(span_b.clone(), -0.17)]);
+    assert!(!tiny_gain.grounded);
+    assert!(tiny_gain.sources.is_empty());
+
+    // Gain >= MIN_GROUNDED_SCORE and posterior > -ln 2 is accepted.
+    let strong_enough = build_attributed_claim("supported claim".into(), -0.50, &[(span_b, -0.40)]);
+    assert!(strong_enough.grounded);
+    assert_eq!(strong_enough.sources.len(), 1);
+    assert!((strong_enough.sources[0].score - 0.10).abs() < 1e-12);
+}
+
+#[test]
+fn section_cleaning_and_markdown_rendering_strip_doubled_headings() {
+    assert_eq!(
+        clean_section_body("overview", "\n## Overview\n\nBody text.\n### Detail\nkept"),
+        "Body text.\n### Detail\nkept"
+    );
+    assert_eq!(clean_section_body("overview", "# Overview:\nBody"), "Body");
+    assert_eq!(clean_section_body("key_points", "### Key Points\n- one"), "- one");
+    assert_eq!(clean_section_body("key_points", "## key_points\n- one"), "- one");
+    assert_eq!(
+        clean_section_body("timeline", "## Timeline:\n00:00 start"),
+        "00:00 start"
+    );
+    assert_eq!(
+        clean_section_body("open_questions", "#### Open Questions\nNone."),
+        "None."
+    );
+    // Non-matching leading heading stays intact.
+    assert_eq!(
+        clean_section_body("overview", "## Background\nBody"),
+        "## Background\nBody"
+    );
+
+    let doubled = "## Overview\n## Overview\nBody\n## Key Points\n## Key Points\n- a\n## Timeline\n# Timeline:\n00:00 intro\n## Open Questions\n### Open Questions\nNone.";
+    let parsed = parse_sections_markdown(doubled);
+    assert_eq!(parsed.overview, "Body");
+    assert_eq!(parsed.key_points, "- a");
+    assert_eq!(parsed.timeline, "00:00 intro");
+    assert_eq!(parsed.open_questions, "None.");
+
+    let rendered = render_sections(&SummarizeSections {
+        overview: "## Overview\nBody".into(),
+        key_points: "### Key Points\n- a".into(),
+        timeline: "## Timeline\n00:00 intro".into(),
+        open_questions: "## Open Questions\nNone.".into(),
+    });
+    assert_eq!(
+        rendered,
+        "## Overview\nBody\n\n## Key Points\n- a\n\n## Timeline\n00:00 intro\n\n## Open Questions\nNone."
+    );
 }

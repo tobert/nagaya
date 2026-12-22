@@ -51,7 +51,13 @@ pub const MAX_CHUNK_TOKENS: usize = 16_384;
 pub const RENDITION_DERIVE_KEY: &str = "nagaya summarize rendition v1";
 
 /// Prompt schema version folded into `rendition_id`.
-pub const PROMPT_SCHEMA_VERSION: &str = "v1";
+pub const PROMPT_SCHEMA_VERSION: &str = "v2";
+
+/// Minimum posterior log-probability `ln P(yes | source)` required for a claim to count as supported (`P > 0.5`).
+pub const POSTERIOR_YES_LOGPROB_FLOOR: f64 = -std::f64::consts::LN_2;
+
+/// Minimum log-probability gain above the empty-input baseline required for a claim to count as grounded.
+pub const MIN_GROUNDED_SCORE: f64 = 0.05;
 
 /// Output shape of a summarize reply.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -151,6 +157,83 @@ pub struct SummarizeSections {
     pub key_points: String,
     pub timeline: String,
     pub open_questions: String,
+}
+
+fn section_heading_match(line: &str) -> Option<&'static str> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('#') {
+        return None;
+    }
+    let title = trimmed
+        .trim_start_matches('#')
+        .trim()
+        .trim_end_matches(':')
+        .trim()
+        .to_ascii_lowercase();
+    match title.as_str() {
+        "overview" => Some("overview"),
+        "key points" | "key_points" => Some("key_points"),
+        "timeline" => Some("timeline"),
+        "open questions" | "open_questions" => Some("open_questions"),
+        _ => None,
+    }
+}
+
+/// Strip leading blank lines and redundant leading Markdown headings that match `section_key`.
+pub fn clean_section_body(section_key: &str, text: &str) -> String {
+    let mut lines = text.lines().peekable();
+    while let Some(&line) = lines.peek() {
+        if line.trim().is_empty() || section_heading_match(line) == Some(section_key) {
+            lines.next();
+        } else {
+            break;
+        }
+    }
+    lines.collect::<Vec<_>>().join("\n").trim().to_owned()
+}
+
+/// Render structured sections as canonical Markdown without repeating leading section headings.
+pub fn render_sections(sections: &SummarizeSections) -> String {
+    format!(
+        "## Overview\n{}\n\n## Key Points\n{}\n\n## Timeline\n{}\n\n## Open Questions\n{}",
+        clean_section_body("overview", &sections.overview),
+        clean_section_body("key_points", &sections.key_points),
+        clean_section_body("timeline", &sections.timeline),
+        clean_section_body("open_questions", &sections.open_questions),
+    )
+}
+
+/// Parse Markdown with the four summarize headings into [`SummarizeSections`], stripping duplicate leading headings.
+pub fn parse_sections_markdown(text: &str) -> SummarizeSections {
+    let mut current = 0usize;
+    let mut buckets = [String::new(), String::new(), String::new(), String::new()];
+    let mut saw_heading = false;
+    for line in text.lines() {
+        if let Some(key) = section_heading_match(line) {
+            current = match key {
+                "overview" => 0,
+                "key_points" => 1,
+                "timeline" => 2,
+                "open_questions" => 3,
+                _ => unreachable!("section_heading_match returns only the 4 canonical keys"),
+            };
+            saw_heading = true;
+            continue;
+        }
+        if !buckets[current].is_empty() {
+            buckets[current].push('\n');
+        }
+        buckets[current].push_str(line);
+    }
+    if !saw_heading {
+        buckets[0] = text.trim().to_owned();
+    }
+    SummarizeSections {
+        overview: clean_section_body("overview", &buckets[0]),
+        key_points: clean_section_body("key_points", &buckets[1]),
+        timeline: clean_section_body("timeline", &buckets[2]),
+        open_questions: clean_section_body("open_questions", &buckets[3]),
+    }
 }
 
 /// One supporting source entry for a grounded claim.
@@ -925,10 +1008,16 @@ pub fn binary_yes_logprob(lp_yes: f64, lp_no: f64) -> f64 {
 }
 
 /// Rank and deduplicate supporting sources for one claim against the empty-input baseline prior.
+///
+/// A source qualifies only when its posterior satisfies `source_yes_lp > POSTERIOR_YES_LOGPROB_FLOOR`
+/// (`P(yes | source) > 0.5`) and its log-probability gain satisfies `score >= MIN_GROUNDED_SCORE`.
 pub fn build_attributed_claim(claim_text: String, prior_yes_lp: f64, measurements: &[(SourceSpan, f64)]) -> Claim {
     let mut best: std::collections::BTreeMap<(usize, Option<u64>, Option<u64>), ClaimSource> =
         std::collections::BTreeMap::new();
     for (span, source_yes_lp) in measurements {
+        if !source_yes_lp.is_finite() || *source_yes_lp <= POSTERIOR_YES_LOGPROB_FLOOR {
+            continue;
+        }
         let gain = norm_zero(source_yes_lp - prior_yes_lp);
         if !gain.is_finite() {
             continue;
@@ -954,7 +1043,7 @@ pub fn build_attributed_claim(claim_text: String, prior_yes_lp: f64, measurement
             _ => {}
         }
     }
-    let mut sources: Vec<ClaimSource> = best.into_values().filter(|s| s.score > 0.0).collect();
+    let mut sources: Vec<ClaimSource> = best.into_values().filter(|s| s.score >= MIN_GROUNDED_SCORE).collect();
     sources.sort_by(|a, b| {
         b.score
             .total_cmp(&a.score)
