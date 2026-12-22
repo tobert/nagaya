@@ -234,6 +234,15 @@ from `0/28` (observed in the initial `v2` live run on `b6b365ea`) to `16/32`:
 | 6 s synthetic MP4 + `cite: true` | `lfm3-omni` | 1,630 ms | 1 | 3 / 3 | — | Single-window video + audio |
 | Mixed (PNG + 8 s WAV + text) + `loop: true` + `cite: true` + `audio_out: true` | `lfm3-omni` | 28,552 ms | 2 | 3 / 3 | — | Spoken `audio/wav`: 129.68 s (vs. 17.84 s on the 2026-12-21 `2b91664a` run) |
 
+### Live `v4` check (2026-12-22, `9701b0ca`)
+
+Deployed `9701b0ca` on `b70host` (`0` cluster conflicts, `5,445` persisted specs unchanged before and after):
+- `lfm3` text (`loop: true`, `sections`, `cite: true`): `10,236 / 9,727 ms`, **16 / 32** grounded (`0.4861–2.5508`), bit-identical repeat.
+- `lfm3-omni` text (`loop: true`, `sections`, `cite: true`): `6,718 / 5,753 ms`, **11 / 12** grounded (`8.4861–12.4691`), bit-identical repeat.
+- `lfm3-omni` PNG: `1,185 ms`, 1 window, `5 / 5`; 195 s WAV (`beatthis-gpu` `396 ms`, 318 beats / 293 downbeats): `5,480 ms`, 7 windows, `4 / 5`; 6 s MP4: `1,725 ms`, 1 window, `3 / 3`.
+- Mixed + `loop: true` + `cite: true` + `audio_out: true`: **`10,230 ms`** (down from `28,552 ms` on `v3`), 2 windows, `3 / 3`, spoken `audio/wav` **`39.20 s`** (capped under `40.0 s`, down from `129.68 s`).
+- 30-case labeled calibration: **29 / 30** (`TP = 11`, `FP = 1`, `TN = 18`, `FN = 0`).
+
 ### Labeled grounding calibration (2026-12-22, unlooped `v3` rule)
 
 Evaluated 30 labeled claims against `(empty)` vs. source with `ln P(yes | source) > -ln 2` and `score >= 0.05`
