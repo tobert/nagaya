@@ -1373,10 +1373,10 @@ Do the steps in this order. Each step ends with the workspace checks green:
    up to 1,800 s, long-video soundtrack windowing aligned to `<t seconds>` frame-pair markers, UTF-8 text object reader,
    context-record flattener, token-budget chunker, and `rendition_id` derivation (`nagaya summarize rendition v1`). Pure
    host unit and mutation tests.
-3. **Single-pass and batched Map-Reduce `SummarizeService` and HTTP route.** `crates/nagaya/src/summarize.rs` and
-   `crates/nagaya/src/http/summarize.rs`, supporting `brief` / `bullets` / `sections` (via `describe`), `loop`,
-   `keep_record`, `audio_out`, and peer + object forwarding (`spec 11.1a`). Fake-engine HTTP conformance and mutation
-   tests.
+3. **Single-pass and batched Map-Reduce `SummarizeService` and HTTP route.** Done on 2026-12-21
+   (`crates/nagaya/src/summarize.rs`, `crates/nagaya/src/http/summarize.rs`): supporting `brief` / `bullets` /
+   `sections` (via in-memory `describe`), `loop`, `keep_record`, `audio_out`, and peer + object forwarding
+   (`spec 11.1a`). Fake-engine HTTP conformance, real `Lfm3Family` multi-window WAV, and mutation tests.
 4. **Provenance and grounding (`cite: true`).** Score each summary claim with `reads` / `leave_one_out` log-probability
    gain against held input and window snapshots vs. an empty baseline; fake-engine and real-model tests.
 5. **Card trial, music workflow integration, and review.** Live trial on text, image, a >3 min music track with
