@@ -19,7 +19,7 @@ pub use cluster_support::{Reply, send, send_bytes};
 
 #[path = "../council_support/mod.rs"]
 mod council_support;
-pub use council_support::{ENGINE, Fixture};
+pub use council_support::{ENGINE, Fixture, inventory, profile_with_copies};
 
 /// One node: a council that serves HTTP on loopback, on its own runtime.
 pub struct Node {

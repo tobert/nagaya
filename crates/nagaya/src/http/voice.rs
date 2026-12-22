@@ -436,7 +436,7 @@ pub fn speak(
 }
 
 /// Hold the bytes of an output of media type `mime` in the object store, and give their content id.
-pub(super) fn seal(council: &Council, wav: &[u8], mime: &str) -> Result<ContentId, ServiceError> {
+pub(crate) fn seal(council: &Council, wav: &[u8], mime: &str) -> Result<ContentId, ServiceError> {
     let store = council
         .objects()
         .ok_or_else(|| ServiceError::internal("a model with outputs is served with no object store"))?;

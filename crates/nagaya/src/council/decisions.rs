@@ -310,6 +310,40 @@ impl Service {
     pub fn decide(&self, request: &DecisionRequest) -> Result<DecisionResponse, ServiceError> {
         let started = Instant::now();
         request.validate()?;
+        let held = self.spec(&request.spec_id)?;
+        let timeout = request.timeout_ms.unwrap_or(self.config.default_timeout_ms);
+        let deadline = started + Duration::from_millis(timeout);
+        let none = std::collections::BTreeSet::new();
+        self.decide_with(&held.spec_id, &held.spec, request, &none, started, deadline, true)
+    }
+
+    /// Run a decision read with an in-memory spec and optional ephemeral media spans, without writing to the spec
+    /// store or to the context-record book unless `keep_record` is true (spec 11.20).
+    pub fn decide_summarize(
+        &self,
+        spec_id: &gogi_proto::SpecId,
+        spec_value: &serde_json::Value,
+        request: &DecisionRequest,
+        ephemeral: &std::collections::BTreeSet<(String, String)>,
+        deadline: Instant,
+        keep_record: bool,
+    ) -> Result<DecisionResponse, ServiceError> {
+        let started = Instant::now();
+        request.validate()?;
+        self.decide_with(spec_id, spec_value, request, ephemeral, started, deadline, keep_record)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decide_with(
+        &self,
+        held_spec_id: &gogi_proto::SpecId,
+        spec_value: &serde_json::Value,
+        request: &DecisionRequest,
+        ephemeral: &std::collections::BTreeSet<(String, String)>,
+        started: Instant,
+        deadline: Instant,
+        keep_record: bool,
+    ) -> Result<DecisionResponse, ServiceError> {
         let mut objects = Self::objects_in(&request.contexts);
         objects.extend(
             request
@@ -322,7 +356,7 @@ impl Service {
                     assistant: false,
                 }),
         );
-        let read = self.check_objects(&objects)?;
+        let read = self.check_objects_with_ephemeral(&objects, ephemeral)?;
         if request.think.is_some_and(|think| think.tokens > 0) {
             return Err(Invalid::param(
                 "think",
@@ -341,8 +375,7 @@ impl Service {
             )
             .into());
         }
-        let held = self.spec(&request.spec_id)?;
-        let spec = parse_spec(&held.spec, &self.config.spec_rules)?;
+        let spec = parse_spec(spec_value, &self.config.spec_rules)?;
         let writes = spec
             .questions
             .iter()
@@ -367,8 +400,6 @@ impl Service {
                 ),
             });
         }
-        let timeout = request.timeout_ms.unwrap_or(self.config.default_timeout_ms);
-        let deadline = started + Duration::from_millis(timeout);
         let schedule = Schedule::of(request.class, request.priority);
         let contexts: Vec<Option<&Context>> = if request.contexts.is_empty() {
             vec![None]
@@ -512,7 +543,7 @@ impl Service {
         }
         usage.media = read;
         let mut identity = self.identity();
-        identity.spec_id = Some(held.spec_id.clone());
+        identity.spec_id = Some(held_spec_id.clone());
         let response = DecisionResponse {
             model: self.config.model.clone(),
             answers: answers.pooled,
@@ -528,8 +559,10 @@ impl Service {
         math::verify(&response, &request.expect())
             .map_err(|mismatch| ServiceError::internal(format!("a decision failed its check: {mismatch}")))?;
         // A decision holds the record of each context that it read, and it names none (spec 11.13).
-        for context in &request.contexts {
-            self.hold_record(context)?;
+        if keep_record {
+            for context in &request.contexts {
+                self.hold_record(context)?;
+            }
         }
         Ok(response)
     }

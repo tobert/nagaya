@@ -542,4 +542,9 @@ pub trait Family: Send + Sync {
             ))),
         }
     }
+
+    /// Downcast hook for family-specific in-memory media preparation (spec 11.20).
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
 }

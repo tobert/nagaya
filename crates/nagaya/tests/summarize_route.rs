@@ -1,0 +1,1020 @@
+//! Integration tests for `POST /nagaya/v1/analysis/summarize` (spec 11.20, Proposed).
+//!
+//! Covers single-pass `brief`/`bullets`, `keep_record` retention, `shape: "sections"` via in-memory `describe`
+//! specs and non-`describe` fallback, `loop: true` resolution (`{6, 10, 2}`) and refusal, UTF-8 text objects,
+//! context-record inputs, invalid UTF-8 / missing object / missing context errors, hierarchical Map-Reduce on a
+//! small-context model, `audio_out: true` spoken briefings (including combined with `loop: true`), peer + object
+//! forwarding (`spec 11.1a`), and multi-window WAV summarization on real `Lfm3Family` (skipped when
+//! `LFM3_OMNI_MODEL_DIR` is unset unless `NAGAYA_REQUIRE_MODELS=1`).
+
+mod peer_support;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use gogi_proto::context::{Context, Tool};
+use nagaya::admission::{Factory, GroupDevice, OpenError, PlanError, Registry};
+use nagaya::council::speech_out::SpeechOut;
+use nagaya::council::{Clock, Service, ServiceConfig};
+use nagaya::http::{Council, Served, router};
+use nagaya::lfm3::StoreObjects;
+use nagaya::process::{Process, Start};
+use nagaya_abi::fake::FakeAlways;
+use nagaya_abi::{
+    Capability, Coverage, Engine, FrameDraw, FrameOut, Identity, Inputs, LayerLoop, LayerLoopLimit, Limits,
+    OutputsWanted, Parts, PassError, PassErrorKind, PassOut, Seal, Segment, SegmentInputs, SlotId, Slots, SpeechFrames,
+    State,
+};
+use nagaya_council::family::{Advance, DecisionInput, Family, FamilyError, ReadPlan, WriteStep, Written};
+use nagaya_family_lfm3::Lfm3Family;
+use nagaya_family_toy::ToyFamily;
+use nagaya_store::ContentId;
+use nagaya_store::objects::ObjectStore;
+use peer_support::{ENGINE, Has, Node, inventory, object, profile_with_copies};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const AUDIO_START: u32 = b'{' as u32;
+const MIXED_START: u32 = b'}' as u32;
+const TEXT_END: u32 = b'|' as u32;
+const AUDIO_OUT: u32 = b'~' as u32;
+const END_CODE: u32 = 2016;
+const CODEBOOKS: usize = 12;
+
+fn speech() -> SpeechOut {
+    SpeechOut {
+        audio_start: AUDIO_START,
+        mixed_start: MIXED_START,
+        text_end: TEXT_END,
+        audio_out: AUDIO_OUT,
+        n_text: 6,
+        n_audio: 12,
+    }
+}
+
+fn id_of(bytes: &[u8]) -> String {
+    format!("blake3:{}", blake3::hash(bytes).to_hex())
+}
+
+fn put_object(store: &Arc<Mutex<ObjectStore>>, bytes: &[u8], mime: &str) -> String {
+    let id = id_of(bytes);
+    let content = ContentId::from_hex(id.trim_start_matches("blake3:")).unwrap();
+    let mut store = store.lock().unwrap();
+    let staged = store.staging_path();
+    std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+    std::fs::write(&staged, bytes).unwrap();
+    store.commit(&content, mime, &staged, bytes.len() as u64, 0).unwrap();
+    id
+}
+
+fn make_wav_16k_mono(seconds: f64) -> Vec<u8> {
+    let sample_rate = 16_000u32;
+    let total = (seconds * f64::from(sample_rate)).round() as usize;
+    let data_bytes = (total * 2) as u32;
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..total {
+        let s = ((i as f64 * 440.0 * 2.0 * std::f64::consts::PI / f64::from(sample_rate)).sin() * 8000.0) as i16;
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
+async fn send_json(app: &axum::Router, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(path);
+    let body = match body {
+        Some(value) => {
+            builder = builder.header("content-type", "application/json");
+            Body::from(value.to_string())
+        }
+        None => Body::empty(),
+    };
+    let response = app.clone().oneshot(builder.body(body).unwrap()).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 4 << 20).await.unwrap();
+    let json = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }));
+    (status, json)
+}
+
+async fn send_raw(app: &axum::Router, method: &str, path: &str) -> (StatusCode, Vec<u8>, Option<String>) {
+    let response = app
+        .clone()
+        .oneshot(Request::builder().method(method).uri(path).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let mime = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let bytes = axum::body::to_bytes(response.into_body(), 4 << 20).await.unwrap();
+    (status, bytes.to_vec(), mime)
+}
+
+#[derive(Default)]
+struct Recorded {
+    loops: Vec<Option<LayerLoop>>,
+    segments: Vec<Segment>,
+    frame_calls: usize,
+}
+
+type SharedRec = Arc<Mutex<Recorded>>;
+
+struct FakeOmni {
+    inner: FakeAlways,
+    rec: SharedRec,
+    loop24: bool,
+    speaking: bool,
+    tokens_and_rows: bool,
+    codec_frames: HashMap<SlotId, usize>,
+}
+
+impl FakeOmni {
+    fn new(rec: SharedRec, loop24: bool, speaking: bool, tokens_and_rows: bool, slots: u32, vocab: usize) -> Self {
+        let slot_limits = vec![nagaya_abi::SlotLimit {
+            bytes: 65_536,
+            count: slots,
+            tokens: 4096,
+        }];
+        let inner = FakeAlways::with_slots(slot_limits).with_vocab(vocab);
+        Self {
+            inner,
+            rec,
+            loop24,
+            speaking,
+            tokens_and_rows,
+            codec_frames: HashMap::new(),
+        }
+    }
+}
+
+impl Engine for FakeOmni {
+    fn identity(&self) -> Identity {
+        self.inner.identity()
+    }
+
+    fn limits(&self) -> Limits {
+        let mut limits = self.inner.limits();
+        if self.loop24 {
+            if !limits.capabilities.contains(&Capability::LayerLoops) {
+                limits.capabilities.push(Capability::LayerLoops);
+            }
+            limits.layer_loops = Some(LayerLoopLimit {
+                layers: 24,
+                bounds: vec![2, 6, 10, 14, 18, 22],
+                count: 4,
+                extra_runs: 8,
+            });
+        }
+        if self.speaking && !limits.capabilities.contains(&Capability::SpeechFrames) {
+            limits.capabilities.push(Capability::SpeechFrames);
+        }
+        if self.tokens_and_rows {
+            limits.inputs = Inputs::TokensAndRows;
+        }
+        limits
+    }
+
+    fn pass(&mut self, segments: &[Segment], taps: &[nagaya_abi::Tap]) -> Result<PassOut, PassError> {
+        let mut stripped = Vec::with_capacity(segments.len());
+        {
+            let mut rec = self.rec.lock().unwrap();
+            for s in segments {
+                rec.loops.push(s.layer_loop);
+                rec.segments.push(s.clone());
+                let mut copy = s.clone();
+                copy.layer_loop = None;
+                if let SegmentInputs::TokensAndRows { tokens, .. } = &copy.inputs {
+                    copy.inputs = SegmentInputs::Tokens(tokens.clone());
+                }
+                stripped.push(copy);
+            }
+        }
+        self.inner.pass(&stripped, taps)
+    }
+
+    fn last_error(&self) -> Option<String> {
+        self.inner.last_error()
+    }
+
+    fn parts(&mut self) -> Option<&mut dyn Parts> {
+        self.inner.parts()
+    }
+
+    fn coverage(&mut self) -> Option<&mut dyn Coverage> {
+        self.inner.coverage()
+    }
+
+    fn seal(&mut self) -> Option<&mut dyn Seal> {
+        self.inner.seal()
+    }
+
+    fn slots(&mut self) -> Option<&mut dyn Slots> {
+        self.inner.slots()
+    }
+
+    fn frames(&mut self) -> Option<&mut dyn SpeechFrames> {
+        self.speaking.then_some(self)
+    }
+}
+
+impl SpeechFrames for FakeOmni {
+    fn codebooks(&self) -> u32 {
+        CODEBOOKS as u32
+    }
+
+    fn frame(&mut self, slot: SlotId, draw: &FrameDraw<'_>, logits: bool) -> Result<FrameOut, PassError> {
+        self.rec.lock().unwrap().frame_calls += 1;
+        let end = draw.frame >= 2;
+        let codes = if end {
+            vec![END_CODE; CODEBOOKS]
+        } else {
+            vec![(draw.frame as u32 + 1) % END_CODE; CODEBOOKS]
+        };
+        let n = self.inner.slots().unwrap().slot_high(slot);
+        let segment = Segment {
+            decode_rows: false,
+            control: Vec::new(),
+            state: State::Slot(slot),
+            inputs: SegmentInputs::Tokens(vec![AUDIO_OUT]),
+            positions: vec![n],
+            meta: Vec::new(),
+            outputs: OutputsWanted {
+                logit_rows: if logits { vec![n] } else { Vec::new() },
+            },
+            layer_loop: None,
+            cycles: None,
+        };
+        let out = self.inner.pass(std::slice::from_ref(&segment), &[])?;
+        let logits = logits.then(|| {
+            let row = out.outputs.iter().find(|o| o.name == "logits").unwrap();
+            row.bytes
+                .chunks(4)
+                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .collect()
+        });
+        Ok(FrameOut { codes, end, logits })
+    }
+
+    fn codec(&mut self, slot: SlotId, codes: &[u32]) -> Result<Vec<f32>, PassError> {
+        if codes.iter().any(|c| *c >= END_CODE) {
+            return Err(PassError {
+                kind: PassErrorKind::Refused,
+                message: "end frame".to_owned(),
+            });
+        }
+        let f = self.codec_frames.entry(slot).or_default();
+        let count = if *f == 0 { 1440 } else { 1920 };
+        *f += 1;
+        Ok(vec![0.1; count])
+    }
+
+    fn codec_clear(&mut self, slot: SlotId) -> Vec<f32> {
+        match self.codec_frames.insert(slot, 0) {
+            Some(n) if n > 0 => vec![0.0; 480],
+            _ => Vec::new(),
+        }
+    }
+}
+
+struct FakeOmniFactory {
+    rec: SharedRec,
+    loop24: bool,
+    speaking: bool,
+    tokens_and_rows: bool,
+    slots: u32,
+    vocab: usize,
+}
+
+impl Factory for FakeOmniFactory {
+    fn plan(&self, _config: &toml::Table, _devices: &[GroupDevice]) -> Result<Limits, PlanError> {
+        Ok(FakeOmni::new(
+            Arc::clone(&self.rec),
+            self.loop24,
+            self.speaking,
+            self.tokens_and_rows,
+            self.slots,
+            self.vocab,
+        )
+        .limits())
+    }
+
+    fn open(&self, _config: &toml::Table, _devices: &[GroupDevice]) -> Result<Box<dyn Engine>, OpenError> {
+        Ok(Box::new(FakeOmni::new(
+            Arc::clone(&self.rec),
+            self.loop24,
+            self.speaking,
+            self.tokens_and_rows,
+            self.slots,
+            self.vocab,
+        )))
+    }
+}
+
+/// Toy family extended with 4-question `describe` writing support.
+struct DescribingToy {
+    toy: ToyFamily,
+}
+
+struct FourSectionPlan {
+    inner: Box<dyn ReadPlan>,
+    wrote: usize,
+    answers: [&'static str; 4],
+}
+
+impl ReadPlan for FourSectionPlan {
+    fn prefix(&self) -> &[u32] {
+        self.inner.prefix()
+    }
+
+    fn control_text(&self) -> &[nagaya_council::family::ControlHit] {
+        self.inner.control_text()
+    }
+
+    fn write(&mut self) -> Result<Option<WriteStep>, FamilyError> {
+        if self.wrote < 4 {
+            let feed = ToyFamily::new().tokenize(&format!("q{}", self.wrote))?;
+            Ok(Some(WriteStep {
+                question: self.wrote,
+                feed,
+                max_tokens: 4,
+                stop: Vec::new(),
+                never: Vec::new(),
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn wrote(&mut self, _tokens: &[u32]) -> Result<Written, FamilyError> {
+        let text = self.answers[self.wrote].to_owned();
+        self.wrote += 1;
+        Ok(Written {
+            text,
+            close: ToyFamily::new().tokenize(".")?,
+        })
+    }
+
+    fn advance(&mut self, last: Option<&[f64]>) -> Result<Advance, FamilyError> {
+        self.inner.advance(last)
+    }
+
+    fn room(&self) -> usize {
+        64
+    }
+}
+
+impl Family for DescribingToy {
+    fn render(
+        &self,
+        context: &Context,
+        generation_prompt: bool,
+    ) -> Result<nagaya_council::family::Rendering, FamilyError> {
+        self.toy.render(context, generation_prompt)
+    }
+
+    fn decision_read(&self, input: &DecisionInput<'_>) -> Result<Box<dyn ReadPlan>, FamilyError> {
+        Ok(Box::new(FourSectionPlan {
+            inner: self.toy.decision_read(input)?,
+            wrote: 0,
+            answers: ["Brief overview text.", "- Point one", "00:00-00:10 intro", "None open."],
+        }))
+    }
+
+    fn describes(&self) -> bool {
+        true
+    }
+
+    fn raw_read(
+        &self,
+        letters: &[String],
+        suffixes: &[String],
+    ) -> Result<nagaya_council::family::RawRead, FamilyError> {
+        self.toy.raw_read(letters, suffixes)
+    }
+
+    fn reply_parser(
+        &self,
+        start: nagaya_council::family::ReplyStart,
+        tools: &[Tool],
+    ) -> Result<Box<dyn nagaya_council::family::ReplyParser>, FamilyError> {
+        self.toy.reply_parser(start, tools)
+    }
+
+    fn tokenize(&self, text: &str) -> Result<Vec<u32>, FamilyError> {
+        self.toy.tokenize(text)
+    }
+
+    fn tokenize_special(&self, text: &str) -> Result<Vec<u32>, FamilyError> {
+        self.toy.tokenize_special(text)
+    }
+
+    fn detokenize(&self, tokens: &[u32]) -> Result<String, FamilyError> {
+        self.toy.detokenize(tokens)
+    }
+
+    fn pieces(&self, tokens: &[u32]) -> Result<Vec<String>, FamilyError> {
+        self.toy.pieces(tokens)
+    }
+
+    fn template_id(&self) -> &str {
+        self.toy.template_id()
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.toy.vocab_size()
+    }
+
+    fn thinks(&self) -> bool {
+        false
+    }
+}
+
+struct AppRig {
+    app: axum::Router,
+    store: Arc<Mutex<ObjectStore>>,
+    rec: SharedRec,
+    _process: Process,
+    _dir: tempfile::TempDir,
+}
+
+fn start_rig(
+    family: Arc<dyn Family>,
+    loop24: bool,
+    speaking: bool,
+    tokens_and_rows: bool,
+    context_tokens: usize,
+    describes: bool,
+    slots: u32,
+) -> AppRig {
+    let rec: SharedRec = Arc::default();
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = Registry::new();
+    registry.register(
+        "term",
+        Box::new(FakeOmniFactory {
+            rec: Arc::clone(&rec),
+            loop24,
+            speaking,
+            tokens_and_rows,
+            slots,
+            vocab: gogi_toy::VOCAB,
+        }),
+    );
+    let profile = profile_with_copies(1 << 20, 1 << 24, None, 0);
+    let mut process = Start::new(profile, registry, inventory())
+        .store(dir.path())
+        .heartbeat(Duration::from_millis(10))
+        .timeout(Duration::from_secs(10))
+        .start()
+        .unwrap();
+    process.wait_opens(Duration::from_secs(10)).unwrap();
+
+    let store = Arc::new(Mutex::new(
+        ObjectStore::open(&dir.path().join("objects"), 1 << 26).unwrap(),
+    ));
+    let mut config = ServiceConfig::new("lfm3-test", ENGINE);
+    config.context_tokens = context_tokens;
+    config.decision_context_tokens = context_tokens;
+    if describes {
+        config.spec_rules.describe = true;
+        config.spec_rules.text_tokens = 256;
+    }
+    if speaking {
+        config.speech = Some(speech());
+    }
+    let clock: Clock = Arc::new(|| 1_000_000);
+    let service = Service::attach_with_clock(process.ports(), family, dir.path(), config, clock)
+        .unwrap()
+        .with_objects(Arc::clone(&store));
+    let council = Arc::new(
+        Council::new(
+            vec![Served {
+                service,
+                aliases: Vec::new(),
+                device: None,
+            }],
+            None,
+        )
+        .unwrap()
+        .with_object_store(Arc::clone(&store)),
+    );
+    AppRig {
+        app: router(council),
+        store,
+        rec,
+        _process: process,
+        _dir: dir,
+    }
+}
+
+#[tokio::test]
+async fn single_pass_brief_bullets_determinism_and_keep_record() {
+    let rig = start_rig(Arc::new(ToyFamily::new()), false, false, false, 4096, false, 4);
+
+    let (st1, b1) = send_json(
+        &rig.app,
+        "POST",
+        "/nagaya/v1/analysis/summarize",
+        Some(json!({
+            "model": "lfm3-test",
+            "inputs": [{"type": "text", "text": "hello world"}],
+            "shape": "brief",
+            "keep_record": false
+        })),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK, "{b1}");
+    assert_eq!(b1["shape"], "brief");
+    assert!(
+        b1.get("record_id").is_none(),
+        "record_id omitted when keep_record=false: {b1}"
+    );
+    assert!(b1.get("sections").is_none());
+    assert!(b1.get("audio").is_none());
+    assert_eq!(b1["usage"]["chunks"], 1);
+    assert!(b1["rendition_id"].as_str().unwrap().starts_with("blake3:"));
+
+    let (st2, b2) = send_json(
+        &rig.app,
+        "POST",
+        "/nagaya/v1/analysis/summarize",
+        Some(json!({
+            "model": "lfm3-test",
+            "inputs": [{"type": "text", "text": "hello world"}],
+            "shape": "brief",
+            "keep_record": false
+        })),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(b1["rendition_id"], b2["rendition_id"]);
+    assert_eq!(b1["summary"], b2["summary"]);
+
+    // Verify keep_record: true writes a retrievable context record.
+    let (st3, b3) = send_json(
+        &rig.app,
+        "POST",
+        "/nagaya/v1/analysis/summarize",
+        Some(json!({
+            "model": "lfm3-test",
+            "inputs": [{"type": "text", "text": "hello world"}],
+            "shape": "bullets",
+            "keep_record": true
+        })),
+    )
+    .await;
+    assert_eq!(st3, StatusCode::OK, "{b3}");
+    let record_id = b3["record_id"]
+        .as_str()
+        .expect("record_id present when keep_record=true");
+    let (st_get, rec_body) = send_json(&rig.app, "GET", &format!("/council/v2/contexts/{record_id}"), None).await;
+    assert_eq!(st_get, StatusCode::OK, "{rec_body}");
+}
+
+#[tokio::test]
+async fn sections_uses_describe_without_persisting_specs_and_falls_back_when_absent() {
+    let rig = start_rig(
+        Arc::new(DescribingToy { toy: ToyFamily::new() }),
+        false,
+        false,
+        false,
+        4096,
+        true,
+        4,
+    );
+    let (st, body) = send_json(
+        &rig.app,
+        "POST",
+        "/nagaya/v1/analysis/summarize",
+        Some(json!({
+            "model": "lfm3-test",
+            "inputs": [{"type": "text", "text": "arrangement notes"}],
+            "shape": "sections"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["sections"]["overview"], "Brief overview text.");
+    assert_eq!(body["sections"]["key_points"], "- Point one");
+    assert_eq!(body["sections"]["timeline"], "00:00-00:10 intro");
+    assert_eq!(body["sections"]["open_questions"], "None open.");
+    assert!(
+        body["summary"]
+            .as_str()
+            .unwrap()
+            .contains("## Overview\nBrief overview text.")
+    );
+    let (st_specs, specs_body) = send_json(&rig.app, "GET", "/council/v2/specs", None).await;
+    assert_eq!(st_specs, StatusCode::OK);
+    assert_eq!(
+        specs_body["specs"].as_array().unwrap().len(),
+        0,
+        "in-memory describe spec must not persist"
+    );
+
+    // Non-describe family still handles shape: "sections" via generation fallback.
+    let plain = start_rig(Arc::new(ToyFamily::new()), false, false, false, 4096, false, 4);
+    let (st_plain, body_plain) = send_json(
+        &plain.app,
+        "POST",
+        "/nagaya/v1/analysis/summarize",
+        Some(json!({
+            "model": "lfm3-test",
+            "inputs": [{"type": "text", "text": "arrangement notes"}],
+            "shape": "sections"
+        })),
+    )
+    .await;
+    assert_eq!(st_plain, StatusCode::OK, "{body_plain}");
+    assert!(body_plain["sections"].is_object());
+}
+
+#[tokio::test]
+async fn loop_true_resolves_to_6_10_2_and_refuses_when_unsupported() {
+    let rig = start_rig(Arc::new(ToyFamily::new()), true, false, false, 4096, false, 4);
+    let (st, body) = send_json(
+        &rig.app,
+        "POST",
+        "/nagaya/v1/analysis/summarize",
+        Some(json!({
+            "model": "lfm3-test",
+            "inputs": [{"type": "text", "text": "loop check"}],
+            "loop": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let loops = rig.rec.lock().unwrap().loops.clone();
+    assert!(!loops.is_empty());
+    let expected = Some(LayerLoop {
+        start: 6,
+        end: 10,
+        count: 2,
+    });
+    assert!(
+        loops.iter().all(|l| *l == expected),
+        "expected every segment to carry loop {{6, 10, 2}}, got {loops:?}"
+    );
+
+    let no_loop = start_rig(Arc::new(ToyFamily::new()), false, false, false, 4096, false, 4);
+    let (st_err, err_body) = send_json(
+        &no_loop.app,
+        "POST",
+        "/nagaya/v1/analysis/summarize",
+        Some(json!({
+            "model": "lfm3-test",
+            "inputs": [{"type": "text", "text": "loop check"}],
+            "loop": true
+        })),
+    )
+    .await;
+    assert_eq!(st_err, StatusCode::BAD_REQUEST, "{err_body}");
+    assert_eq!(err_body["error"]["param"], "loop");
+}
+
+#[tokio::test]
+async fn text_objects_context_records_and_error_reporting() {
+    let rig = start_rig(Arc::new(ToyFamily::new()), false, false, false, 4096, false, 4);
+    let txt_id = put_object(&rig.store, b"plain note", "text/plain");
+    let md_id = put_object(&rig.store, b"# Heading\nbody", "text/markdown");
+    let json_id = put_object(&rig.store, br#"{"bpm":124}"#, "application/json");
+    let bad_utf8_id = put_object(&rig.store, &[0x61, 0xff, 0x62], "text/plain");
+    let missing_id = id_of(b"never uploaded");
+
+    let (st_ctx, ctx_body) = send_json(
+        &rig.app,
+        "POST",
+        "/council/v2/contexts",
+        Some(json!({
+            "model": "lfm3-test",
+            "context": {
+                "thinking": false,
+                "messages": [{"role": "user", "content": "prior chat"}]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_ctx, StatusCode::OK, "{ctx_body}");
+    let held_ctx_id = ctx_body["context"].as_str().unwrap().to_owned();
+
+    let (st, body) = send_json(
+        &rig.app,
+        "POST",
+        "/nagaya/v1/analysis/summarize",
+        Some(json!({
+            "model": "lfm3-test",
+            "inputs": [
+                {"type": "object", "id": txt_id, "mime": "text/plain", "label": "note"},
+                {"type": "object", "id": md_id, "mime": "text/markdown"},
+                {"type": "object", "id": json_id, "mime": "application/json"},
+                {"type": "context", "id": held_ctx_id.to_string()}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+
+    let (st_utf8, b_utf8) = send_json(
+        &rig.app,
+        "POST",
+        "/nagaya/v1/analysis/summarize",
+        Some(json!({
+            "model": "lfm3-test",
+            "inputs": [
+                {"type": "text", "text": "ok"},
+                {"type": "object", "id": bad_utf8_id, "mime": "text/plain"}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_utf8, StatusCode::BAD_REQUEST, "{b_utf8}");
+    assert_eq!(b_utf8["error"]["param"], "inputs[1]");
+
+    let (st_miss_obj, b_miss_obj) = send_json(
+        &rig.app,
+        "POST",
+        "/nagaya/v1/analysis/summarize",
+        Some(json!({
+            "model": "lfm3-test",
+            "inputs": [{"type": "object", "id": missing_id, "mime": "text/plain"}]
+        })),
+    )
+    .await;
+    assert_eq!(st_miss_obj, StatusCode::NOT_FOUND, "{b_miss_obj}");
+    assert_eq!(b_miss_obj["error"]["param"], "inputs[0]");
+
+    let (st_miss_ctx, b_miss_ctx) = send_json(
+        &rig.app,
+        "POST",
+        "/nagaya/v1/analysis/summarize",
+        Some(json!({
+            "model": "lfm3-test",
+            "inputs": [{"type": "context", "id": missing_id}]
+        })),
+    )
+    .await;
+    assert_eq!(st_miss_ctx, StatusCode::NOT_FOUND, "{b_miss_ctx}");
+    assert_eq!(b_miss_ctx["error"]["param"], "inputs[0]");
+}
+
+#[tokio::test]
+async fn map_reduce_chunks_oversized_text_without_keeping_records() {
+    let rig = start_rig(Arc::new(ToyFamily::new()), false, false, false, 512, false, 4);
+    let para = "alpha beta gamma delta epsilon zeta eta theta iota kappa.\n\n";
+    let long_text = para.repeat(12);
+    let (st, body) = send_json(
+        &rig.app,
+        "POST",
+        "/nagaya/v1/analysis/summarize",
+        Some(json!({
+            "model": "lfm3-test",
+            "inputs": [{"type": "text", "text": long_text}],
+            "shape": "brief",
+            "max_tokens": 16,
+            "keep_record": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(
+        body["usage"]["chunks"].as_u64().unwrap() >= 2,
+        "expected map-reduce with >=2 chunks: {body}"
+    );
+    assert!(body.get("record_id").is_none());
+}
+
+#[tokio::test]
+async fn audio_out_seals_wav_even_with_loop_true_and_refuses_text_only_model() {
+    let rig = start_rig(Arc::new(ToyFamily::new()), true, true, false, 4096, false, 4);
+    let (st, body) = send_json(
+        &rig.app,
+        "POST",
+        "/nagaya/v1/analysis/summarize",
+        Some(json!({
+            "model": "lfm3-test",
+            "inputs": [{"type": "text", "text": "voice briefing"}],
+            "loop": true,
+            "audio_out": true,
+            "max_tokens": 16
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let audio_id = body["audio"]["id"].as_str().expect("audio.id present");
+    assert_eq!(body["audio"]["mime"], "audio/wav");
+    assert!(body["audio"]["duration_s"].as_f64().unwrap() > 0.0);
+    let (st_obj, wav_bytes, mime) = send_raw(&rig.app, "GET", &format!("/council/v2/objects/{audio_id}")).await;
+    assert_eq!(st_obj, StatusCode::OK);
+    assert_eq!(mime.as_deref(), Some("audio/wav"));
+    assert_eq!(&wav_bytes[0..4], b"RIFF");
+    assert_eq!(&wav_bytes[8..12], b"WAVE");
+
+    let text_only = start_rig(Arc::new(ToyFamily::new()), false, false, false, 4096, false, 4);
+    let (st_err, err_body) = send_json(
+        &text_only.app,
+        "POST",
+        "/nagaya/v1/analysis/summarize",
+        Some(json!({
+            "model": "lfm3-test",
+            "inputs": [{"type": "text", "text": "no audio"}],
+            "audio_out": true
+        })),
+    )
+    .await;
+    assert_eq!(st_err, StatusCode::BAD_REQUEST, "{err_body}");
+    assert_eq!(err_body["error"]["param"], "audio_out");
+}
+
+#[test]
+fn peer_forwarding_carries_summarize_input_objects_before_forwarding() {
+    let a = Node::start("host-a", Has::Both);
+    let b = Node::start("host-b", Has::Both);
+    let c = Node::start("host-c", Has::Objects);
+    a.see(vec![b.as_peer_serving("toy-b"), c.as_peer()]);
+    b.see(vec![a.as_peer(), c.as_peer()]);
+    c.see(vec![a.as_peer(), b.as_peer()]);
+
+    let bytes_a = b"summary input stored on host-a";
+    let bytes_c = b"summary input stored on host-c";
+    let (path_a, id_a) = object(bytes_a);
+    let (path_c, id_c) = object(bytes_c);
+    assert_eq!(
+        a.send("PUT", &path_a, bytes_a, &[("content-type", "text/plain")])
+            .status,
+        201
+    );
+    assert_eq!(
+        c.send("PUT", &path_c, bytes_c, &[("content-type", "text/plain")])
+            .status,
+        201
+    );
+    assert_eq!(
+        b.send("HEAD", &path_a, &[], &[("nagaya-forwarded", "test")]).status,
+        404
+    );
+    assert_eq!(
+        b.send("HEAD", &path_c, &[], &[("nagaya-forwarded", "test")]).status,
+        404
+    );
+
+    let req = json!({
+        "model": "toy-b",
+        "inputs": [
+            {"type": "object", "id": id_a, "mime": "text/plain"},
+            {"type": "object", "id": id_c, "mime": "text/plain"}
+        ]
+    });
+    let reply = a.send(
+        "POST",
+        "/nagaya/v1/analysis/summarize",
+        req.to_string().as_bytes(),
+        &[("content-type", "application/json")],
+    );
+    assert_eq!(reply.status, 503, "{}", reply.text());
+    assert!(reply.text().contains("does not forward again"), "{}", reply.text());
+    assert_eq!(
+        b.send("HEAD", &path_a, &[], &[("nagaya-forwarded", "test")]).status,
+        200
+    );
+    assert_eq!(
+        b.send("HEAD", &path_c, &[], &[("nagaya-forwarded", "test")]).status,
+        200
+    );
+}
+
+#[tokio::test]
+async fn real_lfm3_family_multi_window_wav_writes_no_temp_objects() {
+    let dir = match std::env::var_os("LFM3_OMNI_MODEL_DIR") {
+        Some(dir) => PathBuf::from(dir),
+        None if std::env::var("NAGAYA_REQUIRE_MODELS").is_ok_and(|v| v == "1") => {
+            panic!("LFM3_OMNI_MODEL_DIR is not set and NAGAYA_REQUIRE_MODELS=1");
+        }
+        None => {
+            eprintln!("skipped: LFM3_OMNI_MODEL_DIR is not set");
+            return;
+        }
+    };
+    let rec: SharedRec = Arc::default();
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Mutex::new(
+        ObjectStore::open(&temp.path().join("objects"), 1 << 26).unwrap(),
+    ));
+    let family = Arc::new(
+        Lfm3Family::from_dir(&dir)
+            .unwrap()
+            .with_objects(Arc::new(StoreObjects::new(Arc::clone(&store)))),
+    );
+    let vocab = family.vocab_size();
+    let mut registry = Registry::new();
+    registry.register(
+        "term",
+        Box::new(FakeOmniFactory {
+            rec: Arc::clone(&rec),
+            loop24: true,
+            speaking: true,
+            tokens_and_rows: true,
+            slots: 4,
+            vocab,
+        }),
+    );
+    let profile = profile_with_copies(1 << 26, 1 << 26, None, 0);
+    let mut process = Start::new(profile, registry, inventory())
+        .store(temp.path())
+        .heartbeat(Duration::from_millis(10))
+        .timeout(Duration::from_secs(10))
+        .start()
+        .unwrap();
+    process.wait_opens(Duration::from_secs(10)).unwrap();
+
+    let mut config = ServiceConfig::new("lfm3-omni", ENGINE);
+    config.context_tokens = 4096;
+    config.decision_context_tokens = 4096;
+    let service = Service::attach_with_clock(process.ports(), family, temp.path(), config, Arc::new(|| 1_000_000))
+        .unwrap()
+        .with_objects(Arc::clone(&store));
+    let council = Arc::new(
+        Council::new(
+            vec![Served {
+                service,
+                aliases: Vec::new(),
+                device: None,
+            }],
+            None,
+        )
+        .unwrap()
+        .with_object_store(Arc::clone(&store)),
+    );
+    let app = router(council);
+
+    let wav = make_wav_16k_mono(15.0);
+    let wav_id = put_object(&store, &wav, "audio/wav");
+
+    let (st, body) = send_json(
+        &app,
+        "POST",
+        "/nagaya/v1/analysis/summarize",
+        Some(json!({
+            "model": "lfm3-omni",
+            "inputs": [{"type": "object", "id": wav_id, "mime": "audio/wav", "label": "mix"}],
+            "shape": "brief",
+            "max_tokens": 8,
+            "window_s": 6.0,
+            "beats": [4.5, 9.5, 14.0]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["usage"]["windows"], 3, "{body}");
+    let audio_spans: usize = rec
+        .lock()
+        .unwrap()
+        .segments
+        .iter()
+        .filter(|s| matches!(s.inputs, SegmentInputs::TokensAndRows { .. }))
+        .count();
+    assert!(
+        audio_spans >= 3,
+        "expected at least 3 audio span segments, got {audio_spans}"
+    );
+    // Verify only the single uploaded WAV sits in the object store.
+    let objects_dir = temp.path().join("objects");
+    let count = walk_files(&objects_dir);
+    assert_eq!(
+        count, 1,
+        "expected only 1 stored object file (no temp objects), found {count}"
+    );
+}
+
+fn walk_files(dir: &std::path::Path) -> usize {
+    let mut count = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if path.is_dir() {
+            count += walk_files(&path);
+        } else if path.extension().and_then(|e| e.to_str()) != Some("json")
+            && path.file_name().and_then(|n| n.to_str()) != Some("index")
+        {
+            count += 1;
+        }
+    }
+    count
+}

@@ -591,6 +591,22 @@ impl Service {
         Ok(service)
     }
 
+    /// The full 64-hex-character BLAKE3 digest of the engine identity (spec 12.1).
+    pub fn identity_digest_hex(&self) -> String {
+        self.shared.identity.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    /// Total number of slots declared by the engine, at least 1.
+    pub fn total_slots(&self) -> usize {
+        self.shared
+            .limits
+            .slots
+            .iter()
+            .map(|slot| slot.count as usize)
+            .sum::<usize>()
+            .max(1)
+    }
+
     /// The identity fields that a number depends on, with no spec (gogi "Identity, limits, capabilities").
     ///
     /// The weight hash is the checkpoint digest (spec 12.2). The template is the template id of the family (spec
@@ -1376,6 +1392,17 @@ impl Service {
     /// refuses each object part with a `400`. Rule 4 is a `404`. The result counts each distinct object once, for
     /// `usage.media.read`, and it is `None` when the request names no object.
     pub(crate) fn check_objects(&self, objects: &[gogi_proto::objects::Named]) -> Result<MediaRead, ServiceError> {
+        let none = std::collections::BTreeSet::new();
+        self.check_objects_with_ephemeral(objects, &none)
+    }
+
+    /// Check objects as [`Self::check_objects`] does, accepting `(id, mime)` pairs listed in `ephemeral` in memory
+    /// without looking them up in the object store (spec 11.20).
+    pub(crate) fn check_objects_with_ephemeral(
+        &self,
+        objects: &[gogi_proto::objects::Named],
+        ephemeral: &std::collections::BTreeSet<(String, String)>,
+    ) -> Result<MediaRead, ServiceError> {
         let inputs = self.media_inputs();
         let mut read: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
         for named in objects {
@@ -1397,6 +1424,10 @@ impl Service {
                     ),
                 )
                 .into());
+            }
+            if ephemeral.contains(&(object.id.clone(), object.mime.clone())) {
+                read.entry(object.id.clone()).or_insert(0);
+                continue;
             }
             let id = ContentId::from_hex(object.id.trim_start_matches("blake3:"))
                 .map_err(|_| ServiceError::internal("rule 1 checked the content id of each part"))?;

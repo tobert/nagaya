@@ -26,12 +26,13 @@ use crate::cluster::{Cluster, PeerModel};
 use crate::council::error::ServiceError;
 
 /// The job routes. They carry `model`, and they forward (spec 11.1a).
-const JOB_ROUTES: [&str; 5] = [
+const JOB_ROUTES: [&str; 6] = [
     "/council/v2/contexts",
     "/council/v2/decisions",
     "/council/v2/reads",
     "/council/v2/generations",
     "/council/v2/embeddings",
+    "/nagaya/v1/analysis/summarize",
 ];
 
 /// The text routes. They run here when a local family has the model, and else they forward (spec 11.1a).
@@ -502,6 +503,9 @@ fn object_ids(body: &[u8]) -> Vec<String> {
         }
     }
     for input in value["inputs"].as_array().into_iter().flatten() {
+        if input.is_object() {
+            parts.push(input);
+        }
         parts.extend(input.as_array().into_iter().flatten());
     }
     let mut ids: Vec<String> = Vec::new();
@@ -534,12 +538,12 @@ mod tests {
             "context": {"thinking": false, "messages": [{"role": "user", "content": [{"type": "text", "text": "x"}, part('a')]}]},
             "contexts": [{"thinking": false, "messages": [{"role": "user", "content": [part('b'), part('a')]},
                                        {"role": "user", "content": "plain text"}]}],
-            "inputs": ["text", [part('c')]],
+            "inputs": ["text", [part('c')], {"type": "object", "id": id('e'), "mime": "audio/wav"}, {"type": "object", "id": id('a'), "mime": "image/png"}],
             "case_media": [{"id": id('d'), "mime": "audio/wav"}, {"id": "blake3:short", "mime": "audio/wav"}],
         });
         assert_eq!(
             object_ids(body.to_string().as_bytes()),
-            [id('a'), id('b'), id('c'), id('d')]
+            [id('a'), id('b'), id('c'), id('e'), id('d')]
         );
         assert!(object_ids(b"not json").is_empty());
     }

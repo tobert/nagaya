@@ -168,6 +168,57 @@ pub struct Lfm3Family {
     /// The prepared audio rows of the last few audio parts, by content id. Repeated renders, row preparations,
     /// multi-question decisions, and forks over the same clip decode WAV and compute mel once.
     audios: std::sync::Mutex<Vec<(String, Arc<crate::media::AudioRows>)>>,
+    /// In-memory audio windows active for the lifetime of an [`EphemeralMediaGuard`] (spec 11.20).
+    ephemeral_audios: std::sync::Mutex<std::collections::HashMap<String, Arc<crate::media::AudioRows>>>,
+    /// In-memory windowed videos active for the lifetime of an [`EphemeralMediaGuard`] (spec 11.20).
+    ephemeral_videos: std::sync::Mutex<std::collections::HashMap<String, Arc<crate::media::window::WindowedVideo>>>,
+}
+
+/// RAII guard holding in-memory windowed audio and video spans on [`Lfm3Family`] without writing temporary objects
+/// to the store (spec 11.20). All inserted entries are removed when the guard drops.
+pub struct EphemeralMediaGuard<'a> {
+    family: &'a Lfm3Family,
+    audios: Vec<String>,
+    videos: Vec<String>,
+}
+
+impl<'a> EphemeralMediaGuard<'a> {
+    /// Register prepared audio window rows under `id` for the lifetime of this guard.
+    pub fn insert_audio(&mut self, id: String, rows: Arc<crate::media::AudioRows>) {
+        self.family
+            .ephemeral_audios
+            .lock()
+            .expect("the ephemeral audio lock")
+            .insert(id.clone(), rows);
+        self.audios.push(id);
+    }
+
+    /// Register a prepared windowed video under `id` for the lifetime of this guard.
+    pub fn insert_video(&mut self, id: String, video: Arc<crate::media::window::WindowedVideo>) {
+        self.family
+            .ephemeral_videos
+            .lock()
+            .expect("the ephemeral video lock")
+            .insert(id.clone(), video);
+        self.videos.push(id);
+    }
+}
+
+impl Drop for EphemeralMediaGuard<'_> {
+    fn drop(&mut self) {
+        if !self.audios.is_empty() {
+            let mut map = self.family.ephemeral_audios.lock().expect("the ephemeral audio lock");
+            for id in &self.audios {
+                map.remove(id);
+            }
+        }
+        if !self.videos.is_empty() {
+            let mut map = self.family.ephemeral_videos.lock().expect("the ephemeral video lock");
+            for id in &self.videos {
+                map.remove(id);
+            }
+        }
+    }
 }
 
 /// The prepared videos that a family keeps.
@@ -316,6 +367,8 @@ impl Lfm3Family {
             objects: None,
             videos: std::sync::Mutex::new(Vec::new()),
             audios: std::sync::Mutex::new(Vec::new()),
+            ephemeral_audios: std::sync::Mutex::new(std::collections::HashMap::new()),
+            ephemeral_videos: std::sync::Mutex::new(std::collections::HashMap::new()),
             codes: std::sync::OnceLock::new(),
         };
         let council = council_hash(&test_set::renders(&family));
@@ -628,9 +681,28 @@ impl Lfm3Family {
         Ok(video)
     }
 
-    /// The prepared audio rows of the object `id`, from the family's LRU cache or from a decode and mel extraction.
-    /// `param` names the part in an error.
+    /// Open an RAII guard for inserting in-memory windowed audio and video entries that bypass the object store
+    /// and are removed automatically when dropped (spec 11.20).
+    pub fn ephemeral_media(&self) -> EphemeralMediaGuard<'_> {
+        EphemeralMediaGuard {
+            family: self,
+            audios: Vec::new(),
+            videos: Vec::new(),
+        }
+    }
+
+    /// The prepared audio rows of the object `id`, from the ephemeral map, the family's LRU cache, or from a decode
+    /// and mel extraction. `param` names the part in an error.
     fn audio(&self, id: &str, param: &str) -> Result<Arc<crate::media::AudioRows>, FamilyError> {
+        if let Some(audio) = self
+            .ephemeral_audios
+            .lock()
+            .expect("the ephemeral audio lock")
+            .get(id)
+            .cloned()
+        {
+            return Ok(audio);
+        }
         {
             let mut kept = self.audios.lock().expect("the audio lock");
             if let Some(pos) = kept.iter().position(|(k, _)| k == id) {
@@ -703,6 +775,48 @@ impl Lfm3Family {
         rows
     }
 
+    /// The pieces of a windowed video in the token space of the template (spec 11.20).
+    fn windowed_video_pieces(
+        &self,
+        video: &crate::media::window::WindowedVideo,
+    ) -> Result<Vec<media::Piece>, FamilyError> {
+        let mut pieces = Vec::new();
+        for (k, (time, pair)) in video.times.iter().zip(&video.pairs).enumerate() {
+            pieces.push(media::Piece::Tokens(
+                self.tokenizer().encode_content(time).map_err(internal)?,
+            ));
+            pieces.push(media::Piece::Tokens(vec![self.marks.vision_start]));
+            pieces.push(media::Piece::Span {
+                token: self.placeholder_token(MediaKind::Video),
+                count: pair.positions(),
+            });
+            pieces.push(media::Piece::Tokens(vec![self.marks.vision_end]));
+            for run in &video.pair_audio[k] {
+                if run.count > 0 {
+                    pieces.push(media::Piece::Span {
+                        token: self.placeholder_token(MediaKind::Audio),
+                        count: run.count,
+                    });
+                }
+            }
+        }
+        Ok(pieces)
+    }
+
+    /// The rows of each span of a windowed video, matching [`Self::windowed_video_pieces`] order (spec 11.20).
+    fn windowed_video_rows(&self, video: &crate::media::window::WindowedVideo) -> Vec<crate::media::MediaRows> {
+        let mut rows = Vec::new();
+        for (k, pair) in video.pairs.iter().enumerate() {
+            rows.push(crate::media::MediaRows::Image(pair.clone()));
+            for run in &video.pair_audio[k] {
+                if run.count > 0 {
+                    rows.push(crate::media::MediaRows::Run(run.clone()));
+                }
+            }
+        }
+        rows
+    }
+
     /// The codes of the speech of an `assistant` audio part, with the end frame: the kept codes of its output. A part
     /// whose codes the service does not hold is a 404 that names it (spec 11.11, "Assistant audio").
     fn output_codes(&self, part: &MediaPart) -> Result<Vec<u32>, FamilyError> {
@@ -741,6 +855,15 @@ impl Lfm3Family {
             }]);
         }
         if part.kind == MediaKind::Video {
+            if let Some(video) = self
+                .ephemeral_videos
+                .lock()
+                .expect("the ephemeral video lock")
+                .get(&part.id)
+                .cloned()
+            {
+                return self.windowed_video_pieces(&video);
+            }
             let video = self.video(&part.id, &part_param(part))?;
             return self.video_pieces(&video);
         }
@@ -1015,6 +1138,10 @@ impl Family for Lfm3Family {
         // A service gives its book once, at its attach.
         let _ = self.codes.set(codes);
     }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
 }
 
 /// The media types that Omni reads (spec 11.11, "The served LFM3 models"), and the video types of a build with the
@@ -1105,8 +1232,18 @@ impl Lfm3Family {
                 continue;
             }
             if !made.contains_key(span.id.as_str()) {
-                let video = self.video(&span.id, &format!("the object {}", span.id))?;
-                made.insert(span.id.as_str(), self.video_rows(&video));
+                if let Some(video) = self
+                    .ephemeral_videos
+                    .lock()
+                    .expect("the ephemeral video lock")
+                    .get(span.id.as_str())
+                    .cloned()
+                {
+                    made.insert(span.id.as_str(), self.windowed_video_rows(&video));
+                } else {
+                    let video = self.video(&span.id, &format!("the object {}", span.id))?;
+                    made.insert(span.id.as_str(), self.video_rows(&video));
+                }
             }
             let rows = &made[span.id.as_str()];
             let n = seen.entry(span.id.as_str()).or_insert(0);
