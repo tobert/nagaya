@@ -188,8 +188,26 @@ to `ObjectStore`).
 - **Mobile voice briefings:** Set `audio_out: true` on `lfm3-omni` to get both markdown text and a playable
   `audio/wav` summary in one round trip.
 
+## Live trial (2026-12-21)
+
+Verified live on `b70host` (`lfm3` + `lfm3-omni`, build `2b91664a`) with beat analysis from `gfx1151host` (`beatthis-gpu`).
+Persisted specs stayed unchanged (`5,445` before and after), and repeated text calls produced identical `rendition_id`,
+`summary`, and `claims` bits:
+
+| Workload | Model | Latency | Windows | Claims (grounded / total) | Positive gain range | Notes |
+|---|---|---:|---:|---:|---:|---|
+| Text + `loop: true` + `sections` + `cite: true` | `lfm3` | 8,544 / 8,557 ms | 0 | 19 / 20 | 0.4537–3.9377 | Bit-identical repeat |
+| Text + `loop: true` + `sections` + `cite: true` | `lfm3-omni` | 7,762 / 7,641 ms | 0 | 10 / 10 | 0.0050–2.7589 | Bit-identical repeat |
+| Image (256×256 PNG) + `bullets` + `cite: true` | `lfm3-omni` | 874 ms | 1 | 5 / 5 | 0.0079–1.9622 | All 4 quadrant colors named |
+| 195 s WAV (22.05 kHz) + 139 downbeats + `cite: true` | `lfm3-omni` | 6,168 ms | 7 | 5 / 5 | 0.0072–1.9881 | `beatthis-gpu`: 412 ms (391 beats / 139 downbeats); resampled & windowed in memory; opening pad claim ranked `[0.0, 30.0]` first |
+| 6 s synthetic MP4 + `cite: true` | `lfm3-omni` | 1,856 ms | 1 | 4 / 4 | 0.0063–3.7748 | Audio tones + SMPTE bars identified |
+| Mixed (PNG + 8 s WAV + text) + `loop: true` + `cite: true` + `audio_out: true` | `lfm3-omni` | 6,099 ms | 2 | 3 / 3 | 0.0331–0.2601 | Spoken `audio/wav`: 17.84 s (856,364 B RIFF/WAVE) |
+
 ## Open
 
+- Note from the live trial: `shape: "sections"` on `lfm3` and `lfm3-omni` emitted a leading `## Overview` inside the
+  `overview` field, producing a doubled `## Overview\n## Overview` heading when rendered; strip redundant leading
+  headings inside `render_sections` / `parse_sections_markdown` in a follow-up.
 - Exact claim-grounding threshold for `grounded: true` vs `false`, calibrated on a labeled set of text, image, audio,
   and video summaries.
 - Whether `POST /nagaya/v1/analysis/summarize` should cache finished JSON replies in a small host/store table keyed by

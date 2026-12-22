@@ -1381,6 +1381,10 @@ Do the steps in this order. Each step ends with the workspace checks green:
    `nagaya/src/summarize.rs`): claim extraction, log-space binary log-probability gain vs. empty-input baseline via
    batched in-memory `decide_summarize` (`PoolMethod::Loglinear`), max-gain deduplication, ranking, and ungrounded
    flagging; pure unit, fake-engine route, real `Lfm3Family`, and mutation tests.
-5. **Card trial, music workflow integration, and review.** Live trial on text, image, a >3 min music track with
-   `POST /nagaya/v1/analysis/beats` downbeats, video, and a mixed bundle; calibrate the `grounded` threshold; run a
-   kaibo review round with a cast of another model family.
+5. **Card trial, music workflow integration, and review.** Live card trial done on 2026-12-21 on `b70host` +
+   `gfx1151host` (`2b91664a`): text + `loop: true` + `sections` + `cite: true` (bit-identical on `lfm3` and
+   `lfm3-omni`, 0 persisted specs added), 256×256 PNG (874 ms), 195 s 22.05 kHz WAV with 139 `beatthis-gpu` downbeats
+   (412 ms beats, 6,168 ms summarize across 7 windows), 6 s MP4 video (1,856 ms), and mixed bundle + `loop: true` +
+   `audio_out: true` (6,099 ms, 17.84 s WAV). Metrics in `docs/summarize.md` ("Live trial"). Open: strip doubled
+   `## Overview` heading, calibrate the `grounded` threshold on a labeled set, and run a kaibo review round with a cast
+   of another model family.

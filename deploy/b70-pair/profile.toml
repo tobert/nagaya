@@ -27,9 +27,11 @@ checkpoint = "/srv/models/sdxl/autismmixSDXL_autismmixPony.safetensors"
 # EmbeddingGemma 2 (docs/spec.md 11.10), the served embedding model `embeddinggemma-2` for the semantic search of a
 # client. It is resident and pinned, so no load and no unload removes it (spec 3.3a, "Explicit layout"). It plans
 # 542,005,248 bytes of weights and the work of one input of 2048 tokens on its card, and 67,241,984 bytes of host
-# memory. The checkpoint comes from the unit's environment (`EMBEDDINGGEMMA2_MODEL_DIR`).
+# memory. The checkpoint comes from the unit's environment (`EMBEDDINGGEMMA2_MODEL_DIR`). Declaring the shared alias
+# `embeddinggemma2` enables ordered failover across cluster replicas (docs/spec.md 2.3).
 [[engines]]
 name = "embeddinggemma-2"
+aliases = ["embeddinggemma2"]
 kind = "mk-embeddinggemma2-bmg"
 devices = [1]
 share = 1
