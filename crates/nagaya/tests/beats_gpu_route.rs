@@ -34,6 +34,7 @@ fn engine(name: &str, kind: &str, devices: Vec<u32>, weights: &str) -> EnginePla
         config,
         family: toml::Table::new(),
         lab: toml::Table::new(),
+        aliases: Vec::new(),
         share: 1,
         residency: Residency::Resident,
         pinned: true,

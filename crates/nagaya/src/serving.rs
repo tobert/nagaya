@@ -458,12 +458,12 @@ pub fn council_with(
             );
             continue;
         };
-        plans.push((engine, *is_described, plan));
+        plans.push((engine, *is_described, plan, placement.aliases.clone()));
     }
     // The server holds a spec with a `text` question when one of its served models writes such a question (spec
     // 11.11, "Text questions of the LFM3 family"). The specs of the server have one set of rules.
-    if plans.iter().any(|(_, _, plan)| plan.family.describes()) {
-        for (_, _, plan) in &mut plans {
+    if plans.iter().any(|(_, _, plan, _)| plan.family.describes()) {
+        for (_, _, plan, _) in &mut plans {
             plan.config.spec_rules.describe = true;
             plan.config.spec_rules.text_tokens = TEXT_TOKENS;
         }
@@ -471,15 +471,15 @@ pub fn council_with(
     // The home reads and pins the snapshots of each text engine and each speech engine (spec 11.7, Proposed).
     let texts: Vec<(String, String)> = plans
         .iter()
-        .map(|(engine, _, plan)| (engine.name.clone(), plan.config.model.clone()))
+        .map(|(engine, _, plan, _)| (engine.name.clone(), plan.config.model.clone()))
         .collect();
     // The specs and the pin book of the server open once, with the spec rules of the home.
     let files = plans
         .first()
-        .map(|(_, _, plan)| ServerFiles::open(store_dir, plan.config.spec_rules, plan.config.context_records))
+        .map(|(_, _, plan, _)| ServerFiles::open(store_dir, plan.config.spec_rules, plan.config.context_records))
         .transpose()
         .map_err(|error| format!("cannot open the specs and the pins of the server: {error}"))?;
-    for (engine, is_described, mut plan) in plans {
+    for (engine, is_described, mut plan, aliases) in plans {
         plan.config.peers = texts
             .iter()
             .chain(peers)
@@ -504,7 +504,7 @@ pub fn council_with(
         }
         models.push(Served {
             service,
-            aliases: Vec::new(),
+            aliases,
             device: None,
         });
     }

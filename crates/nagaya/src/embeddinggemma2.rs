@@ -114,7 +114,7 @@ pub fn embedding_services(profile: &PlacementProfile, ports: &Ports) -> Result<V
                 dir.display()
             )
         })?;
-        let config = EmbeddingConfig::new(&placement.name, &placement.name);
+        let config = EmbeddingConfig::new(&placement.name, &placement.name).with_aliases(placement.aliases.clone());
         let service = EmbeddingService::new(config, Arc::new(Family(family)), ports.clone())?;
         tracing::info!(
             "serving embedding model `{}` on engine `{}`",

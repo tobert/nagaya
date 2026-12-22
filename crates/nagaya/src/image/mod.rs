@@ -63,6 +63,8 @@ pub struct ImageConfig {
     pub context_tokens: u64,
     /// The `clip_skip` of a request that gives none (spec 11.9a).
     pub clip_skip: u32,
+    /// Optional aliases of the served model from `[[engines]]` (spec 2.3, 2.4).
+    pub aliases: Vec<String>,
 }
 
 impl ImageConfig {
@@ -75,7 +77,14 @@ impl ImageConfig {
             timeout: Duration::from_secs(600),
             context_tokens: 225,
             clip_skip: 2,
+            aliases: Vec::new(),
         }
+    }
+
+    /// Set the configured aliases of the served image model.
+    pub fn with_aliases(mut self, aliases: Vec<String>) -> Self {
+        self.aliases = aliases;
+        self
     }
 }
 

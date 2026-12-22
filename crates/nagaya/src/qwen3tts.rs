@@ -193,7 +193,8 @@ pub fn speech_services(
                 config.model_dir.display()
             )
         })?;
-        let mut speech = SpeechConfig::new(MODEL, &placement.name, config.slots);
+        let mut speech =
+            SpeechConfig::new(MODEL, &placement.name, config.slots).with_aliases(placement.aliases.clone());
         speech.context_positions = u64::from(config.max_positions());
         let limits = nagaya_mk_qwen3tts_bmg::plan(&config)
             .map_err(|message| format!("cannot plan `{}`: {message}", placement.name))?;

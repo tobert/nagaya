@@ -258,27 +258,23 @@ impl Council {
     }
 
     /// Where a request for the served model `name` runs (spec 11.1a, "The forward"). A model of this node runs here,
-    /// unless a peer keeps its name (spec 2.3). A text route for a model of a peer runs here when a local family has
-    /// the tokenizer hash and the template of the model.
+    /// unless a peer keeps its name or wins a shared alias (spec 2.3). A text route for a model of a peer runs here when
+    /// a local family has the tokenizer hash and the template of the model.
     pub(crate) fn place(&self, name: &str, text: bool) -> forward::Place {
         let Some(cluster) = &self.cluster else {
             return forward::Place::Local;
         };
         let state = cluster.state();
         let local = self
-            .served_by_engine()
-            .into_values()
-            .flatten()
+            .resolved_local_models()
+            .into_iter()
             .find(|model| model.is_named(name));
-        if let Some(model) = &local
-            && state.keeper(&model.model).is_none()
-        {
+        if local.is_some() {
             return forward::Place::Local;
         }
         match state.holder(name) {
             Some(peer) if text && self.local_family(&peer.entry).is_some() => forward::Place::Local,
             Some(peer) => forward::Place::Peer(Box::new(peer.clone())),
-            None if local.is_some() => forward::Place::Local,
             None => forward::Place::Unknown,
         }
     }
@@ -374,14 +370,31 @@ impl Council {
             .cloned()
     }
 
+    /// The resolved primary model name for a local model named `name` (either its primary name or an alias that this
+    /// node currently holds), if any.
+    pub(crate) fn local_model_named(&self, name: &str) -> Option<String> {
+        self.resolved_local_models()
+            .into_iter()
+            .find(|model| model.is_named(name))
+            .map(|model| model.model)
+    }
+
     /// The speech service of a served speech model.
     pub fn speech_service(&self, model: &str) -> Option<Arc<crate::speech::SpeechService>> {
-        self.speech.iter().find(|service| service.model() == model).cloned()
+        if let Some(service) = self.speech.iter().find(|service| service.model() == model) {
+            return Some(Arc::clone(service));
+        }
+        let resolved = self.local_model_named(model)?;
+        self.speech.iter().find(|service| service.model() == resolved).cloned()
     }
 
     /// The image service of a served image model.
     pub fn image_service(&self, model: &str) -> Option<Arc<crate::image::ImageService>> {
-        self.images.iter().find(|service| service.model() == model).cloned()
+        if let Some(service) = self.images.iter().find(|service| service.model() == model) {
+            return Some(Arc::clone(service));
+        }
+        let resolved = self.local_model_named(model)?;
+        self.images.iter().find(|service| service.model() == resolved).cloned()
     }
 
     /// The beats service of a served beats model (spec 11.19).
@@ -391,7 +404,14 @@ impl Council {
 
     /// The embedding service of a served embedding model.
     pub fn embedding_service(&self, model: &str) -> Option<Arc<crate::embedding::EmbeddingService>> {
-        self.embeddings.iter().find(|service| service.model() == model).cloned()
+        if let Some(service) = self.embeddings.iter().find(|service| service.model() == model) {
+            return Some(Arc::clone(service));
+        }
+        let resolved = self.local_model_named(model)?;
+        self.embeddings
+            .iter()
+            .find(|service| service.model() == resolved)
+            .cloned()
     }
 
     /// The served speech models.
@@ -433,13 +453,14 @@ impl Council {
     /// spec 11.1a "The identity of the cluster").
     ///
     /// The models are those of this node, less each model whose name a peer keeps, and those of the peers, in byte
-    /// order of `model`. The limits and capabilities are those of this node, except `pins`: it is declared when any
-    /// live node declares it, with the smallest `pin_bytes` of those nodes.
+    /// order of `model`. Shared aliases appear only on their active holder. The limits and capabilities are those of
+    /// this node, except `pins`: it is declared when any live node declares it, with the smallest `pin_bytes` of those
+    /// nodes.
     pub fn identity(&self) -> ServerIdentity {
         let mut identity = self.local_identity();
+        identity.models = self.resolved_local_models();
         if let Some(cluster) = &self.cluster {
             let state = cluster.state();
-            identity.models.retain(|model| state.keeper(&model.model).is_none());
             identity.models.extend(state.models().map(|model| model.entry.clone()));
             let peer_pins = state
                 .servers()
@@ -462,6 +483,44 @@ impl Council {
         }
         identity.models.sort_by(|left, right| left.model.cmp(&right.model));
         identity
+    }
+
+    /// The served models of this node after resolving primary clashes and shared aliases (spec 2.3).
+    ///
+    /// When the council has a cluster whose state has been observed, models that lost a primary clash are removed and
+    /// each local model keeps only the aliases it won in the cluster view. Otherwise (standalone, or before the first
+    /// gossip observation), shared aliases across local engines are resolved by minimum `(status != Ready, model)`.
+    pub fn resolved_local_models(&self) -> Vec<ServedModel> {
+        let mut models: Vec<ServedModel> = self.served_by_engine().into_values().flatten().collect();
+        if let Some(cluster) = &self.cluster {
+            let state = cluster.state();
+            if state.observed() {
+                models.retain(|model| state.keeper(&model.model).is_none());
+                for model in &mut models {
+                    model
+                        .aliases
+                        .retain(|alias| state.local_keeps_alias(&model.model, alias));
+                }
+                return models;
+            }
+        }
+        let mut winners: std::collections::BTreeMap<String, (u8, String)> = std::collections::BTreeMap::new();
+        for model in &models {
+            let tier = u8::from(model.status != ModelStatus::Ready);
+            for alias in &model.aliases {
+                let candidate = (tier, model.model.clone());
+                let replace = winners.get(alias).is_none_or(|best| candidate < *best);
+                if replace {
+                    winners.insert(alias.clone(), candidate);
+                }
+            }
+        }
+        for model in &mut models {
+            model
+                .aliases
+                .retain(|alias| winners.get(alias).is_some_and(|(_, winner)| winner == &model.model));
+        }
+        models
     }
 
     /// The identity of this node alone. Its limits and capabilities go to gossip in `server` (spec 2.3).
@@ -684,10 +743,10 @@ impl Council {
         {
             return Err(Failure::unavailable(&model));
         }
-        let served = self
-            .models
-            .iter()
-            .find(|served| served.service.model() == name || served.aliases.iter().any(|alias| alias == name))
+        let resolved = self.local_model_named(name);
+        let served = resolved
+            .as_deref()
+            .and_then(|target| self.models.iter().find(|served| served.service.model() == target))
             .ok_or_else(|| {
                 Failure::from(ServiceError::Invalid(gogi_proto::Invalid::param(
                     "model",

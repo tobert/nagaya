@@ -28,7 +28,7 @@ pub fn served_model(service: &EmbeddingService, status: ModelStatus) -> ServedMo
     let config = service.config();
     ServedModel {
         model: config.model.clone(),
-        aliases: Vec::new(),
+        aliases: config.aliases.clone(),
         status,
         weight_hash: identity
             .as_ref()

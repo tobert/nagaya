@@ -152,7 +152,7 @@ pub fn image_services(profile: &PlacementProfile, ports: &Ports) -> Result<Vec<I
                 dir.display()
             )
         })?;
-        let mut config = ImageConfig::new(&placement.name, &placement.name);
+        let mut config = ImageConfig::new(&placement.name, &placement.name).with_aliases(placement.aliases.clone());
         config.clip_skip = clip_skip;
         let service = ImageService::new(config, Arc::new(Family(family)), ports.clone())?;
         tracing::info!(

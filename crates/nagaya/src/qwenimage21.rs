@@ -94,7 +94,7 @@ pub fn image_services(profile: &PlacementProfile, ports: &Ports) -> Result<Vec<I
                 dir.display()
             )
         })?;
-        let mut config = ImageConfig::new(&placement.name, &placement.name);
+        let mut config = ImageConfig::new(&placement.name, &placement.name).with_aliases(placement.aliases.clone());
         config.context_tokens = nagaya_mk_qwenimage21_gfx1151::plan::MAX_IDS as u64;
         let service = ImageService::new(config, Arc::new(Family(family)), ports.clone())?;
         tracing::info!(

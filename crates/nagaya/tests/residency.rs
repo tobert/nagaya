@@ -75,6 +75,7 @@ fn engine(name: &str, device: u32, bytes: u64, residency: Residency) -> EnginePl
         config,
         family: toml::Table::new(),
         lab: toml::Table::new(),
+        aliases: Vec::new(),
         share: 1,
         residency,
         pinned: false,
