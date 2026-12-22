@@ -1362,8 +1362,8 @@ Do the steps in this order. Each step ends with the workspace checks green:
 
 One deterministic extension route (`POST /nagaya/v1/analysis/summarize`, `spec 11.20`) turns text, context records, and
 content-addressed media objects (`image/png`, `image/jpeg`, `audio/wav`, `video/mp4`, `video/webm`, and UTF-8 text
-objects) into compact renditions for kaijutsu's shadow cache. The design is in `docs/summarize.md`. Every rule is
-**Proposed** (2026-12-21).
+objects) into compact renditions for kaijutsu's shadow cache. The contract is in `docs/spec.md` 11.20 and
+`docs/summarize.md`.
 
 Do the steps in this order. Each step ends with the workspace checks green:
 
@@ -1381,10 +1381,9 @@ Do the steps in this order. Each step ends with the workspace checks green:
    `nagaya/src/summarize.rs`): claim extraction, log-space binary log-probability gain vs. empty-input baseline via
    batched in-memory `decide_summarize` (`PoolMethod::Loglinear`), max-gain deduplication, ranking, and ungrounded
    flagging; pure unit, fake-engine route, real `Lfm3Family`, and mutation tests.
-5. **Card trial, music workflow integration, and review.** Live card trial done on 2026-12-21 on `b70host` +
-   `gfx1151host` (`2b91664a`): text + `loop: true` + `sections` + `cite: true` (bit-identical on `lfm3` and
-   `lfm3-omni`, 0 persisted specs added), 256×256 PNG (874 ms), 195 s 22.05 kHz WAV with 139 `beatthis-gpu` downbeats
-   (412 ms beats, 6,168 ms summarize across 7 windows), 6 s MP4 video (1,856 ms), and mixed bundle + `loop: true` +
-   `audio_out: true` (6,099 ms, 17.84 s WAV). Metrics in `docs/summarize.md` ("Live trial"). Open: strip doubled
-   `## Overview` heading, calibrate the `grounded` threshold on a labeled set, and run a kaibo review round with a cast
-   of another model family.
+5. **Card trial, music workflow integration, and review.** Live card trial baseline ran on 2026-12-21 on `b70host` +
+   `gfx1151host` (`2b91664a`); metrics in `docs/summarize.md` ("Live trial"). On 2026-12-22: promoted working specs to
+   normative contract, moved section cleaning to `nagaya-council` (`v2`), tightened `cite: true` grounding
+   (`P(yes | source) > 0.5` and `score >= 0.05`), added refcounted immutable `EphemeralMediaGuard` and bounded
+   `VideoWindow` slicing, and completed the `kaibo` (`gpt-plan` / `gpt-6.2-sol`) review round (`docs/reviews.md`).
+   Live `v2` verification and labeled calibration follow deployment.

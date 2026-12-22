@@ -165,3 +165,25 @@ sound: the position check, the state between the draw and its use, and the pool 
 
 Not read by a review: the test cards, the change of the Gemma 4 engine to its two cards, and the profile changes.
 
+## 2026-12-22: kaibo consult on Milestone 39 and spec approval
+
+Cast `gpt-plan` (synth `gpt-6.2-sol`), 583k tokens in, 6.2k out, reading branch `m39-polish` (`docs/summarize.md`,
+`crates/nagaya-council/src/summarize.rs`, `crates/nagaya/src/summarize.rs`, `crates/nagaya/src/http/summarize.rs`,
+`crates/nagaya-family-lfm3/src/media/window.rs`, and `docs/spec.md`). Static review; `git` was unavailable inside the
+sandbox.
+
+| # | Finding | What we did |
+|---|---|---|
+| 1 | A 30-minute video stayed one `PreparedItem::Media` and could exceed a 32K Omni slot inside Map-Reduce | Repaired: added `split_windowed_video` / `VideoWindow` (`<= 8,192` multimodal positions, min cap `4,096`) with time-ranged `[mm:ss.t–mm:ss.t]` prefixes and per-slice ephemeral ids |
+| 2 | `rendition_id` omitted effective `context_tokens`, `decision_context_tokens`, `text_tokens`, and `questions_per_spec` limits | Repaired: hashed all four limits in `RenditionSpec` / `derive_rendition_id` (`v2`) and updated `spec 11.20` |
+| 3 | `EphemeralMap::insert` overwrote existing `Arc` values; single-window real IDs bypassed validation's guarded set and `recipe_mime` could reread an evicted object | Repaired: kept existing `Arc` immutable on duplicate registration, stored `(rows, resampled)` in `ephemeral_audios`, checked it first in `recipe_mime`, and passed `guarded_set` (separate from `ephemeral_set`) to validation |
+| 4 | Peer forwarding carried top-level `object` inputs only, not objects nested inside stored `context` inputs | Documented in `spec 11.20`: `context` inputs resolve on the target node from its local record book and object store |
+| 5 | `cite: true` returned `[]` when inputs produced zero non-empty source spans | Repaired: emit every extracted claim with `grounded: false, sources: []`; documented `MAX_CLAIMS = 32` and bullet extraction rules |
+| 6 | The `timeout_ms: 0` `audio_out` test could time out during text generation before entering speech | Repaired: added a delayed `SpeechFrames::frame` test verifying `frame_calls >= 1`, HTTP 504, and 0 sealed WAV files; clarified shared scheduler deadline (`spec 5.8`) |
+| 7 | Map-Reduce `keep_record: true` stores final synthesis digests rather than original media items | Documented in `spec 11.20` and `docs/summarize.md` (`record_id` holds the final synthesis context so it always fits `context_tokens`) |
+| 8 | `section_heading_match` missed closing ATX `#` hashes; `parse_sections_markdown` parsed headings inside fenced code blocks; `sections_spec` had an undocumented 5th `complete` `noul` question | Repaired closing-hash trimming and fence tracking with unit tests; documented the 5th `noul` question required by the decision API |
+
+Also repaired from the notes: used per-object ffmpeg version strings in `ephemeral_id`, removed the imprecise `spec 8.5`
+citation on `rendition_id`, clarified `Part::Cartridge` flattening vs `spec 11.21`, labeled the 2026-12-21 live trial
+table as pre-`v2`, and cleaned stale `Proposed` markers in `docs/milestones.md` and `crates/nagaya/tests/summarize_route.rs`.
+

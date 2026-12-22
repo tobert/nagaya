@@ -5264,53 +5264,67 @@ and `lfm3-omni`, 11.11). `docs/summarize.md` holds the full design and rationale
   `object` (`blake3:` id and `mime`, checked by gogi object rules 1 to 4 plus UTF-8 `text/plain`, `text/markdown`, and
   `application/json`), or `context` (a held context-record id, 6.17). Inside a `context` input, any nested object
   whose MIME is a UTF-8 text object or readable by `model` is read fail-fast (404 when absent, 400 on invalid UTF-8);
-  other nested objects format deterministically as `[object <id> (<mime>)]`. `shape` is `brief`, `bullets` (default),
-  or `sections`. `focus` is at most 512 bytes. `window_s` is `5.0..=40.0` (default `30.0`). `beats` is an optional list
-  of strictly rising times in seconds (e.g. from 11.19). `loop` is a bool (`true` selects `{6, 10, 2}` on 24-layer
-  LFM3) or a `{start, end, count}` object (11.16). `cite`, `audio_out`, and `keep_record` default to false. `class`
-  defaults to `batch` (5.3), and `timeout_ms` defaults to `120_000` (5.8).
+  unreadable nested objects format deterministically as `[object <id> (<mime>)]`, and nested `Part::Cartridge` items
+  flatten to `[cartridge <id>]` text markers rather than mounting KV state (11.21). `shape` is `brief`, `bullets`
+  (default), or `sections`. `focus` is at most 512 bytes. `window_s` is `5.0..=40.0` (default `30.0`). `beats` is an
+  optional list of strictly rising times in seconds (e.g. from 11.19). `loop` is a bool (`true` selects `{6, 10, 2}` on
+  24-layer LFM3) or a `{start, end, count}` object (11.16). `cite`, `audio_out`, and `keep_record` default to false.
+  `class` defaults to `batch` (5.3), and `timeout_ms` defaults to `120_000` and sets the shared scheduler deadline
+  (5.8) across all generation, decision, and speech quanta of the request.
 - **The inputs and windowing.** Windowing runs on call threads in memory with no temporary objects written to the store.
   - Text objects are read directly as UTF-8; invalid UTF-8 is a 400 naming `inputs[i]`.
   - Audio objects (`audio/wav`, up to 1,800 s) decode once. Clips within `MAX_FRAMES` enter as one span unless `beats`
     and `window_s` ask for section windows. Single-window clips reuse the real `ObjectStore` id inside a refcounted
-    in-memory guard (`EphemeralMediaGuard`) so KV snapshots share with `/council/v2/generations` and `keep_record` keeps
-    the real object reference. Longer clips split into windows of at most `window_s` (and at most `MAX_FRAMES` mel
+    immutable in-memory guard (`EphemeralMediaGuard`) carrying `(rows, resampled)` so validation and `recipe_mime` never
+    lose metadata on concurrent eviction, KV snapshots share with `/council/v2/generations`, and `keep_record` keeps the
+    real object reference. Longer clips split into windows of at most `window_s` (and at most `MAX_FRAMES` mel
     frames): beat-snapped to the latest beat in `[cursor + 0.5 * window_s, cursor + window_s]` when `beats` is given,
     else silence-snapped to the minimum-RMS 160-sample hop frame in `[cursor + window_s - 2.0, cursor + window_s]`
     (ties broken by latest frame). Each window carries a `[mm:ss.t–mm:ss.t]` prefix and a `v2` ephemeral id folding
-    in any resampler version.
-  - Video objects (`video/mp4`, `video/webm`, behind `video`, up to 1,800 s) keep sampled frames (`4..=384`). Single-span
-    soundtracks reuse the real `ObjectStore` id in the refcounted guard; soundtracks past `MAX_FRAMES` split into
-    consecutive `AudioRows` windows aligned to `<t seconds>` frame-pair markers under a `v2` ephemeral id folding in
-    ffmpeg decoder versions.
+    in that object's resampler version.
+  - Video objects (`video/mp4`, `video/webm`, behind `video`, up to 1,800 s) keep sampled frames (`4..=384`). Soundtracks
+    past `MAX_FRAMES` split into consecutive `AudioRows` windows aligned to `<t seconds>` frame-pair markers. Short
+    single-window videos within the slice cap (`<= 8,192` multimodal positions) reuse the real `ObjectStore` id in the
+    refcounted guard; multi-window or larger videos split into bounded `VideoWindow` slices (`<= 8,192` positions,
+    min cap `4,096`) carrying `[mm:ss.t–mm:ss.t]` prefixes and `(input, start_s, end_s)` citation spans under `v2`
+    ephemeral ids folding in that object's ffmpeg decoder versions.
 - **The execution.**
   - Single-pass when `prompt_tokens + max_tokens + 256 <= context_tokens`: greedy generation (`thinking: false`,
-    `temperature: 0`, fixed seed `0`). On a model declaring `describe`, `shape: "sections"` runs a fixed 4-question
-    `describe` spec (`overview`, `key_points`, `timeline`, `open_questions`) from the held head of the inputs turn
-    with a heading-free `case` prompt. Both `describe` and Markdown-fallback sections strip redundant leading section
-    headings before returning `sections` and rendering `summary`.
+    `temperature: 0`, fixed seed `0`). On a model declaring `describe`, `shape: "sections"` runs a fixed in-memory
+    `describe` spec of 4 `text` questions (`overview`, `key_points`, `timeline`, `open_questions`) plus 1 trailing
+    `complete` `noul` question (required because a decision must ask at least one non-text question) from the held
+    head of the inputs turn with a heading-free `case` prompt. Both `describe` and Markdown-fallback sections strip
+    redundant leading headings (including closing ATX `#` hashes) and ignore heading-like lines inside fenced code
+    blocks before returning `sections` and rendering `summary`.
   - Hierarchical Map-Reduce when larger than `context_tokens`: partitions items and windows at clean boundaries into
     chunks of at most `min(16_384, context_tokens / 2)` tokens, maps in waves of up to `min(slots,
     replies_per_generation)` parallel contexts, then synthesizes the tagged digests (recursing if needed).
-  - `cite: true` scores each claim via in-memory `noul` decisions (with explicit grounding criteria) over the held
-    input or window snapshots vs. an `(empty)` baseline. A source supports a claim only when
-    `ln P(yes | source) > -ln 2` (`P(yes | source) > 0.5`) and `score = ln P(yes | source) - ln P(yes | empty) >= 0.05`.
-    Claims return up to 3 supporting `(input, start_s?, end_s?, score)` entries sorted by descending `score` and a
-    `grounded` flag.
+  - `cite: true` extracts at most 32 unique claims (bullet lines for `bullets` with sentence fallback when none exist;
+    section lines/sentences for `sections`; bullet/sentence lines for `brief`) and scores each via in-memory `noul`
+    decisions (with explicit grounding criteria) over the held input or window snapshots vs. an `(empty)` baseline.
+    When inputs yield no non-empty source spans, every extracted claim returns `grounded: false` with empty `sources`.
+    Otherwise a source supports a claim only when `ln P(yes | source) > -ln 2` (`P(yes | source) > 0.5`) and
+    `score = ln P(yes | source) - ln P(yes | empty) >= 0.05`. Claims return up to 3 supporting `(input, start_s?,
+    end_s?, score)` entries sorted by descending `score` and a `grounded` flag. Nested media within a `context` input
+    attributes to that `context` input's index.
   - `audio_out: true` runs a short `audio/wav` generation from `summary` (11.11, "The generation modes") enforcing the
-    request deadline (`timeout_ms`); refused with 400 naming `audio_out` when `media.outputs` lacks `audio/wav`.
+    shared scheduler deadline (`timeout_ms`); refused with 400 naming `audio_out` when `media.outputs` lacks
+    `audio/wav`.
 - **The reply and `rendition_id`.** `{"model", "rendition_id", "shape", "summary", "sections"?, "claims"?, "audio"?,
   "record_id"?, "usage"}`. `rendition_id` is `blake3:` with derive-key `nagaya summarize rendition v1` over the engine
   identity digest, prompt-schema version (`v2`), `shape`, `focus`, resolved `loop`, `window_s`, `beats`, each input's
-  `ContentId` (or BLAKE3 of raw text/context), `mime`, and `label`, `max_tokens`, `cite`, `audio_out`, and any ffmpeg
-  decoder/resampler versions used. Equal `rendition_id` inputs yield identical deterministic rendition content
-  (`summary`, `sections`, `claims`, `audio`) (8.5); retention and timing fields (`record_id`, `usage.ms`) are excluded
-  from `rendition_id`. `usage` gives `{"windows", "chunks", "prompt_tokens", "completion_tokens", "ms"}`.
+  `ContentId` (or BLAKE3 of raw text/context), `mime`, and `label`, `max_tokens`, `cite`, `audio_out`, any ffmpeg
+  decoder/resampler versions used, and effective service limits (`context_tokens`, `decision_context_tokens`,
+  `text_tokens`, `questions_per_spec`). Equal `rendition_id` inputs yield identical deterministic rendition content
+  (`summary`, `sections`, `claims`, `audio`); retention and timing fields (`record_id`, `usage.ms`) are excluded from
+  `rendition_id`. `usage` gives `{"windows", "chunks", "prompt_tokens", "completion_tokens", "ms"}`.
 - **Retention.** `keep_record: false` (default) writes no entry in the context-record book (6.17). `keep_record: true`
-  keeps the record (preserving resolved `loop` and replacing any multi-window ephemeral media parts with deterministic
-  `[windowed <mime> <source_id> <span?>]` text markers so no dangling object id is saved) and returns `record_id`.
-- **Forwarding.** When `model` is on a peer, the coordinator forwards the request and any referenced missing objects
-  under 11.1a.
+  saves the final synthesis context (preserving resolved `loop`; sanitized inputs on single-pass with any multi-window
+  ephemeral media replaced by `[windowed <mime> <source_id> <span?>]` text markers, or tagged chunk digests on
+  Map-Reduce so the record always fits `context_tokens`) and returns `record_id`.
+- **Forwarding.** When `model` is on a peer, the coordinator forwards the request and any referenced top-level `object`
+  inputs missing on the target under 11.1a. `context` inputs resolve on the target node from its local record book and
+  local object store.
 
 **11.21 Ordered cartridge inputs.** A native Inkling 2 BMG service with an object store and at least
 two slots advertises `application/vnd.nagaya.cartridge` in its model inputs. A user or tool message may name a
