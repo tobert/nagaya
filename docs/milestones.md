@@ -1377,8 +1377,10 @@ Do the steps in this order. Each step ends with the workspace checks green:
    (`crates/nagaya/src/summarize.rs`, `crates/nagaya/src/http/summarize.rs`): supporting `brief` / `bullets` /
    `sections` (via in-memory `describe`), `loop`, `keep_record`, `audio_out`, and peer + object forwarding
    (`spec 11.1a`). Fake-engine HTTP conformance, real `Lfm3Family` multi-window WAV, and mutation tests.
-4. **Provenance and grounding (`cite: true`).** Score each summary claim with `reads` / `leave_one_out` log-probability
-   gain against held input and window snapshots vs. an empty baseline; fake-engine and real-model tests.
+4. **Provenance and grounding (`cite: true`).** Done on 2026-12-21 (`nagaya-council/src/summarize.rs`,
+   `nagaya/src/summarize.rs`): claim extraction, log-space binary log-probability gain vs. empty-input baseline via
+   batched in-memory `decide_summarize` (`PoolMethod::Loglinear`), max-gain deduplication, ranking, and ungrounded
+   flagging; pure unit, fake-engine route, real `Lfm3Family`, and mutation tests.
 5. **Card trial, music workflow integration, and review.** Live trial on text, image, a >3 min music track with
    `POST /nagaya/v1/analysis/beats` downbeats, video, and a mixed bundle; calibrate the `grounded` threshold; run a
    kaibo review round with a cast of another model family.
