@@ -401,6 +401,18 @@ impl Factory for FakeOmniFactory {
 /// Toy family extended with 4-question `describe` writing support.
 struct DescribingToy {
     toy: ToyFamily,
+    answers: [&'static str; 4],
+    seen_cases: Arc<Mutex<Vec<String>>>,
+}
+
+impl DescribingToy {
+    fn new(answers: [&'static str; 4]) -> Self {
+        Self {
+            toy: ToyFamily::new(),
+            answers,
+            seen_cases: Arc::default(),
+        }
+    }
 }
 
 struct FourSectionPlan {
@@ -469,10 +481,11 @@ impl Family for DescribingToy {
         if !has_text {
             return self.toy.decision_read(input);
         }
+        self.seen_cases.lock().unwrap().push(input.case.to_owned());
         Ok(Box::new(FourSectionPlan {
             inner: self.toy.decision_read(input)?,
             wrote: 0,
-            answers: ["Brief overview text.", "- Point one", "00:00-00:10 intro", "None open."],
+            answers: self.answers,
         }))
     }
 
@@ -527,6 +540,7 @@ impl Family for DescribingToy {
 
 struct AppRig {
     app: axum::Router,
+    council: Arc<Council>,
     store: Arc<Mutex<ObjectStore>>,
     rec: SharedRec,
     _process: Process,
@@ -619,7 +633,8 @@ fn start_rig_inner(
         .with_object_store(Arc::clone(&store)),
     );
     AppRig {
-        app: router(council),
+        app: router(Arc::clone(&council)),
+        council,
         store,
         rec,
         _process: process,
@@ -693,15 +708,18 @@ async fn single_pass_brief_bullets_determinism_and_keep_record() {
 
 #[tokio::test]
 async fn sections_uses_describe_without_persisting_specs_and_falls_back_when_absent() {
-    let rig = start_rig(
-        Arc::new(DescribingToy { toy: ToyFamily::new() }),
-        false,
-        false,
-        false,
-        4096,
-        true,
-        4,
-    );
+    let seen_cases: Arc<Mutex<Vec<String>>> = Arc::default();
+    let family = DescribingToy {
+        toy: ToyFamily::new(),
+        answers: [
+            "## Overview\nBrief overview text.",
+            "### Key Points\n- Point one",
+            "## Timeline:\n00:00-00:10 intro",
+            "#### Open Questions\nNone open.",
+        ],
+        seen_cases: Arc::clone(&seen_cases),
+    };
+    let rig = start_rig(Arc::new(family), true, false, false, 4096, true, 4);
     let (st, body) = send_json(
         &rig.app,
         "POST",
@@ -709,7 +727,9 @@ async fn sections_uses_describe_without_persisting_specs_and_falls_back_when_abs
         Some(json!({
             "model": "lfm3-test",
             "inputs": [{"type": "text", "text": "arrangement notes"}],
-            "shape": "sections"
+            "shape": "sections",
+            "loop": true,
+            "keep_record": true
         })),
     )
     .await;
@@ -718,11 +738,23 @@ async fn sections_uses_describe_without_persisting_specs_and_falls_back_when_abs
     assert_eq!(body["sections"]["key_points"], "- Point one");
     assert_eq!(body["sections"]["timeline"], "00:00-00:10 intro");
     assert_eq!(body["sections"]["open_questions"], "None open.");
+    let summary = body["summary"].as_str().unwrap();
+    assert!(summary.contains("## Overview\nBrief overview text."), "{summary}");
+    assert!(!summary.contains("## Overview\n## Overview"), "{summary}");
+    let cases = seen_cases.lock().unwrap().clone();
+    assert_eq!(cases.len(), 1, "{cases:?}");
     assert!(
-        body["summary"]
-            .as_str()
-            .unwrap()
-            .contains("## Overview\nBrief overview text.")
+        !cases[0].contains("## Overview"),
+        "describe case must not ask the model to repeat headings: {}",
+        cases[0]
+    );
+    let record_id = body["record_id"].as_str().expect("record_id present");
+    let (st_rec, rec_body) = send_json(&rig.app, "GET", &format!("/council/v2/contexts/{record_id}"), None).await;
+    assert_eq!(st_rec, StatusCode::OK, "{rec_body}");
+    assert_eq!(
+        rec_body["context"]["loop"],
+        json!({"start": 6, "end": 10, "count": 2}),
+        "stored sections record must preserve resolved loop: {rec_body}"
     );
     let (st_specs, specs_body) = send_json(&rig.app, "GET", "/council/v2/specs", None).await;
     assert_eq!(st_specs, StatusCode::OK);
@@ -875,6 +907,84 @@ async fn text_objects_context_records_and_error_reporting() {
     .await;
     assert_eq!(st_miss_ctx, StatusCode::NOT_FOUND, "{b_miss_ctx}");
     assert_eq!(b_miss_ctx["error"]["param"], "inputs[0]");
+
+    // Context record referencing a readable text/plain object that is missing from ObjectStore must fail fast (404).
+    let service = &rig.council.text_model("lfm3-test").unwrap().service;
+    let missing_ctx: Context = serde_json::from_value(json!({
+        "thinking": false,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "see note:"},
+                {"type": "object", "id": missing_id, "mime": "text/plain"}
+            ]
+        }]
+    }))
+    .unwrap();
+    let missing_ctx_id = service.hold_record(&missing_ctx).unwrap();
+    let (st_evicted, b_evicted) = send_json(
+        &rig.app,
+        "POST",
+        "/nagaya/v1/analysis/summarize",
+        Some(json!({
+            "model": "lfm3-test",
+            "inputs": [{"type": "context", "id": missing_ctx_id.to_string()}]
+        })),
+    )
+    .await;
+    assert_eq!(st_evicted, StatusCode::NOT_FOUND, "{b_evicted}");
+    assert_eq!(b_evicted["error"]["param"], "inputs[0]");
+
+    // Context record referencing an invalid UTF-8 text/plain object must fail fast (400 naming inputs[0]).
+    let bad_utf8_ctx: Context = serde_json::from_value(json!({
+        "thinking": false,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "bad note:"},
+                {"type": "object", "id": bad_utf8_id, "mime": "text/plain"}
+            ]
+        }]
+    }))
+    .unwrap();
+    let bad_utf8_ctx_id = service.hold_record(&bad_utf8_ctx).unwrap();
+    let (st_bad_ctx, b_bad_ctx) = send_json(
+        &rig.app,
+        "POST",
+        "/nagaya/v1/analysis/summarize",
+        Some(json!({
+            "model": "lfm3-test",
+            "inputs": [{"type": "context", "id": bad_utf8_ctx_id.to_string()}]
+        })),
+    )
+    .await;
+    assert_eq!(st_bad_ctx, StatusCode::BAD_REQUEST, "{b_bad_ctx}");
+    assert_eq!(b_bad_ctx["error"]["param"], "inputs[0]");
+
+    // Context record referencing an unreadable object MIME on a text-only model still formats deterministically.
+    let pdf_ctx: Context = serde_json::from_value(json!({
+        "thinking": false,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "see doc:"},
+                {"type": "object", "id": missing_id, "mime": "application/pdf"}
+            ]
+        }]
+    }))
+    .unwrap();
+    let pdf_ctx_id = service.hold_record(&pdf_ctx).unwrap();
+    let (st_pdf, b_pdf) = send_json(
+        &rig.app,
+        "POST",
+        "/nagaya/v1/analysis/summarize",
+        Some(json!({
+            "model": "lfm3-test",
+            "inputs": [{"type": "context", "id": pdf_ctx_id.to_string()}]
+        })),
+    )
+    .await;
+    assert_eq!(st_pdf, StatusCode::OK, "{b_pdf}");
 }
 
 #[tokio::test]
@@ -943,6 +1053,22 @@ async fn audio_out_seals_wav_even_with_loop_true_and_refuses_text_only_model() {
     .await;
     assert_eq!(st_err, StatusCode::BAD_REQUEST, "{err_body}");
     assert_eq!(err_body["error"]["param"], "audio_out");
+
+    // Expired timeout_ms must stop audio_out synthesis through speak_with_deadline.
+    let (st_to, b_to) = send_json(
+        &rig.app,
+        "POST",
+        "/nagaya/v1/analysis/summarize",
+        Some(json!({
+            "model": "lfm3-test",
+            "inputs": [{"type": "text", "text": "voice briefing"}],
+            "audio_out": true,
+            "max_tokens": 16,
+            "timeout_ms": 0
+        })),
+    )
+    .await;
+    assert_eq!(st_to, StatusCode::GATEWAY_TIMEOUT, "{b_to}");
 }
 
 #[test]
@@ -1120,25 +1246,85 @@ async fn real_lfm3_family_multi_window_wav_writes_no_temp_objects() {
         for src in claim["sources"].as_array().unwrap() {
             assert_eq!(src["input"], 0, "{cite_body}");
             assert!(src["start_s"].is_number() && src["end_s"].is_number(), "{cite_body}");
-            assert!(src["score"].as_f64().unwrap() > 0.0, "{cite_body}");
+            assert!(src["score"].as_f64().unwrap() >= 0.05, "{cite_body}");
         }
     }
+    // Verify keep_record: true on a multi-window WAV sanitizes ephemeral ids out of the saved record.
+    let (st_mw_rec, mw_rec_body) = send_json(
+        &app,
+        "POST",
+        "/nagaya/v1/analysis/summarize",
+        Some(json!({
+            "model": "lfm3-omni",
+            "inputs": [{"type": "object", "id": wav_id, "mime": "audio/wav", "label": "mix"}],
+            "shape": "brief",
+            "max_tokens": 8,
+            "window_s": 6.0,
+            "beats": [4.5, 9.5, 14.0],
+            "keep_record": true
+        })),
+    )
+    .await;
+    assert_eq!(st_mw_rec, StatusCode::OK, "{mw_rec_body}");
+    let mw_record_id = mw_rec_body["record_id"].as_str().expect("record_id present");
+    let (st_mw_get, mw_get_body) = send_json(&app, "GET", &format!("/council/v2/contexts/{mw_record_id}"), None).await;
+    assert_eq!(st_mw_get, StatusCode::OK, "{mw_get_body}");
+    let mw_text = mw_get_body["context"].to_string();
+    assert!(
+        mw_text.contains("[windowed audio/wav"),
+        "expected sanitized placeholder: {mw_text}"
+    );
+    assert!(
+        !mw_text.contains(r#""type":"object""#),
+        "no dangling ephemeral object parts allowed: {mw_text}"
+    );
+
+    // Verify single-window WAV reuses the real ObjectStore id cleanly with keep_record: true.
+    let short_wav = make_wav_16k_mono(2.0);
+    let short_wav_id = put_object(&store, &short_wav, "audio/wav");
+    let (st_sw_rec, sw_rec_body) = send_json(
+        &app,
+        "POST",
+        "/nagaya/v1/analysis/summarize",
+        Some(json!({
+            "model": "lfm3-omni",
+            "inputs": [{"type": "object", "id": short_wav_id, "mime": "audio/wav", "label": "short"}],
+            "shape": "brief",
+            "max_tokens": 8,
+            "keep_record": true
+        })),
+    )
+    .await;
+    assert_eq!(st_sw_rec, StatusCode::OK, "{sw_rec_body}");
+    let sw_record_id = sw_rec_body["record_id"].as_str().expect("record_id present");
+    let (st_sw_get, sw_get_body) = send_json(&app, "GET", &format!("/council/v2/contexts/{sw_record_id}"), None).await;
+    assert_eq!(st_sw_get, StatusCode::OK, "{sw_get_body}");
+    let sw_text = sw_get_body["context"].to_string();
+    assert!(
+        sw_text.contains(&short_wav_id),
+        "single-window record must keep real object id: {sw_text}"
+    );
     let (st_specs, specs_body) = send_json(&app, "GET", "/council/v2/specs", None).await;
     assert_eq!(st_specs, StatusCode::OK);
     assert_eq!(specs_body["specs"].as_array().unwrap().len(), 0);
-    // Verify only the single uploaded WAV sits in the object store.
+    // Verify only the uploaded WAVs sit in the object store.
     let objects_dir = temp.path().join("objects");
     let count = walk_files(&objects_dir);
     assert_eq!(
-        count, 1,
-        "expected only 1 stored object file (no temp objects), found {count}"
+        count, 2,
+        "expected only 2 stored object files (no temp objects), found {count}"
     );
 }
 
 #[tokio::test]
 async fn cite_attributes_claims_ranks_sources_flags_ungrounded_and_persists_nothing() {
     let rig = start_rig_inner(
-        Arc::new(DescribingToy { toy: ToyFamily::new() }),
+        Arc::new(DescribingToy::new([
+            "Brief overview text.",
+            "- Point one",
+            "00:00-00:10 intro",
+            "None open.",
+        ])),
         false,
         false,
         false,

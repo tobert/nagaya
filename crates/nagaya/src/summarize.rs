@@ -18,8 +18,9 @@ use gogi_proto::layer_loop::Loop as LayerLoop;
 use nagaya_council::summarize::{
     AudioOutput, ChunkItem, Claim, FlatPart, PROMPT_SCHEMA_VERSION, RenditionInput, RenditionSpec, SourceSpan,
     SummarizeInput, SummarizeReply, SummarizeRequest, SummarizeSections, SummarizeShape, SummarizeUsage,
-    ValidatedSummarize, binary_yes_logprob, build_attributed_claim, chunk_budget, derive_rendition_id, extract_claims,
-    fits_single_pass, flatten_context, is_text_object_mime, plan_chunks, read_text_object, split_text_paragraphs,
+    ValidatedSummarize, binary_yes_logprob, build_attributed_claim, chunk_budget, clean_section_body,
+    derive_rendition_id, extract_claims, fits_single_pass, flatten_context, is_text_object_mime,
+    parse_sections_markdown, plan_chunks, read_text_object, render_sections, split_text_paragraphs,
 };
 use nagaya_family_lfm3::Lfm3Family;
 use nagaya_family_lfm3::media::window::{format_span_prefix, window_wav};
@@ -50,6 +51,7 @@ enum PreparedItem {
         end_s: Option<f64>,
         prefix: Option<String>,
         id: String,
+        source_id: String,
         mime: String,
     },
 }
@@ -83,11 +85,16 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn ephemeral_id(tag: &str, source_id: &str, a: u64, b: u64) -> String {
+fn ephemeral_id(tag: &str, source_id: &str, a: u64, b: u64, ffmpeg_versions: &[String]) -> String {
     let mut hasher = blake3::Hasher::new_derive_key(tag);
     hasher.update(source_id.as_bytes());
     hasher.update(&a.to_le_bytes());
     hasher.update(&b.to_le_bytes());
+    hasher.update(&(ffmpeg_versions.len() as u64).to_le_bytes());
+    for ver in ffmpeg_versions {
+        hasher.update(&(ver.len() as u64).to_le_bytes());
+        hasher.update(ver.as_bytes());
+    }
     format!("blake3:{}", hasher.finalize().to_hex())
 }
 
@@ -139,37 +146,6 @@ fn read_store_object(
         .map_err(|err| ServiceError::internal(format!("cannot read file for object `{id_str}`: {err}")))
 }
 
-fn read_store_object_if_held(
-    council: &Council,
-    id_str: &str,
-    expected_mime: &str,
-) -> Result<Option<Vec<u8>>, ServiceError> {
-    let Some(store) = council.objects() else {
-        return Ok(None);
-    };
-    let Some(content) = id_str
-        .strip_prefix("blake3:")
-        .and_then(|hex| ContentId::from_hex(hex).ok())
-    else {
-        return Ok(None);
-    };
-    let found = store
-        .lock()
-        .expect("the object store lock is poisoned")
-        .get(&content, now_ms())
-        .map_err(|err| ServiceError::internal(format!("cannot read object `{id_str}`: {err}")))?;
-    let Some(found) = found else {
-        return Ok(None);
-    };
-    if found.mime != expected_mime {
-        return Ok(None);
-    }
-    let bytes = std::fs::read(&found.path)
-        .map_err(|err| ServiceError::internal(format!("cannot read file for object `{id_str}`: {err}")))?;
-    Ok(Some(bytes))
-}
-
-#[allow(clippy::too_many_arguments)]
 fn prepare_media_bytes(
     input_index: usize,
     label: Option<String>,
@@ -199,15 +175,22 @@ fn prepare_media_bytes(
             #[cfg(not(feature = "video"))]
             let _ = resampled;
             *windows_count += windows.len();
+            let single = windows.len() == 1;
             for w in windows {
-                let win_id = ephemeral_id(
-                    "nagaya summarize audio window v1",
-                    id,
-                    w.start_sample as u64,
-                    w.end_sample as u64,
-                );
+                let win_id = if single {
+                    id.to_owned()
+                } else {
+                    let eid = ephemeral_id(
+                        "nagaya summarize audio window v2",
+                        id,
+                        w.start_sample as u64,
+                        w.end_sample as u64,
+                        ffmpeg_versions,
+                    );
+                    ephemeral_set.insert((eid.clone(), "audio/wav".to_owned()));
+                    eid
+                };
                 g.insert_audio(win_id.clone(), Arc::new(w.rows));
-                ephemeral_set.insert((win_id.clone(), "audio/wav".to_owned()));
                 out.push(PreparedItem::Media {
                     input_index,
                     label: label.clone(),
@@ -215,6 +198,7 @@ fn prepare_media_bytes(
                     end_s: Some(w.end_s),
                     prefix: Some(w.prefix),
                     id: win_id,
+                    source_id: id.to_owned(),
                     mime: "audio/wav".to_owned(),
                 });
             }
@@ -236,6 +220,7 @@ fn prepare_media_bytes(
                 end_s: windows.last().map(|w| w.end_s),
                 prefix: None,
                 id: id.to_owned(),
+                source_id: id.to_owned(),
                 mime: mime.to_owned(),
             });
         }
@@ -250,14 +235,20 @@ fn prepare_media_bytes(
                 ServiceError::Invalid(Invalid::param(param.clone(), format!("nothing ran: {param} {err}")))
             })?;
             *windows_count += windowed.audio_windows.max(1);
-            let vid_id = ephemeral_id(
-                "nagaya summarize video window v1",
-                id,
-                windowed.pairs.len() as u64,
-                windowed.audio_windows as u64,
-            );
+            let vid_id = if windowed.audio_windows <= 1 {
+                id.to_owned()
+            } else {
+                let eid = ephemeral_id(
+                    "nagaya summarize video window v2",
+                    id,
+                    windowed.pairs.len() as u64,
+                    windowed.audio_windows as u64,
+                    ffmpeg_versions,
+                );
+                ephemeral_set.insert((eid.clone(), mime.to_owned()));
+                eid
+            };
             g.insert_video(vid_id.clone(), Arc::new(windowed));
-            ephemeral_set.insert((vid_id.clone(), mime.to_owned()));
             out.push(PreparedItem::Media {
                 input_index,
                 label,
@@ -265,6 +256,7 @@ fn prepare_media_bytes(
                 end_s: None,
                 prefix: None,
                 id: vid_id,
+                source_id: id.to_owned(),
                 mime: mime.to_owned(),
             });
             return Ok(());
@@ -277,6 +269,7 @@ fn prepare_media_bytes(
             end_s: None,
             prefix: None,
             id: id.to_owned(),
+            source_id: id.to_owned(),
             mime: mime.to_owned(),
         });
         return Ok(());
@@ -290,6 +283,7 @@ fn prepare_media_bytes(
         end_s: None,
         prefix: None,
         id: id.to_owned(),
+        source_id: id.to_owned(),
         mime: mime.to_owned(),
     });
     Ok(())
@@ -354,6 +348,85 @@ fn summarize_instruction(shape: SummarizeShape, focus: Option<&str>) -> String {
     }
 }
 
+fn has_ephemeral(items: &[PreparedItem], ephemeral_set: &BTreeSet<(String, String)>) -> bool {
+    items.iter().any(|item| match item {
+        PreparedItem::Media { id, mime, .. } => ephemeral_set.contains(&(id.clone(), mime.clone())),
+        PreparedItem::Text { .. } => false,
+    })
+}
+
+fn items_to_record_parts(items: &[PreparedItem], ephemeral_set: &BTreeSet<(String, String)>) -> Vec<Value> {
+    let mut parts = Vec::new();
+    for item in items {
+        match item {
+            PreparedItem::Text {
+                input_index,
+                label,
+                text,
+            } => {
+                let header = item_header(*input_index, label.as_deref(), None);
+                parts.push(json!({"type": "text", "text": format!("{header}{text}\n")}));
+            }
+            PreparedItem::Media {
+                input_index,
+                label,
+                prefix,
+                id,
+                source_id,
+                mime,
+                ..
+            } => {
+                let header = item_header(*input_index, label.as_deref(), prefix.as_deref());
+                if ephemeral_set.contains(&(id.clone(), mime.clone())) {
+                    let span = prefix.as_deref().unwrap_or("");
+                    let placeholder = if span.is_empty() {
+                        format!("[windowed {mime} {source_id}]")
+                    } else {
+                        format!("[windowed {mime} {source_id} {span}]")
+                    };
+                    parts.push(json!({"type": "text", "text": format!("{header}{placeholder}\n")}));
+                } else {
+                    parts.push(json!({"type": "text", "text": header}));
+                    parts.push(json!({"type": "object", "id": id, "mime": mime}));
+                    parts.push(json!({"type": "text", "text": "\n"}));
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        parts.push(json!({"type": "text", "text": "(empty)"}));
+    }
+    parts
+}
+
+fn build_record_context(
+    items: &[PreparedItem],
+    summary: &str,
+    layer_loop: Option<LayerLoop>,
+    ephemeral_set: &BTreeSet<(String, String)>,
+) -> Result<Context, ServiceError> {
+    let mut value = json!({
+        "thinking": false,
+        "messages": [
+            {"role": "user", "snap": true, "content": items_to_record_parts(items, ephemeral_set)},
+            {"role": "assistant", "snap": true, "content": summary}
+        ]
+    });
+    if let Some(lp) = layer_loop {
+        value["loop"] = json!({"start": lp.start, "end": lp.end, "count": lp.count});
+    }
+    serde_json::from_value(value)
+        .map_err(|err| ServiceError::internal(format!("cannot build summarize record context: {err}")))
+}
+
+fn describe_case(focus: Option<&str>) -> String {
+    let base = "Summarize the provided source material accurately and concisely without repeating section headings.";
+    match focus {
+        Some(f) if !f.is_empty() => format!("{base}\nFocus on: {f}"),
+        _ => base.to_owned(),
+    }
+}
+
 fn chunk_instruction(focus: Option<&str>) -> String {
     let base = "Extract the key facts, events, and time ranges from this chunk concisely.";
     match focus {
@@ -408,58 +481,6 @@ fn build_generation_request(
     });
     serde_json::from_value(value)
         .map_err(|err| ServiceError::internal(format!("cannot build summarize generation request: {err}")))
-}
-
-fn render_sections(sections: &SummarizeSections) -> String {
-    format!(
-        "## Overview\n{}\n\n## Key Points\n{}\n\n## Timeline\n{}\n\n## Open Questions\n{}",
-        sections.overview.trim(),
-        sections.key_points.trim(),
-        sections.timeline.trim(),
-        sections.open_questions.trim(),
-    )
-}
-
-fn parse_sections_markdown(text: &str) -> SummarizeSections {
-    let mut current = 0usize;
-    let mut buckets = [String::new(), String::new(), String::new(), String::new()];
-    let mut saw_heading = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        let lower = trimmed.trim_start_matches('#').trim().to_ascii_lowercase();
-        if trimmed.starts_with('#') {
-            if lower.starts_with("overview") {
-                current = 0;
-                saw_heading = true;
-                continue;
-            } else if lower.starts_with("key points") || lower.starts_with("key_points") {
-                current = 1;
-                saw_heading = true;
-                continue;
-            } else if lower.starts_with("timeline") {
-                current = 2;
-                saw_heading = true;
-                continue;
-            } else if lower.starts_with("open questions") || lower.starts_with("open_questions") {
-                current = 3;
-                saw_heading = true;
-                continue;
-            }
-        }
-        if !buckets[current].is_empty() {
-            buckets[current].push('\n');
-        }
-        buckets[current].push_str(line);
-    }
-    if !saw_heading {
-        buckets[0] = text.trim().to_owned();
-    }
-    SummarizeSections {
-        overview: buckets[0].trim().to_owned(),
-        key_points: buckets[1].trim().to_owned(),
-        timeline: buckets[2].trim().to_owned(),
-        open_questions: buckets[3].trim().to_owned(),
-    }
 }
 
 fn sections_spec(per_section: usize) -> Value {
@@ -534,10 +555,10 @@ fn run_describe_sections(
     {
         for (id, text) in described {
             match id.as_str() {
-                "overview" => overview = text.clone(),
-                "key_points" => key_points = text.clone(),
-                "timeline" => timeline = text.clone(),
-                "open_questions" => open_questions = text.clone(),
+                "overview" => overview = clean_section_body("overview", text),
+                "key_points" => key_points = clean_section_body("key_points", text),
+                "timeline" => timeline = clean_section_body("timeline", text),
+                "open_questions" => open_questions = clean_section_body("open_questions", text),
                 _ => {}
             }
         }
@@ -550,14 +571,7 @@ fn run_describe_sections(
     };
     let summary = render_sections(&sections);
     let record_id = if keep_record {
-        let record_ctx: Context = serde_json::from_value(json!({
-            "thinking": false,
-            "messages": [
-                {"role": "user", "snap": true, "content": items_to_parts(items)},
-                {"role": "assistant", "snap": true, "content": summary}
-            ]
-        }))
-        .map_err(|err| ServiceError::internal(format!("cannot build summarize record context: {err}")))?;
+        let record_ctx = build_record_context(items, &summary, validated.resolved_loop, ephemeral_set)?;
         Some(served.service.hold_record(&record_ctx)?.to_string())
     } else {
         None
@@ -664,6 +678,7 @@ fn run_spoken_briefing(
     served_model: &ServedModel,
     summary: &str,
     validated: &ValidatedSummarize,
+    deadline: Instant,
 ) -> Result<(AudioOutput, usize, usize), ServiceError> {
     let context_tokens = served.service.config().context_tokens;
     let max_tokens = u64::from(validated.max_tokens.max(64)).min(context_tokens.saturating_sub(32).max(1) as u64);
@@ -685,7 +700,7 @@ fn run_spoken_briefing(
     .map_err(|err| ServiceError::internal(format!("cannot build audio_out speech request: {err}")))?;
 
     let plan = served.service.prepare_speech(&speech_req)?;
-    let spoken = served.service.speak(plan, None, None)?;
+    let spoken = served.service.speak_with_deadline(plan, None, None, Some(deadline))?;
     let wav_bytes = crate::http::speech_out::wav(&spoken.pcm)?;
     let sealed_id = crate::http::voice::seal(council, &wav_bytes, crate::http::speech_out::WAV)?;
     let objects = council.objects();
@@ -717,6 +732,7 @@ fn run_final_pass(
     served_model: &ServedModel,
     items: &[PreparedItem],
     instruction: &str,
+    focus: Option<&str>,
     validated: &ValidatedSummarize,
     ephemeral_set: &BTreeSet<(String, String)>,
     deadline: Instant,
@@ -730,11 +746,12 @@ fn run_final_pass(
             .render(&inputs_ctx, false)
             .map_or(usize::MAX, |r| r.tokens.len());
         if inputs_tokens <= served.service.config().decision_context_tokens {
+            let case = describe_case(focus);
             return run_describe_sections(
                 served,
                 served_model,
                 items,
-                instruction,
+                &case,
                 validated,
                 ephemeral_set,
                 deadline,
@@ -750,21 +767,29 @@ fn run_final_pass(
         validated.class,
         validated.priority,
     )?;
-    let done = served
-        .service
-        .generate_summarize(&req, ephemeral_set, Some(deadline), keep_record)?;
+    let sanitize_record = keep_record && has_ephemeral(items, ephemeral_set);
+    let done =
+        served
+            .service
+            .generate_summarize(&req, ephemeral_set, Some(deadline), keep_record && !sanitize_record)?;
     let (summary, sections) = if validated.shape == SummarizeShape::Sections {
         let parsed = parse_sections_markdown(&done.content);
         (render_sections(&parsed), Some(parsed))
     } else {
         (done.content, None)
     };
+    let record_id = if sanitize_record {
+        let record_ctx = build_record_context(items, &summary, validated.resolved_loop, ephemeral_set)?;
+        Some(served.service.hold_record(&record_ctx)?.to_string())
+    } else {
+        done.context.map(|id| id.to_string())
+    };
     Ok(FinalPassOut {
         summary,
         sections,
         prompt_tokens: done.usage.prompt as usize,
         completion_tokens: done.usage.completion as usize,
-        record_id: done.context.map(|id| id.to_string()),
+        record_id,
     })
 }
 
@@ -776,7 +801,8 @@ fn cite_spec(claims: &[String]) -> Value {
             json!({
                 "id": format!("c_{j}"),
                 "type": "noul",
-                "instructions": format!("The source material above directly supports this claim:\n\"{claim}\"")
+                "instructions": format!("The source material above directly supports this claim:\n\"{claim}\""),
+                "criteria": "Answer yes only when the source material above explicitly contains evidence for this claim. Answer no when the source material is (empty) or does not establish the claim."
             })
         })
         .collect();
@@ -1050,18 +1076,17 @@ pub fn run(
                             text,
                         }),
                         FlatPart::Object { id: oid, mime: omime } => {
-                            if is_text_object_mime(&omime)
-                                && let Some(bytes) = read_store_object_if_held(council, &oid, &omime)?
-                                && let Ok(text) = std::str::from_utf8(&bytes)
-                            {
+                            let param = format!("inputs[{i}]");
+                            if is_text_object_mime(&omime) {
+                                let bytes = read_store_object(council, &oid, &omime, &param)?;
+                                let text = read_text_object(&bytes, i).map_err(ServiceError::Invalid)?;
                                 prepared_items.push(PreparedItem::Text {
                                     input_index: i,
                                     label: label.clone(),
                                     text: text.to_owned(),
                                 });
-                            } else if served_model.reads(&omime)
-                                && let Some(bytes) = read_store_object_if_held(council, &oid, &omime)?
-                            {
+                            } else if served_model.reads(&omime) {
+                                let bytes = read_store_object(council, &oid, &omime, &param)?;
                                 prepare_media_bytes(
                                     i,
                                     label.clone(),
@@ -1230,6 +1255,7 @@ pub fn run(
         served_model,
         &active_items,
         &final_instruction,
+        req.focus.as_deref(),
         &validated,
         &ephemeral_set,
         deadline,
@@ -1257,7 +1283,8 @@ pub fn run(
     };
 
     let audio = if req.audio_out {
-        let (audio_out, sp_p, sp_c) = run_spoken_briefing(council, served, served_model, &summary, &validated)?;
+        let (audio_out, sp_p, sp_c) =
+            run_spoken_briefing(council, served, served_model, &summary, &validated, deadline)?;
         prompt_tokens += sp_p;
         completion_tokens += sp_c;
         Some(audio_out)

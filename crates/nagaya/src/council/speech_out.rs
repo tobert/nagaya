@@ -699,6 +699,17 @@ impl Service {
         events: Option<SyncSender<TokenEvent>>,
         sink: Option<AudioSink>,
     ) -> Result<Spoken, ServiceError> {
+        self.speak_with_deadline(plan, events, sink, None)
+    }
+
+    /// Run a planned reply with audio, stopping with a timeout when `deadline` passes.
+    pub fn speak_with_deadline(
+        &self,
+        plan: SpeechPlan,
+        events: Option<SyncSender<TokenEvent>>,
+        sink: Option<AudioSink>,
+        deadline: Option<Instant>,
+    ) -> Result<Spoken, ServiceError> {
         let SpeechPlan {
             mut then,
             tokens,
@@ -725,7 +736,7 @@ impl Service {
                 .cuts(cuts)
                 .control(root, control, None, self.cycles().map(|limit| limit.default))
         };
-        let finished = self.run_context(job, schedule, None)?;
+        let finished = self.run_context(job, schedule, deadline)?;
         let then = finished.then;
         if then.stage != Stage::Done {
             return Err(ServiceError::internal(

@@ -169,13 +169,60 @@ pub struct Lfm3Family {
     /// multi-question decisions, and forks over the same clip decode WAV and compute mel once.
     audios: std::sync::Mutex<Vec<(String, Arc<crate::media::AudioRows>)>>,
     /// In-memory audio windows active for the lifetime of an [`EphemeralMediaGuard`] (spec 11.20).
-    ephemeral_audios: std::sync::Mutex<std::collections::HashMap<String, Arc<crate::media::AudioRows>>>,
+    ephemeral_audios: EphemeralMap<crate::media::AudioRows>,
     /// In-memory windowed videos active for the lifetime of an [`EphemeralMediaGuard`] (spec 11.20).
-    ephemeral_videos: std::sync::Mutex<std::collections::HashMap<String, Arc<crate::media::window::WindowedVideo>>>,
+    ephemeral_videos: EphemeralMap<crate::media::window::WindowedVideo>,
+}
+
+/// Refcounted map of in-memory media spans active across concurrent [`EphemeralMediaGuard`]s.
+struct EphemeralMap<T>(std::sync::Mutex<std::collections::HashMap<String, (usize, Arc<T>)>>);
+
+impl<T> Default for EphemeralMap<T> {
+    fn default() -> Self {
+        Self(std::sync::Mutex::new(std::collections::HashMap::new()))
+    }
+}
+
+impl<T> EphemeralMap<T> {
+    fn insert(&self, id: String, value: Arc<T>) {
+        let mut map = self.0.lock().expect("the ephemeral media lock");
+        match map.get_mut(&id) {
+            Some((count, existing)) => {
+                *count += 1;
+                *existing = value;
+            }
+            None => {
+                map.insert(id, (1, value));
+            }
+        }
+    }
+
+    fn get(&self, id: &str) -> Option<Arc<T>> {
+        self.0
+            .lock()
+            .expect("the ephemeral media lock")
+            .get(id)
+            .map(|(_, value)| Arc::clone(value))
+    }
+
+    /// Decrement the holder count for `id`, removing the entry when it reaches zero.
+    /// Returns `true` when `id` was present.
+    fn remove(&self, id: &str) -> bool {
+        let mut map = self.0.lock().expect("the ephemeral media lock");
+        let Some((count, _)) = map.get_mut(id) else {
+            return false;
+        };
+        if *count > 1 {
+            *count -= 1;
+        } else {
+            map.remove(id);
+        }
+        true
+    }
 }
 
 /// RAII guard holding in-memory windowed audio and video spans on [`Lfm3Family`] without writing temporary objects
-/// to the store (spec 11.20). All inserted entries are removed when the guard drops.
+/// to the store (spec 11.20). Entries stay live while any guard holds them and are removed when the last guard drops.
 pub struct EphemeralMediaGuard<'a> {
     family: &'a Lfm3Family,
     audios: Vec<String>,
@@ -185,38 +232,24 @@ pub struct EphemeralMediaGuard<'a> {
 impl<'a> EphemeralMediaGuard<'a> {
     /// Register prepared audio window rows under `id` for the lifetime of this guard.
     pub fn insert_audio(&mut self, id: String, rows: Arc<crate::media::AudioRows>) {
-        self.family
-            .ephemeral_audios
-            .lock()
-            .expect("the ephemeral audio lock")
-            .insert(id.clone(), rows);
+        self.family.ephemeral_audios.insert(id.clone(), rows);
         self.audios.push(id);
     }
 
     /// Register a prepared windowed video under `id` for the lifetime of this guard.
     pub fn insert_video(&mut self, id: String, video: Arc<crate::media::window::WindowedVideo>) {
-        self.family
-            .ephemeral_videos
-            .lock()
-            .expect("the ephemeral video lock")
-            .insert(id.clone(), video);
+        self.family.ephemeral_videos.insert(id.clone(), video);
         self.videos.push(id);
     }
 }
 
 impl Drop for EphemeralMediaGuard<'_> {
     fn drop(&mut self) {
-        if !self.audios.is_empty() {
-            let mut map = self.family.ephemeral_audios.lock().expect("the ephemeral audio lock");
-            for id in &self.audios {
-                map.remove(id);
-            }
+        for id in &self.audios {
+            self.family.ephemeral_audios.remove(id);
         }
-        if !self.videos.is_empty() {
-            let mut map = self.family.ephemeral_videos.lock().expect("the ephemeral video lock");
-            for id in &self.videos {
-                map.remove(id);
-            }
+        for id in &self.videos {
+            self.family.ephemeral_videos.remove(id);
         }
     }
 }
@@ -367,8 +400,8 @@ impl Lfm3Family {
             objects: None,
             videos: std::sync::Mutex::new(Vec::new()),
             audios: std::sync::Mutex::new(Vec::new()),
-            ephemeral_audios: std::sync::Mutex::new(std::collections::HashMap::new()),
-            ephemeral_videos: std::sync::Mutex::new(std::collections::HashMap::new()),
+            ephemeral_audios: EphemeralMap::default(),
+            ephemeral_videos: EphemeralMap::default(),
             codes: std::sync::OnceLock::new(),
         };
         let council = council_hash(&test_set::renders(&family));
@@ -694,13 +727,7 @@ impl Lfm3Family {
     /// The prepared audio rows of the object `id`, from the ephemeral map, the family's LRU cache, or from a decode
     /// and mel extraction. `param` names the part in an error.
     fn audio(&self, id: &str, param: &str) -> Result<Arc<crate::media::AudioRows>, FamilyError> {
-        if let Some(audio) = self
-            .ephemeral_audios
-            .lock()
-            .expect("the ephemeral audio lock")
-            .get(id)
-            .cloned()
-        {
+        if let Some(audio) = self.ephemeral_audios.get(id) {
             return Ok(audio);
         }
         {
@@ -855,13 +882,7 @@ impl Lfm3Family {
             }]);
         }
         if part.kind == MediaKind::Video {
-            if let Some(video) = self
-                .ephemeral_videos
-                .lock()
-                .expect("the ephemeral video lock")
-                .get(&part.id)
-                .cloned()
-            {
+            if let Some(video) = self.ephemeral_videos.get(&part.id) {
                 return self.windowed_video_pieces(&video);
             }
             let video = self.video(&part.id, &part_param(part))?;
@@ -889,6 +910,9 @@ impl Lfm3Family {
             return Ok(vec![crate::media::MediaRows::Codes(self.output_codes(part)?)]);
         }
         if part.kind == MediaKind::Video {
+            if let Some(video) = self.ephemeral_videos.get(&part.id) {
+                return Ok(self.windowed_video_rows(&video));
+            }
             let video = self.video(&part.id, &part_param(part))?;
             return Ok(self.video_rows(&video));
         }
@@ -1232,13 +1256,7 @@ impl Lfm3Family {
                 continue;
             }
             if !made.contains_key(span.id.as_str()) {
-                if let Some(video) = self
-                    .ephemeral_videos
-                    .lock()
-                    .expect("the ephemeral video lock")
-                    .get(span.id.as_str())
-                    .cloned()
-                {
+                if let Some(video) = self.ephemeral_videos.get(span.id.as_str()) {
                     made.insert(span.id.as_str(), self.windowed_video_rows(&video));
                 } else {
                     let video = self.video(&span.id, &format!("the object {}", span.id))?;
@@ -1337,5 +1355,20 @@ mod tests {
             }
             other => panic!("a clip too long is a client error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn overlapping_ephemeral_media_guards_keep_entries_until_last_drop() {
+        let map: EphemeralMap<u32> = EphemeralMap::default();
+        let id = "blake3:shared".to_string();
+        map.insert(id.clone(), Arc::new(7));
+        map.insert(id.clone(), Arc::new(7));
+        assert_eq!(map.get(&id).as_deref(), Some(&7));
+        assert!(map.remove(&id));
+        // One holder remains, so the entry must stay readable until the second drop.
+        assert_eq!(map.get(&id).as_deref(), Some(&7));
+        assert!(map.remove(&id));
+        assert!(map.get(&id).is_none());
+        assert!(!map.remove(&id));
     }
 }
