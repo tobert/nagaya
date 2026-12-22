@@ -1,4 +1,4 @@
-//! Integration tests for `POST /nagaya/v1/analysis/summarize` (spec 11.20, Proposed).
+//! Integration tests for `POST /nagaya/v1/analysis/summarize` (spec 11.20).
 //!
 //! Covers single-pass `brief`/`bullets`, `keep_record` retention, `shape: "sections"` via in-memory `describe`
 //! specs and non-`describe` fallback, `loop: true` resolution (`{6, 10, 2}`) and refusal, UTF-8 text objects,
@@ -144,17 +144,20 @@ struct FakeOmni {
     speaking: bool,
     tokens_and_rows: bool,
     cite_oracle: bool,
+    audio_delay_ms: u64,
     slot_tokens: HashMap<SlotId, Vec<u32>>,
     codec_frames: HashMap<SlotId, usize>,
 }
 
 impl FakeOmni {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         rec: SharedRec,
         loop24: bool,
         speaking: bool,
         tokens_and_rows: bool,
         cite_oracle: bool,
+        audio_delay_ms: u64,
         slots: u32,
         vocab: usize,
     ) -> Self {
@@ -171,6 +174,7 @@ impl FakeOmni {
             speaking,
             tokens_and_rows,
             cite_oracle,
+            audio_delay_ms,
             slot_tokens: HashMap::new(),
             codec_frames: HashMap::new(),
         }
@@ -309,6 +313,9 @@ impl SpeechFrames for FakeOmni {
 
     fn frame(&mut self, slot: SlotId, draw: &FrameDraw<'_>, logits: bool) -> Result<FrameOut, PassError> {
         self.rec.lock().unwrap().frame_calls += 1;
+        if self.audio_delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(self.audio_delay_ms));
+        }
         let end = draw.frame >= 2;
         let codes = if end {
             vec![END_CODE; CODEBOOKS]
@@ -367,6 +374,7 @@ struct FakeOmniFactory {
     speaking: bool,
     tokens_and_rows: bool,
     cite_oracle: bool,
+    audio_delay_ms: u64,
     slots: u32,
     vocab: usize,
 }
@@ -379,6 +387,7 @@ impl Factory for FakeOmniFactory {
             self.speaking,
             self.tokens_and_rows,
             self.cite_oracle,
+            self.audio_delay_ms,
             self.slots,
             self.vocab,
         )
@@ -392,6 +401,7 @@ impl Factory for FakeOmniFactory {
             self.speaking,
             self.tokens_and_rows,
             self.cite_oracle,
+            self.audio_delay_ms,
             self.slots,
             self.vocab,
         )))
@@ -579,6 +589,31 @@ fn start_rig_inner(
     describes: bool,
     slots: u32,
 ) -> AppRig {
+    start_rig_with_delay(
+        family,
+        loop24,
+        speaking,
+        tokens_and_rows,
+        cite_oracle,
+        0,
+        context_tokens,
+        describes,
+        slots,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_rig_with_delay(
+    family: Arc<dyn Family>,
+    loop24: bool,
+    speaking: bool,
+    tokens_and_rows: bool,
+    cite_oracle: bool,
+    audio_delay_ms: u64,
+    context_tokens: usize,
+    describes: bool,
+    slots: u32,
+) -> AppRig {
     let rec: SharedRec = Arc::default();
     let dir = tempfile::tempdir().unwrap();
     let mut registry = Registry::new();
@@ -590,6 +625,7 @@ fn start_rig_inner(
             speaking,
             tokens_and_rows,
             cite_oracle,
+            audio_delay_ms,
             slots,
             vocab: gogi_toy::VOCAB,
         }),
@@ -1054,9 +1090,10 @@ async fn audio_out_seals_wav_even_with_loop_true_and_refuses_text_only_model() {
     assert_eq!(st_err, StatusCode::BAD_REQUEST, "{err_body}");
     assert_eq!(err_body["error"]["param"], "audio_out");
 
-    // Expired timeout_ms must stop audio_out synthesis through speak_with_deadline.
+    // Speech-phase timeout: text completes, speech frame runs and exceeds deadline -> 504 with no sealed WAV.
+    let slow_rig = start_rig_with_delay(Arc::new(ToyFamily::new()), true, true, false, false, 40, 4096, false, 4);
     let (st_to, b_to) = send_json(
-        &rig.app,
+        &slow_rig.app,
         "POST",
         "/nagaya/v1/analysis/summarize",
         Some(json!({
@@ -1064,11 +1101,20 @@ async fn audio_out_seals_wav_even_with_loop_true_and_refuses_text_only_model() {
             "inputs": [{"type": "text", "text": "voice briefing"}],
             "audio_out": true,
             "max_tokens": 16,
-            "timeout_ms": 0
+            "timeout_ms": 20
         })),
     )
     .await;
     assert_eq!(st_to, StatusCode::GATEWAY_TIMEOUT, "{b_to}");
+    assert!(
+        slow_rig.rec.lock().unwrap().frame_calls >= 1,
+        "timeout test must actually reach speech frame synthesis"
+    );
+    assert_eq!(
+        walk_files(&slow_rig._dir.path().join("objects")),
+        0,
+        "timed-out audio_out must seal no WAV file"
+    );
 }
 
 #[test]
@@ -1160,6 +1206,7 @@ async fn real_lfm3_family_multi_window_wav_writes_no_temp_objects() {
             speaking: true,
             tokens_and_rows: true,
             cite_oracle: false,
+            audio_delay_ms: 0,
             slots: 4,
             vocab,
         }),
@@ -1430,6 +1477,28 @@ async fn cite_attributes_claims_ranks_sources_flags_ungrounded_and_persists_noth
     assert!(mr_body["usage"]["chunks"].as_u64().unwrap() >= 2, "{mr_body}");
     assert!(mr_body["claims"].is_array(), "{mr_body}");
     assert!(mr_body.get("record_id").is_none(), "{mr_body}");
+
+    // Empty text input with cite: true must still emit extracted claims flagged grounded: false.
+    let (st_empty, empty_body) = send_json(
+        &rig.app,
+        "POST",
+        "/nagaya/v1/analysis/summarize",
+        Some(json!({
+            "model": "lfm3-test",
+            "inputs": [{"type": "text", "text": ""}],
+            "shape": "sections",
+            "cite": true,
+            "keep_record": false
+        })),
+    )
+    .await;
+    assert_eq!(st_empty, StatusCode::OK, "{empty_body}");
+    let empty_claims = empty_body["claims"].as_array().expect("claims array present");
+    assert_eq!(empty_claims.len(), 4, "{empty_body}");
+    for c in empty_claims {
+        assert_eq!(c["grounded"], false, "{c}");
+        assert_eq!(c["sources"].as_array().unwrap().len(), 0, "{c}");
+    }
 }
 
 fn walk_files(dir: &std::path::Path) -> usize {

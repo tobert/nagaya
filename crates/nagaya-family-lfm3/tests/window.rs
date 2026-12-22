@@ -286,3 +286,108 @@ fn long_video_soundtrack_splits_into_multiple_encoder_safe_windows() {
     }
     assert!(total_runs >= got.pairs.len());
 }
+
+#[test]
+fn split_windowed_video_keeps_short_and_bounds_long_and_single_pair_videos() {
+    use nagaya_family_lfm3::media::window::{DEFAULT_MAX_VIDEO_WINDOW_POSITIONS, split_windowed_video};
+
+    // Short single-window video stays intact as 1 VideoWindow.
+    let frames = vec![solid_frame(32, 32, 64); 4];
+    let indices = vec![0, 2, 4, 6];
+    let sound = vec![0.05f32; 4 * audio::RATE as usize];
+    let short = window_video_decoded(&frames, &indices, 8, 2.0, Some(&sound)).unwrap();
+    let short_total = short.total_positions();
+    let short_windows = split_windowed_video(short.clone(), 4.0, DEFAULT_MAX_VIDEO_WINDOW_POSITIONS);
+    assert_eq!(short_windows.len(), 1);
+    assert_eq!(short_windows[0].video, short);
+    assert_eq!(short_windows[0].video.total_positions(), short_total);
+
+    // 30-minute synthetic video: 192 pairs * 64 visual positions (12,288) + 22,500 audio positions (34,788 > 32,768).
+    let num_pairs = 192usize;
+    let fake_pair = nagaya_family_lfm3::media::ImageRows {
+        grid: [1, 16, 16],
+        values: Vec::new(),
+    };
+    assert_eq!(fake_pair.positions(), 64);
+    let long_clip = Arc::new(audio::AudioRows {
+        frames: 8 * 120,
+        values: Vec::new(),
+    });
+    let mut times = Vec::with_capacity(num_pairs);
+    let mut pairs = Vec::with_capacity(num_pairs);
+    let mut pair_audio = Vec::with_capacity(num_pairs);
+    for k in 0..num_pairs {
+        let sec = k as f64 * (1_800.0 / num_pairs as f64);
+        times.push(video::time_text(sec));
+        pairs.push(fake_pair.clone());
+        let audio_count = if k + 1 == num_pairs {
+            22_500 - 117 * (num_pairs - 1)
+        } else {
+            117
+        };
+        pair_audio.push(vec![video::AudioRun {
+            clip: Arc::clone(&long_clip),
+            start: 0,
+            count: audio_count,
+        }]);
+    }
+    let long_video = nagaya_family_lfm3::media::window::WindowedVideo {
+        times,
+        pairs,
+        pair_audio,
+        audio_windows: 12,
+    };
+    let expected_audio: usize = 22_500;
+    let slices = split_windowed_video(long_video, 1_800.0, DEFAULT_MAX_VIDEO_WINDOW_POSITIONS);
+    assert!(slices.len() >= 5, "expected >= 5 slices, got {}", slices.len());
+    let mut seen_audio = 0usize;
+    let mut prev_start = 0.0f64;
+    for s in &slices {
+        let pos = s.video.total_positions();
+        assert!(
+            pos <= DEFAULT_MAX_VIDEO_WINDOW_POSITIONS,
+            "slice exceeded cap: {pos} > {DEFAULT_MAX_VIDEO_WINDOW_POSITIONS}"
+        );
+        assert!(s.start_s >= prev_start && s.end_s >= s.start_s);
+        prev_start = s.start_s;
+        for runs in &s.video.pair_audio {
+            for r in runs {
+                seen_audio += r.count;
+            }
+        }
+    }
+    assert_eq!(seen_audio, expected_audio);
+    assert_eq!(slices.first().unwrap().start_s, 0.0);
+    assert!((slices.last().unwrap().end_s - 1_800.0).abs() < 1e-6);
+
+    // Single-pair video carrying 11 audio runs of 2,048 positions each (22,528 > 8,192).
+    let big_clip = Arc::new(audio::AudioRows {
+        frames: 8 * 2_048,
+        values: Vec::new(),
+    });
+    let runs: Vec<video::AudioRun> = (0..11)
+        .map(|_| video::AudioRun {
+            clip: Arc::clone(&big_clip),
+            start: 0,
+            count: 2_048,
+        })
+        .collect();
+    let single_pair = nagaya_family_lfm3::media::window::WindowedVideo {
+        times: vec![video::time_text(0.0)],
+        pairs: vec![fake_pair],
+        pair_audio: vec![runs],
+        audio_windows: 11,
+    };
+    let single_slices = split_windowed_video(single_pair, 1_800.0, DEFAULT_MAX_VIDEO_WINDOW_POSITIONS);
+    assert!(single_slices.len() >= 3);
+    let mut single_audio = 0usize;
+    for s in &single_slices {
+        assert!(s.video.total_positions() <= DEFAULT_MAX_VIDEO_WINDOW_POSITIONS);
+        for pr in &s.video.pair_audio {
+            for r in pr {
+                single_audio += r.count;
+            }
+        }
+    }
+    assert_eq!(single_audio, 11 * 2_048);
+}

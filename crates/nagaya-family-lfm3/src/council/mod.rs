@@ -169,7 +169,8 @@ pub struct Lfm3Family {
     /// multi-question decisions, and forks over the same clip decode WAV and compute mel once.
     audios: std::sync::Mutex<Vec<(String, Arc<crate::media::AudioRows>)>>,
     /// In-memory audio windows active for the lifetime of an [`EphemeralMediaGuard`] (spec 11.20).
-    ephemeral_audios: EphemeralMap<crate::media::AudioRows>,
+    /// Each entry stores `(rows, resampled)` so `recipe_mime` keeps the resampler version without rereading the store.
+    ephemeral_audios: EphemeralMap<(Arc<crate::media::AudioRows>, bool)>,
     /// In-memory windowed videos active for the lifetime of an [`EphemeralMediaGuard`] (spec 11.20).
     ephemeral_videos: EphemeralMap<crate::media::window::WindowedVideo>,
 }
@@ -187,9 +188,8 @@ impl<T> EphemeralMap<T> {
     fn insert(&self, id: String, value: Arc<T>) {
         let mut map = self.0.lock().expect("the ephemeral media lock");
         match map.get_mut(&id) {
-            Some((count, existing)) => {
+            Some((count, _existing)) => {
                 *count += 1;
-                *existing = value;
             }
             None => {
                 map.insert(id, (1, value));
@@ -231,8 +231,10 @@ pub struct EphemeralMediaGuard<'a> {
 
 impl<'a> EphemeralMediaGuard<'a> {
     /// Register prepared audio window rows under `id` for the lifetime of this guard.
-    pub fn insert_audio(&mut self, id: String, rows: Arc<crate::media::AudioRows>) {
-        self.family.ephemeral_audios.insert(id.clone(), rows);
+    pub fn insert_audio(&mut self, id: String, rows: Arc<crate::media::AudioRows>, resampled: bool) {
+        self.family
+            .ephemeral_audios
+            .insert(id.clone(), Arc::new((rows, resampled)));
         self.audios.push(id);
     }
 
@@ -682,11 +684,19 @@ impl Lfm3Family {
         }
         // A WAV that the resampler made names the resampler too, as a video names its decoder.
         #[cfg(feature = "video")]
-        if part.kind == MediaKind::Audio
-            && let Ok(bytes) = self.part_bytes(part)
-            && crate::media::audio::read_wav(&bytes).is_err()
-        {
-            return format!("{};{}", part.mime, crate::media::decode::resampler_version());
+        if part.kind == MediaKind::Audio {
+            if let Some(entry) = self.ephemeral_audios.get(&part.id) {
+                return if entry.1 {
+                    format!("{};{}", part.mime, crate::media::decode::resampler_version())
+                } else {
+                    part.mime.clone()
+                };
+            }
+            if let Ok(bytes) = self.part_bytes(part)
+                && crate::media::audio::read_wav(&bytes).is_err()
+            {
+                return format!("{};{}", part.mime, crate::media::decode::resampler_version());
+            }
         }
         part.mime.clone()
     }
@@ -727,8 +737,8 @@ impl Lfm3Family {
     /// The prepared audio rows of the object `id`, from the ephemeral map, the family's LRU cache, or from a decode
     /// and mel extraction. `param` names the part in an error.
     fn audio(&self, id: &str, param: &str) -> Result<Arc<crate::media::AudioRows>, FamilyError> {
-        if let Some(audio) = self.ephemeral_audios.get(id) {
-            return Ok(audio);
+        if let Some(entry) = self.ephemeral_audios.get(id) {
+            return Ok(Arc::clone(&entry.0));
         }
         {
             let mut kept = self.audios.lock().expect("the audio lock");
@@ -1362,7 +1372,8 @@ mod tests {
         let map: EphemeralMap<u32> = EphemeralMap::default();
         let id = "blake3:shared".to_string();
         map.insert(id.clone(), Arc::new(7));
-        map.insert(id.clone(), Arc::new(7));
+        // A second registration under the same id must keep the original Arc immutable.
+        map.insert(id.clone(), Arc::new(99));
         assert_eq!(map.get(&id).as_deref(), Some(&7));
         assert!(map.remove(&id));
         // One holder remains, so the entry must stay readable until the second drop.

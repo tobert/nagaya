@@ -155,26 +155,30 @@ fn prepare_media_bytes(
     bytes: &[u8],
     window_s: Option<f64>,
     beats: Option<&[f64]>,
+    max_video_window_positions: usize,
     guard: &mut Option<nagaya_family_lfm3::EphemeralMediaGuard<'_>>,
+    guarded_set: &mut BTreeSet<(String, String)>,
     ephemeral_set: &mut BTreeSet<(String, String)>,
     ffmpeg_versions: &mut Vec<String>,
     windows_count: &mut usize,
     out: &mut Vec<PreparedItem>,
 ) -> Result<(), ServiceError> {
     #[cfg(not(feature = "video"))]
-    let _ = ffmpeg_versions;
+    let _ = (ffmpeg_versions, max_video_window_positions);
     let param = format!("inputs[{input_index}]");
     if mime == "audio/wav" {
         if let Some(g) = guard.as_mut() {
             let (windows, resampled) = window_wav(bytes, window_s, beats).map_err(|err| {
                 ServiceError::Invalid(Invalid::param(param.clone(), format!("nothing ran: {param} {err}")))
             })?;
+            #[cfg_attr(not(feature = "video"), allow(unused_mut))]
+            let mut local_versions = Vec::new();
             #[cfg(feature = "video")]
             if resampled {
-                record_version(ffmpeg_versions, nagaya_family_lfm3::media::decode::resampler_version());
+                let ver = nagaya_family_lfm3::media::decode::resampler_version();
+                record_version(ffmpeg_versions, ver.clone());
+                local_versions.push(ver);
             }
-            #[cfg(not(feature = "video"))]
-            let _ = resampled;
             *windows_count += windows.len();
             let single = windows.len() == 1;
             for w in windows {
@@ -186,12 +190,13 @@ fn prepare_media_bytes(
                         id,
                         w.start_sample as u64,
                         w.end_sample as u64,
-                        ffmpeg_versions,
+                        &local_versions,
                     );
                     ephemeral_set.insert((eid.clone(), "audio/wav".to_owned()));
                     eid
                 };
-                g.insert_audio(win_id.clone(), Arc::new(w.rows));
+                guarded_set.insert((win_id.clone(), "audio/wav".to_owned()));
+                g.insert_audio(win_id.clone(), Arc::new(w.rows), resampled);
                 out.push(PreparedItem::Media {
                     input_index,
                     label: label.clone(),
@@ -231,35 +236,43 @@ fn prepare_media_bytes(
     if matches!(mime, "video/mp4" | "video/webm") {
         #[cfg(feature = "video")]
         if let Some(g) = guard.as_mut() {
-            record_version(ffmpeg_versions, nagaya_family_lfm3::media::decode::versions());
-            let windowed = nagaya_family_lfm3::media::window::window_video(bytes).map_err(|err| {
-                ServiceError::Invalid(Invalid::param(param.clone(), format!("nothing ran: {param} {err}")))
-            })?;
-            *windows_count += windowed.audio_windows.max(1);
-            let vid_id = if windowed.audio_windows <= 1 {
-                id.to_owned()
-            } else {
-                let eid = ephemeral_id(
-                    "nagaya summarize video window v2",
-                    id,
-                    windowed.pairs.len() as u64,
-                    windowed.audio_windows as u64,
-                    ffmpeg_versions,
-                );
-                ephemeral_set.insert((eid.clone(), mime.to_owned()));
-                eid
-            };
-            g.insert_video(vid_id.clone(), Arc::new(windowed));
-            out.push(PreparedItem::Media {
-                input_index,
-                label,
-                start_s: None,
-                end_s: None,
-                prefix: None,
-                id: vid_id,
-                source_id: id.to_owned(),
-                mime: mime.to_owned(),
-            });
+            let ver = nagaya_family_lfm3::media::decode::versions();
+            record_version(ffmpeg_versions, ver.clone());
+            let local_versions = [ver];
+            let slices = nagaya_family_lfm3::media::window::window_video_with_limit(bytes, max_video_window_positions)
+                .map_err(|err| {
+                    ServiceError::Invalid(Invalid::param(param.clone(), format!("nothing ran: {param} {err}")))
+                })?;
+            let total_slices = slices.len();
+            *windows_count += total_slices.max(1);
+            let single = total_slices == 1;
+            for (slice_idx, vw) in slices.into_iter().enumerate() {
+                let vid_id = if single {
+                    id.to_owned()
+                } else {
+                    let eid = ephemeral_id(
+                        "nagaya summarize video window v2",
+                        id,
+                        slice_idx as u64,
+                        total_slices as u64,
+                        &local_versions,
+                    );
+                    ephemeral_set.insert((eid.clone(), mime.to_owned()));
+                    eid
+                };
+                guarded_set.insert((vid_id.clone(), mime.to_owned()));
+                g.insert_video(vid_id.clone(), Arc::new(vw.video));
+                out.push(PreparedItem::Media {
+                    input_index,
+                    label: label.clone(),
+                    start_s: Some(vw.start_s),
+                    end_s: Some(vw.end_s),
+                    prefix: Some(vw.prefix),
+                    id: vid_id,
+                    source_id: id.to_owned(),
+                    mime: mime.to_owned(),
+                });
+            }
             return Ok(());
         }
         *windows_count += 1;
@@ -522,6 +535,7 @@ fn run_describe_sections(
     items: &[PreparedItem],
     instruction: &str,
     validated: &ValidatedSummarize,
+    guarded_set: &BTreeSet<(String, String)>,
     ephemeral_set: &BTreeSet<(String, String)>,
     deadline: Instant,
     keep_record: bool,
@@ -545,7 +559,7 @@ fn run_describe_sections(
 
     let resp = served
         .service
-        .decide_summarize(&spec_id, &spec_value, &decision_req, ephemeral_set, deadline, false)?;
+        .decide_summarize(&spec_id, &spec_value, &decision_req, guarded_set, deadline, false)?;
 
     let mut overview = String::new();
     let mut key_points = String::new();
@@ -735,6 +749,7 @@ fn run_final_pass(
     instruction: &str,
     focus: Option<&str>,
     validated: &ValidatedSummarize,
+    guarded_set: &BTreeSet<(String, String)>,
     ephemeral_set: &BTreeSet<(String, String)>,
     deadline: Instant,
     keep_record: bool,
@@ -754,6 +769,7 @@ fn run_final_pass(
                 items,
                 &case,
                 validated,
+                guarded_set,
                 ephemeral_set,
                 deadline,
                 keep_record,
@@ -769,10 +785,9 @@ fn run_final_pass(
         validated.priority,
     )?;
     let sanitize_record = keep_record && has_ephemeral(items, ephemeral_set);
-    let done =
-        served
-            .service
-            .generate_summarize(&req, ephemeral_set, Some(deadline), keep_record && !sanitize_record)?;
+    let done = served
+        .service
+        .generate_summarize(&req, guarded_set, Some(deadline), keep_record && !sanitize_record)?;
     let (summary, sections) = if validated.shape == SummarizeShape::Sections {
         let parsed = parse_sections_markdown(&done.content);
         (render_sections(&parsed), Some(parsed))
@@ -910,7 +925,15 @@ fn run_cite_claims(
     }
     let (source_spans, source_contexts) = build_cite_sources(served, original_items, validated.resolved_loop)?;
     if source_spans.is_empty() {
-        return Ok((Vec::new(), 0, 0));
+        let ungrounded = claim_texts
+            .into_iter()
+            .map(|text| Claim {
+                text,
+                grounded: false,
+                sources: Vec::new(),
+            })
+            .collect();
+        return Ok((ungrounded, 0, 0));
     }
     let empty_ctx = build_context(&[], None, validated.resolved_loop, true)?;
     let mut all_contexts = Vec::with_capacity(1 + source_contexts.len());
@@ -1010,11 +1033,19 @@ pub fn run(
         .as_any()
         .and_then(|any| any.downcast_ref::<Lfm3Family>());
     let mut guard = lfm3.map(Lfm3Family::ephemeral_media);
+    let mut guarded_set = BTreeSet::new();
     let mut ephemeral_set = BTreeSet::new();
     let mut rendition_inputs = Vec::with_capacity(req.inputs.len());
     let mut ffmpeg_versions: Vec<String> = Vec::new();
     let mut windows_count = 0usize;
     let mut prepared_items = Vec::new();
+    let cfg = served.service.config();
+    let max_video_window_positions = chunk_budget(cfg.context_tokens)
+        .saturating_sub(CHUNK_PROMPT_OVERHEAD)
+        .clamp(
+            nagaya_family_lfm3::media::window::MIN_VIDEO_WINDOW_POSITIONS,
+            nagaya_family_lfm3::media::window::DEFAULT_MAX_VIDEO_WINDOW_POSITIONS,
+        );
 
     for (i, input) in req.inputs.iter().enumerate() {
         match input {
@@ -1046,7 +1077,9 @@ pub fn run(
                         &bytes,
                         req.window_s,
                         req.beats.as_deref(),
+                        max_video_window_positions,
                         &mut guard,
+                        &mut guarded_set,
                         &mut ephemeral_set,
                         &mut ffmpeg_versions,
                         &mut windows_count,
@@ -1096,7 +1129,9 @@ pub fn run(
                                     &bytes,
                                     req.window_s,
                                     req.beats.as_deref(),
+                                    max_video_window_positions,
                                     &mut guard,
+                                    &mut guarded_set,
                                     &mut ephemeral_set,
                                     &mut ffmpeg_versions,
                                     &mut windows_count,
@@ -1131,6 +1166,10 @@ pub fn run(
         cite: req.cite,
         audio_out: req.audio_out,
         ffmpeg_versions: &ffmpeg_refs,
+        context_tokens: cfg.context_tokens as u64,
+        decision_context_tokens: cfg.decision_context_tokens as u64,
+        text_tokens: cfg.spec_rules.text_tokens as u64,
+        questions_per_spec: cfg.spec_rules.questions_per_spec as u64,
     });
 
     let final_instruction = summarize_instruction(validated.shape, req.focus.as_deref());
@@ -1190,7 +1229,7 @@ pub fn run(
                         .iter()
                         .map(|chunk| {
                             let map_instruction = &map_instruction;
-                            let ephemeral_set = &ephemeral_set;
+                            let guarded_set = &guarded_set;
                             scope.spawn(move || {
                                 let ctx =
                                     build_context(&chunk.items, Some(map_instruction), validated.resolved_loop, false)?;
@@ -1201,12 +1240,10 @@ pub fn run(
                                     validated.class,
                                     validated.priority,
                                 )?;
-                                let done = served.service.generate_summarize(
-                                    &gen_req,
-                                    ephemeral_set,
-                                    Some(deadline),
-                                    false,
-                                )?;
+                                let done =
+                                    served
+                                        .service
+                                        .generate_summarize(&gen_req, guarded_set, Some(deadline), false)?;
                                 let header =
                                     format_digest_header(chunk.index, &chunk.inputs, chunk.start_s, chunk.end_s);
                                 Ok((
@@ -1258,6 +1295,7 @@ pub fn run(
         &final_instruction,
         req.focus.as_deref(),
         &validated,
+        &guarded_set,
         &ephemeral_set,
         deadline,
         req.keep_record,
@@ -1273,7 +1311,7 @@ pub fn run(
             &summary,
             sections.as_ref(),
             &validated,
-            &ephemeral_set,
+            &guarded_set,
             deadline,
         )?;
         prompt_tokens += cite_p;

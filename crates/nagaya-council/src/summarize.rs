@@ -164,10 +164,15 @@ fn section_heading_match(line: &str) -> Option<&'static str> {
     if !trimmed.starts_with('#') {
         return None;
     }
-    let title = trimmed
-        .trim_start_matches('#')
+    let after_hashes = trimmed.trim_start_matches('#');
+    if after_hashes.is_empty() || !after_hashes.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let title = after_hashes
         .trim()
         .trim_end_matches(':')
+        .trim()
+        .trim_end_matches('#')
         .trim()
         .to_ascii_lowercase();
     match title.as_str() {
@@ -203,13 +208,35 @@ pub fn render_sections(sections: &SummarizeSections) -> String {
     )
 }
 
-/// Parse Markdown with the four summarize headings into [`SummarizeSections`], stripping duplicate leading headings.
+fn fence_marker(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_start();
+    let mut chars = trimmed.chars();
+    let ch = chars.next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let len = trimmed.chars().take_while(|&c| c == ch).count();
+    (len >= 3).then_some((ch, len))
+}
+
+/// Parse Markdown with the four summarize headings into [`SummarizeSections`], stripping duplicate leading headings
+/// and ignoring heading-like lines inside fenced code blocks.
 pub fn parse_sections_markdown(text: &str) -> SummarizeSections {
     let mut current = 0usize;
     let mut buckets = [String::new(), String::new(), String::new(), String::new()];
     let mut saw_heading = false;
+    let mut active_fence: Option<(char, usize)> = None;
     for line in text.lines() {
-        if let Some(key) = section_heading_match(line) {
+        if let Some((open_ch, open_len)) = active_fence {
+            if let Some((ch, len)) = fence_marker(line)
+                && ch == open_ch
+                && len >= open_len
+            {
+                active_fence = None;
+            }
+        } else if let Some(marker) = fence_marker(line) {
+            active_fence = Some(marker);
+        } else if let Some(key) = section_heading_match(line) {
             current = match key {
                 "overview" => 0,
                 "key_points" => 1,
@@ -796,6 +823,10 @@ pub struct RenditionSpec<'a> {
     pub cite: bool,
     pub audio_out: bool,
     pub ffmpeg_versions: &'a [&'a str],
+    pub context_tokens: u64,
+    pub decision_context_tokens: u64,
+    pub text_tokens: u64,
+    pub questions_per_spec: u64,
 }
 
 fn put_bytes(hasher: &mut blake3::Hasher, bytes: &[u8]) {
@@ -1104,5 +1135,9 @@ pub fn derive_rendition_id(spec: &RenditionSpec<'_>) -> String {
     for ver in spec.ffmpeg_versions {
         put_str(&mut hasher, ver);
     }
+    hasher.update(&spec.context_tokens.to_le_bytes());
+    hasher.update(&spec.decision_context_tokens.to_le_bytes());
+    hasher.update(&spec.text_tokens.to_le_bytes());
+    hasher.update(&spec.questions_per_spec.to_le_bytes());
     format!("blake3:{}", hasher.finalize().to_hex())
 }

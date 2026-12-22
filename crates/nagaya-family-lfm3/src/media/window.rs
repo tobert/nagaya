@@ -41,6 +41,12 @@ pub struct AudioWindow {
     pub rows: AudioRows,
 }
 
+/// Default position cap per video window slice so long videos fit comfortably inside Map-Reduce chunks.
+pub const DEFAULT_MAX_VIDEO_WINDOW_POSITIONS: usize = 8_192;
+
+/// Minimum allowed cap per video window slice (fits one 2,048-position frame pair plus one 2,048-position audio run).
+pub const MIN_VIDEO_WINDOW_POSITIONS: usize = 4_096;
+
 /// Prepared video frame pairs and windowed soundtrack runs aligned to `<t seconds>` pair markers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowedVideo {
@@ -48,6 +54,27 @@ pub struct WindowedVideo {
     pub pairs: Vec<ImageRows>,
     pub pair_audio: Vec<Vec<video::AudioRun>>,
     pub audio_windows: usize,
+}
+
+impl WindowedVideo {
+    /// Total multimodal positions (visual pairs plus soundtrack runs) carried by this video slice.
+    pub fn total_positions(&self) -> usize {
+        self.pairs
+            .iter()
+            .zip(&self.pair_audio)
+            .map(|(pair, runs)| pair.positions() + runs.iter().map(|r| r.count).sum::<usize>())
+            .sum()
+    }
+}
+
+/// One bounded, time-tagged video slice ready for Map-Reduce summarization and citation attribution.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoWindow {
+    pub start_s: f64,
+    pub end_s: f64,
+    /// Span prefix formatted as `[mm:ss.t–mm:ss.t]` (en-dash).
+    pub prefix: String,
+    pub video: WindowedVideo,
 }
 
 /// Why audio or video windowing refused an input.
@@ -404,6 +431,175 @@ pub fn window_video_decoded(
     })
 }
 
+fn parse_time_text(label: &str) -> f64 {
+    label
+        .trim()
+        .trim_start_matches('<')
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0)
+}
+
+fn push_video_window(
+    out: &mut Vec<VideoWindow>,
+    start_s: f64,
+    end_s: f64,
+    times: Vec<String>,
+    pairs: Vec<ImageRows>,
+    pair_audio: Vec<Vec<video::AudioRun>>,
+) {
+    let audio_windows = usize::from(pair_audio.iter().any(|runs| !runs.is_empty()));
+    let end_s = end_s.max(start_s);
+    out.push(VideoWindow {
+        start_s,
+        end_s,
+        prefix: format_span_prefix(start_s, end_s),
+        video: WindowedVideo {
+            times,
+            pairs,
+            pair_audio,
+            audio_windows,
+        },
+    });
+}
+
+/// Split a [`WindowedVideo`] into bounded [`VideoWindow`] slices whose [`WindowedVideo::total_positions`] stays
+/// `<= max_positions.max(MIN_VIDEO_WINDOW_POSITIONS)`.
+///
+/// Short single-window videos already within the position cap stay intact as one slice.
+pub fn split_windowed_video(windowed: WindowedVideo, duration_s: f64, max_positions: usize) -> Vec<VideoWindow> {
+    let cap = max_positions.max(MIN_VIDEO_WINDOW_POSITIONS);
+    let last_t = windowed.times.last().map_or(0.0, |t| parse_time_text(t));
+    let total_end_s = duration_s.max(last_t);
+    if windowed.audio_windows <= 1 && windowed.total_positions() <= cap {
+        return vec![VideoWindow {
+            start_s: 0.0,
+            end_s: total_end_s,
+            prefix: format_span_prefix(0.0, total_end_s),
+            video: windowed,
+        }];
+    }
+
+    let n = windowed.pairs.len();
+    let mut pair_starts = Vec::with_capacity(n);
+    for (k, time) in windowed.times.iter().enumerate() {
+        let parsed = if k == 0 { 0.0 } else { parse_time_text(time) };
+        let prev = pair_starts.last().copied().unwrap_or(0.0);
+        pair_starts.push(parsed.max(prev));
+    }
+
+    let mut out = Vec::new();
+    let mut cur_times = Vec::new();
+    let mut cur_pairs = Vec::new();
+    let mut cur_audio = Vec::new();
+    let mut cur_pos = 0usize;
+    let mut cur_start = 0.0f64;
+
+    let WindowedVideo {
+        times,
+        pairs,
+        pair_audio,
+        ..
+    } = windowed;
+
+    for (k, ((time, pair), runs)) in times
+        .into_iter()
+        .zip(pairs.into_iter())
+        .zip(pair_audio.into_iter())
+        .enumerate()
+    {
+        let p_start = pair_starts[k];
+        let p_end = if k + 1 < n {
+            pair_starts[k + 1].max(p_start)
+        } else {
+            total_end_s.max(p_start)
+        };
+        let vis_pos = pair.positions();
+        let audio_pos: usize = runs.iter().map(|r| r.count).sum();
+        let pair_total = vis_pos + audio_pos;
+
+        if pair_total <= cap {
+            if !cur_pairs.is_empty() && cur_pos + pair_total > cap {
+                push_video_window(
+                    &mut out,
+                    cur_start,
+                    p_start,
+                    std::mem::take(&mut cur_times),
+                    std::mem::take(&mut cur_pairs),
+                    std::mem::take(&mut cur_audio),
+                );
+                cur_pos = 0;
+            }
+            if cur_pairs.is_empty() {
+                cur_start = p_start;
+            }
+            cur_times.push(time);
+            cur_pairs.push(pair);
+            cur_audio.push(runs);
+            cur_pos += pair_total;
+            continue;
+        }
+
+        if !cur_pairs.is_empty() {
+            push_video_window(
+                &mut out,
+                cur_start,
+                p_start,
+                std::mem::take(&mut cur_times),
+                std::mem::take(&mut cur_pairs),
+                std::mem::take(&mut cur_audio),
+            );
+            cur_pos = 0;
+        }
+
+        // Split oversized single pair's audio runs across sub-slices repeating the pair frame.
+        let run_cap = cap.saturating_sub(vis_pos).max(1);
+        let mut sub_runs = Vec::new();
+        let mut sub_audio_pos = 0usize;
+        let mut elapsed_audio = 0usize;
+        let denom = audio_pos.max(1) as f64;
+        for run in runs {
+            let mut offset = 0usize;
+            while offset < run.count {
+                if !sub_runs.is_empty() && sub_audio_pos >= run_cap {
+                    let s0 = p_start + (p_end - p_start) * (elapsed_audio as f64 / denom);
+                    elapsed_audio += sub_audio_pos;
+                    let s1 = p_start + (p_end - p_start) * (elapsed_audio as f64 / denom);
+                    push_video_window(
+                        &mut out,
+                        s0,
+                        s1,
+                        vec![time.clone()],
+                        vec![pair.clone()],
+                        vec![std::mem::take(&mut sub_runs)],
+                    );
+                    sub_audio_pos = 0;
+                }
+                let room = run_cap.saturating_sub(sub_audio_pos).max(1);
+                let take = (run.count - offset).min(room);
+                sub_runs.push(video::AudioRun {
+                    clip: Arc::clone(&run.clip),
+                    start: run.start + offset,
+                    count: take,
+                });
+                sub_audio_pos += take;
+                offset += take;
+            }
+        }
+        if !sub_runs.is_empty() || audio_pos == 0 {
+            let s0 = p_start + (p_end - p_start) * (elapsed_audio as f64 / denom);
+            push_video_window(&mut out, s0, p_end, vec![time], vec![pair], vec![sub_runs]);
+        }
+    }
+
+    if !cur_pairs.is_empty() {
+        push_video_window(&mut out, cur_start, total_end_s, cur_times, cur_pairs, cur_audio);
+    }
+    out
+}
+
 /// Decode a video via `ffmpeg` and window its frame pairs and soundtrack.
 #[cfg(feature = "video")]
 pub fn window_video(bytes: &[u8]) -> Result<WindowedVideo, WindowError> {
@@ -415,4 +611,19 @@ pub fn window_video(bytes: &[u8]) -> Result<WindowedVideo, WindowError> {
         decoded.fps,
         decoded.sound.as_deref(),
     )
+}
+
+/// Decode a video via `ffmpeg` and split it into bounded [`VideoWindow`] slices.
+#[cfg(feature = "video")]
+pub fn window_video_with_limit(bytes: &[u8], max_positions: usize) -> Result<Vec<VideoWindow>, WindowError> {
+    let decoded = super::decode::decode(bytes)?;
+    let duration_s = decoded.total as f64 / decoded.fps;
+    let windowed = window_video_decoded(
+        &decoded.frames,
+        &decoded.indices,
+        decoded.total,
+        decoded.fps,
+        decoded.sound.as_deref(),
+    )?;
+    Ok(split_windowed_video(windowed, duration_s, max_positions))
 }

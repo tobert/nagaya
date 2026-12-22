@@ -466,6 +466,10 @@ fn derive_rendition_id_is_sensitive_to_every_field_and_normalizes_neg_zero() {
         cite: false,
         audio_out: false,
         ffmpeg_versions: &ff,
+        context_tokens: 32_768,
+        decision_context_tokens: 32_768,
+        text_tokens: 256,
+        questions_per_spec: 16,
     };
 
     assert_eq!(PROMPT_SCHEMA_VERSION, "v2");
@@ -584,6 +588,34 @@ fn derive_rendition_id_is_sensitive_to_every_field_and_normalizes_neg_zero() {
         id,
         derive_rendition_id(&RenditionSpec {
             ffmpeg_versions: &[],
+            ..base
+        })
+    );
+    assert_ne!(
+        id,
+        derive_rendition_id(&RenditionSpec {
+            context_tokens: 16_384,
+            ..base
+        })
+    );
+    assert_ne!(
+        id,
+        derive_rendition_id(&RenditionSpec {
+            decision_context_tokens: 4_096,
+            ..base
+        })
+    );
+    assert_ne!(
+        id,
+        derive_rendition_id(&RenditionSpec {
+            text_tokens: 512,
+            ..base
+        })
+    );
+    assert_ne!(
+        id,
+        derive_rendition_id(&RenditionSpec {
+            questions_per_spec: 8,
             ..base
         })
     );
@@ -840,4 +872,21 @@ fn section_cleaning_and_markdown_rendering_strip_doubled_headings() {
         rendered,
         "## Overview\nBody\n\n## Key Points\n- a\n\n## Timeline\n00:00 intro\n\n## Open Questions\nNone."
     );
+
+    // Closing ATX hashes and fenced code blocks containing heading-like lines.
+    assert_eq!(clean_section_body("overview", "## Overview ##\nBody"), "Body");
+    assert_eq!(clean_section_body("key_points", "### Key Points ###:\n- a"), "- a");
+    assert_eq!(clean_section_body("overview", "###\nBody"), "###\nBody");
+    let fenced = "## Overview ##\nIntro text.\n```\n## Timeline\nfake heading inside fence\n```\nAfter fence.\n## Key Points ###\n- real point\n## Timeline\n00:00 real\n## Open Questions\nNone.";
+    let parsed_fenced = parse_sections_markdown(fenced);
+    assert!(
+        parsed_fenced
+            .overview
+            .contains("## Timeline\nfake heading inside fence"),
+        "heading inside fenced code block must stay in overview: {:?}",
+        parsed_fenced
+    );
+    assert_eq!(parsed_fenced.key_points, "- real point");
+    assert_eq!(parsed_fenced.timeline, "00:00 real");
+    assert_eq!(parsed_fenced.open_questions, "None.");
 }
