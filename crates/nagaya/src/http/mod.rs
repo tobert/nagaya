@@ -23,6 +23,7 @@ pub mod replies;
 mod routes;
 pub mod speech_out;
 mod stream;
+mod summarize;
 pub mod voice;
 
 use std::net::SocketAddr;

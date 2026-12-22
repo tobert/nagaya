@@ -43,5 +43,6 @@ pub mod serving;
 pub mod signal;
 pub mod speech;
 pub mod state_feed;
+pub mod summarize;
 pub mod swap;
 pub mod telemetry;

@@ -1499,6 +1499,35 @@ impl Service {
         Ok(tokens)
     }
 
+    /// Sample a deterministic reply for summarize without writing to the context-record book unless `keep_record` is
+    /// true (spec 11.20). Media pairs listed in `ephemeral` bypass the object store lookup and are supplied in memory
+    /// by the family.
+    pub fn generate_summarize(
+        &self,
+        request: &GenerationRequest,
+        ephemeral: &std::collections::BTreeSet<(String, String)>,
+        deadline: Option<Instant>,
+        keep_record: bool,
+    ) -> Result<GenerationDone, ServiceError> {
+        let Prepared { mut then, parts, facts } = self.prepare_with_ephemeral(request, None, None, None, ephemeral)?;
+        if let Some(drafting) = self.drafting_for(&facts.settings, &parts) {
+            then.draft(drafting);
+        }
+        if keep_record {
+            self.hold_record(&request.context)?;
+        }
+        let schedule = Schedule::of(request.class, request.priority);
+        let _claim = self.claim(&parts.recipes);
+        let finished = self.run_context(|tx| parts.body(then, tx), schedule, deadline)?;
+        let note = finished.then.head_note();
+        let (mut done, _trace) = self.answer(finished, &facts);
+        if keep_record {
+            let note = note.filter(|_| done.head.is_some());
+            self.name_reply_with_head(&request.context, &mut done, note)?;
+        }
+        Ok(done)
+    }
+
     /// Check a generation request, render its context, and plan its job (spec 11.3c). The work of the job is a
     /// [`GenerateThen`]; the ensemble of `docs/lab.md` wraps it.
     pub(crate) fn prepare(
@@ -1508,8 +1537,21 @@ impl Service {
         tracing: Option<Tracing>,
         latent: Option<Latent>,
     ) -> Result<Prepared, ServiceError> {
+        let none = std::collections::BTreeSet::new();
+        self.prepare_with_ephemeral(request, events, tracing, latent, &none)
+    }
+
+    pub(crate) fn prepare_with_ephemeral(
+        &self,
+        request: &GenerationRequest,
+        events: Option<SyncSender<TokenEvent>>,
+        tracing: Option<Tracing>,
+        latent: Option<Latent>,
+        ephemeral: &std::collections::BTreeSet<(String, String)>,
+    ) -> Result<Prepared, ServiceError> {
         request.validate()?;
-        let read = self.check_objects(&gogi_proto::objects::objects_of(&request.context.messages))?;
+        let read =
+            self.check_objects_with_ephemeral(&gogi_proto::objects::objects_of(&request.context.messages), ephemeral)?;
         if let Some(output) = &request.output {
             return Err(Invalid::param(
                 "output.mime",
