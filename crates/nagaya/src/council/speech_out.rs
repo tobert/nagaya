@@ -244,6 +244,7 @@ pub(crate) struct SpeakThen {
     end: usize,
     settings: Settings,
     max_tokens: usize,
+    max_frames: Option<usize>,
     context_tokens: usize,
     parser: Option<Box<dyn ReplyParser>>,
     events: Option<SyncSender<TokenEvent>>,
@@ -417,6 +418,13 @@ impl SpeakThen {
         if self.audio_done && self.parser.is_none() {
             return Ok(self.end(None));
         }
+        if !self.audio_done && self.max_frames.is_some_and(|cap| self.frames >= cap) {
+            let tail = self.finish_parser(true);
+            if !tail.is_empty() {
+                tracing::debug!("a reply with audio cut at max_frames drops the parser tail {tail:?} from its events");
+            }
+            return Ok(self.close(Some(Finish::MaxTokens)));
+        }
         if self.prompt.len() + self.reply_positions() >= self.context_tokens {
             let tail = self.finish_parser(true);
             if !tail.is_empty() {
@@ -521,6 +529,15 @@ pub struct SpeechPlan {
     read: MediaRead,
     /// The mode of the reply.
     pub mode: SpeechMode,
+}
+
+impl SpeechPlan {
+    /// Bound the number of speech frames emitted by this plan, flushing the codec cleanly at the cap.
+    /// Plain `/council/v2/generations` leaves this unset (`None`, spec 11.11).
+    pub fn with_max_frames(mut self, max_frames: usize) -> Self {
+        self.then.max_frames = Some(max_frames.max(1));
+        self
+    }
 }
 
 impl Service {
@@ -653,6 +670,7 @@ impl Service {
             end,
             settings,
             max_tokens,
+            max_frames: None,
             context_tokens,
             parser: Some(parser),
             events: None,

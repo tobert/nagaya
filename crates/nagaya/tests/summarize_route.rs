@@ -145,6 +145,7 @@ struct FakeOmni {
     tokens_and_rows: bool,
     cite_oracle: bool,
     audio_delay_ms: u64,
+    max_speech_frames: usize,
     slot_tokens: HashMap<SlotId, Vec<u32>>,
     codec_frames: HashMap<SlotId, usize>,
 }
@@ -158,6 +159,7 @@ impl FakeOmni {
         tokens_and_rows: bool,
         cite_oracle: bool,
         audio_delay_ms: u64,
+        max_speech_frames: usize,
         slots: u32,
         vocab: usize,
     ) -> Self {
@@ -175,6 +177,7 @@ impl FakeOmni {
             tokens_and_rows,
             cite_oracle,
             audio_delay_ms,
+            max_speech_frames,
             slot_tokens: HashMap::new(),
             codec_frames: HashMap::new(),
         }
@@ -316,7 +319,7 @@ impl SpeechFrames for FakeOmni {
         if self.audio_delay_ms > 0 {
             std::thread::sleep(Duration::from_millis(self.audio_delay_ms));
         }
-        let end = draw.frame >= 2;
+        let end = draw.frame >= self.max_speech_frames as u64;
         let codes = if end {
             vec![END_CODE; CODEBOOKS]
         } else {
@@ -375,6 +378,7 @@ struct FakeOmniFactory {
     tokens_and_rows: bool,
     cite_oracle: bool,
     audio_delay_ms: u64,
+    max_speech_frames: usize,
     slots: u32,
     vocab: usize,
 }
@@ -388,6 +392,7 @@ impl Factory for FakeOmniFactory {
             self.tokens_and_rows,
             self.cite_oracle,
             self.audio_delay_ms,
+            self.max_speech_frames,
             self.slots,
             self.vocab,
         )
@@ -402,6 +407,7 @@ impl Factory for FakeOmniFactory {
             self.tokens_and_rows,
             self.cite_oracle,
             self.audio_delay_ms,
+            self.max_speech_frames,
             self.slots,
             self.vocab,
         )))
@@ -614,6 +620,33 @@ fn start_rig_with_delay(
     describes: bool,
     slots: u32,
 ) -> AppRig {
+    start_rig_with_speech(
+        family,
+        loop24,
+        speaking,
+        tokens_and_rows,
+        cite_oracle,
+        audio_delay_ms,
+        2,
+        context_tokens,
+        describes,
+        slots,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_rig_with_speech(
+    family: Arc<dyn Family>,
+    loop24: bool,
+    speaking: bool,
+    tokens_and_rows: bool,
+    cite_oracle: bool,
+    audio_delay_ms: u64,
+    max_speech_frames: usize,
+    context_tokens: usize,
+    describes: bool,
+    slots: u32,
+) -> AppRig {
     let rec: SharedRec = Arc::default();
     let dir = tempfile::tempdir().unwrap();
     let mut registry = Registry::new();
@@ -626,6 +659,7 @@ fn start_rig_with_delay(
             tokens_and_rows,
             cite_oracle,
             audio_delay_ms,
+            max_speech_frames,
             slots,
             vocab: gogi_toy::VOCAB,
         }),
@@ -1217,6 +1251,7 @@ async fn real_lfm3_family_multi_window_wav_writes_no_temp_objects() {
             tokens_and_rows: true,
             cite_oracle: false,
             audio_delay_ms: 0,
+            max_speech_frames: 2,
             slots: 4,
             vocab,
         }),
@@ -1640,6 +1675,60 @@ async fn cite_runs_unlooped_and_omits_trailing_newline_after_final_input() {
     assert!(
         !one_seg.contains("solo_body\n"),
         "expected no trailing newline after single input: {one_seg:?}"
+    );
+}
+
+#[tokio::test]
+async fn audio_out_caps_speech_frames_proportionally_without_affecting_generations() {
+    let rig = start_rig_with_speech(Arc::new(ToyFamily::new()), true, true, false, false, 0, 1_000, 4096, false, 4);
+    let (st, body) = send_json(
+        &rig.app,
+        "POST",
+        "/nagaya/v1/analysis/summarize",
+        Some(json!({
+            "model": "lfm3-test",
+            "inputs": [{"type": "text", "text": "short spoken summary"}],
+            "shape": "brief",
+            "audio_out": true,
+            "max_tokens": 3
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let frames = rig.rec.lock().unwrap().frame_calls;
+    assert_eq!(frames, 100, "short summary should cap at MIN_AUDIO_OUT_FRAMES=100, got {frames}");
+    let duration_s = body["audio"]["duration_s"].as_f64().expect("duration_s present");
+    assert!(
+        duration_s <= 8.5,
+        "expected capped duration <= 8.5s for 100 frames, got {duration_s}"
+    );
+    let audio_id = body["audio"]["id"].as_str().expect("audio.id present");
+    let (st_obj, wav_bytes, mime) = send_raw(&rig.app, "GET", &format!("/council/v2/objects/{audio_id}")).await;
+    assert_eq!(st_obj, StatusCode::OK);
+    assert_eq!(mime.as_deref(), Some("audio/wav"));
+    assert_eq!(&wav_bytes[0..4], b"RIFF");
+    assert_eq!(&wav_bytes[8..12], b"WAVE");
+
+    // Plain /council/v2/generations with speech mode remains uncapped (spec 11.11).
+    let gen_rig = start_rig_with_speech(Arc::new(ToyFamily::new()), true, true, false, false, 0, 150, 4096, false, 4);
+    let (st_gen, b_gen) = send_json(
+        &gen_rig.app,
+        "POST",
+        "/council/v2/generations",
+        Some(json!({
+            "model": "lfm3-test",
+            "context": {"thinking": false, "messages": [{"role": "user", "content": "hi"}]},
+            "max_tokens": 3,
+            "sample": {"temperature": 0.0, "seed": 0},
+            "output": {"mime": "audio/wav", "options": {"mode": "speech"}}
+        })),
+    )
+    .await;
+    assert_eq!(st_gen, StatusCode::OK, "{b_gen}");
+    assert_eq!(
+        gen_rig.rec.lock().unwrap().frame_calls,
+        151,
+        "generations speech mode must remain uncapped past 100 frames"
     );
 }
 

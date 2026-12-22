@@ -51,7 +51,29 @@ pub const MAX_CHUNK_TOKENS: usize = 16_384;
 pub const RENDITION_DERIVE_KEY: &str = "nagaya summarize rendition v1";
 
 /// Prompt schema version folded into `rendition_id`.
-pub const PROMPT_SCHEMA_VERSION: &str = "v3";
+pub const PROMPT_SCHEMA_VERSION: &str = "v4";
+
+/// Minimum speech-frame cap for `audio_out: true` briefings (100 frames = 8.0 s at 12.5 fps).
+pub const MIN_AUDIO_OUT_FRAMES: usize = 100;
+
+/// Maximum speech-frame cap for `audio_out: true` briefings (500 frames = 40.0 s at 12.5 fps).
+pub const MAX_AUDIO_OUT_FRAMES: usize = 500;
+
+/// Speech frames budgeted per whitespace-separated word of `summary` (12.5 fps).
+pub const AUDIO_OUT_FRAMES_PER_WORD: usize = 8;
+
+/// Fixed frame cushion added on top of the word-proportional `audio_out` budget.
+pub const AUDIO_OUT_PAD_FRAMES: usize = 50;
+
+/// Compute the proportional speech-frame ceiling for a summarize `audio_out: true` briefing.
+pub fn audio_out_max_frames(summary: &str) -> usize {
+    summary
+        .split_whitespace()
+        .count()
+        .saturating_mul(AUDIO_OUT_FRAMES_PER_WORD)
+        .saturating_add(AUDIO_OUT_PAD_FRAMES)
+        .clamp(MIN_AUDIO_OUT_FRAMES, MAX_AUDIO_OUT_FRAMES)
+}
 
 /// Minimum posterior log-probability `ln P(yes | source)` required for a claim to count as supported (`P > 0.5`).
 pub const POSTERIOR_YES_LOGPROB_FLOOR: f64 = -std::f64::consts::LN_2;

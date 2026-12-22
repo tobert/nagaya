@@ -5,10 +5,11 @@ use gogi_proto::identity::{Capability, Class, Media, ModelLimits, ModelStatus, S
 use gogi_proto::layer_loop::{LayerLoops, Loop as LayerLoop};
 use gogi_proto::message::{Content, Message, Part, Role, ToolCall};
 use nagaya_council::summarize::{
-    ChunkItem, DEFAULT_LFM3_LOOP, DEFAULT_TIMEOUT_MS, FlatPart, LoopSpec, MAX_CHUNK_TOKENS, MAX_CLAIMS,
-    MAX_FOCUS_BYTES, MAX_INPUTS, MAX_SOURCES_PER_CLAIM, MAX_WINDOW_S, MIN_GROUNDED_SCORE, MIN_WINDOW_S,
-    POSTERIOR_YES_LOGPROB_FLOOR, PROMPT_SCHEMA_VERSION, RenditionInput, RenditionSpec, SINGLE_PASS_HEADROOM,
-    SourceSpan, SummarizeInput, SummarizeReply, SummarizeRequest, SummarizeSections, SummarizeShape, SummarizeUsage,
+    AUDIO_OUT_FRAMES_PER_WORD, AUDIO_OUT_PAD_FRAMES, ChunkItem, DEFAULT_LFM3_LOOP, DEFAULT_TIMEOUT_MS, FlatPart,
+    LoopSpec, MAX_AUDIO_OUT_FRAMES, MAX_CHUNK_TOKENS, MAX_CLAIMS, MAX_FOCUS_BYTES, MAX_INPUTS, MAX_SOURCES_PER_CLAIM,
+    MAX_WINDOW_S, MIN_AUDIO_OUT_FRAMES, MIN_GROUNDED_SCORE, MIN_WINDOW_S, POSTERIOR_YES_LOGPROB_FLOOR,
+    PROMPT_SCHEMA_VERSION, RenditionInput, RenditionSpec, SINGLE_PASS_HEADROOM, SourceSpan, SummarizeInput,
+    SummarizeReply, SummarizeRequest, SummarizeSections, SummarizeShape, SummarizeUsage, audio_out_max_frames,
     binary_yes_logprob, build_attributed_claim, chunk_budget, clean_section_body, derive_rendition_id, extract_claims,
     fits_single_pass, flatten_context, is_text_object_mime, parse_sections_markdown, plan_chunks, read_text_object,
     render_sections, split_text_paragraphs, validate_request,
@@ -472,7 +473,7 @@ fn derive_rendition_id_is_sensitive_to_every_field_and_normalizes_neg_zero() {
         questions_per_spec: 16,
     };
 
-    assert_eq!(PROMPT_SCHEMA_VERSION, "v3");
+    assert_eq!(PROMPT_SCHEMA_VERSION, "v4");
     assert_eq!(POSTERIOR_YES_LOGPROB_FLOOR, -std::f64::consts::LN_2);
     assert_eq!(MIN_GROUNDED_SCORE, 0.05);
 
@@ -911,4 +912,18 @@ fn section_cleaning_and_markdown_rendering_strip_doubled_headings() {
     assert_eq!(parsed_fenced.key_points, "- real point");
     assert_eq!(parsed_fenced.timeline, "00:00 real");
     assert_eq!(parsed_fenced.open_questions, "None.");
+}
+
+#[test]
+fn audio_out_max_frames_scales_with_word_count_and_clamps() {
+    assert_eq!(MIN_AUDIO_OUT_FRAMES, 100);
+    assert_eq!(MAX_AUDIO_OUT_FRAMES, 500);
+    assert_eq!(AUDIO_OUT_FRAMES_PER_WORD, 8);
+    assert_eq!(AUDIO_OUT_PAD_FRAMES, 50);
+    assert_eq!(audio_out_max_frames(""), MIN_AUDIO_OUT_FRAMES);
+    assert_eq!(audio_out_max_frames("ok"), MIN_AUDIO_OUT_FRAMES);
+    let medium = vec!["word"; 25].join(" ");
+    assert_eq!(audio_out_max_frames(&medium), 25 * 8 + 50);
+    let long = vec!["word"; 100].join(" ");
+    assert_eq!(audio_out_max_frames(&long), MAX_AUDIO_OUT_FRAMES);
 }

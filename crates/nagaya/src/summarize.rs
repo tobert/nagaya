@@ -722,7 +722,10 @@ fn run_spoken_briefing(
     }))
     .map_err(|err| ServiceError::internal(format!("cannot build audio_out speech request: {err}")))?;
 
-    let plan = served.service.prepare_speech(&speech_req)?;
+    let plan = served
+        .service
+        .prepare_speech(&speech_req)?
+        .with_max_frames(nagaya_council::summarize::audio_out_max_frames(summary));
     let spoken = served.service.speak_with_deadline(plan, None, None, Some(deadline))?;
     let wav_bytes = crate::http::speech_out::wav(&spoken.pcm)?;
     let sealed_id = crate::http::voice::seal(council, &wav_bytes, crate::http::speech_out::WAV)?;
