@@ -1179,7 +1179,7 @@ embed(ids) -> vector | why      runs one input and gives its pooled vector
   2.4e-7 (`cases.json`, `batch_vs_single_max_abs`). A batch that pads as torch does breaks the rule.
 - **Later inputs.** Audio and images are optional members of a later call. An engine that lacks one refuses a call
   that names it.
-- **CPU-group engine (`mk-embeddinggemma2-cpu`).** **Proposed** (2026-12-21). Runs `google/embeddinggemma-2` in the CPU
+- **CPU-group engine (`mk-embeddinggemma2-cpu`).** Runs `google/embeddinggemma-2` in the CPU
   group (spec 3.2c) so embedding requests can float across nodes without GPU contention. Its `limits().devices` is
   empty, its mandatory memory term `"weights-and-scratch"` is in `host` (scaled strictly by `[cpu] threads`), and it
   produces identical bits across thread counts and SIMD levels via `libm` transcendentals and fixed 8-lane pairwise
@@ -1188,7 +1188,7 @@ embed(ids) -> vector | why      runs one input and gives its pooled vector
 
 ## Beats
 
-**The beats capability.** **Proposed** (2026-11-26). Reason: a beat tracker reads log-mel rows and gives two logits
+**The beats capability.** Reason: a beat tracker reads log-mel rows and gives two logits
 for each frame. It has no slot state, no tokens and no sampler, as an embedding has none (spec 11.19).
 
 A beats engine declares the `beats` capability. Its `pass` refuses. It has one call:
@@ -1206,7 +1206,7 @@ beats(rows, frames) -> logits | why      runs one chunk and gives its head outpu
 - **State.** None. A call holds nothing after it ends. The engine declares no part, no slot and no context.
 - **Devices.** None: the engine runs in the CPU group (spec 3.2c). Its `limits().devices` is empty, and its memory
   terms are in `host`.
-- **Threads.** The factory's `open` gets the thread budget of the CPU group (`[cpu] threads`). **Proposed:** a count,
+- **Threads.** The factory's `open` gets the thread budget of the CPU group (`[cpu] threads`) as a count,
   not a pool handle.
 - **Determinism.** The same identity and rows give the same bits, for each count of threads.
 
@@ -1376,7 +1376,7 @@ The audio encoder of Omni follows these rules.
 - **The entry.** The module `audio` of `nagaya-mk-lfm3-bmg` gives the tasks of one clip. The tasks read the mel rows
   of the clip on the card. They write `ceil(frames / 8)` rows of 2,048 values to an address that the caller names.
   The tasks go into the ring of the pass that reads the span, before the layers.
-- **The longest clip.** A clip has at most 16,384 frames, which is 2,048 positions or about 164 s (**Proposed**). A
+- **The longest clip.** A clip has at most 16,384 frames, which is 2,048 positions or about 164 s. A
   longer clip is a 400 that names the part. Reason: 2,048 positions matches the image span bound and fits `device(1)`
   with 2.05 GiB spare; a span longer than `max_block` splits across passes reusing `bufs.rows`.
 - **The memory.** The engine of Omni loads the weights of the encoder and the projector at the open. It holds one
@@ -1493,8 +1493,7 @@ The layout of a latent span has these rules. Reason: the engine must check the r
 ### Layer loops of LFM3
 
 Both LFM3 models have 24 layers. Layers 0 and 1 are convolutions, and a group of four follows from layer 2: full
-attention, convolution, sliding attention, convolution. Layers 22 and 23 start a sixth group. Each rule below is
-**Proposed**.
+attention, convolution, sliding attention, convolution. Layers 22 and 23 start a sixth group.
 
 - **The limits.** `bounds` is `[2, 6, 10, 14, 18, 22]`, the edges of the groups. `count` is 4. `extra_runs` comes
   from the profile, and it is a multiple of 4. With 0, the engine declares no `layer_loops`.
@@ -1543,7 +1542,7 @@ is 196,608 bytes. Thus a table of 8 entries is 1.5 MiB on a card of 32 GiB.
 ## Drafts
 
 This section holds the engine's part of the drafts of an engine's own drafter (`docs/milestones.md` milestone 37,
-stage d). **Proposed** 2026-11-30, with the ABI of stage (d1). The GB10 binding gives the engine's side ("The GB10
+stage d). Decided 2026-12-01, with the ABI of stage (d1). The GB10 binding gives the engine's side ("The GB10
 Inkling 2 binding", "The drafts").
 
 ```
@@ -1574,14 +1573,13 @@ segment.decode_rows: bool                                               each row
   row (K 0). The engine then runs the 1 to `max_k + 1` rows so that each row has the bits of the decode step at its
   position; with it false, the engine runs the rows in its plain form (a block of a prefill, whose rows can differ from
   decode steps). An engine without `rows_exact` refuses a segment with it, and changes nothing
-  (`Limits::check_segment_decode_rows`, `refuse_decode_rows`). Reason (**Proposed** 2026-12-01, with stage d2): the
+  (`Limits::check_segment_decode_rows`, `refuse_decode_rows`). Reason (2026-12-01, with stage d2): the
   engine cannot tell a verify pass from a block of the same tokens, and a block of a prefill must keep its bits; a
   rule inferred from the outputs (every row a logit row) would make the bits depend on what the caller reads.
 
 ## Layer loops
 
-This section holds the engine's part of the rules of layer loops (spec 11.16, gogi "Layer loops"). Each rule is
-**Proposed**.
+This section holds the engine's part of the rules of layer loops (spec 11.16, gogi "Layer loops").
 
 ```
 limits().layer_loops: {layers, bounds, count, extra_runs}?   the spans that the engine runs more than once
@@ -1623,8 +1621,7 @@ most.
 ## Inkling 2
 
 The engine kind `mk-inkling2-bmg` serves Inkling 2 Mini and the variable-loop research model on one B70 card
-(milestone 35). The facts come from the checkpoint and from transformers `inkling2_loop` at `046bdb8cc2`. Each rule
-is **Proposed**.
+(milestone 35). The facts come from the checkpoint and from transformers `inkling2_loop` at `046bdb8cc2`.
 
 ```
 limits().cycles: {min, max, default}?   the counts of cycles that the engine runs
@@ -1669,10 +1666,9 @@ engine declares no `layer_loops`.
     of the other rings before it from each read after the restore. Each snapshot that the engine reads has one
     start, so the rule refuses only a snapshot from another source.
 - Reason: a fixed part keeps `limits().parts` static and the ABI as it is. Zeros on a read cost no write to the
-  card. A snapshot of 1 cycle still holds the reserve rows, as zeros (review by ChatGPT through kaibo `gpt-plan`).
+  card. A snapshot of 1 cycle still holds the reserve rows, as zeros.
 - The identity names `state` 2, the layout of these parts. Thus a snapshot of the parts before `cycles` does not
   share a recipe with one after.
-- Each rule of this list from "The part `cycles`" is **Proposed**.
 
 **The weights on the card.** Expanded to `bf16`, the experts take about 49 GB, which is more than the 32 GiB of the
 card. Thus the experts stay in the format of the checkpoint: NVFP4 in layers 0 to 19, and MXFP8 in layers 20 to 23.
@@ -1680,8 +1676,7 @@ card. Thus the experts stay in the format of the checkpoint: NVFP4 in layers 0 t
 - A kernel expands each value as the reference does: the product in `f32`, then a round to `bf16`.
 - The factor of an NVFP4 expert is `amax / denominator`. The loader of the reference rounds each of the two to
   `bf16` first, and the engine does the same (`reference_expert_factor`). Reason: then the weights of the engine are
-  the weights of the oracle. In 3 of 4 slices, the `f32` factor moves 148 to 1,294 values (Proposed, ChatGPT by
-  kaibo `gpt-plan`, 2026-11-21).
+  the weights of the oracle. In 3 of 4 slices, the `f32` factor moves 148 to 1,294 values.
 - A loader of a later transformers that moves these bits is a new engine identity, and the gap is measured again.
 - In the checkpoint, row `2i` of `w13` is the gate row `i`, and row `2i + 1` is the up row `i`. The engine keeps
   that order.
@@ -1746,8 +1741,7 @@ of cells and 10 rings.
 - The card gate `tests/xe_fit.rs` ran on 2026-11-21. A slot of 262,144 positions asks for 40,679,296,644 bytes.
   The driver puts 34,031,300,608 of them on the card, and the open is refused. Then a slot of 164,352 opens, and it
   holds 34,016,722,944 bytes of the card.
-- Each rule of the two items above is **Proposed**. Reason: a slot in system memory is a silent fallback, and spec 8.5
-  asks for a crash first.
+- Reason: a slot in system memory is a silent fallback, and spec 8.5 asks for a crash first.
 - The ledger does not stop it. The budget of a card in the B70 example is 32 GiB. With it, the ledger admits up to
   170,585 positions at 24 and 110,533 at 48. The driver and the kernels take about 0.24 GB more than the terms.
   - Thus a profile names a slot of at most 164,352 positions at 3 cycles.
@@ -1797,7 +1791,7 @@ images of Inkling 2", "The lab of Inkling 2"). A segment of rows with no tokens 
 
 Images follow the pattern of LFM3 ("LFM3", "The LFM3 vision binding"). The family prepares the rows of an image.
 The engine runs the vision tower inside the pass, and the rows of the projector replace the placeholders. The facts
-come from transformers `inkling2` at `046bdb8cc2`. Each rule is **Proposed**.
+come from transformers `inkling2` at `046bdb8cc2`.
 
 - **No resize.** The processor pads each image on the right and at the bottom to a multiple of 40 px. The pad value
   is -1 on the scale of 0 to 255 (`image_processing_inkling2.py:89`). Then each value `v` becomes
@@ -1848,7 +1842,7 @@ take the term `vision` on `device(0)`. The two models hold the same tensors.
 **The host form.** `src/host/vision.rs` holds the tower in `f32`, and it uses the rules of the processor of the
 family library. It is the oracle of the family and of the device ops.
 
-**The choices of the family.** The rules above leave these choices open. Each one is **Proposed**.
+**The choices of the family.** The rules above leave these choices open.
 
 - **One copy of the rules.** The rules of the processor are in `nagaya-family-inkling2` (`processor`), and the host
   form of the engine uses them. Reason: the engine crate depends on the family crate for its identity, so the rules
@@ -1867,7 +1861,7 @@ family library. It is the oracle of the family and of the device ops.
 - **Objects.** The process gives the family a reader of the objects of this machine, as for LFM3. A family with no
   reader refuses an image part with a 400 that names the part.
 
-**The choices of the tower.** Each one is **Proposed**.
+**The choices of the tower.**
 
 - **The ops.** The binary adds `OP_INKLING2_VISION_EMBED` (180), `OP_INKLING2_VISION_ROPE` (181) and
   `OP_INKLING2_VISION_ATTN` (182) in `kernels/inkling2_vision_ops.cl`. The tower also uses `OP_MATMUL`, `OP_BIAS`,
@@ -1892,7 +1886,7 @@ family library. It is the oracle of the family and of the device ops.
 - **The merge.** The class row and the patch rows are one buffer. The projector reads the rows after the class row
   as `T` rows of 4,096 values, so the merge needs no op.
 
-**The choices of the pass.** These rules tie the tower to a pass of the engine. Each one is **Proposed**. Reason: each
+**The choices of the pass.** These rules tie the tower to a pass of the engine. Reason: each
 is the rule of "The LFM3 vision binding" or of its code, and the docs leave the choice open.
 
 - **Inputs.** The engine declares `tokens+rows`. Both models hold the tower, so both declare it. A segment of tokens
@@ -1953,7 +1947,7 @@ is the rule of "The LFM3 vision binding" or of its code, and the docs leave the 
 ### The first Inkling 2 binding
 
 The text path of `crates/nagaya-mk-inkling2-bmg` follows these rules. It uses the interpreter of `nagaya-mk-bmg`
-with the ops of `kernels/inkling2_ops.cl`, in a binary of its own (`MK_INKLING2`). Each rule is **Proposed**.
+with the ops of `kernels/inkling2_ops.cl`, in a binary of its own (`MK_INKLING2`).
 
 - **The ring of one run.** A run of layer `l` reads `x`, the residual, and `B`, the block outputs of this cycle.
   It writes `x` again. Each name below is one buffer of the block. A run is these tasks, in this order:
@@ -2012,7 +2006,6 @@ with the ops of `kernels/inkling2_ops.cl`, in a binary of its own (`MK_INKLING2`
     a sliding layer, and 2,048 on a full layer. Thus the terms of a position come in the same order in each block.
   - A decode step is a block of one position. It has no op of its own, because another op would sum in another
     order. The card test counts the values of a decode step that differ from the block.
-  - Each rule of the two items above is **Proposed**.
 - **The gate of each op.** Each device op has a host form in `src/host/`, and the card test of the op compares
   them. The expansion gives equal bits. An op that sums gives the bits of its host form in the same order, or a
   measured gap that its test names.
@@ -2026,7 +2019,7 @@ with the ops of `kernels/inkling2_ops.cl`, in a binary of its own (`MK_INKLING2`
   before, and the input of the cycles. The block outputs hold at most 4 rows of each position. The engine copies the
   residual and the block outputs after layer 5, and each cycle starts from the copy.
 
-**The host spec.** `src/spec.rs` holds the rules of the engine that need no card. These rules are **Proposed**.
+**The host spec.** `src/spec.rs` holds the rules of the engine that need no card.
 
 - **The config.** The kind is `mk-inkling2-bmg`, and its config has five keys:
   - `model_dir` names the model folder. It has no default, because one kind serves two models.
@@ -2046,7 +2039,7 @@ with the ops of `kernels/inkling2_ops.cl`, in a binary of its own (`MK_INKLING2`
   entries `12 * (c - 2)` to `12 * (c - 2) + 11` of the reserve.
 - **Slot sizes.** Each sliding run holds a ring of 2,048 rows and a spill of 1,024, in a slot of any size. In a
   slot of 2,048 positions or fewer, the ring does not wrap, so the run still holds every position.
-  - **Proposed**: the ring in a short slot. Reason: `OP_INKLING2_ATTN` applies the
+  - The ring is kept even in a short slot. Reason: `OP_INKLING2_ATTN` applies the
     window only to a ring, and it finds the value plane at 3,072 rows after the key plane. A short slot of cells
     would attend to keys past the window.
   - With FP32 cache, a slot of 2,048 positions takes 1,144,684,544 bytes with a reserve of 24.
@@ -2093,7 +2086,6 @@ with the ops of `kernels/inkling2_ops.cl`, in a binary of its own (`MK_INKLING2`
   `control` and latent rows.
 
 **The ring builder.** `src/model.rs` builds the tasks of a pass, and `src/weights.rs` puts the weights on the card.
-Each rule is **Proposed**.
 
 - **The weights on the card.** Some tensors go into one allocation, so that one op reads them:
   - On a full layer, `wk_dv` and `k_sconv.weight_proj` are one matrix of 1,056 rows. Thus one matmul writes the
@@ -2123,11 +2115,11 @@ Each rule is **Proposed**.
     block of 512, by 9.1e-6 at most. The splits `[300, 337]` and `[100, 412, 125]` gave the bits of `[512, 125]`.
   - The card run of 2026-11-22, with the flag: 185,519 logits differ, by 1.24e-5 at most. The splits give the same
     bits as before. The card test `xe_batch` gave equal bits for blocks of 2, 5 and 8 tokens and their decode steps.
-  - **Proposed**: the flag on each matmul. Reason: a batch of decode rows needs the
+  - The flag is set on each matmul. Reason: a batch of decode rows needs the
     bits of each row alone.
 - **A batch of decode rows** (milestone 36 item 11). A pass of 2 to 8 segments runs one decode token of each, each on
   its own slot at its own position (`model::batch`). Reason: swarms and parallel contexts share the fixed costs of a
-  step. Each rule of this item is **Proposed**.
+  step.
   - A segment of a batch is one token with no media, and it asks for the logits of its token. The segments are on
     slots of their own, and they have one control list and one count of cycles. A batch names no tap. Any other
     batch is refused before a slot changes (`Held::check_batch`).
@@ -2172,7 +2164,7 @@ Each rule is **Proposed**.
 
 ### The lab of Inkling 2
 
-These rules add the taps, the control vectors and the latent rows of milestone 35 step 8. Each rule is **Proposed**.
+These rules add the taps, the control vectors and the latent rows of milestone 35 step 8.
 Reason: each follows the rule of LFM3 ("Control vectors", "Latent rows of LFM3"), and the docs leave the choice open.
 
 ```
@@ -3721,7 +3713,7 @@ The engine kind `mk-inkling2-sm121` serves Inkling 2 Mini and the variable-loop 
 
 ## Qwen4
 
-The engine kind `mk-qwen4-gfx1151` serves `Qwen/Qwen4-35B-A3B-FP8` (architecture `qwen4_moe`) on `gfx1151` unified memory (milestone 38). The facts come from the checkpoint `config.json`, `encoding_qwen4.py`, `tokenization_qwen4.py`, and transformers `qwen4_moe`. Each rule below is **Proposed**.
+The engine kind `mk-qwen4-gfx1151` serves `Qwen/Qwen4-35B-A3B-FP8` (architecture `qwen4_moe`) on `gfx1151` unified memory (milestone 38). The facts come from the checkpoint `config.json`, `encoding_qwen4.py`, `tokenization_qwen4.py`, and transformers `qwen4_moe`.
 
 **Names and crates.**
 - Engine crate: `nagaya-mk-qwen4-gfx1151`, kind `mk-qwen4-gfx1151`, feature `hip`.
@@ -3739,8 +3731,8 @@ The engine kind `mk-qwen4-gfx1151` serves `Qwen/Qwen4-35B-A3B-FP8` (architecture
 
 **Weights and precision (`Qwen/Qwen4-35B-A3B-FP8`).**
 - **Format.** Sharded safetensors (`model.safetensors.index.json`, 33 shards, 60.16 GB total). Only routed MoE experts (`layers.*.mlp.experts.*` and `mtp.layers.0.mlp.experts.*`, `[128, 128]` `F32` `weight_scale_inv`) and the 128 PLE n-gram shards (scalar `BF16` `weight_scale`) are stored as `F8_E4M3` (31,616 tensors). Every dense projection — including `embed_tokens`, `lm_head`, all GDN, all full-attention QKV/O and QSA indexer weights, all hyper-connections, router, shared experts, PLE projections, norms, and the vision tower — remains `BF16`/`F32`.
-- **Expansion rule (Proposed).** `gfx1151` has no native FP8 matrix unit, so FP8 weights stay packed in memory and expand in registers/LDS to `f32` (or `bf16` if measured to match the oracle): `val = decode_e4m3(code) * weight_scale_inv[row / 128, col / 128]`. Any E4M3 NaN code (`0x7F`, `0xFF`) or non-finite scale is a load-time error (spec 8.5).
-- **PLE table placement (Proposed).** Keep the 128-shard `F8_E4M3` PLE n-gram table (20.48 GB) memory-mapped with `MADV_RANDOM` + per-pass `MADV_WILLNEED` (as in `nagaya-mk-qwen38-gfx1151`), gathering and dequantizing 16 rows per token on the host before launch (`val = decode_e4m3(code) * weight_scale`). GPU-resident weights then take ~39.67 GB (~36.95 GiB) including vision/MTP, or ~37.87 GB (~35.27 GiB) text-only, leaving >70 GiB of the 112 GiB unified pool for long-context slots and scratch.
+- **Expansion rule.** `gfx1151` has no native FP8 matrix unit, so FP8 weights stay packed in memory and expand in registers/LDS to `f32` (or `bf16` if measured to match the oracle): `val = decode_e4m3(code) * weight_scale_inv[row / 128, col / 128]`. Any E4M3 NaN code (`0x7F`, `0xFF`) or non-finite scale is a load-time error (spec 8.5).
+- **PLE table placement.** Keep the 128-shard `F8_E4M3` PLE n-gram table (20.48 GB) memory-mapped with `MADV_RANDOM` + per-pass `MADV_WILLNEED` (as in `nagaya-mk-qwen38-gfx1151`), gathering and dequantizing 16 rows per token on the host before launch (`val = decode_e4m3(code) * weight_scale`). GPU-resident weights then take ~39.67 GB (~36.95 GiB) including vision/MTP, or ~37.87 GB (~35.27 GiB) text-only, leaving >70 GiB of the 112 GiB unified pool for long-context slots and scratch.
 
 **The parts of one state (9 parts: 8 stored + 1 derived).**
 - Part 0: `gdn_state` (Fixed, `F32`, `[30, 32, 128, 128]`): 62,914,560 bytes.
@@ -3759,7 +3751,7 @@ With `QWEN4_KV_F16=1`: `66_158_604 + 26_892 * C` bytes (26.26 KiB/token; 32K = 0
 
 **Binding choices (`mk-qwen4-gfx1151`, Decided 2026-12-04 / updated 2026-12-05).**
 - **Inputs and media (`Inputs::TokensAndRows`).** Accepts plain tokens plus two row record kinds: kind 1 (32-byte image record carrying `object_id`, pixel geometry, and 3D grid `[T, H, W]`) and kind 5 (latent step embedding rows of width `2048` `F32`, matching `nagaya-family-qwen4`).
-- **Vision tower (`model.visual.*`, Proposed).** Standalone 27-layer ViT kernel (`hip/src/engine/vision.hip`, compiled separately so `k_mega` keeps 189 VGPRs / 0 B scratch) backed by a sealed ~0.83 GiB BF16 weight arena and a 98 MiB persistent device workspace (`VIS_MAX_TOKENS = 1024`, `VIS_MAX_PATCHES = 4096`), declared as mandatory device term `"vision"` (~0.94 GiB including 16 MiB margin). `nagaya-family-qwen4` resizes `image/png` and `image/jpeg` inputs with `smart_resize` (factor `32`, `MIN_PIXELS = 65_536`, `MAX_PIXELS = 1_048_576` **Proposed**, bounding worst-case ViT + prefill well under `max_quantum_ms`). Split image passes reuse a single-entry `HeldRows` device cache so chunked image prefill is bit-exact (`0.0000e0`).
+- **Vision tower (`model.visual.*`).** Standalone 27-layer ViT kernel (`hip/src/engine/vision.hip`, compiled separately so `k_mega` keeps 189 VGPRs / 0 B scratch) backed by a sealed ~0.83 GiB BF16 weight arena and a 98 MiB persistent device workspace (`VIS_MAX_TOKENS = 1024`, `VIS_MAX_PATCHES = 4096`), declared as mandatory device term `"vision"` (~0.94 GiB including 16 MiB margin). `nagaya-family-qwen4` resizes `image/png` and `image/jpeg` inputs with `smart_resize` (factor `32`, `MIN_PIXELS = 65_536`, `MAX_PIXELS = 1_048_576`, bounding worst-case ViT + prefill well under `max_quantum_ms`). Split image passes reuse a single-entry `HeldRows` device cache so chunked image prefill is bit-exact (`0.0000e0`).
 - **Logit rows, taps, and lab routes.** Without MTP, each segment requests either no logit row or only the last fed position (`[last]`); with MTP enabled, a single-segment verify pass may request up to `1 + DRAFT_MAX_K = 4` logit rows. Supports `residual` (`40 × 8192` f32) and `fold` (`2048` f32, post-mixer collapsed residual before `lm_head`) taps and an 8-entry device control table (`40 × 8192` f32 per entry; `Add`/`Ablate`/`Clamp` bit-exact with host 8-lane dot order). `project`, `trace`, `compose`, and `ensemble` (including `fold`-tap latent steps) are registered for `mk-qwen4-gfx1151`.
 - **Optional MTP speculative drafting (`spec 6.14`, Decided 2026-12-05).** Enabled by `mtp = true` in `[engines.config]` (default `false`). Loads the 1-layer QSA + 256-expert FP8 MoE drafter (`mtp.*`) into a sealed ~1.33 GiB tiled arena, allocates per-slot 1-layer MTP KV/indexer caches plus 4-slot recurrent rewind snapshots (`gdn_state`, `gdn_conv`, `ple_conv`), and declares `Capability::Drafts`, mandatory device term `"mtp"` (~4.95 GiB on default `2 × 32K + 2 × 256K` slots), `max_k = 3`, `rows_exact = true`, `block_cost = [1.0, 1.16, 1.22, 1.27]`, and `draft_cost = 0.23`. The drafter uses 1-D sequential RoPE positions (`mrope_pos == nullptr`), which is exact for text and intentionally 1-D over image spans (cannot affect output bits because `rows_exact = true` verifies every draft against the main model's 3-D M-RoPE rows). Because `rows_exact = true` moves zero output bits, `mtp` metadata lives only in `Identity::build` (never `numbers` or `bit_settings`), keeping snapshot identity unchanged between `mtp = false` and `mtp = true`.
 - **8-bit draft head (Decided 2026-12-13).** A draft step takes its logits from an E4M3 copy of `lm_head` that the engine makes at load into the MTP arena (`draft_head`, `[248320, 2048]` codes, 0.51 GB, plus one f32 scale per `[128, 128]` block, `scale = amax / 448`, round to nearest even; `formats::quantize_bf16_rows128_e4m3`). The codes stay row-major with `QWEN4_FAST_MM=1` and run on the exact FP8 matmul (`op_mm`, K=2048 path, about 237 GB/s; the tiled expert WMMA item read 202 GB/s for this `t = 1` shape). Reason: the BF16 head was 78% of a draft step (4.97 of 6.4 ms); the copy halves its bytes (2.14 ms), and `draft(K=3)` falls from 19.6 to 10.9 ms. Verify passes keep the BF16 head, so drafts stay proposals and no output bit moves; on the 256-token `hip_drafts` bench acceptance stays within 2 points (greedy 61.1 to 63.3%, `T = 0.7` 54.3 to 52.5%) and drafted decode goes from 33.7 to 38.6 tok/s greedy and from 29.6 to 32.4 tok/s at `T = 0.7`. The copy adds 0.47 GiB to the `"mtp"` term and about 0.5 s to the load. `QWEN4_DRAFT_HEAD8=0` uses the BF16 head for draft logits (diagnostic A/B only). `Identity::build` records `mtp_draft_head = e4m3-block128`. An `int8 g128` draft copy (the `QWEN4_HEAD8` format below) was measured and not adopted (Decided 2026-12-14): on the 256-token `hip_drafts` bench, alternating runs, `draft(K=3)` took 10.94 to 11.11 ms against 10.88 to 10.91 ms for E4M3, and acceptance did not change (greedy 165/270 against 167/264; `T = 0.7` over three seeds 421/1032 against 422/1029).
@@ -3771,11 +3763,11 @@ With `QWEN4_KV_F16=1`: `66_158_604 + 26_892 * C` bytes (26.26 KiB/token; 32K = 0
 - **Quantum bound (D8).** `max_quantum_ms = 10_000` (measured on `gfx1151`: 249-token text prefill ~320 ms WMMA / ~1.26 s exact F32; worst-case `1024 × 1024` 1,024-token image ViT + chunk-0 prefill 4.13 s WMMA / 8.54 s exact F32; watchdog default 10 s).
 - **Placement profile schema (`[engines.config]` & `[engines.family]`).** Runs on `devices = [0]` only. `[engines.config]` accepts optional `model_dir` (defaults to `QWEN4_MODEL_DIR`), `weights_bytes` (defaults to `planned_arena_bytes(head)` for the selected head, `37_876_834_304` with `QWEN4_HEAD8=0`; a mismatch refuses at `plan`/`open`), `slots` (array of `{ count, capacity }` tables, defaulting to `2 × 32,768 + 2 × 262,144`), and `mtp` (boolean, defaults to `false`). `[engines.family]` accepts optional `model_dir` (defaults to `QWEN4_MODEL_DIR`; an on-demand engine keeps `[engines.family]` empty and reads `QWEN4_MODEL_DIR`). The served model name is the final path component of the model directory (`model_name_from_dir`, e.g. `Qwen4-35B-A3B-FP8`).
 
-**Family rules (`nagaya-family-qwen4`, Proposed).**
+**Family rules (`nagaya-family-qwen4`).**
 - **Tokenizer.** Read `tiktoken.model` (base64-encoded token bytes + rank) and `tokenizer_config.json` (`added_tokens_decoder`). Hash `tiktoken.model` with `sha256:` for `Identity::tokenizer_hash` (spec 12.3).
 - **Chat encoding.** Implement Qwen4's native segment-based encoder (`encoding_qwen4.py`: `allow_special=True` for scaffolding, `allow_special=False` for client/tool/reasoning text) rather than the backward-compatibility Jinja template in `tokenizer-compat/`. Reason: `README-tokenizer.md` explicitly warns that the compat Jinja template produces different token IDs on special-looking user text.
 - **Thinking controls.** `thinking: false` maps to `reasoning_effort = "off"` (prefills `<think></think>`); `thinking: true` maps to `reasoning_effort = "high"` (the model default, prefills `<think>`), with `preserve_thinking = true`. Typed `ReasoningEffort` (`Off`, `Low`, `High`, `XHigh`) is kept in the library for future council support.
-- **Images in decisions (Proposed 2026-12-15).** A plain read holds the images of its context and of its `case_media` (spec 11.11, "Media in a decision"). The case turn is the user message after the spec turn: one image part for each object of `case_media`, in order, then the label and the case as one text part. A read with no `case_media` keeps the case turn as text, so its tokens and its `rendered_hash` do not change. The family expands each `<|image_pad|>` of the read to the positions of its image and gives the 32-byte record and the patch rows of each case image at its position in the whole read. The case turn is not a head (the spec turn is before it), so the job feeds the case images after the build of the context, and each pass that holds a position of an image gets its record and its rows. `rendered_hash` covers the text of the read, then the id of each image of the context and of the case, in order. An error of a case image (a media type other than `image/png` or `image/jpeg`, an object that the family cannot read, bytes that do not decode, an aspect ratio above 200) is a 400 that names `case_media[i]`. A queue read refuses an image part of its context, or any `case_media`, with a 400 that names it. Images that do not fit a slot are the 413 `context_tokens` of each job. Reason: the rules of "Media in a decision" and the shape of the Inkling 2 reads (spec 11.18, "Reads"); before this rule, a decision over a context with an image stopped the process with an internal error, because the read did not expand the images of its context.
+- **Images in decisions.** A plain read holds the images of its context and of its `case_media` (spec 11.11, "Media in a decision"). The case turn is the user message after the spec turn: one image part for each object of `case_media`, in order, then the label and the case as one text part. A read with no `case_media` keeps the case turn as text, so its tokens and its `rendered_hash` do not change. The family expands each `<|image_pad|>` of the read to the positions of its image and gives the 32-byte record and the patch rows of each case image at its position in the whole read. The case turn is not a head (the spec turn is before it), so the job feeds the case images after the build of the context, and each pass that holds a position of an image gets its record and its rows. `rendered_hash` covers the text of the read, then the id of each image of the context and of the case, in order. An error of a case image (a media type other than `image/png` or `image/jpeg`, an object that the family cannot read, bytes that do not decode, an aspect ratio above 200) is a 400 that names `case_media[i]`. A queue read refuses an image part of its context, or any `case_media`, with a 400 that names it. Images that do not fit a slot are the 413 `context_tokens` of each job. Reason: the rules of "Media in a decision" and the shape of the Inkling 2 reads (spec 11.18, "Reads"); before this rule, a decision over a context with an image stopped the process with an internal error, because the read did not expand the images of its context.
 
 ## Not covered yet
 

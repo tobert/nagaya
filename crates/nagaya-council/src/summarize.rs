@@ -1,5 +1,5 @@
 //! Pure request validation, context flattening, token-budget chunking, and deterministic `rendition_id` derivation
-//! for `POST /nagaya/v1/analysis/summarize` (spec 11.20, Proposed).
+//! for `POST /nagaya/v1/analysis/summarize` (spec 11.20).
 
 use gogi_proto::canon::content_id;
 use gogi_proto::context::Context;

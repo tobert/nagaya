@@ -1,4 +1,4 @@
-//! `POST /nagaya/v1/analysis/summarize` (spec 11.20, Proposed).
+//! `POST /nagaya/v1/analysis/summarize` (spec 11.20).
 //!
 //! Validates the request against the served model, runs windowing and generation or `describe` extraction on a call
 //! thread, and leaves peer + object forwarding to the `forward` middleware layer (spec 11.1a).

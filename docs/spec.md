@@ -136,12 +136,11 @@ starts.
 
 - NVIDIA: `proc/driver/nvidia` gives the model, the bus location and the minor number. It does not give the memory
   size. NVML gives it. Thus the probe accepts only the models in a short list whose memory is unified, and it reads
-  their memory as the host memory. Any other model is an error.
-
-  **Proposed (Gemini 4 Neon, 2026-11-22):** on GB10 hardware, the driver writes `Model: Unknown` in
-  `proc/driver/nvidia/gpus/<addr>/information`. When `Model` is `Unknown`, the probe reads the PCI vendor and device id
-  from `sys/bus/pci/devices/<addr>`. It accepts unified models in a short PCI-id list (`10de:2e12` maps to
-  `NVIDIA GB10`) and takes their memory as the host memory. Any other model name or PCI id is an error that names both.
+  their memory as the host memory. On GB10 hardware, the driver writes `Model: Unknown` in
+  `proc/driver/nvidia/gpus/<addr>/information`; when `Model` is `Unknown`, the probe reads the PCI vendor and device
+  id from `sys/bus/pci/devices/<addr>`, accepts unified models in a short PCI-id list (`10de:2e12` maps to
+  `NVIDIA GB10`), and takes their memory as the host memory. Any other model name or PCI id is an error that names
+  both.
 - Xe: sysfs has no file for the size of the device memory, and `xe` has no `tile0/vram0` size file. The probe reads
   the largest prefetchable memory BAR of the standard BARs 0 to 5, which are the first six lines of the `resource`
   file. The later lines are the ROM and the SR-IOV BARs of the virtual functions. With resizable BAR off, the BAR is
@@ -347,7 +346,7 @@ model in the whole cluster, so two served models never share a name. A name is a
   is, and its `engine:<name>` key stays.
 - An engine name is unique in one profile only (2.4). Two nodes can each have an engine `gemma` (3.3b).
 
-**Shared aliases and ordered failover (**Proposed**, 2026-12-21).** Primary `model` names remain globally unique
+**Shared aliases and ordered failover.** Primary `model` names remain globally unique
 across the cluster. An alias that equals any served model's primary `model` name is still refused at
 `PUT /nagaya/v1/profile` and at cold start, and treated as a clash in gossip.
 
@@ -398,7 +397,7 @@ adds the entries does not count a pooled budget twice. On the Strix Halo machine
 (4.2).
 
 The placement profile is one TOML file. Each `[[engines]]` entry has `name`, `kind`, `devices`, `config`, an optional
-`family` table (11.3), an optional `aliases = ["<name>", ...]` list (**Proposed**, 2026-12-21), and `share`. An entry
+`family` table (11.3), an optional `aliases = ["<name>", ...]` list, and `share`. An entry
 can also have `residency` and `pinned` (3.3a). Each alias obeys the rules of an engine name (1 to 128 bytes of ASCII
 letters, digits, `.`, `_` and `-`), has no duplicates within one engine, and must not equal its own engine's primary
 `model` name.
@@ -604,7 +603,7 @@ the group thread, so those threads start with the pool set. The nagaya does not 
 **3.2c The CPU group.** Reason: some engines run on the CPU. The first is Beat This!, a beat tracker that kaijutsu
 calls while it plays. Later ones can be encoders and lenses (13.2). A CPU engine gets the scheduler, the classes and
 the ledger of a GPU engine, so CPU work schedules as GPU work does. Decided 2026-11-26, by interview: the count of
-groups, the pause and the cores. The rules marked **Proposed** are not decided yet.
+groups, the pause and the cores.
 
 - **A CPU engine.** A profile entry with `devices = []` is a CPU engine. Its `limits().devices` is empty, so the check
   of 2.4 refuses a GPU kind with no devices, and a CPU kind with devices.
@@ -613,10 +612,10 @@ groups, the pause and the cores. The rules marked **Proposed** are not decided y
   class and priority. An interactive call goes before a batch job of another CPU engine.
 - **The thread budget.** The `[cpu]` table of the profile has `threads`: from 1 to the number of CPUs in the pool set
   (3.2a). A profile with a CPU engine and no `[cpu]` table does not parse. A `[cpu]` table with no CPU engine does not
-  parse. **Proposed:** no default, so a profile always states the budget.
+  parse. There is no default, so a profile always states the budget.
 - **The threads.** The group thread is `nagaya-cpu`. At the first open of a CPU engine, the group starts `threads`
   worker threads, `nagaya-cpu-<index>`. One quantum can use every worker. The scheduler runs one quantum of the group
-  at a time (5.6), so two quanta never share the workers. **Proposed:** the first CPU engine gets the budget as a
+  at a time (5.6), so two quanta never share the workers. The first CPU engine gets the budget as a
   count in `open` (engine-abi "Beats"). Its `open` starts that many persistent workers `nagaya-cpu-<index>` on the
   group thread, and its kernels keep them while the group thread lives. They inherit the mask of the group thread,
   the pool set. A worker spins for some tens of microseconds after a task, and then sleeps. Reason: a start of new
@@ -626,8 +625,8 @@ groups, the pause and the cores. The rules marked **Proposed** are not decided y
   group threads and the CPU pool can change this rule.
 - **The bits do not change with the thread count.** One worker computes each output value whole, with a fixed order
   of its sums. The split of the values among the workers can change with `threads`, and the order of the sums in a
-  value cannot. Thus the same identity and inputs give the same bits for each `threads`. **Proposed:** the
-  conformance suite (8.3) runs each CPU engine with 1 thread and with 2 or more, and compares the bits.
+  value cannot. Thus the same identity and inputs give the same bits for each `threads`. Each CPU engine's test suite
+  runs it with 1 thread and with 2 or more, and checks that the bits are equal.
 - **Memory.** A CPU engine declares terms in the tier `host` only (4.2). A term in a tier `device(i)` is an error at
   `plan`, and the profile is refused.
 - **No pause.** The CPU group does not pause during a GPU pass, in any class. Decided 2026-11-26. Reason: the
@@ -1552,7 +1551,7 @@ the rule made each of its rows. These rules follow:
   under the tolerance of the served model. On an engine that declares `rows_exact` in its drafts (engine-abi
   "Drafts"), the logits of each row are the bits of the decode step at its position, not a tolerance. A job drafts on
   an engine with a feed rule only when the engine declares `rows_exact`: the tokens of a drafted reply then equal
-  those of plain decode (**Proposed** 2026-12-01, with the drafts of stage d; `council/generations.rs`
+  those of plain decode (Decided 2026-12-01, with the drafts of stage d; `council/generations.rs`
   `drafting_for`).
 - **Branch blocks.** A branch block is a read. It feeds the tail of a case and each branch in one pass with
   per-token `meta` (`branch_block`, `gemma4.rs:1521-1554`). No row of it is kept, also the rows of the tail. No build
@@ -2838,7 +2837,7 @@ it sends, or how a forward fails.
 
 - **The node of a model.** The coordinator finds the live node whose `served` entries name `model`, as a `model` or
   an alias (2.3). A model of this node never forwards, unless another node keeps its name (2.3).
-- **Shared alias failover (**Proposed**, 2026-12-21).** Requests naming a shared alias `A` route to its active holder
+- **Shared alias failover.** Requests naming a shared alias `A` route to its active holder
   (2.3): locally when the active holder is on this node, or forwarded to the winning peer when the active holder is on
   a peer (even if this node also holds an unloaded or lower-priority standby declaring `A`). When the active holder
   unloads or its node leaves the live set, the next `ready` holder in `(entry.model, node)` byte order automatically
@@ -3418,11 +3417,14 @@ messages with its model's own template, and the template is part of identity (go
 - `cas/{content_id}`: plain HTTP `GET` and `HEAD` for content-addressed snapshots and tap artifacts across machines;
 - `render`, `tokenize` and `detokenize`: served by the family library for bench tools and semantic search;
 - `status` (9.7) and `traces` (13.1);
-- `analysis/beats`: the beat and downbeat times of an audio object (11.19). It moves to the council when gogi has it.
+- `analysis/beats`: the beat and downbeat times of an audio object (11.19). It moves to the council when gogi has it;
+- `analysis/summarize`: deterministic multimodal renditions (11.20). It moves to the council when gogi has it;
+- `lab/*`: lab routes (`docs/lab.md`).
 
-`render`, `tokenize` and `detokenize` (11.4b to 11.4d), the prefix in `identity` (11.4f), `profile` (3.3) and the
-load routes of 3.3b are built. The other routes in this list are not built. Embeddings are not in this list: gogi's
-contract has them as `POST /council/v2/embeddings` (11.10).
+`render`, `tokenize` and `detokenize` (11.4b to 11.4d), the prefix in `identity` (11.4f), `profile` (3.3), `cluster`,
+`analysis/beats` (11.19), `analysis/summarize` (11.20), the load/device routes of 3.3b, and `lab/*` are built.
+`cas/{content_id}`, `status`, and `traces` are not built. Embeddings are not in this list: gogi's contract has them as
+`POST /council/v2/embeddings` (11.10).
 
 **The cluster route.** Reason: the route gives the gossip view (11.1a), and the web app finds its hosts there. It
 needs a fixed shape.
@@ -4556,8 +4558,10 @@ Reason: the image job (11.9a) gives the shape, and an embedding holds no state.
 **11.11 LFM3.**
 
 - Two served models run on one engine kind, `mk-lfm3-bmg`: `LFM3-Omni-2B` and `LFM3-1.7B`. Each is other weights.
-- Omni reads text, images and audio. It writes text, speech, or text and speech in turn. Video comes later.
-- Both models are resident on card 0 of the B70 machine. Gemma 4 is on demand, and only the load routes load it (3.3b).
+- Omni reads text, images, audio, and (in builds with the `video` feature) video. It writes text, speech, or text and
+  speech in turn.
+- In the B70 example profile, `lfm3` is resident on card 0 and `lfm3-omni` is resident on card 1. Gemma 4 is on demand,
+  and only the load routes load it (3.3b).
 - Qwen3-TTS VoiceDesign stays the speech engine (11.8). Omni's speech is a second choice, with its own voices.
 - The nagaya does not check a model license. The user accepts it at the download.
 
@@ -4569,8 +4573,9 @@ The checkpoints are LiquidAI `LFM3-Omni-2B` at `21d75123f86c1f7ffb4bef1ea202710c
 
 - The served names are `lfm3-omni` and `lfm3`. The engine names in the profile are the same.
 - `lfm3` lists no `media`. Its replies are text, and it serves builds, decisions, raw reads and generations.
-- `lfm3-omni` lists `media.inputs` of `image/png`, `image/jpeg` and `audio/wav`, and `media.outputs` of `audio/wav`.
-  Its replies hold text, so it serves builds, decisions and raw reads too.
+- `lfm3-omni` lists `media.inputs` of `image/png`, `image/jpeg`, `audio/wav`, and (in builds with `video`) `video/mp4`
+  and `video/webm`, and `media.outputs` of `audio/wav`. Its replies hold text, so it serves builds, decisions and raw
+  reads too.
 - Each served model gets its own `tokenizer_hash` and `template`, because the two checkpoints ship different files.
 - A slot holds 32,768 positions by default, the context of Omni's model card. A profile can list the positions of
   each slot, up to 262,144 (engine-abi "Slot sizes"). `context_tokens` is the longest slot.
@@ -4650,8 +4655,10 @@ can check, with no resampler and no image decoder of another library to match.
 
 - The family decodes a PNG or a JPEG to RGB in 8 bits, and it resizes the image as the reference processor does.
   The processor config gives the bounds: from 65,536 to 2,097,152 pixels, patches of 16, and a merge of 2 by 2.
-- A WAV of `audio/wav` is PCM in 16 bits, mono, at 16 kHz. Any other WAV is a 400 that names the part. The family
-  computes the 128 mel bins of the reference's feature extractor.
+- In a build without the `video` feature, a WAV of `audio/wav` is PCM in 16 bits, mono, at 16 kHz, and any other WAV
+  is a 400 that names the part. In a build with `video`, ffmpeg resamples any WAV to 16 kHz mono (a 16 kHz 16-bit mono
+  PCM WAV skips the resampler) and records the resampler version in recipe tag 9. The family computes the 128 mel bins
+  of the reference's feature extractor.
 - The resize, the mel bins and the rows that each media part takes have a family test against the reference.
 - The encoder of each media part runs on the card, in the quantum of the feed that reads it.
 
@@ -4672,9 +4679,8 @@ the note above leaves these choices open, and each one is the simplest choice th
   for each size of the fixture, from 37 by 53 to 3,000 by 4,000 pixels.
 - **Mel rows.** The family computes the spectrum and the mel sums in f64, and it rounds once to f32. The reference
   computes in f32, so its bins of low power hold the noise of that rounding. The test bounds the gap at each level.
-- **Assistant audio.** The rule of "The generation
-  modes" below holds. An `assistant` audio part names an output of this served model, and its positions are the
-  frames of the codes that the service keeps. Until the nagaya builds it, the part is a 400 that names it.
+- **Assistant audio.** The rule of "The generation modes" below holds. An `assistant` audio part names an output of
+  this served model, and its positions are the frames of the codes that the service keeps.
 
 **Video, and audio at any rate.** These rules
 replace the rule above that a WAV must be 16 kHz mono. A build with no feature `video` keeps the rule above.
@@ -4685,8 +4691,9 @@ replace the rule above that a WAV must be 16 kHz mono. A build with no feature `
   and `media.inputs` lists no video type.
 - The recipe item of a video part names the versions of the ffmpeg libraries ("The video of a request", below).
   Reason: a new decoder can give other frames from the same bytes.
-- The frames follow the video processor of the checkpoint: 2 frames each second, from 4 to 384 frames, and at most
-  768 video tokens. Each frame goes through the vision tower.
+- The frames follow the video processor of the checkpoint: 2 frames each second, from 4 to 384 frames, inside a
+  total pixel budget of 4,096 to 25,165,824 pixels across all sampled frames (up to 2,048 positions per frame pair).
+  Each pair goes through the vision tower.
 - The sound track of a video becomes an audio part beside its frames, in the order of the reference processor.
 - The resampler of the decoder gives 16 kHz mono to the sound track and to any `audio/wav`. A WAV of 16 kHz mono in
   16 bits skips it, so its rows do not change. The recipe item of a resampled WAV names the version of the
@@ -4724,8 +4731,8 @@ above leaves these choices open. Each follows the checkpoint's own processors (`
   ffmpeg's decoder, its color conversion and its resampler. With ffmpeg 9.0.2, both give the same bits
   of the frames and of the sound. So the decode gate is a gate of bits with the same ffmpeg build.
 - **Limits.** A pair of more than 2,048 positions is a 400 that names the part. So is a sound of more than 16,384 mel
-  frames, about 164 s (**Proposed**: raised from 4,096 mel frames, about 41 s, to match the 2,048-position image span
-  bound). These are the limits of the engine's tower and encoder. The family checks them before its work.
+  frames, about 164 s (matching the 2,048-position image span bound). These are the limits of the engine's tower and
+  encoder. The family checks them before its work.
 - **Types.** `media.inputs` lists `video/mp4` and `video/webm` in a build with the feature. A video with no video
   stream is a 400 that names the part. A video with no sound track gives frames only.
 
@@ -5101,7 +5108,7 @@ speech model is in `crates/nagaya/tests/speech_context.rs`.
 (ontology "Run"). Each run of a layer has state of its own: its keys and values, or its recurrent state. A loop is a
 member of each context, in the contract (decided 2026-11-18).
 
-The notes below fill the choices that gogi leaves to the server. Each note is **Proposed**. Reason: each is the simplest
+The notes below fill the choices that gogi leaves to the server. Reason: each is the simplest
 one.
 
 - **The capability.** A served model declares `layer_loops` when its engine declares `layer_loops` (engine-abi
@@ -5132,7 +5139,7 @@ trained with one.
 model built to cycle runs for each position (ontology "Cycle"). A context with no `cycles` runs the served model's
 `default`. A cycle is not a layer loop (decided 2026-11-21).
 
-The notes below fill the choices that gogi leaves to the server. Each note is **Proposed**. Reason: each is the simplest
+The notes below fill the choices that gogi leaves to the server. Reason: each is the simplest
 one, and each follows the rule of the loop in 11.16.
 
 - **The capability.** A served model declares `cycles` when its engine declares `cycles` (engine-abi "Inkling 2").
@@ -5155,16 +5162,16 @@ one, and each follows the rule of the loop in 11.16.
 - **A reply with audio** runs at the default count only. A frame feeds its position as a plain pass. Another count
   is a 400 that names `cycles`.
 - **`ensemble`** takes contexts with other counts of cycles. The rows of each count run in a pass of their own, and the
-  job combines the rows of all counts (`docs/lab.md`, "`ensemble`: joined forks"). **Proposed**. Reason: the segments of
+  job combines the rows of all counts (`docs/lab.md`, "`ensemble`: joined forks"). Reason: the segments of
   one pass run one count, and each row of a step reads only its own context.
 - **Rows of layers.** The tap `residual` of an engine with cycles gives the row after each run (engine-abi "Inkling
   2"). A control vector and a trace read the row of each layer after its last run, as for a loop (11.16).
-  **Proposed**. Reason: a vector and a trace keep one row for each layer.
+  Reason: a vector and a trace keep one row for each layer.
 
 The tests are in `crates/nagaya/tests/council_cycles.rs` and `crates/nagaya/tests/http_conformance.rs`.
 
 **11.18 The served Inkling 2 models.** The kind `mk-inkling2-bmg` serves `Inkling-2-Mini` and the variable-loop research
-model (milestone 35, engine-abi "Inkling 2"). Each rule below is **Proposed**. Reason: each is the rule of the LFM3 kind
+model (milestone 35, engine-abi "Inkling 2"). Reason: each is the rule of the LFM3 kind
 (11.11), and the docs leave the choice open.
 
 - **The served name.** The served model of an engine of this kind is its engine name in the profile. One kind
@@ -5208,7 +5215,7 @@ model (milestone 35, engine-abi "Inkling 2"). Each rule below is **Proposed**. R
 - **Cycles.** The served model declares `cycles` with the limit of the engine (11.17). The research model is trained
   at 1 to 5 cycles. Mini is post-trained at 3, so another count on Mini runs outside its training.
 
-**11.19 Beats.** **Proposed** (2026-11-26). Reason: kaijutsu needs the beat and downbeat times of audio while it plays
+**11.19 Beats.** Reason: kaijutsu needs the beat and downbeat times of audio while it plays
 (the clock-in of its time model) and of whole clips. More specialized models of analysis will follow, so they share
 one place in the routes. The route starts in the nagaya and moves to gogi later (decided 2026-11-26). The model is
 Beat This! (CPJKU, ISMIR 2024; MIT for code and weights).
@@ -5245,7 +5252,7 @@ Beat This! (CPJKU, ISMIR 2024; MIT for code and weights).
   tests. The bound of 600 s of audio gives at most 21 quanta, so an interactive request holds the CPU group for
   about 30 s at most.
 
-**11.20 Summarize.** **Proposed** (2026-12-21). Reason: kaijutsu caches compact renditions of text documents, images,
+**11.20 Summarize.** Reason: kaijutsu caches compact renditions of text documents, images,
 voice notes, music tracks, and videos under one contract. Rather than reimplement windowing, chunking, structured
 extraction, and provenance scoring in every client, one extension route drives any served council model (first `lfm3`
 and `lfm3-omni`, 11.11). `docs/summarize.md` holds the full design and rationale.
@@ -5255,42 +5262,84 @@ and `lfm3-omni`, 11.11). `docs/summarize.md` holds the full design and rationale
 - **The request.** `{"model", "inputs", "shape"?, "focus"?, "max_tokens"?, "window_s"?, "beats"?, "loop"?, "cite"?,
   "audio_out"?, "keep_record"?, "class"?, "priority"?, "timeout_ms"?}`. `inputs` holds 1 to 64 items of type `text`,
   `object` (`blake3:` id and `mime`, checked by gogi object rules 1 to 4 plus UTF-8 `text/plain`, `text/markdown`, and
-  `application/json`), or `context` (a held context-record id, 6.17). `shape` is `brief`, `bullets` (default), or
-  `sections`. `focus` is at most 512 bytes. `window_s` is `5.0..=40.0` (default `30.0`). `beats` is an optional list
+  `application/json`), or `context` (a held context-record id, 6.17). Inside a `context` input, any nested object
+  whose MIME is a UTF-8 text object or readable by `model` is read fail-fast (404 when absent, 400 on invalid UTF-8);
+  other nested objects format deterministically as `[object <id> (<mime>)]`. `shape` is `brief`, `bullets` (default),
+  or `sections`. `focus` is at most 512 bytes. `window_s` is `5.0..=40.0` (default `30.0`). `beats` is an optional list
   of strictly rising times in seconds (e.g. from 11.19). `loop` is a bool (`true` selects `{6, 10, 2}` on 24-layer
   LFM3) or a `{start, end, count}` object (11.16). `cite`, `audio_out`, and `keep_record` default to false. `class`
   defaults to `batch` (5.3), and `timeout_ms` defaults to `120_000` (5.8).
 - **The inputs and windowing.** Windowing runs on call threads in memory with no temporary objects written to the store.
   - Text objects are read directly as UTF-8; invalid UTF-8 is a 400 naming `inputs[i]`.
   - Audio objects (`audio/wav`, up to 1,800 s) decode once. Clips within `MAX_FRAMES` enter as one span unless `beats`
-    and `window_s` ask for section windows. Longer clips split into windows of at most `window_s` (and at most
-    `MAX_FRAMES` mel frames): beat-snapped to the latest beat in `[cursor + 0.5 * window_s, cursor + window_s]` when
-    `beats` is given, else silence-snapped to the minimum-RMS 160-sample hop frame in `[cursor + window_s - 2.0,
-    cursor + window_s]` (ties broken by latest frame). Each window carries a `[mm:ss.t–mm:ss.t]` prefix.
-  - Video objects (`video/mp4`, `video/webm`, behind `video`, up to 1,800 s) keep sampled frames (`4..=384`) and split
-    soundtracks past `MAX_FRAMES` into consecutive `AudioRows` windows aligned to `<t seconds>` frame-pair markers.
+    and `window_s` ask for section windows. Single-window clips reuse the real `ObjectStore` id inside a refcounted
+    in-memory guard (`EphemeralMediaGuard`) so KV snapshots share with `/council/v2/generations` and `keep_record` keeps
+    the real object reference. Longer clips split into windows of at most `window_s` (and at most `MAX_FRAMES` mel
+    frames): beat-snapped to the latest beat in `[cursor + 0.5 * window_s, cursor + window_s]` when `beats` is given,
+    else silence-snapped to the minimum-RMS 160-sample hop frame in `[cursor + window_s - 2.0, cursor + window_s]`
+    (ties broken by latest frame). Each window carries a `[mm:ss.t–mm:ss.t]` prefix and a `v2` ephemeral id folding
+    in any resampler version.
+  - Video objects (`video/mp4`, `video/webm`, behind `video`, up to 1,800 s) keep sampled frames (`4..=384`). Single-span
+    soundtracks reuse the real `ObjectStore` id in the refcounted guard; soundtracks past `MAX_FRAMES` split into
+    consecutive `AudioRows` windows aligned to `<t seconds>` frame-pair markers under a `v2` ephemeral id folding in
+    ffmpeg decoder versions.
 - **The execution.**
   - Single-pass when `prompt_tokens + max_tokens + 256 <= context_tokens`: greedy generation (`thinking: false`,
     `temperature: 0`, fixed seed `0`). On a model declaring `describe`, `shape: "sections"` runs a fixed 4-question
-    `describe` spec (`overview`, `key_points`, `timeline`, `open_questions`) from the held head of the inputs turn.
+    `describe` spec (`overview`, `key_points`, `timeline`, `open_questions`) from the held head of the inputs turn
+    with a heading-free `case` prompt. Both `describe` and Markdown-fallback sections strip redundant leading section
+    headings before returning `sections` and rendering `summary`.
   - Hierarchical Map-Reduce when larger than `context_tokens`: partitions items and windows at clean boundaries into
     chunks of at most `min(16_384, context_tokens / 2)` tokens, maps in waves of up to `min(slots,
     replies_per_generation)` parallel contexts, then synthesizes the tagged digests (recursing if needed).
-  - `cite: true` scores each claim via `reads` / `leave_one_out` log-probability gain against the held input or window
-    snapshots vs. an empty baseline, returning top supporting `(input, start_s?, end_s?, score)` entries and a
+  - `cite: true` scores each claim via in-memory `noul` decisions (with explicit grounding criteria) over the held
+    input or window snapshots vs. an `(empty)` baseline. A source supports a claim only when
+    `ln P(yes | source) > -ln 2` (`P(yes | source) > 0.5`) and `score = ln P(yes | source) - ln P(yes | empty) >= 0.05`.
+    Claims return up to 3 supporting `(input, start_s?, end_s?, score)` entries sorted by descending `score` and a
     `grounded` flag.
-  - `audio_out: true` runs a short `audio/wav` generation from `summary` (11.11, "The generation modes"); refused with
-    400 naming `audio_out` when `media.outputs` lacks `audio/wav`.
+  - `audio_out: true` runs a short `audio/wav` generation from `summary` (11.11, "The generation modes") enforcing the
+    request deadline (`timeout_ms`); refused with 400 naming `audio_out` when `media.outputs` lacks `audio/wav`.
 - **The reply and `rendition_id`.** `{"model", "rendition_id", "shape", "summary", "sections"?, "claims"?, "audio"?,
   "record_id"?, "usage"}`. `rendition_id` is `blake3:` with derive-key `nagaya summarize rendition v1` over the engine
-  identity digest, prompt-schema version (`v1`), `shape`, `focus`, resolved `loop`, `window_s`, `beats`, each input's
+  identity digest, prompt-schema version (`v2`), `shape`, `focus`, resolved `loop`, `window_s`, `beats`, each input's
   `ContentId` (or BLAKE3 of raw text/context), `mime`, and `label`, `max_tokens`, `cite`, `audio_out`, and any ffmpeg
-  decoder/resampler versions used. Equal `rendition_id` inputs yield identical bits (8.5). `usage` gives
-  `{"windows", "chunks", "prompt_tokens", "completion_tokens", "ms"}`.
+  decoder/resampler versions used. Equal `rendition_id` inputs yield identical deterministic rendition content
+  (`summary`, `sections`, `claims`, `audio`) (8.5); retention and timing fields (`record_id`, `usage.ms`) are excluded
+  from `rendition_id`. `usage` gives `{"windows", "chunks", "prompt_tokens", "completion_tokens", "ms"}`.
 - **Retention.** `keep_record: false` (default) writes no entry in the context-record book (6.17). `keep_record: true`
-  keeps the record and returns `record_id`.
+  keeps the record (preserving resolved `loop` and replacing any multi-window ephemeral media parts with deterministic
+  `[windowed <mime> <source_id> <span?>]` text markers so no dangling object id is saved) and returns `record_id`.
 - **Forwarding.** When `model` is on a peer, the coordinator forwards the request and any referenced missing objects
   under 11.1a.
+
+**11.21 Ordered cartridge inputs.** A native Inkling 2 BMG service with an object store and at least
+two slots advertises `application/vnd.nagaya.cartridge` in its model inputs. A user or tool message may name a
+whole artifact with `{"type":"cartridge","id":"blake3:…","source_digest":"blake3:…"}`. The object was put
+with the cartridge MIME. The source digest is of the rendered excerpt passed to the compiler. The context
+uses three cycles, with no control vectors or layer loop. A generation may continue an open assistant message
+after the cartridges: the context before it renders with the same cartridges (decided 2026-11-29, because a
+continuation of Inkling 2 replies with no reasoning).
+
+Before a job feeds tokens, the service verifies each object and its source digest, producer identity, native
+layout, length and position count. The rendered span carries the artifact id in the Recipe. A copy Quantum
+mounts each span in order, moving the job to a new slot, and the job feeds surrounding text normally. The
+Ledger charges one native part buffer on the host for the mount. A build with cartridges reserves two fitting
+slots before feeding its prefix. The two slots alternate as source and destination across successive mounts.
+Cartridges are accepted in user and tool messages. The mount checks that floating-point parts are finite before
+publishing the destination. Snapshots at message boundaries use the normal store. Interval copies and reply
+heads are deferred for cartridge contexts. A generation can restore a matching head before feeding its question.
+
+For an FP32 live cache, the artifact manifest may name `global_format` as `f16` or `bf16`. An absent
+value means FP32. The compact formats round global K and V to nearest even and leave the sliding rings
+and fixed parts native. Mount widens the global planes into the FP32 slot. A BF16 live cache exports
+and mounts global and sliding K and V in their native BF16 representation with `global_format = bf16`.
+Fixed parts keep their native types. Mount still requires a matching producer engine identity. The
+artifact ContentId distinguishes the encodings so the Recipe distinguishes results that can differ in their bits.
+
+The build's optional `cartridge` member reports mounted positions, payload bytes and peak staging bytes.
+Mounted positions count in `usage.kept`. A span that the build restores from a held head adds no mount cost.
+A dry run verifies the objects and projects the same accounting for the chosen prefix. The response holds no
+new context record or snapshot. A missing object is a 404. An incompatible artifact is a 400 at its part.
 
 ## 12. Identity
 
@@ -5491,34 +5540,3 @@ so that the search is more targeted?
 19\. How much does a CPU group quantum slow a GPU pass on a machine with unified memory (3.2c, "No pause")? Compare
 `nagaya.quantum.run.duration` of Qwen3.8 `decode` quanta with and without `beats` quanta on the Strix Halo machine,
 and on the DGX Spark machine.
-
-### Ordered cartridge inputs
-
-**Proposed.** A native Inkling 2 BMG service with an object store and at least
-two slots advertises `application/vnd.nagaya.cartridge` in its model inputs. A user or tool message may name a
-whole artifact with `{"type":"cartridge","id":"blake3:…","source_digest":"blake3:…"}`. The object was put
-with the cartridge MIME. The source digest is of the rendered excerpt passed to the compiler. The context
-uses three cycles, with no control vectors or layer loop. A generation may continue an open assistant message
-after the cartridges: the context before it renders with the same cartridges (decided 2026-11-29, because a
-continuation of Inkling 2 replies with no reasoning).
-
-Before a job feeds tokens, the service verifies each object and its source digest, producer identity, native
-layout, length and position count. The rendered span carries the artifact id in the Recipe. A copy Quantum
-mounts each span in order, moving the job to a new slot, and the job feeds surrounding text normally. The
-Ledger charges one native part buffer on the host for the mount. A build with cartridges reserves two fitting
-slots before feeding its prefix. The two slots alternate as source and destination across successive mounts.
-Cartridges are accepted in user and tool messages. The mount checks that floating-point parts are finite before
-publishing the destination. Snapshots at message boundaries use the normal store. Interval copies and reply
-heads are deferred for cartridge contexts. A generation can restore a matching head before feeding its question.
-
-For an FP32 live cache, the artifact manifest may name `global_format` as `f16` or `bf16`. An absent
-value means FP32. The compact formats round global K and V to nearest even and leave the sliding rings
-and fixed parts native. Mount widens the global planes into the FP32 slot. A BF16 live cache exports
-and mounts global and sliding K and V in their native BF16 representation with `global_format = bf16`.
-Fixed parts keep their native types. Mount still requires a matching producer engine identity. The
-artifact ContentId distinguishes the encodings so the Recipe distinguishes results that can differ in their bits.
-
-The build's optional `cartridge` member reports mounted positions, payload bytes and peak staging bytes.
-Mounted positions count in `usage.kept`. A span that the build restores from a held head adds no mount cost.
-A dry run verifies the objects and projects the same accounting for the chosen prefix. The response holds no
-new context record or snapshot. A missing object is a 404. An incompatible artifact is a 400 at its part.

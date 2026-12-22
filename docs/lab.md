@@ -55,10 +55,10 @@ POST /nagaya/v1/lab/project
 - **Qwen4.** The head is `lm_head.weight` (`[248_320, 2048]` BF16), and a residual vector has
   width `8192` (4 hyper-connection streams). Projection collapses the 4 streams through
   `hyper_connection_mixer` (`out_hc_norm` with `+1` convention, element-wise, no RMS division) to width `2048` and then
-  multiplies by `lm_head`. The end token is `eos_token_id` (`248_044`). The profile names no J-Lens of Qwen4. **Proposed**.
+  multiplies by `lm_head`. The end token is `eos_token_id` (`248_044`). The profile names no J-Lens of Qwen4.
 - **Inkling 2.** The head is the first 200,058 rows of `model.llm.unembed.weight`, and the final norm is
   `model.llm.norm.weight`. A score has no softcap, because a vector has no scale. The end token is `eos_token_id` of
-  `generation_config.json`. The profile names no J-Lens of Inkling 2. **Proposed**.
+  `generation_config.json`. The profile names no J-Lens of Inkling 2.
 - **No engine.** The route reads the checkpoint of the model folder of the profile, not the engine. Thus it runs
   while the engine is `unloaded` or `loading`, and it never gives a 503.
 - **`through`.** `unembed`, or `jlens` ("The rules of the J-Lens"). Another value is a 400 that names `through`.
@@ -430,7 +430,7 @@ POST /nagaya/v1/lab/merge
 
 ## `cartridges`: a span of a held context, for a merge on Inkling 2
 
-**Proposed** (2026-11-29, milestone 29 step 5). On the B70 Inkling 2 engine, a merge is a context with cartridge parts
+On the B70 Inkling 2 engine, a merge is a context with cartridge parts
 (spec "Ordered cartridge inputs"). This route makes the cartridge of a span of a held context. Thus a merge needs no
 route of its own, and the store, the mount and the refusals are those of a cartridge.
 
@@ -513,7 +513,7 @@ POST /nagaya/v1/lab/ensemble
   `strength` that is not finite is a 400 that names `strength`.
 - **The passes of a step.** The rows of a step join in passes by the rule of the joins of the scheduler. A pass holds
   one count of cycles, one control list, one loop, and at most `max_segments` rows. An engine with no batched passes
-  runs each row in a pass of its own. **Proposed**. Reason: each row of a step reads only
+  runs each row in a pass of its own. Reason: each row of a step reads only
   its own context, so the passes of the groups give the rows of one pass.
 - **One list and one loop.** The contexts share one control list and one layer loop (spec 11.16). A context with
   another list is a 400 that names `contexts[i].control`, and another loop names `contexts[i].loop`.

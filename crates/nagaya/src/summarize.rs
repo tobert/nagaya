@@ -1,4 +1,4 @@
-//! Deterministic multimodal summarize service (`POST /nagaya/v1/analysis/summarize`, spec 11.20, Proposed).
+//! Deterministic multimodal summarize service (`POST /nagaya/v1/analysis/summarize`, spec 11.20).
 //!
 //! Resolves text, context records, and content-addressed media objects in memory (windowing long audio and video
 //! soundtracks without writing temporary objects to `ObjectStore`), derives `rendition_id`, and executes either a
@@ -146,6 +146,7 @@ fn read_store_object(
         .map_err(|err| ServiceError::internal(format!("cannot read file for object `{id_str}`: {err}")))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_media_bytes(
     input_index: usize,
     label: Option<String>,

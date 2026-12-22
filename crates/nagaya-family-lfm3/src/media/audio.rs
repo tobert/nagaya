@@ -24,7 +24,7 @@ pub const BINS: usize = 128;
 /// The frames of one position: the audio encoder reduces the frames by 8.
 pub const STRIDE: usize = 8;
 /// The mel frames of the longest clip: the audio encoder takes at most 16,384, 2,048 positions or about 164 s
-/// (`nagaya-mk-lfm3-bmg` `audio::MAX_CLIP_FRAMES`, engine-abi "The longest clip"). **Proposed**.
+/// (`nagaya-mk-lfm3-bmg` `audio::MAX_CLIP_FRAMES`, engine-abi "The longest clip").
 pub const MAX_FRAMES: usize = 16_384;
 /// The floor of the log mel values.
 const LOG_FLOOR: f64 = -12.0;

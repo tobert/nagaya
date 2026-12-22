@@ -1,9 +1,9 @@
 # Summarize: deterministic multimodal renditions on LFM3 and LFM3-Omni
 
-This doc holds a design and plan. Every rule here is **Proposed** (2026-12-21). Goal: one deterministic extension route,
-`POST /nagaya/v1/analysis/summarize`, that turns text, context records, or content-addressed media objects (`image/png`,
-`image/jpeg`, `audio/wav`, `video/mp4`, `video/webm`, or UTF-8 text objects) — singly or in mixed bundles — into a
-compact rendition for kaijutsu's rendition shadow cache (`kind = 'summary'`).
+Normative reference for `POST /nagaya/v1/analysis/summarize` (`spec 11.20`, Decided 2026-12-22): one deterministic
+extension route that turns text, context records, or content-addressed media objects (`image/png`, `image/jpeg`,
+`audio/wav`, `video/mp4`, `video/webm`, or UTF-8 text objects) — singly or in mixed bundles — into a compact rendition
+for kaijutsu's rendition shadow cache (`kind = 'summary'`).
 
 ## What exists today
 
@@ -119,24 +119,31 @@ to `ObjectStore`).
 
 - **Text objects:** Objects stored as `text/plain`, `text/markdown`, or `application/json` are read directly as UTF-8
   text parts without client re-upload. Invalid UTF-8 is a 400 naming `inputs[i]`.
+- **Context records:** Flattened deterministically in message order. Any nested object whose MIME is a UTF-8 text
+  object or readable by `model` is read fail-fast (404 when absent, 400 on invalid UTF-8); unreadable object MIMEs
+  format deterministically as `[object <id> (<mime>)]`.
 - **Images (`image/png`, `image/jpeg`):** Pass through the model's existing image processor (`<= 2,048` positions per
   image). Each image is tagged with its input index and optional `label`.
 - **Audio (`audio/wav`, up to 1,800 s / 30 min):** Decoded and resampled once to 16 kHz mono on a call thread
   (`clip_samples`). A clip within `MAX_FRAMES` enters as a single span `[00:00.0–mm:ss.t]` unless both `beats` and
-  `window_s` request musical section windows. Longer clips cut deterministically into windows of at most `window_s`
-  (and at most `MAX_FRAMES` mel frames):
+  `window_s` request musical section windows; single-window clips reuse their real `ObjectStore` id in a refcounted
+  in-memory guard (`EphemeralMediaGuard`) so KV snapshots share with `/council/v2/generations` and `keep_record` keeps
+  the real object id. Longer clips cut deterministically into windows of at most `window_s` (and at most `MAX_FRAMES`
+  mel frames):
   1. **Beat-snapped (music):** When `beats` is provided, cut at the latest beat in `[cursor + 0.5 * window_s,
      cursor + window_s]`, falling back to silence snap if no beat falls in range, so stems and songs do not split
      mid-bar.
   2. **Silence-snapped (speech and general audio):** Choose the 160-sample hop frame with minimum RMS energy in
      `[cursor + window_s - 2.0, cursor + window_s]` (ties broken by the latest frame), falling back to exact
      `window_s`.
-  Each window becomes an `AudioRows` span preceded by `[mm:ss.t–mm:ss.t]`. At 12.5 positions/s, 30 minutes of audio
-  is 22,500 tokens — fitting inside one 32,768-token `lfm3-omni` slot.
+  Each window becomes an `AudioRows` span preceded by `[mm:ss.t–mm:ss.t]` under a `v2` ephemeral id folding in any
+  resampler version. At 12.5 positions/s, 30 minutes of audio is 22,500 tokens — fitting inside one 32,768-token
+  `lfm3-omni` slot.
 - **Video (`video/mp4`, `video/webm`, `--features video`, up to 1,800 s / 30 min):** `ffmpeg` extracts sampled frames
-  (`4..=384` inside the 25,165,824-pixel budget) and the 16 kHz mono soundtrack. When the soundtrack exceeds
-  `MAX_FRAMES` mel frames, it splits into consecutive `AudioRows` windows aligned to the `<t seconds>` frame-pair
-  markers so long videos keep full audio beside their visual frames.
+  (`4..=384` inside the 25,165,824-pixel budget) and the 16 kHz mono soundtrack. Single-span soundtracks reuse the real
+  `ObjectStore` id inside the refcounted guard. When the soundtrack exceeds `MAX_FRAMES` mel frames, it splits into
+  consecutive `AudioRows` windows aligned to `<t seconds>` frame-pair markers under a `v2` ephemeral id folding in
+  ffmpeg decoder versions so long videos keep full audio beside their visual frames.
 
 ## Execution: single-pass and batched Map-Reduce
 
@@ -145,7 +152,8 @@ to `ObjectStore`).
     `temperature: 0`, fixed seed `0`, optional resolved `loop`).
   - When `shape == "sections"` on a model declaring `describe`, run a fixed 4-question `describe` spec (`overview`,
     `key_points`, `timeline`, `open_questions`) starting from the held head of the inputs turn (`spec 11.11`, "Text
-    questions of the LFM3 family"), then render `summary` deterministically from the 4 sections.
+    questions of the LFM3 family") with a heading-free `case` prompt. Both `describe` and Markdown-fallback sections
+    normalize through `clean_section_body` / `render_sections` to strip redundant leading section headings.
 - **Hierarchical Map-Reduce (`> context_tokens`):**
   - Partition inputs and windows at clean item, window, or paragraph boundaries into chunks of at most
     `min(16_384, context_tokens / 2)` tokens.
@@ -154,31 +162,35 @@ to `ObjectStore`).
   - Tag each chunk digest with its input indices and timestamp range, then run one final synthesis pass (recursing if
     the joined digests still exceed `context_tokens`).
 - **Spoken briefing (`audio_out: true`):** Runs one short synthesis pass in `audio/wav` output mode (`speech` or
-  `interleaved`, matching `spec 11.11`, "The generation modes") from the finished `summary` and returns the sealed
-  output object's `ContentId` and duration.
+  `interleaved`, matching `spec 11.11`, "The generation modes") from the finished `summary`, enforcing `timeout_ms` via
+  `Service::speak_with_deadline`, and returns the sealed output object's `ContentId` and duration.
 
 ## Provenance and grounding (`cite: true`)
 
 - Split the finished `summary` into claims (bullet lines for `"bullets"`, section lines for `"sections"`, sentences for
   `"brief"`).
-- Using `reads` / `leave_one_out` over the held input or window snapshots against an empty-input baseline, score each
-  claim's log-probability gain from each source `(input, start_s?, end_s?)`.
-- Keep the top supporting sources per claim sorted by descending `score` (ties broken by input order and start time).
-- Set `grounded: false` when no source increases the claim's log-likelihood above the prior, flagging potential
-  unsupported statements for the caller.
+- Using in-memory `noul` decisions (with explicit grounding `criteria`) over the held input or window snapshots
+  against an `(empty)` baseline, compute each claim's normalized `ln P(yes | source)` and log-probability gain
+  `score = ln P(yes | source) - ln P(yes | empty)`.
+- A source qualifies only when `ln P(yes | source) > -ln 2` (`P(yes | source) > 0.5`) and `score >= 0.05`.
+- Keep up to 3 supporting sources per claim sorted by descending `score` (ties broken by input order and start time).
+- Set `grounded: false` when no source qualifies, flagging unsupported or weakly supported statements for the caller.
 
 ## Determinism, `rendition_id`, and retention
 
 - `rendition_id` is `blake3:` with derive-key `"nagaya summarize rendition v1"` over:
   - the engine `Identity` digest,
-  - the prompt-schema version (`v1`),
+  - the prompt-schema version (`v2`),
   - `shape`, `focus`, resolved `loop`, `window_s`, and `beats`,
   - each input's `ContentId` (or BLAKE3 of raw text/context bytes), `mime`, and `label`,
   - `max_tokens`, `cite`, `audio_out`, and
   - `ffmpeg` decoder/resampler versions (`swresample=...`, `avformat=...`) whenever resampling or video decode ran.
-- Identical `rendition_id` inputs yield bit-identical outputs (`spec 8.5`).
+- Equal `rendition_id` inputs yield bit-identical deterministic rendition content (`summary`, `sections`, `claims`,
+  `audio`) (`spec 8.5`); retention and timing fields (`record_id`, `usage.ms`) are excluded from `rendition_id`.
 - `keep_record: false` (default) writes no entry into the context-record book (`spec 6.17`). `keep_record: true` stores
-  the record and returns `record_id`, preparing for future LFM3 KV cartridge export (`docs/lab.md`, "`cartridges`").
+  the record (preserving resolved `loop` and replacing any multi-window ephemeral media parts with deterministic
+  `[windowed <mime> <source_id> <span?>]` text markers so saved records never hold dangling object ids) and returns
+  `record_id`, preparing for future LFM3 KV cartridge export (`docs/lab.md`, "`cartridges`").
 
 ## Kaijutsu integration
 
@@ -205,11 +217,6 @@ Persisted specs stayed unchanged (`5,445` before and after), and repeated text c
 
 ## Open
 
-- Note from the live trial: `shape: "sections"` on `lfm3` and `lfm3-omni` emitted a leading `## Overview` inside the
-  `overview` field, producing a doubled `## Overview\n## Overview` heading when rendered; strip redundant leading
-  headings inside `render_sections` / `parse_sections_markdown` in a follow-up.
-- Exact claim-grounding threshold for `grounded: true` vs `false`, calibrated on a labeled set of text, image, audio,
-  and video summaries.
 - Whether `POST /nagaya/v1/analysis/summarize` should cache finished JSON replies in a small host/store table keyed by
   `rendition_id`, or leave caching to kaijutsu.
 - Porting KV cartridge span export (`docs/lab.md`, "`cartridges`") to LFM3 with RoPE key rotation so `record_id` can
