@@ -75,6 +75,11 @@ pub trait JobBody: Send {
     /// `decode_rows_alone`. The default does nothing.
     fn shared_pass(&mut self) {}
 
+    /// Hear that the pass that began ran in a multi-job joined batch, even when the engine declares
+    /// `decode_rows_alone`. The driver calls it before [`JobBody::end_pass`] so a refusal cannot be blamed on one
+    /// caller alone (spec 8.5). The default does nothing.
+    fn joined_pass(&mut self) {}
+
     /// Begin a pass of `kind` on an engine with stages: give its segments. A body whose `item` gives a `Block`
     /// implements it. An error is `Ran::Failed` or `Ran::Cancelled`, and the body told its caller why.
     fn begin_pass(&mut self, kind: Kind, _engines: &mut [Box<dyn Engine>]) -> Result<Vec<Segment>, Ran> {
@@ -498,8 +503,11 @@ pub fn run_joined_bodies(
                 .iter_mut()
                 .find(|(job, _, _)| job == id)
                 .expect("a segment has its job");
-            if segments.len() > 1 && !rows_alone {
-                body.shared_pass();
+            if segments.len() > 1 {
+                body.joined_pass();
+                if !rows_alone {
+                    body.shared_pass();
+                }
             }
             results.push((*id, body.end_pass(kind, result, engines)));
         }

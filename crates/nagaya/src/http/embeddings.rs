@@ -121,6 +121,17 @@ fn failure_of(council: &Council, error: EmbedError) -> Failure {
         EmbedError::Unavailable { engine, state } => council.failed(ServiceError::Unavailable { engine, state }),
         EmbedError::Stopping(message) => Failure::from(ServiceError::Stopping).with_message(message),
         EmbedError::Timeout(message) => Failure::from(ServiceError::Timeout).with_message(message),
+        EmbedError::Refused { index, message } => {
+            let text = if message.starts_with("nothing") {
+                message
+            } else {
+                format!("nothing was embedded: {message}")
+            };
+            Failure::from(ServiceError::Invalid(gogi_proto::Invalid::param(
+                format!("inputs[{index}]"),
+                text,
+            )))
+        }
         EmbedError::Failed(message) => council.failed(ServiceError::internal(message)),
     }
 }

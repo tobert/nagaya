@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
-use nagaya_abi::{Engine, Kind};
+use nagaya_abi::{Engine, Kind, PassErrorKind};
 use nagaya_sched::JobState;
 use nagaya_telemetry::EngineState;
 
@@ -35,6 +35,8 @@ pub enum BeatsError {
     Timeout(String),
     /// The engine is not ready.
     Unavailable { engine: String, state: EngineState },
+    /// The engine refused chunk 0 before running (spec 8.5).
+    Refused(String),
     /// A defect or a failed engine call.
     Failed(String),
 }
@@ -47,7 +49,9 @@ impl std::fmt::Display for BeatsError {
                 "nothing ran: engine `{engine}` is {}, not ready; load it, then retry",
                 state.as_str()
             ),
-            BeatsError::Stopping(m) | BeatsError::Timeout(m) | BeatsError::Failed(m) => formatter.write_str(m),
+            BeatsError::Stopping(m) | BeatsError::Timeout(m) | BeatsError::Refused(m) | BeatsError::Failed(m) => {
+                formatter.write_str(m)
+            }
         }
     }
 }
@@ -175,6 +179,10 @@ impl JobBody for BeatsJobBody {
         let (rows, frames) = &self.chunks[index];
         let out = match engine.beats(rows, *frames) {
             Ok(out) => out,
+            Err(error) if index == 0 && error.kind == PassErrorKind::Refused => {
+                self.tell(Err(BeatsError::Refused(error.message)));
+                return Ran::Refused;
+            }
             Err(error) => return self.fail(format!("the beats of chunk {index} failed: {}", error.message)),
         };
         if out.len() != *frames as usize * 2 || out.iter().any(|v| !v.is_finite()) {

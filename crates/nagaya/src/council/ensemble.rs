@@ -148,14 +148,15 @@ impl EnsembleBody {
             Ok(Ok(_)) => ServiceError::internal("a context of an ensemble finished where it failed"),
             Err(_) => ServiceError::internal("a context of an ensemble failed and gave no error"),
         };
+        let refused = self.phase != Phase::Stepping && matches!(error, ServiceError::Invalid(_) | ServiceError::Busy(_));
         self.send(Err(error));
-        Ran::Failed
+        if refused { Ran::Refused } else { Ran::Failed }
     }
 
     /// What a quantum of the context `index` gave, in the phase of the job.
     fn after(&mut self, index: usize, ran: Ran, engines: &mut [Box<dyn Engine>]) -> Ran {
         match ran {
-            Ran::Failed => return self.failed(index),
+            Ran::Failed | Ran::Refused => return self.failed(index),
             Ran::Cancelled => {
                 self.send(Err(ServiceError::Cancelled));
                 return Ran::Cancelled;
@@ -282,7 +283,7 @@ impl EnsembleBody {
             let ran = self.contexts[index].end_pass(kind, out, engines);
             match ran {
                 Ran::Done if self.contexts[index].waiting() => {}
-                Ran::Failed => return self.failed(index),
+                Ran::Failed | Ran::Refused => return self.failed(index),
                 other => last = other,
             }
         }
@@ -348,7 +349,7 @@ impl JobBody for EnsembleBody {
                     segments.push(more.pop().expect("one segment"));
                 }
                 Ok(more) => segments.extend(more),
-                Err(Ran::Failed) => return Err(self.failed(index)),
+                Err(Ran::Failed | Ran::Refused) => return Err(self.failed(index)),
                 Err(ran) => return Err(ran),
             }
         }

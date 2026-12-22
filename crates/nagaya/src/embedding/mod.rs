@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
-use nagaya_abi::{Engine, Kind};
+use nagaya_abi::{Engine, Kind, PassErrorKind};
 use nagaya_sched::JobState;
 use nagaya_telemetry::EngineState;
 
@@ -78,6 +78,8 @@ pub enum EmbedError {
     Timeout(String),
     /// The engine of the served model is not `ready`, so nothing ran (spec 3.3).
     Unavailable { engine: String, state: EngineState },
+    /// The engine refused the first input before running (spec 8.5).
+    Refused { index: usize, message: String },
     /// The engine failed. The process logs it.
     Failed(String),
 }
@@ -90,9 +92,10 @@ impl std::fmt::Display for EmbedError {
                 "nothing ran: engine `{engine}` is {}, not ready; load it, then retry",
                 state.as_str()
             ),
-            EmbedError::Stopping(message) | EmbedError::Timeout(message) | EmbedError::Failed(message) => {
-                formatter.write_str(message)
-            }
+            EmbedError::Stopping(message)
+            | EmbedError::Timeout(message)
+            | EmbedError::Refused { message, .. }
+            | EmbedError::Failed(message) => formatter.write_str(message),
         }
     }
 }
@@ -265,6 +268,13 @@ impl JobBody for EmbedJobBody {
         let index = self.vectors.len();
         let vector = match engine.embed(&self.inputs[index]) {
             Ok(vector) => vector,
+            Err(error) if index == 0 && error.kind == PassErrorKind::Refused => {
+                self.tell(Err(EmbedError::Refused {
+                    index,
+                    message: error.message,
+                }));
+                return Ran::Refused;
+            }
             Err(error) => return self.fail(format!("the embed of input {index} failed: {}", error.message)),
         };
         if vector.len() != self.dimension || vector.iter().any(|value| !value.is_finite()) {

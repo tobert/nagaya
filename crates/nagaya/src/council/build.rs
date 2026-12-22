@@ -8,8 +8,8 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 use nagaya_abi::{
-    ControlItem, DraftError, DraftOut, Engine, Kind, LayerLoop, Limits, OutputsWanted, PassError, PassOut, PassStatus,
-    Segment, SegmentInputs, State, Tap, WriteResult,
+    ControlItem, DraftError, DraftOut, Engine, Kind, LayerLoop, Limits, OutputsWanted, PassError, PassErrorKind,
+    PassOut, PassStatus, Segment, SegmentInputs, State, Tap, WriteResult,
 };
 use nagaya_council::build::{BoundaryRecipe, Step, plan_chunks, plan_steps, range_recipe};
 use nagaya_council::family::{Boundary, MediaInput, MediaSpan};
@@ -781,6 +781,8 @@ pub struct ContextBody<T: Then> {
     in_flight: VecDeque<Pending>,
     /// The tokens of the slot before the last verify pass, until its truncate: a truncate stays inside that pass.
     verified_from: Option<usize>,
+    /// True when the pass that ends next ran in a multi-job joined batch (spec 8.5).
+    joined_batch: bool,
     then: Option<T>,
     tx: Option<Sender<Result<Finished<T>, ServiceError>>>,
 }
@@ -858,6 +860,7 @@ impl<T: Then> ContextBody<T> {
             after_copy: None,
             in_flight: VecDeque::new(),
             verified_from: None,
+            joined_batch: false,
             then: Some(then),
             tx: Some(tx),
         }
@@ -1642,6 +1645,7 @@ impl<T: Then> ContextBody<T> {
         engine: &mut dyn Engine,
     ) -> Result<Ran, ServiceError> {
         let pending = self.in_flight.pop_front().expect("a pass that ends began");
+        let joined_batch = std::mem::take(&mut self.joined_batch);
         let (from, to) = (pending.from, pending.from + pending.tokens.len());
         let out = match result {
             Ok(out) if out.status == PassStatus::Ok => {
@@ -1656,6 +1660,24 @@ impl<T: Then> ContextBody<T> {
                 )));
             }
             Err(error) => {
+                if error.kind == PassErrorKind::Refused
+                    && !joined_batch
+                    && self.in_flight.is_empty()
+                    && self.fed.len() == self.kept
+                {
+                    let extra = last_error.unwrap_or_default();
+                    let detail = if extra.is_empty() || extra == error.message {
+                        error.message
+                    } else {
+                        format!("{}: {extra}", error.message)
+                    };
+                    let message = if detail.starts_with("nothing ran:") {
+                        detail
+                    } else {
+                        format!("nothing ran: {detail}")
+                    };
+                    return Err(ServiceError::Invalid(gogi_proto::Invalid::new(message)));
+                }
                 return Err(ServiceError::internal(format!(
                     "a pass over tokens {from} to {to} failed: {} ({:?})",
                     error.message, error.kind
@@ -2179,6 +2201,10 @@ impl<T: Then> JobBody for ContextBody<T> {
         }
     }
 
+    fn joined_pass(&mut self) {
+        self.joined_batch = true;
+    }
+
     fn run(&mut self, kind: Kind, engines: &mut [Box<dyn Engine>]) -> Ran {
         let engine = engines[self.shared.engine_index].as_mut();
         let result = if self.started {
@@ -2261,8 +2287,9 @@ impl<T: Then> JobBody for ContextBody<T> {
         match self.passed(result, last_error, engine) {
             Ok(ran) => ran,
             Err(error) => {
+                let refused = matches!(error, ServiceError::Invalid(_) | ServiceError::Busy(_));
                 self.send(Err(error));
-                Ran::Failed
+                if refused { Ran::Refused } else { Ran::Failed }
             }
         }
     }

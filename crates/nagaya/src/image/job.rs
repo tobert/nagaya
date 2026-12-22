@@ -179,8 +179,12 @@ impl ImageJobBody {
             image.image_clear(self.parts.slot);
         }
         self.release();
+        let refused = matches!(
+            error,
+            ImageError::NoMask(_) | ImageError::Refused { .. } | ImageError::Busy(_)
+        );
         self.tell(Err(error));
-        Ran::Failed
+        if refused { Ran::Refused } else { Ran::Failed }
     }
 
     /// Clear the slot and give it back, because the route went away.

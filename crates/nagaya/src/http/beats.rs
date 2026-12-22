@@ -217,6 +217,14 @@ fn service_error(error: BeatsError) -> ServiceError {
         BeatsError::Unavailable { engine, state } => ServiceError::Unavailable { engine, state },
         BeatsError::Stopping(_) => ServiceError::Stopping,
         BeatsError::Timeout(_) => ServiceError::Timeout,
+        BeatsError::Refused(message) => {
+            let text = if message.starts_with("nothing ran:") {
+                message
+            } else {
+                format!("nothing ran: {message}")
+            };
+            ServiceError::Invalid(gogi_proto::Invalid::param("audio", text))
+        }
         BeatsError::Failed(message) => ServiceError::internal(message),
     }
 }

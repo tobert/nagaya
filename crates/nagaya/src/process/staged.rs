@@ -26,7 +26,8 @@ use std::time::{Duration, Instant};
 
 use nagaya_abi::{
     Capability, Coverage, CoverageSpan, DeviceId, Engine, Identity, Kind, Limits, PartError, PartId, Parts, PassError,
-    PassErrorKind, PassOut, Residual, Segment, SlotId, Slots, StageHandle, StageOut, State, Tap, WriteResult,
+    PassErrorKind, PassOut, PassStatus, Residual, Segment, SlotId, Slots, StageHandle, StageOut, State, Tap,
+    WriteResult,
 };
 use nagaya_sched::{
     Class, Completion, Device, Item, JobId, JobState, StageEvent, StageJob, StageQuantum, StageScheduler,
@@ -1343,7 +1344,13 @@ impl StagedJobs {
                 let result = match result {
                     Ok(StageOut::Last(out)) => Ok(out),
                     Ok(StageOut::Residual { .. }) => unreachable!("the last stage gives the outputs"),
-                    Err(error) => Err(error),
+                    Err(mut error) => {
+                        if stage > 0 && error.kind == PassErrorKind::Refused {
+                            error.kind = PassErrorKind::Ran(PassStatus::Poison);
+                            error.message = format!("stage {stage} refused after stage 0 ran: {}", error.message);
+                        }
+                        Err(error)
+                    }
                 };
                 let failed = result.is_err();
                 self.ready_since.insert(job, now_ms);
