@@ -148,7 +148,8 @@ impl EnsembleBody {
             Ok(Ok(_)) => ServiceError::internal("a context of an ensemble finished where it failed"),
             Err(_) => ServiceError::internal("a context of an ensemble failed and gave no error"),
         };
-        let refused = self.phase != Phase::Stepping && matches!(error, ServiceError::Invalid(_) | ServiceError::Busy(_));
+        let refused =
+            self.phase != Phase::Stepping && matches!(error, ServiceError::Invalid(_) | ServiceError::Busy(_));
         self.send(Err(error));
         if refused { Ran::Refused } else { Ran::Failed }
     }

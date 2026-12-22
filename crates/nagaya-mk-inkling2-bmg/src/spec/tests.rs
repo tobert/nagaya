@@ -1260,15 +1260,18 @@ fn open_memory_problem_enforces_headroom_unload_credit_and_residency() {
     };
     let err_short = open_memory_problem(planned, tight, total, 0).unwrap();
     assert!(
-        err_short.contains("short") && err_short.contains("slots") && err_short.contains("cache") && err_short.contains("unload"),
+        err_short.contains("short")
+            && err_short.contains("slots")
+            && err_short.contains("cache")
+            && err_short.contains("unload"),
         "{err_short}"
     );
 
     // Exactly inside the 512 MiB headroom floor is refused (31.5 GiB usable on a 32 GiB card).
-    let at_edge = CardMemory {
-        vram: 0,
-        resident: 0,
-    };
-    assert_eq!(open_memory_problem((31u64 << 30) + (512 << 20), at_edge, total, 0), None);
+    let at_edge = CardMemory { vram: 0, resident: 0 };
+    assert_eq!(
+        open_memory_problem((31u64 << 30) + (512 << 20), at_edge, total, 0),
+        None
+    );
     assert!(open_memory_problem((31u64 << 30) + (512 << 20) + 1, at_edge, total, 0).is_some());
 }

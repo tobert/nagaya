@@ -1680,7 +1680,18 @@ async fn cite_runs_unlooped_and_omits_trailing_newline_after_final_input() {
 
 #[tokio::test]
 async fn audio_out_caps_speech_frames_proportionally_without_affecting_generations() {
-    let rig = start_rig_with_speech(Arc::new(ToyFamily::new()), true, true, false, false, 0, 1_000, 4096, false, 4);
+    let rig = start_rig_with_speech(
+        Arc::new(ToyFamily::new()),
+        true,
+        true,
+        false,
+        false,
+        0,
+        1_000,
+        4096,
+        false,
+        4,
+    );
     let (st, body) = send_json(
         &rig.app,
         "POST",
@@ -1696,7 +1707,10 @@ async fn audio_out_caps_speech_frames_proportionally_without_affecting_generatio
     .await;
     assert_eq!(st, StatusCode::OK, "{body}");
     let frames = rig.rec.lock().unwrap().frame_calls;
-    assert_eq!(frames, 100, "short summary should cap at MIN_AUDIO_OUT_FRAMES=100, got {frames}");
+    assert_eq!(
+        frames, 100,
+        "short summary should cap at MIN_AUDIO_OUT_FRAMES=100, got {frames}"
+    );
     let duration_s = body["audio"]["duration_s"].as_f64().expect("duration_s present");
     assert!(
         duration_s <= 8.5,
@@ -1710,7 +1724,18 @@ async fn audio_out_caps_speech_frames_proportionally_without_affecting_generatio
     assert_eq!(&wav_bytes[8..12], b"WAVE");
 
     // Plain /council/v2/generations with speech mode remains uncapped (spec 11.11).
-    let gen_rig = start_rig_with_speech(Arc::new(ToyFamily::new()), true, true, false, false, 0, 150, 4096, false, 4);
+    let gen_rig = start_rig_with_speech(
+        Arc::new(ToyFamily::new()),
+        true,
+        true,
+        false,
+        false,
+        0,
+        150,
+        4096,
+        false,
+        4,
+    );
     let (st_gen, b_gen) = send_json(
         &gen_rig.app,
         "POST",

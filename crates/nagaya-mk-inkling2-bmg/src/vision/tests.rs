@@ -205,10 +205,7 @@ fn the_axes_hold_the_taps_and_the_weights_of_the_host_form_for_each_line_and_col
             );
         }
     }
-    let largest = Grid {
-        rows: 52,
-        columns: 52,
-    };
+    let largest = Grid { rows: 52, columns: 52 };
     assert_eq!(axes(largest).len(), AXES_BYTES);
 }
 

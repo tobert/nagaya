@@ -55,7 +55,7 @@ pub const ROPE_BASE: f32 = 10_000.0;
 /// The positions of the rotary table on the device (`OP_INKLING2_VISION_ROPE`). Kept at 207 for kernel ABI
 /// compatibility while `MAX_SIDE` is capped at 2,048 px (`MAX_PATCH_SIDE = 104`).
 pub const ROPE_POSITIONS: usize = nagaya_mk_bmg::tasks::INKLING2_VISION_POSITIONS;
-const _: () = assert!(MAX_PATCH_SIDE + 1 <= ROPE_POSITIONS);
+const _: () = assert!(MAX_PATCH_SIDE < ROPE_POSITIONS);
 
 /// The line and the column of patch `n` of an image, in patches. The patches go in the order of the merge blocks
 /// (`get_vision_position_ids`, `vision_utils.py:119`).

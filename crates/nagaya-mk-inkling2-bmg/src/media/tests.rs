@@ -28,13 +28,7 @@ fn the_record_of_the_family_is_the_span_of_the_engine() {
     // 4 patches of 1,200 f32 values for each token.
     assert_eq!(spans[1].bytes(), 192 * 4 * 1200 * 4);
     // The largest image of the size rule, 52 by 52 tokens.
-    let largest = record(
-        Grid {
-            rows: 52,
-            columns: 52,
-        },
-        0,
-    );
+    let largest = record(Grid { rows: 52, columns: 52 }, 0);
     assert_eq!(decode(&largest).unwrap()[0].count(), 2_704);
 }
 
@@ -68,10 +62,7 @@ fn a_record_that_breaks_the_rule_of_an_image_is_refused_by_name() {
     let mut side = good.clone();
     side[20..24].copy_from_slice(&104u32.to_le_bytes());
     side[4..8].copy_from_slice(&156u32.to_le_bytes());
-    assert_eq!(
-        decode(&side).unwrap()[0].grid().unwrap(),
-        Grid { rows: 52, columns: 3 }
-    );
+    assert_eq!(decode(&side).unwrap()[0].grid().unwrap(), Grid { rows: 52, columns: 3 });
 }
 
 /// A span that crosses a block boundary: each block takes its own positions, and each gets the rows of the whole span.

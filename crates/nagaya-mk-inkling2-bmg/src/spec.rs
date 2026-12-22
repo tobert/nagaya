@@ -1134,9 +1134,7 @@ pub fn open_memory_problem(
         ));
     }
     let used_after = current.vram.saturating_sub(freed_bytes);
-    let needed = used_after
-        .saturating_add(planned)
-        .saturating_add(MIN_FREE_AFTER_BYTES);
+    let needed = used_after.saturating_add(planned).saturating_add(MIN_FREE_AFTER_BYTES);
     if needed > device_memory_bytes {
         let short = needed - device_memory_bytes;
         return Some(format!(

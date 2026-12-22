@@ -36,8 +36,9 @@ use peer_support::{ENGINE, inventory, profile_with_copies};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum FaultMode {
+    #[default]
     None,
     PreflightRefused,
     PostPrefillRefused,
@@ -47,12 +48,6 @@ enum FaultMode {
 #[derive(Default)]
 struct FaultState {
     mode: FaultMode,
-}
-
-impl Default for FaultMode {
-    fn default() -> Self {
-        FaultMode::None
-    }
 }
 
 struct FaultTextEngine {
@@ -406,8 +401,14 @@ async fn text_preflight_refusal_returns_400_logs_no_failure_and_keeps_service_he
     assert!(msg.starts_with("nothing ran:"), "expected 'nothing ran:' prefix: {msg}");
     assert!(msg.contains("bad control span"), "expected engine message: {msg}");
     let failures: Vec<_> = lines.iter().filter(|l| l.starts_with("quantum failed:")).collect();
-    assert!(failures.is_empty(), "preflight refusal must not log quantum failed: {failures:?}");
-    assert!(rig.council.failure().is_none(), "preflight refusal must not fail the process");
+    assert!(
+        failures.is_empty(),
+        "preflight refusal must not log quantum failed: {failures:?}"
+    );
+    assert!(
+        rig.council.failure().is_none(),
+        "preflight refusal must not fail the process"
+    );
 
     // Subsequent valid request succeeds (slots released, service healthy).
     let (st_ok, b_ok) = post_json(&rig.app, "/council/v2/generations", gen_body()).await;
