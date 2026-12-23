@@ -64,6 +64,8 @@ fn config(dir: &Path, slots: Vec<usize>) -> Config {
         drafter: None,
         cache: DEFAULT_CACHE,
         dense: nagaya_mk_cuda::repack::DenseFormat::Bf16,
+        mode: None,
+        template: None,
     }
 }
 
@@ -110,6 +112,10 @@ fn plan_refuses_a_missing_expert_tensor_a_wrong_dtype_and_a_wrong_pad_token() {
     let dir = write_model("pad", &tensors(), r#"{"pad_token_id": 5}"#);
     let error = spec::plan(&config(&dir, vec![32_768])).unwrap_err();
     assert!(error.contains("pad_token_id") && error.contains("199999"), "{error}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir = write_model("base-pad", &tensors(), r#"{"pad_token_id": 199998}"#);
+    assert!(spec::plan(&config(&dir, vec![32_768])).is_ok());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

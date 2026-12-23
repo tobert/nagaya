@@ -109,7 +109,7 @@ mod gpu {
         let config_path = dir.join("config.json");
         let config_text = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("cannot read `{}`: {e}", config_path.display()))?;
-        let facts = identity::text_facts(dir)?;
+        let facts = identity::text_facts_with(dir, config.mode, config.template.as_deref())?;
         let digest = identity::checkpoint_digest_cached(&config_text, &dir.join(WEIGHTS_FILE))?;
         // The build names the drafter (`spec::identity_build`); its digest comes through the same cache.
         let drafter_digest = config.drafter.as_deref().map(identity::drafter_digest).transpose()?;

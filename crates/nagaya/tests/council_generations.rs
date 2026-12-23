@@ -1101,7 +1101,10 @@ fn a_zero_token_generation_prompt_feeds_a_single_message_and_replies() {
 fn a_zero_token_generation_prompt_seals_and_reuses_earlier_boundaries() {
     let (f, script, family) = no_gen_prompt();
     let first_msg = json!({"role": "user", "content": "prefix ", "snap": true});
-    let value = ctx(false, vec![first_msg.clone(), json!({"role": "user", "content": "one"})]);
+    let value = ctx(
+        false,
+        vec![first_msg.clone(), json!({"role": "user", "content": "one"})],
+    );
     let rendered = nagaya_council::family::Family::render(family.as_ref(), &context(&value), true).unwrap();
     let prefix_len = rendered.boundaries[0].tokens;
     assert_eq!(rendered.end, rendered.tokens.len());

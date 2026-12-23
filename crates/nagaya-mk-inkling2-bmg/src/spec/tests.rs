@@ -39,6 +39,7 @@ fn a_value_that_the_ops_do_not_run_is_refused_with_its_key() {
         let wrong: serde_json::Value = match want {
             Want::Text(_) => "llama".into(),
             Want::Count(n) => (n + 1).into(),
+            Want::OneOfCounts(list) => (list[0] + 1).into(),
             Want::Number(x) => (f64::from(x) * 2.0 + 1.0).into(),
             Want::Flag(b) => (!b).into(),
             Want::Counts(mut list) => {
@@ -176,6 +177,8 @@ fn config(slots: Vec<usize>) -> Config {
         max_block: DEFAULT_MAX_BLOCK,
         extra_runs: DEFAULT_EXTRA_RUNS,
         cache: KvFormat::F32,
+        mode: None,
+        template: None,
     }
 }
 
@@ -819,14 +822,23 @@ fn the_table_takes_a_vector_of_its_size_into_an_entry_that_it_has() {
     assert!(e.contains("value 10 of the vector is not finite"), "{e}");
 }
 
-/// The placeholder of a latent position is `pad_token_id` of `generation_config.json` of both models.
+/// The placeholder of a latent position is `pad_token_id` of `generation_config.json` (199999 on chat, 199998 on base).
 #[test]
 fn the_latent_placeholder_is_the_pad_token_of_the_generation_config() {
     let text = r#"{"do_sample": true, "temperature": 1.0, "eos_token_id": 200006, "pad_token_id": 199999}"#;
     assert_eq!(check_generation(text), Ok(()));
+    assert_eq!(check_generation(&text.replace("199999", "199998")), Ok(()));
     let e = check_generation(&text.replace("199999", "200000")).unwrap_err();
     assert!(e.contains("pad_token_id 200000") && e.contains("puts 199999"), "{e}");
     assert!(check_generation("{}").unwrap_err().contains("pad_token_id null"));
+}
+
+#[test]
+fn model_parse_accepts_base_model_max_length_524288() {
+    let base_cfg = edited(MINI_CONFIG, |c| {
+        *at_mut(c, "text_config.model_max_length") = BASE_MAX_SLOT_TOKENS.into();
+    });
+    assert_eq!(Model::parse(&base_cfg), Ok(Model::Mini));
 }
 
 /// Each number of the config that changes the parts of a state or the bits is in the identity. Thus two configs that

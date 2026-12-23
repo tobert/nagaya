@@ -34,7 +34,15 @@ fn the_text_facts_are_the_facts_of_the_family() {
             "{}",
             facts.tokenizer_hash
         );
-        let template = std::fs::read_to_string(dir.join("chat_template.jinja")).unwrap();
+        let (want_family, template) = match std::fs::read_to_string(dir.join("chat_template.jinja")) {
+            Ok(t) => (nagaya_family_inkling2::FAMILY, t),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+                nagaya_family_inkling2::FAMILY_BASE,
+                nagaya_family_inkling2::BASE_RAW_TEMPLATE.to_owned(),
+            ),
+            Err(e) => panic!("{e}"),
+        };
+        assert_eq!(facts.family, want_family, "{which:?}");
         assert_eq!(facts.template, template, "{which:?}");
     }
 }
@@ -57,6 +65,8 @@ fn the_folders_give_their_model_and_the_bytes_of_the_weights() {
             max_block: spec::DEFAULT_MAX_BLOCK,
             extra_runs: spec::DEFAULT_EXTRA_RUNS,
             cache: nagaya_mk_inkling2_bmg::spec::KvFormat::F32,
+            mode: None,
+            template: None,
         };
         let limits = spec::plan(&config).unwrap();
         limits.check().unwrap();

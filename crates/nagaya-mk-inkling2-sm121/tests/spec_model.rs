@@ -44,6 +44,8 @@ fn real_checkpoint_plans_512k_slot_without_reading_weights() {
         drafter: None,
         cache: DEFAULT_CACHE,
         dense: nagaya_mk_cuda::repack::DenseFormat::Bf16,
+        mode: None,
+        template: None,
     };
     let lim = spec::plan(&cfg).unwrap();
     lim.check().unwrap();

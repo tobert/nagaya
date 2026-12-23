@@ -15,7 +15,7 @@ use crate::admission::{GroupDevice, PlanError};
 pub const KIND: &str = spec::KIND;
 
 /// Allowed keys of the engine config table.
-const KEYS: [&str; 8] = [
+const KEYS: [&str; 10] = [
     "model_dir",
     "slots",
     "max_block",
@@ -24,6 +24,8 @@ const KEYS: [&str; 8] = [
     "dense",
     "taps",
     "drafter",
+    "mode",
+    "template",
 ];
 
 /// Read `model_dir` from `table` and verify that it names an existing directory.
@@ -52,7 +54,7 @@ pub fn config(table: &toml::Table) -> Result<Config, PlanError> {
     if let Some(key) = table.keys().find(|key| !KEYS.contains(&key.as_str())) {
         return Err(fail(format!(
             "{what} has the key `{key}`, which the engine does not know; the keys are `model_dir`, `slots`, \
-             `max_block`, `extra_runs`, `cache`, `dense`, `taps` and `drafter`"
+             `max_block`, `extra_runs`, `cache`, `dense`, `taps`, `drafter`, `mode` and `template`"
         )));
     }
     let model_dir = model_dir(table, &what).map_err(fail)?;
@@ -138,6 +140,8 @@ pub fn config(table: &toml::Table) -> Result<Config, PlanError> {
             )));
         }
     };
+    let mode = crate::inkling2::parse_mode(table, &what).map_err(fail)?;
+    let template = crate::inkling2::parse_template(table, &what).map_err(fail)?;
     let config = Config {
         model_dir,
         slots,
@@ -147,6 +151,8 @@ pub fn config(table: &toml::Table) -> Result<Config, PlanError> {
         dense,
         taps,
         drafter,
+        mode,
+        template,
     };
     config.check().map_err(|message| fail(format!("{what}: {message}")))?;
     Ok(config)

@@ -221,6 +221,8 @@ fn repo_replay(whole: bool) {
             max_block: DEFAULT_MAX_BLOCK,
             extra_runs: DEFAULT_EXTRA_RUNS,
             cache: KvFormat::Bf16,
+            mode: None,
+            template: None,
         },
         &nagaya_mk_bmg::test_cards::card(),
     )

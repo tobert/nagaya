@@ -61,6 +61,8 @@ fn council_build_mounts_a_cartridge_and_generation_restores_the_head() {
                 max_block: DEFAULT_MAX_BLOCK,
                 extra_runs: MAX_EXTRA_RUNS,
                 cache: Default::default(),
+                mode: None,
+                template: None,
             },
             &nagaya_mk_bmg::test_cards::card(),
         )

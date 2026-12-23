@@ -111,6 +111,8 @@ fn real_inkling_queries_rank_bf16_pages() {
             max_block: spec::DEFAULT_MAX_BLOCK,
             extra_runs: spec::DEFAULT_EXTRA_RUNS,
             cache: spec::KvFormat::Bf16,
+            mode: None,
+            template: None,
         },
         &nagaya_mk_bmg::test_cards::card(),
     )

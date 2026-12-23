@@ -42,8 +42,14 @@ pub const MAX_BLOCK: usize = 512;
 /// The positions of a slot when the config gives a count of slots.
 pub const SLOT_TOKENS: usize = 32_768;
 
-/// The most positions of one slot: `model_max_length` of the config.
+/// The most positions of one slot: `model_max_length` of the post-trained checkpoints (`1_048_576`).
 pub const MAX_SLOT_TOKENS: usize = 1_048_576;
+
+/// `model_max_length` of pretrained base checkpoints (`524_288`).
+pub const BASE_MAX_SLOT_TOKENS: usize = 524_288;
+
+/// `pad_token_id` of pretrained base checkpoints (`<|unused|>`).
+pub const BASE_PAD_TOKEN: u32 = 199_998;
 
 /// The longest quantum in milliseconds (D8). The slowest text pass measured is about 2,020 ms, a block of 512 at
 /// 164,352 positions. The bound leaves room over it and stays under the 10 s of the guidance of D8.
@@ -237,16 +243,17 @@ pub fn check_control_write(limit: &ControlLimit, index: u32, bytes: &[u8]) -> Re
     }
 }
 
-/// Check the text of `generation_config.json`: its `pad_token_id` is the placeholder of a latent position,
-/// `media::LATENT_TOKEN` (engine-abi "The lab of Inkling 2", "Latent rows"). Another value is an error that names it.
+/// Check the text of `generation_config.json`: its `pad_token_id` is `199998` (`<|unused|>`, base models) or `199999`
+/// (`<|endoftext|>`, chat models and the placeholder of a latent position). Another value is an error that names it.
 pub fn check_generation(text: &str) -> Result<(), String> {
     let root: serde_json::Value =
         serde_json::from_str(text).map_err(|e| format!("generation_config.json is not JSON: {e}"))?;
     let pad = &root["pad_token_id"];
-    if pad.as_u64() != Some(u64::from(media::LATENT_TOKEN)) {
+    if pad.as_u64() != Some(u64::from(BASE_PAD_TOKEN)) && pad.as_u64() != Some(u64::from(media::LATENT_TOKEN)) {
         return Err(format!(
-            "generation_config.json has pad_token_id {pad}, and the Inkling 2 engine puts {} at a latent position. \
-             The folder holds another model",
+            "generation_config.json has pad_token_id {pad}; Inkling 2 expects {BASE_PAD_TOKEN} (<|unused|>) or \
+             {} (<|endoftext|>), and the engine puts {} at a latent position. The folder holds another model",
+            media::LATENT_TOKEN,
             media::LATENT_TOKEN
         ));
     }
@@ -273,6 +280,7 @@ pub enum Model {
 enum Want {
     Text(&'static str),
     Count(usize),
+    OneOfCounts(&'static [usize]),
     /// A number, compared as the `f32` that the ops use.
     Number(f32),
     Flag(bool),
@@ -284,6 +292,7 @@ impl Want {
         match self {
             Want::Text(t) => v.as_str() == Some(t),
             Want::Count(n) => v.as_u64() == Some(*n as u64),
+            Want::OneOfCounts(list) => v.as_u64().is_some_and(|n| list.iter().any(|&w| w as u64 == n)),
             Want::Number(x) => v.as_f64().is_some_and(|f| f as f32 == *x),
             Want::Flag(b) => v.as_bool() == Some(*b),
             Want::Counts(list) => v.as_array().is_some_and(|a| {
@@ -296,6 +305,7 @@ impl Want {
         match self {
             Want::Text(t) => format!("\"{t}\""),
             Want::Count(n) => n.to_string(),
+            Want::OneOfCounts(list) => format!("{list:?}"),
             Want::Number(x) => x.to_string(),
             Want::Flag(b) => b.to_string(),
             Want::Counts(list) => format!("{list:?}"),
@@ -316,7 +326,10 @@ fn wanted() -> Vec<(&'static str, Want)> {
     vec![
         t("model_type", Text("inkling2_loop")),
         t("text_config.model_type", Text("inkling2_loop_text")),
-        t("text_config.model_max_length", Count(MAX_SLOT_TOKENS)),
+        t(
+            "text_config.model_max_length",
+            OneOfCounts(&[BASE_MAX_SLOT_TOKENS, MAX_SLOT_TOKENS]),
+        ),
         t("text_config.hidden_size", Count(HIDDEN)),
         t("text_config.num_hidden_layers", Count(LAYERS)),
         t("text_config.vocab_size", Count(VOCAB)),
@@ -403,6 +416,19 @@ impl Model {
         let path = dir.join("config.json");
         let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         Model::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// Read `text_config.model_max_length` from `config.json` in `dir`, after validating the model.
+    pub fn max_length(dir: &Path) -> Result<usize, String> {
+        let path = dir.join("config.json");
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        Model::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let root: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("{}: config.json is not JSON: {e}", path.display()))?;
+        at(&root, "text_config.model_max_length")
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| format!("{}: missing text_config.model_max_length", path.display()))
     }
 }
 
@@ -640,6 +666,10 @@ pub struct Config {
     /// The entries of the reserve of each slot: the runs of the cycles after the first.
     pub extra_runs: usize,
     pub cache: KvFormat,
+    /// Optional family mode override (`chat` or `base`). When `None`, auto-detected from `chat_template.jinja`.
+    pub mode: Option<nagaya_family_inkling2::Mode>,
+    /// Optional custom Jinja chat/prompt template file. When set without `mode`, defaults to `Mode::Base`.
+    pub template: Option<PathBuf>,
 }
 
 impl Config {
@@ -1082,19 +1112,46 @@ pub fn weights_bytes(dir: &Path) -> Result<u64, String> {
     weights_bytes_of(&map.view()?.tensors)
 }
 
-/// The facts of the identity that come from the family library: the tokenizer hash and the template (spec 11.3,
-/// 12.1). The registry compares the hash with the family's at the start, so both come from one function.
+/// The facts of the identity that come from the family library: the family name, the tokenizer hash and the template
+/// (spec 11.3, 12.1). The registry compares the hash with the family's at the start, so both come from one function.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextFacts {
+    pub family: &'static str,
     pub tokenizer_hash: String,
     pub template: String,
 }
 
 /// The text facts of the model folder `dir`, from the family library of its files.
 pub fn text_facts(dir: &Path) -> Result<TextFacts, String> {
-    let family = nagaya_family_inkling2::Inkling2Family::from_dir(dir)
+    text_facts_with(dir, None, None)
+}
+
+/// The text facts of the model folder `dir`, with optional family `mode` override and custom `template` path.
+pub fn text_facts_with(
+    dir: &Path,
+    mode: Option<nagaya_family_inkling2::Mode>,
+    template: Option<&Path>,
+) -> Result<TextFacts, String> {
+    let mut files = nagaya_family_inkling2::Files::read(dir)
+        .map_err(|e| format!("cannot read the Inkling 2 family from {}: {e}", dir.display()))?;
+    if let Some(path) = template {
+        files.template = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read custom template {}: {e}", path.display()))?;
+        if mode.is_none() {
+            files.mode = nagaya_family_inkling2::Mode::Base;
+        }
+    }
+    if let Some(m) = mode {
+        files.mode = m;
+    }
+    let family_name = match files.mode {
+        nagaya_family_inkling2::Mode::Chat => nagaya_family_inkling2::FAMILY,
+        nagaya_family_inkling2::Mode::Base => nagaya_family_inkling2::FAMILY_BASE,
+    };
+    let family = nagaya_family_inkling2::Inkling2Family::from_files(files)
         .map_err(|e| format!("cannot build the Inkling 2 family from {}: {e}", dir.display()))?;
     Ok(TextFacts {
+        family: family_name,
         tokenizer_hash: family.tokenizer_hash().to_owned(),
         template: family.template().to_owned(),
     })
@@ -1165,7 +1222,14 @@ pub fn open_problem(config: &Config, pci: &str, device_memory_bytes: u64, freed_
 /// The limits of a config, from `config.json` and the tensor headers. It reads no weight bytes (spec 2.4).
 pub fn plan(config: &Config) -> Result<Limits, String> {
     config.check()?;
-    Model::read(&config.model_dir)?;
+    let max_len = Model::max_length(&config.model_dir)?;
+    if config.max_seq() > max_len {
+        return Err(format!(
+            "slot length {} exceeds text_config.model_max_length ({max_len}) of {}",
+            config.max_seq(),
+            config.model_dir.display()
+        ));
+    }
     let weights = weights_bytes(&config.model_dir)?;
     Ok(limits(config, weights))
 }

@@ -33,7 +33,7 @@ use crate::held::{Block, CONV_BYTES, Held, Part, Source, batch_rows, check_value
 use crate::identity::{self, TextFacts};
 use crate::pass::step::{Pass, PassConfig};
 use crate::pass::weights::DeviceWeights;
-use crate::spec::{self, Config, FAMILY, LOGITS, Model, WEIGHTS_FILE};
+use crate::spec::{self, Config, LOGITS, Model, WEIGHTS_FILE};
 
 mod drafts;
 
@@ -219,7 +219,7 @@ pub(crate) fn identity_of(
     Identity {
         model: model.name().to_owned(),
         checkpoint_digest,
-        family: FAMILY.to_owned(),
+        family: facts.family.to_owned(),
         tokenizer_hash: facts.tokenizer_hash,
         template: facts.template,
         numbers,
@@ -306,7 +306,7 @@ impl Inkling2Sm121Engine {
         let config_path = dir.join("config.json");
         let config_text = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("cannot read `{}`: {e}", config_path.display()))?;
-        let facts = identity::text_facts(&dir)?;
+        let facts = identity::text_facts_with(&dir, config.mode, config.template.as_deref())?;
         let digest_start = Instant::now();
         let digest = identity::checkpoint_digest_cached(&config_text, &dir.join(WEIGHTS_FILE))?;
         let digest_ms = digest_start.elapsed().as_millis() as u64;

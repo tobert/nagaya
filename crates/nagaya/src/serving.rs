@@ -159,6 +159,11 @@ impl FamilyRegistry {
         registry.register_with_objects(nagaya_mk_lfm3_bmg::spec::FAMILY, crate::lfm3::open_family_with);
         #[cfg(any(feature = "xe", feature = "cuda"))]
         registry.register_with_objects(nagaya_mk_inkling2_bmg::spec::FAMILY, crate::inkling2::open_family_with);
+        #[cfg(any(feature = "xe", feature = "cuda"))]
+        registry.register_with_objects(
+            nagaya_family_inkling2::FAMILY_BASE,
+            crate::inkling2::open_base_family_with,
+        );
         registry
     }
 

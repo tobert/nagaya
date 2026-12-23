@@ -57,6 +57,8 @@ fn config() -> Config {
         max_block: DEFAULT_MAX_BLOCK,
         extra_runs: EXTRA_RUNS,
         cache: nagaya_mk_inkling2_bmg::spec::KvFormat::F32,
+        mode: None,
+        template: None,
     }
 }
 

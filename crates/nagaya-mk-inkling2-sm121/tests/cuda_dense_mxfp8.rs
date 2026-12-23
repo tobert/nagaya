@@ -56,6 +56,8 @@ fn d2_mxfp8_dense_is_coherent_and_faster_at_short_and_long_context() {
         dense: DenseFormat::Mxfp8,
         taps: false,
         drafter: None,
+        mode: None,
+        template: None,
     };
     let t_open = Instant::now();
     let mut engine = open(cfg);

@@ -83,6 +83,8 @@ fn a_span_mounted_behind_its_own_prefix_gives_the_bits_of_its_context() {
             max_block: DEFAULT_MAX_BLOCK,
             extra_runs: DEFAULT_EXTRA_RUNS,
             cache: KvFormat::F32,
+            mode: None,
+            template: None,
         },
         &nagaya_mk_bmg::test_cards::card(),
     )

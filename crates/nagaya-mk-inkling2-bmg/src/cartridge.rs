@@ -664,6 +664,8 @@ mod tests {
             max_block: crate::spec::DEFAULT_MAX_BLOCK,
             extra_runs: DEFAULT_EXTRA_RUNS,
             cache: KvFormat::F32,
+            mode: None,
+            template: None,
         };
         crate::spec::limits(&config, 0)
     }

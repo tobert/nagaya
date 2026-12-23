@@ -23,7 +23,7 @@ use crate::host::weights::LOGITS;
 use crate::media::{Grid, HeldRows};
 use crate::model::{self, Batch, Bufs, LAUNCH_TASKS, SlotMemory, TapBufs, TapRing, TaskRing};
 use crate::profile::Launch;
-use crate::spec::{self, Block, Config, FAMILY, HEAD_ROWS, Held, Model, Part, ROUTE_WORDS, Run, Source, Taps};
+use crate::spec::{self, Block, Config, HEAD_ROWS, Held, Model, Part, ROUTE_WORDS, Run, Source, Taps};
 use crate::vision::{self, PassBufs};
 use crate::weights::{self, Count, Weights};
 
@@ -227,7 +227,7 @@ fn identity_of(
     Ok(Identity {
         model: model.name().to_owned(),
         checkpoint_digest,
-        family: FAMILY.to_owned(),
+        family: facts.family.to_owned(),
         tokenizer_hash: facts.tokenizer_hash,
         template: facts.template,
         numbers,
@@ -253,10 +253,18 @@ pub fn describe(config: &Config, pci: &str) -> Result<(Identity, Limits), String
     config.check()?;
     let dir = &config.model_dir;
     let model = Model::read(dir)?;
+    let max_len = Model::max_length(dir)?;
+    if config.max_seq() > max_len {
+        return Err(format!(
+            "slot length {} exceeds text_config.model_max_length ({max_len}) of {}",
+            config.max_seq(),
+            dir.display()
+        ));
+    }
     spec::read_generation(dir)?;
     let config_text = String::from_utf8(read_file(dir, "config.json")?)
         .map_err(|e| format!("config.json of {} is not UTF-8: {e}", dir.display()))?;
-    let facts = spec::text_facts(dir)?;
+    let facts = spec::text_facts_with(dir, config.mode, config.template.as_deref())?;
     let map = MappedSafeTensors::open(&dir.join(spec::WEIGHTS_FILE))?;
     let view = map.view()?;
     let limits = spec::limits(config, spec::weights_bytes_of(&view.tensors)?);
@@ -524,12 +532,20 @@ impl Inkling2Engine {
         config.check()?;
         let dir = config.model_dir.clone();
         let model = Model::read(&dir)?;
+        let max_len = Model::max_length(&dir)?;
+        if config.max_seq() > max_len {
+            return Err(format!(
+                "slot length {} exceeds text_config.model_max_length ({max_len}) of {}",
+                config.max_seq(),
+                dir.display()
+            ));
+        }
         spec::read_generation(&dir)?;
         let config_text = String::from_utf8(read_file(&dir, "config.json")?)
             .map_err(|e| format!("config.json of {} is not UTF-8: {e}", dir.display()))?;
         // The family library gives the tokenizer hash and the template, so the registry's check at the start compares
         // like with like (spec 11.3).
-        let facts = spec::text_facts(&dir)?;
+        let facts = spec::text_facts_with(&dir, config.mode, config.template.as_deref())?;
         let map = MappedSafeTensors::open(&dir.join(spec::WEIGHTS_FILE))?;
         let view = map.view()?;
         let planned_weights = spec::weights_bytes_of(&view.tensors)?;
@@ -1536,6 +1552,8 @@ mod tests {
             max_block: spec::DEFAULT_MAX_BLOCK,
             extra_runs: spec::DEFAULT_EXTRA_RUNS,
             cache: spec::KvFormat::Bf16,
+            mode: None,
+            template: None,
         };
         let mut limits = spec::limits(&config, 1);
         Inkling2Engine::charge_host_kv(&mut limits, 4096);

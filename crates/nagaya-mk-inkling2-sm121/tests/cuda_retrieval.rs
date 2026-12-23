@@ -131,6 +131,7 @@ fn make_plan(model: &Path, haystack: &Path, mutate: &str, seed: u64) -> Plan {
     let chat = Chat::new(&template, Arc::clone(&tok)).unwrap_or_else(|e| panic!("{e}"));
     let options = Options {
         effort: Some(Effort::None),
+        add_generation_prompt: None,
     };
     let percents: Vec<u32> = std::env::var("NAGAYA_RET_DEPTHS")
         .unwrap_or_else(|_| "1,5,10,25,50,75,90".to_owned())

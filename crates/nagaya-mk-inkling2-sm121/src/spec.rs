@@ -53,6 +53,8 @@ pub const DEFAULT_MAX_BLOCK: usize = 512;
 pub const MAX_BLOCK: usize = 512;
 pub const SLOT_TOKENS: usize = 32_768;
 pub const MAX_SLOT_TOKENS: usize = 1_048_576;
+pub const BASE_MAX_SLOT_TOKENS: usize = 524_288;
+pub const BASE_PAD_TOKEN: u32 = 199_998;
 pub const WINDOW: usize = 1024;
 /// Routed experts in each layer, and the width of one expert (`n_routed_experts`, `intermediate_size`).
 pub const EXPERTS: usize = NUM_EXPERTS;
@@ -206,7 +208,14 @@ impl Model {
         check_u64("text_config.head_dim", &tc["head_dim"], HEAD_DIM)?;
         check_u64("text_config.vocab_size", &tc["vocab_size"], VOCAB)?;
         check_u64("text_config.unpadded_vocab_size", &tc["unpadded_vocab_size"], LOGITS)?;
-        check_u64("text_config.model_max_length", &tc["model_max_length"], MAX_SLOT_TOKENS)?;
+        let max_len = &tc["model_max_length"];
+        if max_len.as_u64() != Some(BASE_MAX_SLOT_TOKENS as u64) && max_len.as_u64() != Some(MAX_SLOT_TOKENS as u64) {
+            return Err(format!(
+                "config.json has text_config.model_max_length {max_len}, expected {BASE_MAX_SLOT_TOKENS} or \
+                 {MAX_SLOT_TOKENS}. The folder holds another model: use Inkling-2-Mini, Inkling-2-Mini-Base, or the \
+                 variable-loop research model"
+            ));
+        }
         // The slot plan reads the window and the taps of the convolution. The ops read the experts.
         check_u64("text_config.sliding_window_size", &tc["sliding_window_size"], WINDOW)?;
         check_u64("text_config.sconv_kernel_size", &tc["sconv_kernel_size"], CONV_TAPS)?;
@@ -255,6 +264,19 @@ impl Model {
         let path = dir.join("config.json");
         let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
         Self::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// Read `text_config.model_max_length` from `config.json` in `dir`, after validating the model.
+    pub fn max_length(dir: &Path) -> Result<usize, String> {
+        let path = dir.join("config.json");
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
+        Self::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let root: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("`{}` is not valid JSON: {e}", path.display()))?;
+        root["text_config"]["model_max_length"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| format!("`{}` has no text_config.model_max_length", path.display()))
     }
 
     /// Model name in engine identity.
@@ -324,6 +346,10 @@ pub struct Config {
     /// gains the term `drafter` (`drafter_bytes`). It moves no bit of a row, so it is not in the identity numbers; the
     /// identity's `build` names it (`identity_build`; design 6.2).
     pub drafter: Option<PathBuf>,
+    /// Optional family mode override (`chat` or `base`). When `None`, auto-detected from `chat_template.jinja`.
+    pub mode: Option<nagaya_family_inkling2::Mode>,
+    /// Optional custom Jinja chat/prompt template file. When set without `mode`, defaults to `Mode::Base`.
+    pub template: Option<PathBuf>,
 }
 
 /// The most drafts of one call of `draft`: the drafter's block of 8 rows is the anchor and 7 masks (DFlash2 design
@@ -733,15 +759,23 @@ pub fn plan(config: &Config) -> Result<Limits, String> {
     if let Some(dir) = &config.drafter {
         crate::drafter::config::check_folder(dir)?;
     }
-    let _model = Model::read(&config.model_dir)?;
+    let max_len = Model::max_length(&config.model_dir)?;
+    if config.max_seq() > max_len {
+        return Err(format!(
+            "slot length {} exceeds text_config.model_max_length ({max_len}) of `{}`",
+            config.max_seq(),
+            config.model_dir.display()
+        ));
+    }
     let gen_path = config.model_dir.join("generation_config.json");
     let gen_text =
         std::fs::read_to_string(&gen_path).map_err(|e| format!("cannot read `{}`: {e}", gen_path.display()))?;
     let gen_val: serde_json::Value =
         serde_json::from_str(&gen_text).map_err(|e| format!("`{}` is not valid JSON: {e}", gen_path.display()))?;
-    if gen_val["pad_token_id"].as_u64() != Some(u64::from(LATENT_TOKEN)) {
+    let pad = gen_val["pad_token_id"].as_u64();
+    if pad != Some(u64::from(BASE_PAD_TOKEN)) && pad != Some(u64::from(LATENT_TOKEN)) {
         return Err(format!(
-            "`{}` has pad_token_id {}, expected {LATENT_TOKEN}",
+            "`{}` has pad_token_id {}, expected {BASE_PAD_TOKEN} or {LATENT_TOKEN}",
             gen_path.display(),
             gen_val["pad_token_id"]
         ));
@@ -840,6 +874,8 @@ mod tests {
             drafter: None,
             cache: DEFAULT_CACHE,
             dense: nagaya_mk_cuda::repack::DenseFormat::Bf16,
+            mode: None,
+            template: None,
         };
         assert!(base.check().is_ok());
         assert!(
@@ -1124,6 +1160,8 @@ mod tests {
             drafter: None,
             cache: DEFAULT_CACHE,
             dense: nagaya_mk_cuda::repack::DenseFormat::Bf16,
+            mode: None,
+            template: None,
         };
         // The sums of the Inkling 2 Mini header, with each tensor rounded up to 64 bytes.
         let lim = limits(&cfg, 18_889_360_896);
@@ -1321,6 +1359,8 @@ mod tests {
             drafter: None,
             cache: DEFAULT_CACHE,
             dense: nagaya_mk_cuda::repack::DenseFormat::Bf16,
+            mode: None,
+            template: None,
         };
         let nums = identity_numbers(&cfg);
         let host: Vec<(&str, &str)> = nums
@@ -1359,6 +1399,8 @@ mod tests {
             drafter: None,
             cache,
             dense: nagaya_mk_cuda::repack::DenseFormat::Bf16,
+            mode: None,
+            template: None,
         }
     }
 

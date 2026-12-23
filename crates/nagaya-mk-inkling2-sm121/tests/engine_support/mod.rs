@@ -38,6 +38,8 @@ pub fn config(dir: &Path, slots: &[usize], cache: CacheFormat) -> Config {
         drafter: None,
         cache,
         dense: nagaya_mk_cuda::repack::DenseFormat::Bf16,
+        mode: None,
+        template: None,
     }
 }
 

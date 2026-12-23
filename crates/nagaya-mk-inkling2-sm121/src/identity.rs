@@ -18,19 +18,46 @@ const DIGEST_KEY: &str = "nagaya inkling2 checkpoint v1";
 /// The bytes that one read takes from the file: 16 MiB.
 const CHUNK_BYTES: usize = 16 << 20;
 
-/// The facts of the identity that come from the family library: the tokenizer hash and the template (spec 11.3,
-/// 12.1). The registry compares the hash with the family's at the start, so both come from one function.
+/// The facts of the identity that come from the family library: the family name, the tokenizer hash and the template
+/// (spec 11.3, 12.1). The registry compares the hash with the family's at the start, so both come from one function.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextFacts {
+    pub family: &'static str,
     pub tokenizer_hash: String,
     pub template: String,
 }
 
 /// The text facts of the model folder `dir`, from the family library of its files.
 pub fn text_facts(dir: &Path) -> Result<TextFacts, String> {
-    let family = nagaya_family_inkling2::Inkling2Family::from_dir(dir)
+    text_facts_with(dir, None, None)
+}
+
+/// The text facts of the model folder `dir`, with optional family `mode` override and custom `template` path.
+pub fn text_facts_with(
+    dir: &Path,
+    mode: Option<nagaya_family_inkling2::Mode>,
+    template: Option<&Path>,
+) -> Result<TextFacts, String> {
+    let mut files = nagaya_family_inkling2::Files::read(dir)
+        .map_err(|e| format!("cannot read the Inkling 2 family from {}: {e}", dir.display()))?;
+    if let Some(path) = template {
+        files.template = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read custom template {}: {e}", path.display()))?;
+        if mode.is_none() {
+            files.mode = nagaya_family_inkling2::Mode::Base;
+        }
+    }
+    if let Some(m) = mode {
+        files.mode = m;
+    }
+    let family_name = match files.mode {
+        nagaya_family_inkling2::Mode::Chat => nagaya_family_inkling2::FAMILY,
+        nagaya_family_inkling2::Mode::Base => nagaya_family_inkling2::FAMILY_BASE,
+    };
+    let family = nagaya_family_inkling2::Inkling2Family::from_files(files)
         .map_err(|e| format!("cannot build the Inkling 2 family from {}: {e}", dir.display()))?;
     Ok(TextFacts {
+        family: family_name,
         tokenizer_hash: family.tokenizer_hash().to_owned(),
         template: family.template().to_owned(),
     })

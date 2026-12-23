@@ -29,6 +29,8 @@ pub fn open_with(which: Which, slots: Vec<usize>, max_block: usize, extra_runs: 
         max_block,
         extra_runs,
         cache: nagaya_mk_inkling2_bmg::spec::KvFormat::F32,
+        mode: None,
+        template: None,
     };
     let started = std::time::Instant::now();
     let engine = Inkling2Engine::open(config, &nagaya_mk_bmg::test_cards::card())
