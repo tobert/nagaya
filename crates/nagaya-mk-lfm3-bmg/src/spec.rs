@@ -743,6 +743,14 @@ pub struct Block {
     pub layer_loop: Option<Loop>,
 }
 
+/// Dirty rows from position 0 in both the key plane and the value plane of a reserve attention state, or a dirty
+/// reserve conv state (`rows == 0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirtyReserve {
+    pub state: usize,
+    pub rows: usize,
+}
+
 /// The token count and the writes of each slot, and the rules of the part calls. The engine applies the device side.
 ///
 /// A slot never goes back: the conv state holds only the last inputs, so a pass starts at the token count. A write
@@ -752,6 +760,8 @@ pub struct Block {
 pub struct Held {
     pub kinds: Vec<LayerKind>,
     pub list: Vec<Part>,
+    /// The layer count of the backbone; states at or above it belong to the reserve of extra runs.
+    layers: usize,
     /// The positions of each slot.
     pub seqs: Vec<usize>,
     /// The token count of each slot.
@@ -761,6 +771,9 @@ pub struct Held {
     /// The first position that the rings of each slot hold since its last restore: 0, or the start of the restored
     /// rows.
     ring_from: Vec<u64>,
+    /// High-water mark of dirty device state for each reserve entry in each slot (`0` when clean; `1` for a dirty conv
+    /// state; dirty rows from position 0 for an attention state).
+    dirty_reserve: Vec<Vec<u64>>,
     /// The bytes of a row of a row part, and of a whole conv part.
     row_bytes: u64,
     conv_bytes: u64,
@@ -777,16 +790,80 @@ impl Held {
         Self {
             kinds: (0..b.layers.len() + extra).map(|s| state_kind(b, s)).collect(),
             list: part_list(b, extra),
+            layers: b.layers.len(),
             seqs: seqs.to_vec(),
             n: vec![0; seqs.len()],
             writes: vec![BTreeMap::new(); seqs.len()],
             ring_from: vec![0; seqs.len()],
+            dirty_reserve: vec![vec![0; extra]; seqs.len()],
             row_bytes: (b.kv_row() * 4) as u64,
             conv_bytes: (b.conv_state() * 4) as u64,
             window: b.window as u64,
             media: MediaRules::default(),
             loops: layer_loop_limit(b, extra),
         }
+    }
+
+    /// True when no part of `slot` has been written since the last `set_n` or `clear`.
+    pub fn writes_empty(&self, slot: usize) -> bool {
+        self.writes[slot].is_empty()
+    }
+
+    /// Record that reserve `state` of `slot` may hold non-zero bytes up to position `end` (or at all for a conv state).
+    pub fn mark_reserve(&mut self, slot: usize, state: usize, end: u64) {
+        let Some(i) = state.checked_sub(self.layers) else {
+            return;
+        };
+        if end == 0 {
+            return;
+        }
+        let seq = self.seqs[slot];
+        let mark = match self.kinds[state] {
+            LayerKind::Conv => 1,
+            kind if ringed(seq, kind) => plane_rows(seq, kind) as u64,
+            _ => end.min(seq as u64),
+        };
+        self.dirty_reserve[slot][i] = self.dirty_reserve[slot][i].max(mark);
+    }
+
+    /// Take and clear every dirty reserve entry recorded for `slot`.
+    pub fn take_dirty_reserve(&mut self, slot: usize) -> Vec<DirtyReserve> {
+        let mut out = Vec::new();
+        for (i, mark) in self.dirty_reserve[slot].iter_mut().enumerate() {
+            if *mark == 0 {
+                continue;
+            }
+            let state = self.layers + i;
+            let rows = if self.kinds[state] == LayerKind::Conv {
+                0
+            } else {
+                *mark as usize
+            };
+            out.push(DirtyReserve { state, rows });
+            *mark = 0;
+        }
+        out
+    }
+
+    /// Dirty reserve entries of `slot` at or above `used_extra`, for mid-slot passes that run fewer extra runs.
+    pub fn unused_dirty_reserve(&self, slot: usize, used_extra: usize) -> Vec<DirtyReserve> {
+        self.dirty_reserve[slot]
+            .iter()
+            .enumerate()
+            .skip(used_extra)
+            .filter_map(|(i, &mark)| {
+                if mark == 0 {
+                    return None;
+                }
+                let state = self.layers + i;
+                let rows = if self.kinds[state] == LayerKind::Conv {
+                    0
+                } else {
+                    mark as usize
+                };
+                Some(DirtyReserve { state, rows })
+            })
+            .collect()
     }
 
     /// The slot of a state, or `None` past the slots.
@@ -943,8 +1020,16 @@ impl Held {
 
     /// Take a pass that ran: the slot holds the block's positions, and the writes before it are gone.
     pub fn ran(&mut self, block: &Block) {
-        self.n[block.slot] = (block.pos0 + block.tokens.len()) as u64;
+        if block.pos0 == 0 {
+            self.ring_from[block.slot] = 0;
+        }
+        let end = (block.pos0 + block.tokens.len()) as u64;
+        self.n[block.slot] = end;
         self.writes[block.slot].clear();
+        let used = block.layer_loop.map_or(0, |lp| lp.extra_runs());
+        for i in 0..used {
+            self.mark_reserve(block.slot, self.layers + i, end);
+        }
     }
 
     /// Check a read of `n` rows from `from` of a row part, and give its slot and layer.

@@ -438,6 +438,68 @@ impl Lfm3Engine {
         }
     }
 
+    /// Zero every reserve state of `slot` that may hold non-zero bytes from an earlier looped pass or restore.
+    /// Set `include_conv` to `false` when [`Self::zero_conv`] already ran.
+    fn zero_dirty_reserve(&mut self, slot: usize, include_conv: bool) {
+        let row_bytes = self.b.kv_row() * 4;
+        let seq = self.slots[slot].seq;
+        for dirty in self.held.take_dirty_reserve(slot) {
+            let kind = crate::layer_loop::state_kind(&self.b, dirty.state);
+            let base = self.slots[slot].layers[dirty.state];
+            if kind == LayerKind::Conv {
+                if include_conv {
+                    self.device.zero(self.card(), base, self.b.conv_state() * 4);
+                }
+                continue;
+            }
+            let plane = crate::spec::plane_rows(seq, kind);
+            if dirty.rows == plane {
+                self.device.zero(self.card(), base, 2 * plane * row_bytes);
+            } else {
+                let bytes = dirty.rows * row_bytes;
+                self.device.zero(self.card(), base, bytes);
+                self.device.zero(self.card(), base + (plane * row_bytes) as u64, bytes);
+            }
+        }
+    }
+
+    /// Reset all conv states and any dirty reserve states of `slot` before position 0 or on slot clear.
+    pub(crate) fn reset_slot_device(&mut self, slot: usize) {
+        self.zero_conv(slot);
+        self.zero_dirty_reserve(slot, false);
+    }
+
+    /// Zero rows `pos0..pos0 + n` (bounded by the dirty high-water mark for non-ringed states) and any dirty conv
+    /// state in reserve entries that a mid-slot pass does not run.
+    pub(crate) fn zero_unused_reserve_rows(&self, slot: usize, pos0: usize, n: usize, used_extra: usize) {
+        let row_bytes = self.b.kv_row() * 4;
+        let seq = self.slots[slot].seq;
+        for dirty in self.held.unused_dirty_reserve(slot, used_extra) {
+            let kind = crate::layer_loop::state_kind(&self.b, dirty.state);
+            if kind == LayerKind::Conv {
+                self.device.zero(
+                    self.card(),
+                    self.slots[slot].layers[dirty.state],
+                    self.b.conv_state() * 4,
+                );
+                continue;
+            }
+            let end = if crate::spec::ringed(seq, kind) {
+                pos0 + n
+            } else {
+                (pos0 + n).min(dirty.rows)
+            };
+            if pos0 >= end {
+                continue;
+            }
+            for value in [false, true] {
+                for (dst, rows) in self.slots[slot].runs(&self.b, dirty.state, value, pos0..end) {
+                    self.device.zero(self.card(), dst, rows * row_bytes);
+                }
+            }
+        }
+    }
+
     /// Run a block from position `pos0` of `slot`, up to the end of `layers` layers, with the logit rows when given.
     /// The caller checked the block. A block from position 0 starts from zero conv states. A ring past the task limit
     /// of the card is refused before the slot changes.
@@ -482,7 +544,10 @@ impl Lfm3Engine {
         }
         fits(&tasks, control.len())?;
         if pos0 == 0 {
-            self.zero_conv(slot);
+            self.reset_slot_device(slot);
+        } else {
+            let used_extra = layer_loop.map_or(0, |lp| lp.extra_runs());
+            self.zero_unused_reserve_rows(slot, pos0, tokens.len(), used_extra);
         }
         let bytes: Vec<u8> = tokens.iter().flat_map(|v| v.to_le_bytes()).collect();
         self.device.write(self.card(), self.bufs.ids, &bytes);
@@ -512,9 +577,15 @@ impl Lfm3Engine {
             }
         }
         fits(&tasks, control.len())?;
+        let used_extra = blocks
+            .first()
+            .and_then(|block| block.layer_loop)
+            .map_or(0, |lp| lp.extra_runs());
         for block in blocks {
             if block.pos0 == 0 {
-                self.zero_conv(block.slot);
+                self.reset_slot_device(block.slot);
+            } else {
+                self.zero_unused_reserve_rows(block.slot, block.pos0, 1, used_extra);
             }
         }
         let bytes: Vec<u8> = blocks.iter().flat_map(|b| b.tokens[0].to_le_bytes()).collect();
@@ -864,7 +935,7 @@ impl Lfm3Engine {
         let at = if norm { self.bufs.h } else { self.bufs.x };
         let out = self.read_f32(at, ids.len() * self.b.hidden);
         self.held.clear(slot);
-        self.zero_conv(slot);
+        self.reset_slot_device(slot);
         self.forget_hidden(slot);
         Ok(out)
     }
@@ -1178,9 +1249,15 @@ impl Parts for Lfm3Engine {
             Ok(found) => found,
             Err(message) => return self.refuse(message),
         };
+        if self.held.writes_empty(slot) {
+            self.zero_dirty_reserve(slot, true);
+        }
         self.device
             .write(self.card(), self.slots[slot].layers[which.layer()], bytes);
         self.held.wrote(slot, part, None);
+        if which.layer() >= self.b.layers.len() && bytes.iter().any(|&b| b != 0) {
+            self.held.mark_reserve(slot, which.layer(), 1);
+        }
         self.forget_hidden(slot);
         WriteResult::Ok
     }
@@ -1202,7 +1279,12 @@ impl Parts for Lfm3Engine {
             Err(message) => return self.refuse(message),
         };
         let row = self.held.row_bytes() as usize;
-        let mut at = ((kept.start - from) as usize) * row;
+        let kept_start = ((kept.start - from) as usize) * row;
+        let kept_end = ((kept.end - from) as usize) * row;
+        if self.held.writes_empty(slot) {
+            self.zero_dirty_reserve(slot, true);
+        }
+        let mut at = kept_start;
         let value = matches!(which, Part::V(_));
         let runs = self.slots[slot].runs(&self.b, which.layer(), value, kept.start as usize..kept.end as usize);
         for (dst, rows) in runs {
@@ -1210,6 +1292,9 @@ impl Parts for Lfm3Engine {
             at += rows * row;
         }
         self.held.wrote(slot, part, Some(from..from + n));
+        if which.layer() >= self.b.layers.len() && bytes[kept_start..kept_end].iter().any(|&b| b != 0) {
+            self.held.mark_reserve(slot, which.layer(), kept.end);
+        }
         self.forget_hidden(slot);
         WriteResult::Ok
     }
@@ -1218,7 +1303,7 @@ impl Parts for Lfm3Engine {
         match self.held.check_set_n(state, n) {
             Ok(slot) => {
                 if n == 0 {
-                    self.zero_conv(slot);
+                    self.reset_slot_device(slot);
                 }
                 self.held.set_n(slot, n);
                 self.forget_hidden(slot);
@@ -1239,7 +1324,7 @@ impl Slots for Lfm3Engine {
             return self.refuse(format!("the engine has no slot {slot}"));
         }
         self.held.clear(slot as usize);
-        self.zero_conv(slot as usize);
+        self.reset_slot_device(slot as usize);
         self.forget_hidden(slot as usize);
         // A clear also ends the stream of the codec of the slot, and its last samples go.
         if let Some(speech) = &mut self.speech {

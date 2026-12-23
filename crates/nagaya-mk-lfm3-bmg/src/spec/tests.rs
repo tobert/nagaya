@@ -791,3 +791,89 @@ fn a_pass_takes_a_loop_that_fits_the_reserve() {
         "entry 0 is a full state, which keeps every row"
     );
 }
+
+#[test]
+fn dirty_reserve_tracks_looped_runs_and_nonzero_writes_and_drains_once() {
+    let b = backbone();
+    let mut held = Held::new(&b, &[1024, 4096], 8);
+    let plain_block = |slot: usize, pos0: usize, n: usize, layer_loop| Block {
+        slot,
+        pos0,
+        tokens: vec![1; n],
+        logit_rows: Vec::new(),
+        spans: Vec::new(),
+        layer_loop,
+    };
+
+    // Unlooped passes leave the reserve clean on both non-ringed and ringed slots.
+    held.ran(&plain_block(0, 0, 128, None));
+    held.ran(&plain_block(1, 0, 128, None));
+    assert!(held.take_dirty_reserve(0).is_empty());
+    assert!(held.take_dirty_reserve(1).is_empty());
+
+    // A count-2 loop (4 extra runs: states 24..28) on ringed slot 1 dirties full cells to `end`,
+    // conv state (rows = 0), and sliding ring to the whole plane (`RING_ROWS + RING_SPILL`).
+    let lp2 = Some(crate::layer_loop::Loop {
+        start: 10,
+        end: 14,
+        count: 2,
+    });
+    held.ran(&plain_block(1, 128, 172, lp2));
+    assert_eq!(
+        held.unused_dirty_reserve(1, 4),
+        Vec::<DirtyReserve>::new(),
+        "states 28..32 were not used"
+    );
+    assert_eq!(
+        held.unused_dirty_reserve(1, 0),
+        vec![
+            DirtyReserve { state: 24, rows: 300 },
+            DirtyReserve { state: 25, rows: 0 },
+            DirtyReserve {
+                state: 26,
+                rows: RING_ROWS + RING_SPILL
+            },
+            DirtyReserve { state: 27, rows: 0 },
+        ]
+    );
+    let drained = held.take_dirty_reserve(1);
+    assert_eq!(
+        drained,
+        vec![
+            DirtyReserve { state: 24, rows: 300 },
+            DirtyReserve { state: 25, rows: 0 },
+            DirtyReserve {
+                state: 26,
+                rows: RING_ROWS + RING_SPILL
+            },
+            DirtyReserve { state: 27, rows: 0 },
+        ]
+    );
+    assert!(held.take_dirty_reserve(1).is_empty(), "take drains once");
+    assert!(held.unused_dirty_reserve(1, 0).is_empty());
+
+    // Non-ringed slot 0 tracks exact `end` for both full and sliding reserve states, keeping the high-water mark.
+    held.mark_reserve(0, 24, 300);
+    held.mark_reserve(0, 26, 300);
+    held.mark_reserve(0, 24, 120);
+    held.mark_reserve(0, 2, 500); // backbone layer, not reserve
+    assert_eq!(
+        held.take_dirty_reserve(0),
+        vec![
+            DirtyReserve { state: 24, rows: 300 },
+            DirtyReserve { state: 26, rows: 300 },
+        ]
+    );
+    // Out-of-bounds/zero end is ignored.
+    held.mark_reserve(0, 24, 0);
+    assert!(held.take_dirty_reserve(0).is_empty());
+
+    // A position-zero pass resets any stale ring_from left by an abandoned partial restore.
+    let ring_part = held.list.iter().position(|p| *p == Part::K(4)).unwrap();
+    held.wrote(1, ring_part, Some(1000..3000));
+    held.set_n(1, 3000);
+    assert_eq!(held.base(1, 4), 1000);
+    held.wrote(1, ring_part, Some(1000..3000));
+    held.ran(&plain_block(1, 0, 16, None));
+    assert_eq!(held.base(1, 4), 0);
+}

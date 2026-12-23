@@ -214,3 +214,128 @@ fn a_loop_past_the_reserve_or_off_the_bounds_is_refused() {
         .unwrap_err();
     assert!(error.message.contains("no reserve"), "{}", error.message);
 }
+
+fn read_all_parts(engine: &mut dyn Engine, slot: u32) -> Vec<(usize, String, u64, Vec<u8>)> {
+    let limits = engine.limits();
+    let state = nagaya_abi::State::Slot(slot);
+    let n = engine.slots().unwrap().slot_high(slot);
+    let mut out = Vec::with_capacity(limits.parts.len());
+    for (id, part) in limits.parts.iter().enumerate() {
+        let size = (part.shape.iter().product::<u64>() * 4) as usize;
+        if part.kind == nagaya_abi::PartKind::Fixed {
+            let mut bytes = vec![0u8; size];
+            engine.parts().unwrap().part_read(state, id, &mut bytes).unwrap();
+            out.push((id, part.name.clone(), 0, bytes));
+        } else {
+            let base = engine.coverage().unwrap().coverage(state, id, &[]).start;
+            let mut bytes = vec![0u8; size * (n - base) as usize];
+            engine
+                .parts()
+                .unwrap()
+                .cells_read(state, id, base, n - base, &mut bytes)
+                .unwrap();
+            out.push((id, part.name.clone(), base, bytes));
+        }
+    }
+    out
+}
+
+fn write_all_parts_no_clear(engine: &mut dyn Engine, slot: u32, n: u64, parts: &[(usize, String, u64, Vec<u8>)]) {
+    let limits = engine.limits();
+    let state = nagaya_abi::State::Slot(slot);
+    for (id, name, start, bytes) in parts {
+        let part = &limits.parts[*id];
+        let result = if part.kind == nagaya_abi::PartKind::Fixed {
+            engine.parts().unwrap().part_write(state, *id, bytes)
+        } else {
+            let rows = bytes.len() as u64 / (part.shape.iter().product::<u64>() * 4);
+            engine.parts().unwrap().cells_write(state, *id, *start, rows, bytes)
+        };
+        assert_eq!(
+            result,
+            nagaya_abi::WriteResult::Ok,
+            "write {name}: {:?}",
+            engine.last_error()
+        );
+    }
+    assert_eq!(
+        engine.parts().unwrap().set_n(state, n),
+        nagaya_abi::WriteResult::Ok,
+        "set_n({n}): {:?}",
+        engine.last_error()
+    );
+}
+
+#[test]
+fn a_reused_slot_after_a_loop_keeps_no_reserve_bytes_in_a_plain_snapshot() {
+    if common::absent(Which::Text) {
+        return;
+    }
+    let mut engine = common::open_looped(Which::Text, 2, 8);
+    let dirty_tokens: Vec<u32> = (10..26).collect();
+    let plain_tokens: Vec<u32> = (1..9).collect();
+    let tail_tokens: Vec<u32> = (9..13).collect();
+
+    // Dirty all 8 extra runs on slot 0.
+    engine
+        .pass(
+            &[looped(common::segment(0, 0, &dirty_tokens, &[]), span((10, 14, 3)))],
+            &[],
+        )
+        .unwrap();
+
+    // Clear both slots and run the same unlooped pass on reused slot 0 and clean slot 1.
+    assert_eq!(engine.slots().unwrap().slot_clear(0), nagaya_abi::WriteResult::Ok);
+    assert_eq!(engine.slots().unwrap().slot_clear(1), nagaya_abi::WriteResult::Ok);
+    for slot in [0u32, 1u32] {
+        engine
+            .pass(&[common::segment(slot, 0, &plain_tokens, &[])], &[])
+            .unwrap();
+    }
+    let snap0 = read_all_parts(&mut engine, 0);
+    let snap1 = read_all_parts(&mut engine, 1);
+    for (_, name, _, bytes) in &snap0 {
+        if name.contains(".x") {
+            assert!(
+                bytes.iter().all(|&b| b == 0),
+                "reused slot 0 kept non-zero reserve bytes in {name}"
+            );
+        }
+    }
+    assert_eq!(
+        snap0, snap1,
+        "reused slot 0 snapshot must match clean slot 1 bit for bit"
+    );
+
+    // Also test direct restore over a dirty looped slot with NO slot_clear.
+    assert_eq!(engine.slots().unwrap().slot_clear(0), nagaya_abi::WriteResult::Ok);
+    engine
+        .pass(
+            &[looped(common::segment(0, 0, &dirty_tokens, &[]), span((10, 14, 3)))],
+            &[],
+        )
+        .unwrap();
+    write_all_parts_no_clear(&mut engine, 0, plain_tokens.len() as u64, &snap1);
+    for slot in [0u32, 1u32] {
+        engine
+            .pass(
+                &[common::segment(slot, plain_tokens.len() as u64, &tail_tokens, &[])],
+                &[],
+            )
+            .unwrap();
+    }
+    let after0 = read_all_parts(&mut engine, 0);
+    let after1 = read_all_parts(&mut engine, 1);
+    for (_, name, _, bytes) in &after0 {
+        if name.contains(".x") {
+            assert!(
+                bytes.iter().all(|&b| b == 0),
+                "restored slot 0 kept non-zero reserve bytes in {name}"
+            );
+        }
+    }
+    assert_eq!(
+        after0, after1,
+        "restored slot 0 snapshot must match clean slot 1 bit for bit"
+    );
+}

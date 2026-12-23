@@ -229,7 +229,9 @@ impl Lfm3Engine {
         };
         let block = self.check_block(&[segment])?;
         if block.pos0 == 0 {
-            self.zero_conv(index);
+            self.reset_slot_device(index);
+        } else {
+            self.zero_unused_reserve_rows(index, block.pos0, 1, 0);
         }
         let speech = self.speech.as_ref().expect("speech_slot checked the speech path");
         let ids: Vec<u8> = depth::frame_ids(codes).iter().flat_map(|v| v.to_le_bytes()).collect();
