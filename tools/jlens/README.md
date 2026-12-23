@@ -15,6 +15,7 @@ A J-Lens estimates the corpus-averaged Jacobian $J_k = \mathbb{E}\big[\partial y
 | Model | HF Repo | Residual $h_k$ | Target $y$ (pre-norm) | Output Shape (F16) | Approx. BF16 Footprint |
 | --- | --- | --- | --- | --- | --- |
 | **Inkling-2-Mini** | `thinkingmachines/Inkling-2-Mini` (`ed40e7da...`) | 24 physical layers executed as **48 runs** at 3 cycles (`[2304]`) | Folded attention-residual (`[2304]`) | `48 × [2304, 2304]` (~510 MB, `runs` view) or `24 × [2304, 2304]` (~255 MB, `layers` view) | ~37–40 GiB (**1 GPU/shard**) |
+| **Inkling-2-Mini-Base** | `thinkingmachines/Inkling-2-Mini-Base` (`b733a3f3...`) | 24 physical layers executed as **48 runs** at 3 cycles (`[2304]`) | Folded attention-residual (`[2304]`) | `48 × [2304, 2304]` (~510 MB, `runs` view) or `24 × [2304, 2304]` (~255 MB, `layers` view) | ~37–40 GiB (**1 GPU/shard**) |
 | **Qwen3.8-Flash-Next** | `Qwen/Qwen3.8-Flash-Next` | 48 layers, **4-stream mHC residual** (`[10240]`) | Folded single stream (`[2560]`) | `48 × [2560, 10240]` (~2.52 GB, `layers` view) | ~250 GiB MoE on GPU + ~102 GiB PLE n-gram table pinned to **CPU RAM** |
 
 Because a J-Lens is simply the **mean** over $N$ prompts, shards run independently with zero DDP/NCCL communication, accumulate in `float64` on CPU, checkpoint every 5 prompts, and merge into a canonical D10 `.jlens.safetensors` file ([`docs/engine-abi.md`](../../docs/engine-abi.md)).
@@ -109,6 +110,27 @@ If `HF_UPLOAD_ORG` is set in `env.sh`, Step 5 uploads:
 1. `<model>.jlens.safetensors` (canonical D10 safetensors)
 2. `<model>.jlens.validation.json` (SHA-256, Frobenius norm bounds, optional probe readouts)
 3. `README.md` (auto-generated model card)
+
+---
+
+## Single-GPU DGX Spark (GB10, `sm_121`) Option
+
+The Kubernetes Dockerfile targets `x86_64` CUDA 12.8. On an `aarch64` DGX Spark (GB10, 128 GB unified memory), use `tools/jlens/scripts/run-gb10.sh` for a single-shard resumable fit (`--mode venv` or `--mode docker` with an `sm_121`-capable NGC PyTorch image such as `nvcr.io/nvidia/pytorch:25.11-py3`):
+
+```bash
+# Stop nagaya first (spec 3.1: single compute client per GPU)
+systemctl --user stop nagaya.service
+
+# Run Inkling-2-Mini-Base J-Lens fit (checkpoints every 5 prompts; safe to interrupt & resume)
+DATA_DIR=/srv/nagaya/jlens ./tools/jlens/scripts/run-gb10.sh --mode venv --model-kind inkling2-base
+# Or with NGC PyTorch container:
+DATA_DIR=/srv/nagaya/jlens ./tools/jlens/scripts/run-gb10.sh --mode docker --model-kind inkling2-base
+
+# Restart nagaya once complete
+systemctl --user start nagaya.service
+```
+
+`run-gb10.sh` reads `tools/jlens/scripts/env.sh` when present (`INKLING2_BASE_WEIGHT_HASH`, `INKLING2_BASE_REVISION`, `PROMPTS_N`, `DIM_BATCH`, `MAX_SEQ_LEN`), refuses to run while `nagaya.service` or another GPU compute process is active, and merges + validates both `runs` (`48 × [2304, 2304]`) and `layers` (`24 × [2304, 2304]`) canonical D10 files.
 
 ---
 

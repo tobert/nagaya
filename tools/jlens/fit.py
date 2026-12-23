@@ -44,6 +44,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Fit a J-Lens shard on GPU or CPU.")
     parser.add_argument("--model-kind", required=True, choices=sorted(DEFAULT_REPOS))
     parser.add_argument("--model", default=None, help="HF repo id or local snapshot path (default per kind)")
+    parser.add_argument(
+        "--model-name",
+        default=None,
+        help="Optional override for the metadata 'model' field in checkpoints and merged safetensors",
+    )
     parser.add_argument("--revision", default=None, help="Optional HF git revision to pin")
     parser.add_argument(
         "--weight-hash",
@@ -148,6 +153,7 @@ def main(argv: list[str] | None = None) -> int:
         loaded = load_model(
             args.model_kind,
             args.model,
+            model_name=args.model_name,
             revision=args.revision,
             dtype_name=args.dtype,
             ple_on_cpu=not args.no_ple_cpu,

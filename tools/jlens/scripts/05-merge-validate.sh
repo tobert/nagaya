@@ -3,6 +3,7 @@
 #
 # Usage:
 #   ./tools/jlens/scripts/05-merge-validate.sh inkling2 [runs|layers] [--dry-run]
+#   ./tools/jlens/scripts/05-merge-validate.sh inkling2-base [runs|layers] [--dry-run]
 #   ./tools/jlens/scripts/05-merge-validate.sh qwen38 [layers] [--dry-run]
 set -euo pipefail
 
@@ -55,6 +56,27 @@ case "${MODEL_KIND}" in
             export UPLOAD_REPO=""
         fi
         ;;
+    inkling2-base)
+        export MERGE_MODEL_KIND="inkling2-base"
+        export MERGE_IMAGE="${IMAGE_INKLING2}"
+        export MERGE_WEIGHT_HASH="${INKLING2_BASE_WEIGHT_HASH}"
+        if [ "${VIEW}" = "auto" ]; then
+            export MERGE_VIEW="runs"
+        elif [ "${VIEW}" = "runs" ] || [ "${VIEW}" = "layers" ]; then
+            export MERGE_VIEW="${VIEW}"
+        else
+            echo "error: invalid view '${VIEW}' for inkling2-base (expected runs or layers)" >&2
+            exit 2
+        fi
+        export MERGE_OUT_NAME="inkling2-mini-base.${MERGE_VIEW}.jlens.safetensors"
+        export MERGE_MEM_REQUEST="32Gi"
+        export MERGE_MEM_LIMIT="64Gi"
+        if [ -n "${HF_UPLOAD_ORG:-}" ]; then
+            export UPLOAD_REPO="${HF_UPLOAD_ORG}/inkling2-mini-base-jlens"
+        else
+            export UPLOAD_REPO=""
+        fi
+        ;;
     qwen38)
         if [ "${VIEW}" != "auto" ] && [ "${VIEW}" != "layers" ]; then
             echo "error: qwen38 only supports view 'layers', got '${VIEW}'" >&2
@@ -74,7 +96,7 @@ case "${MODEL_KIND}" in
         fi
         ;;
     *)
-        echo "usage: $0 <inkling2|qwen38> [runs|layers] [--dry-run]" >&2
+        echo "usage: $0 <inkling2|inkling2-base|qwen38> [runs|layers] [--dry-run]" >&2
         exit 2
         ;;
 esac

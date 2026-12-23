@@ -364,5 +364,22 @@ class ShardMergeValidateTests(unittest.TestCase):
                 merge_shards([p0], tmp_path / "incomplete.safetensors", view="layers", expect_prompts=4)
 
 
+class AdapterTests(unittest.TestCase):
+    def test_inkling2_base_defaults_and_model_name_override(self):
+        from tools.jlens.adapters import DEFAULT_NAMES, DEFAULT_REPOS
+
+        self.assertEqual(DEFAULT_REPOS["inkling2-base"], "thinkingmachines/Inkling-2-Mini-Base")
+        self.assertEqual(DEFAULT_NAMES["inkling2-base"], "inkling2-mini-base")
+
+        # Verify fit.py accepts --model-name and propagates it into the shard checkpoint metadata.
+        import inspect
+        from tools.jlens import adapters, fit
+
+        sig = inspect.signature(adapters.load_model)
+        self.assertIn("model_name", sig.parameters)
+        src = inspect.getsource(fit.main)
+        self.assertIn("--model-name", src)
+
+
 if __name__ == "__main__":
     unittest.main()

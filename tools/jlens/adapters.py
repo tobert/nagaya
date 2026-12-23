@@ -23,11 +23,13 @@ log = logging.getLogger(__name__)
 
 DEFAULT_REPOS = {
     "inkling2": "thinkingmachines/Inkling-2-Mini",
+    "inkling2-base": "thinkingmachines/Inkling-2-Mini-Base",
     "qwen38": "Qwen/Qwen3.8-Flash-Next",
 }
 
 DEFAULT_NAMES = {
     "inkling2": "inkling2-mini",
+    "inkling2-base": "inkling2-mini-base",
     "qwen38": "qwen38",
 }
 
@@ -169,12 +171,13 @@ def load_model(
     kind: str,
     model_id: str | None = None,
     *,
+    model_name: str | None = None,
     revision: str | None = None,
     dtype_name: str = "bf16",
     ple_on_cpu: bool = True,
     max_memory_gib: int | None = None,
 ) -> LoadedModel:
-    """Load Inkling-2-Mini or Qwen3.8-Flash-Next ready for activation-only reverse-mode J-Lens fitting."""
+    """Load Inkling-2-Mini, Inkling-2-Mini-Base, or Qwen3.8-Flash-Next ready for reverse-mode J-Lens fitting."""
     if kind not in DEFAULT_REPOS:
         raise ValueError(f"unsupported model kind {kind!r}; expected one of {sorted(DEFAULT_REPOS)}")
     repo = model_id or DEFAULT_REPOS[kind]
@@ -222,7 +225,7 @@ def load_model(
     )
     return LoadedModel(
         kind=kind,
-        model_name=DEFAULT_NAMES[kind],
+        model_name=model_name or DEFAULT_NAMES[kind],
         repo_or_path=repo,
         revision=resolved_revision,
         hf_model=hf_model,
