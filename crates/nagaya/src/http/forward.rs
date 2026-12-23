@@ -26,13 +26,18 @@ use crate::cluster::{Cluster, PeerModel};
 use crate::service::error::ServiceError;
 
 /// The job routes. They carry `model`, and they forward (spec 11.1a).
-const JOB_ROUTES: [&str; 6] = [
+const JOB_ROUTES: [&str; 11] = [
     "/v1/nagaya/contexts",
     "/v1/nagaya/decisions",
     "/v1/nagaya/reads",
     "/v1/nagaya/generations",
     "/v1/nagaya/embeddings",
     "/v1/nagaya/analysis/summarize",
+    "/v1/chat/completions",
+    "/v1/embeddings",
+    "/v1/images/generations",
+    "/v1/images/edits",
+    "/v1/audio/speech",
 ];
 
 /// The text routes. They run here when a local family has the model, and else they forward (spec 11.1a).
@@ -74,7 +79,8 @@ pub(super) async fn forward(State(api): State<Arc<Api>>, request: Request, next:
     };
     let local = |parts, bytes: Bytes| next.run(Request::from_parts(parts, Body::from(bytes)));
     // A body that does not decode, or that has no `model`, gets the 400 of its route.
-    let Some(model) = model_of(&bytes) else {
+    let content_type = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
+    let Some(model) = model_of(content_type, &bytes) else {
         return local(parts, bytes).await;
     };
     let forwarded = parts.headers.contains_key(FORWARDED_HEADER);
@@ -119,8 +125,13 @@ pub(super) async fn forward(State(api): State<Arc<Api>>, request: Request, next:
     }
 }
 
-/// The `model` of a JSON body, when it has one.
-fn model_of(body: &[u8]) -> Option<String> {
+/// The `model` of a JSON or `multipart/form-data` body, when it has one.
+fn model_of(content_type: Option<&str>, body: &[u8]) -> Option<String> {
+    if let Some(ct) = content_type
+        && super::openai::multipart::is_multipart(ct)
+    {
+        return super::openai::multipart::extract_model(ct, body);
+    }
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
     value.get("model")?.as_str().map(str::to_owned)
 }

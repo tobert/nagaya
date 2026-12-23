@@ -16,6 +16,7 @@ pub mod image;
 mod lab;
 mod loads;
 mod objects;
+mod openai;
 mod peers;
 pub mod pending;
 mod profile;

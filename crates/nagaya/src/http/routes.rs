@@ -50,6 +50,7 @@ pub fn routes() -> Router<Arc<Api>> {
         .route("/v1/nagaya/embeddings", post(embeddings))
         .route("/v1/nagaya/control-vectors", post(control_vectors))
         .merge(super::extensions::routes())
+        .merge(super::openai::routes())
         .merge(super::beats::routes())
         .merge(super::summarize::routes())
         .merge(super::objects::routes())
