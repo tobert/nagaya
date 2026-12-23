@@ -18,7 +18,7 @@ $("lab-project").onclick = async () => {
   if (!v) { $("lab-error").textContent = "choose a saved vector of this model"; return; }
   $("lab-lens").innerHTML = `<p class="note">projecting ${esc(v.name)}…</p>`;
   try {
-    const r = await call("POST", "/nagaya/v1/lab/project",
+    const r = await call("POST", "/v1/nagaya/lab/project",
                          {model: v.model, vector: v.id, through: $("lab-through").value || "unembed", top_k: +$("lab-lens-k").value || 8});
     const words = (list) => list.map((t) => `<code>${esc(t.token ?? `#${t.id}`)}</code>`).join(" ");
     const through = r.through === "jlens" ? "the J-Lens" : "the unembedding";
@@ -48,7 +48,7 @@ function safetensors(buffer) {
 }
 /** The trace object with id `id`, from the store of this nagaya. */
 async function traceObject(id) {
-  const r = await fetch(base() + `/council/v2/objects/${id}`);
+  const r = await fetch(base() + `/v1/nagaya/objects/${id}`);
   if (!r.ok) throw new Error(`the read of the trace ${id} returned ${r.status}; the store may have evicted it`);
   return safetensors(await r.arrayBuffer());
 }
@@ -58,7 +58,7 @@ const pieces = new Map();
 function pieceOf(model, id) {
   const key = `${host}\n${model}\n${id}`;
   if (!pieces.has(key)) {
-    pieces.set(key, call("POST", "/nagaya/v1/detokenize", {model, tokens: [id]})
+    pieces.set(key, call("POST", "/v1/nagaya/detokenize", {model, tokens: [id]})
       .then((r) => r.text, () => { pieces.delete(key); return `#${id}`; }));
   }
   return pieces.get(key);
@@ -91,7 +91,7 @@ $("lab-trace").onclick = async () => {
       const context = plainContext(text);
       if (list) context.control = list;
       status(`tracing ${name}…`);
-      const done = await call("POST", "/nagaya/v1/lab/trace", {model, max_tokens: +$("lab-max").value, sample, context,
+      const done = await call("POST", "/v1/nagaya/lab/trace", {model, max_tokens: +$("lab-max").value, sample, context,
                                                                trace});
       const t = await traceObject(done.trace);
       labRuns.push({name, cls, model, done, t, pieces: await piecesOf(model, t.tokens.data)});
@@ -208,7 +208,7 @@ function drawLab() {
       `title="step ${i}, entropy ${fmt(run.t.entropy.data[i])} nats">${shown(p)}</button>`).join("");
     const id = run.done.trace;
     return `<h2>${esc(run.name)}</h2><div class="msg assistant lab-reply">${tokens}</div>
-      <div class="note">${run.pieces.length} steps, ${esc(run.done.finish)} · <a href="${base()}/council/v2/objects/${
+      <div class="note">${run.pieces.length} steps, ${esc(run.done.finish)} · <a href="${base()}/v1/nagaya/objects/${
         esc(id)}" download="trace-${esc(run.name)}.safetensors" title="${esc(id)}">trace object</a></div>`;
   }).join("");
   if (!labRuns.length) { $("lab-charts").innerHTML = ""; return; }

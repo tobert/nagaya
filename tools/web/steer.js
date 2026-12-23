@@ -6,7 +6,7 @@
 // The saved control vectors of this browser, newest first: {name, id, model, host, toward, away}.
 let vectors = recallJson("nagaya-vectors", []);
 const saveVectors = () => rememberJson("nagaya-vectors", vectors);
-/** Whether a served model takes a control list in its contexts (gogi "Contexts", spec 11.12). */
+/** Whether a served model takes a control list in its contexts (docs/spec.md, spec 11.12). */
 const steers = (name) => models.some((m) => m.model === name && m.capabilities?.includes("control_vectors"));
 /** Whether a saved vector fits the served model `name`: by `weight_hash` when both have one, and else by name. */
 function fitsModel(v, name) {
@@ -17,7 +17,7 @@ function fitsModel(v, name) {
 }
 /** Read `__metadata__` from the safetensors header of a control vector object, or `{}` when a stub gives no bytes. */
 async function readVectorMeta(id) {
-  const r = await fetch(base() + `/council/v2/objects/${id}`, {headers: {range: "bytes=0-16383"}});
+  const r = await fetch(base() + `/v1/nagaya/objects/${id}`, {headers: {range: "bytes=0-16383"}});
   if (!r.ok) throw new Error(`the nagaya does not hold ${id} (GET returned ${r.status})`);
   if (typeof r.arrayBuffer !== "function") return {};
   const buffer = await r.arrayBuffer();
@@ -330,7 +330,7 @@ $("cv-make").onclick = async () => {
     await ready(model, status);
     status("making the vector…");
     const started = performance.now();
-    const r = await call("POST", "/council/v2/control-vectors",
+    const r = await call("POST", "/v1/nagaya/control-vectors",
                          {model, positive: positive.map(plainContext), negative: negative.map(plainContext)});
     const name = $("cv-name").value.trim() || `vector ${vectors.length + 1}`;
     const weight_hash = r.identity?.weight_hash || models.find((m) => m.model === model)?.weight_hash;

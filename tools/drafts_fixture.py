@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Write the fixture of the K choice of the drafting loop (crates/nagaya/src/council/drafts.rs) from the simulation.
+"""Write the fixture of the K choice of the drafting loop (crates/nagaya/src/service/drafts.rs) from the simulation.
 
 The oracle is the simulation of the DFlash2 drafter, `tools/inkling2_dflash2_run.py` (on branch `gb10-dflash2` until
 stage (a) merges): its `Calibration` (bins of confidence per depth, the estimate `(hits + 0.5) / (n + 1)`, and `add`,

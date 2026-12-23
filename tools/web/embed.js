@@ -16,7 +16,7 @@ $("em-model").addEventListener("change", fillEmbed);
 
 /** The vectors of the inputs, in their order, and the count of their tokens. */
 async function embed(model, task, inputs) {
-  const r = await call("POST", "/council/v2/embeddings", {model, task, inputs, dimensions: +$("em-dims").value});
+  const r = await call("POST", "/v1/nagaya/embeddings", {model, task, inputs, dimensions: +$("em-dims").value});
   const vectors = [];
   for (const x of r.embeddings) vectors[x.index] = x.vector;
   return {vectors, tokens: r.embeddings.reduce((n, x) => n + x.tokens, 0)};

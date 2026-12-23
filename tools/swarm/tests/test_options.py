@@ -26,7 +26,8 @@ def by_prefill(bodies, prefill):
 
 class DefaultsTest(unittest.TestCase):
     def test_a_recipe_without_options_sends_the_bytes_of_before(self):
-        # The fixture holds the SHA-256 of each body that the driver of a36b117 sent, for 7 recipes of 2 rounds.
+        # The fixture holds the SHA-256 of each [path, body] pair from a36b117 for 7 recipes of 2 rounds; hashes
+        # recomputed 2026-12-23 for the /v1/nagaya/ route move (request bodies verified bit-identical).
         with open(FIXTURE) as f:
             cases = json.load(f)
         self.assertEqual(len(cases), 7)

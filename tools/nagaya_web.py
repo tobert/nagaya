@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""A web app in front of one or more nagayas: engines, images, chat, speech and embeddings, through council v2.
+"""A web app in front of one or more nagayas: engines, images, chat, speech and embeddings, through `/v1/`.
 
-The server sends the page `web/index.html` and its files under `/app/web/`. It passes each request under `/council/`
-and `/nagaya/` to the first nagaya as it is. A request under `/at/<name>/council/` or `/at/<name>/nagaya/` goes to
+The server sends the page `web/index.html` and its files under `/app/web/`. It passes each request under `/v1/` to the
+first nagaya as it is. A request under `/at/<name>/v1/` goes to
 the nagaya with that name. It streams each response, so the events of a generation reach the page as the nagaya
 sends them. The page and the nagayas then have one origin, and the browser needs no CORS. `GET /app/nagayas` lists
 the names, and the page shows them.
@@ -68,7 +68,7 @@ def discover(seeds, host):
         target = urllib.parse.urlsplit(seed)
         connection = http.client.HTTPConnection(target.hostname, target.port or 80, timeout=5)
         try:
-            connection.request("GET", "/nagaya/v1/cluster")
+            connection.request("GET", "/v1/nagaya/cluster")
             response = connection.getresponse()
             body = response.read()
             if response.status != 200:
@@ -94,7 +94,7 @@ def discover(seeds, host):
 WEB = pathlib.Path(__file__).with_name("web")
 # The kinds of file that the app serves from the folder. A file of another kind, such as the README, is a 404.
 KINDS = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8"}
-PREFIXES = ("/council/", "/nagaya/")
+PREFIXES = ("/v1/",)
 # The headers that the server passes on, in each direction. The others belong to one connection.
 REQUEST_HEADERS = ("content-type", "accept", "range")
 RESPONSE_HEADERS = ("content-type", "location", "content-range", "accept-ranges", "request-id", "cache-control")

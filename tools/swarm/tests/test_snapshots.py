@@ -15,7 +15,7 @@ ON = with_(BASE, snapshots=True)
 def builds(stub):
     """The calls of a build route. The driver has none: a build before a fan-out is a call that the nagaya makes
     needless."""
-    return [b for p, b in stub.calls if p == "/council/v2/contexts"]
+    return [b for p, b in stub.calls if p == "/v1/nagaya/contexts"]
 
 
 def gens(stub, prefill):

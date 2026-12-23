@@ -16,7 +16,7 @@ document.addEventListener("click", async (ev) => {
       }
     } else {
       const r = load ? await loadEngine(name)
-                     : await call("POST", `/nagaya/v1/engines/${encodeURIComponent(name)}/unload`);
+                     : await call("POST", `/v1/nagaya/engines/${encodeURIComponent(name)}/unload`);
       $("eng-note").textContent = r?.unload?.length ? `loading ${name} unloads ${r.unload.join(", ")}` : "";
     }
   } catch (e) {
@@ -31,12 +31,12 @@ document.addEventListener("click", async (ev) => {
  * change. A pin makes the engine resident too, because the nagaya refuses a pin on an on-demand engine (spec 3.3a).
  */
 async function pinEngine(name, on) {
-  const profile = await call("GET", "/nagaya/v1/profile");
+  const profile = await call("GET", "/v1/nagaya/profile");
   const entry = profile.engines.find((e) => e.name === name);
   if (!entry) throw new Error(`the profile has no engine ${name}; refresh the page`);
   entry.pinned = on;
   if (on) delete entry.residency;
-  return await call("PUT", "/nagaya/v1/profile", profile);
+  return await call("PUT", "/v1/nagaya/profile", profile);
 }
 
 /** The engine names in one clause of a 409 message, such as "the loaded engines in the way are `a`, `b`". */
@@ -52,7 +52,7 @@ function namesAfter(message, clause) {
  * Then ask to unload the engines that the nagaya names, and send the load again with them in `unload`.
  */
 async function loadEngine(name) {
-  const path = `/nagaya/v1/engines/${encodeURIComponent(name)}/load`;
+  const path = `/v1/nagaya/engines/${encodeURIComponent(name)}/load`;
   try {
     return await call("POST", path);
   } catch (e) {

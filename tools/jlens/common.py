@@ -63,7 +63,7 @@ def validate_weight_hash(weight_hash: str) -> None:
     if not WEIGHT_HASH_RE.fullmatch(weight_hash):
         raise ValueError(
             f"weight_hash {weight_hash!r} is not a valid identity digest; "
-            "copy weight_hash from GET /council/v2/identity (format: blake3:<64 hex> or spot-sha256:<64 hex>)"
+            "copy weight_hash from GET /v1/nagaya/identity (format: blake3:<64 hex> or spot-sha256:<64 hex>)"
         )
 
 

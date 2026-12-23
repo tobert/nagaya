@@ -25,7 +25,7 @@ fi
 : "${PROMPTS_N:?}" "${DIM_BATCH:?}" "${MAX_SEQ_LEN:?}"
 
 if [[ "${INKLING2_WEIGHT_HASH}" == *0000000000000000* ]]; then
-    echo "warning: INKLING2_WEIGHT_HASH looks like the placeholder; update env.sh from GET /council/v2/identity" >&2
+    echo "warning: INKLING2_WEIGHT_HASH looks like the placeholder; update env.sh from GET /v1/nagaya/identity" >&2
 fi
 
 VARS='${K8S_NAMESPACE} ${INKLING2_NUM_SHARDS} ${IMAGE_INKLING2} ${INKLING2_WEIGHT_HASH} ${PROMPTS_N} ${DIM_BATCH} ${MAX_SEQ_LEN}'

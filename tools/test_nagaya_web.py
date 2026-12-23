@@ -24,11 +24,13 @@ class FakeNagaya(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if self.path == "/council/v2/identity":
+        if self.path == "/v1/nagaya/identity":
             self.reply(200, self.identity, "application/json")
-        elif self.path.startswith("/council/v2/objects/pending:"):
+        elif self.path == "/v1/models":
+            self.reply(200, b'{"object": "list", "data": []}', "application/json")
+        elif self.path.startswith("/v1/nagaya/objects/pending:"):
             self.send_response(308)
-            self.send_header("location", "/council/v2/objects/blake3:ab")
+            self.send_header("location", "/v1/nagaya/objects/blake3:ab")
             self.end_headers()
         else:
             self.reply(404, b'{"error": {"message": "no route"}}', "application/json")
@@ -36,6 +38,9 @@ class FakeNagaya(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers["content-length"]))
         FakeNagaya.seen.append((self.path, self.headers.get("content-type"), json.loads(body)))
+        if self.path == "/v1/chat/completions":
+            self.reply(200, b'{"id": "chatcmpl-1", "choices": []}', "application/json")
+            return
         self.send_response(200)
         self.send_header("content-type", "text/event-stream")
         self.end_headers()
@@ -116,32 +121,52 @@ class Proxy(unittest.TestCase):
                      "/app/web/..%2Fnagaya_web.py", "/app/web/%2e%2e/nagaya_web.py", "/app/web/sub/core.js", "/app/web/../web/core.js"):
             self.assertEqual(self.get(path)[0], 404, path)
 
-    def test_a_council_route_passes_with_its_status_and_body(self):
+    def test_a_nagaya_route_passes_with_its_status_and_body(self):
         c = self.connect()
-        c.request("GET", "/council/v2/identity")
+        c.request("GET", "/v1/nagaya/identity")
         r = c.getresponse()
         self.assertEqual((r.status, r.getheader("content-type"), json.loads(r.read())), (200, "application/json", {"models": []}))
         c = self.connect()
-        c.request("GET", "/council/v2/nothing")
+        c.request("GET", "/v1/nagaya/nothing")
         self.assertEqual(c.getresponse().status, 404)
+
+    def test_standard_v1_routes_pass_through(self):
+        c = self.connect()
+        c.request("GET", "/v1/models")
+        r = c.getresponse()
+        self.assertEqual((r.status, json.loads(r.read())), (200, {"object": "list", "data": []}))
+        c = self.connect()
+        c.request("POST", "/v1/chat/completions", body=b'{"model": "lfm3"}',
+                  headers={"content-type": "application/json"})
+        r = c.getresponse()
+        self.assertEqual((r.status, json.loads(r.read())), (200, {"id": "chatcmpl-1", "choices": []}))
+        self.assertEqual(FakeNagaya.seen[-1], ("/v1/chat/completions", "application/json", {"model": "lfm3"}))
+
+    def test_old_route_prefixes_are_a_404_and_do_not_pass(self):
+        before = len(FakeNagaya.seen)
+        for path in ("/council/v2/identity", "/nagaya/v1/cluster"):
+            c = self.connect()
+            c.request("GET", path)
+            self.assertEqual(c.getresponse().status, 404, path)
+        self.assertEqual(len(FakeNagaya.seen), before)
 
     def test_a_redirect_passes_with_its_location(self):
         c = self.connect()
-        c.request("GET", "/council/v2/objects/pending:" + "0" * 64)
+        c.request("GET", "/v1/nagaya/objects/pending:" + "0" * 64)
         r = c.getresponse()
-        self.assertEqual((r.status, r.getheader("location")), (308, "/council/v2/objects/blake3:ab"))
+        self.assertEqual((r.status, r.getheader("location")), (308, "/v1/nagaya/objects/blake3:ab"))
 
     def test_a_stream_reaches_the_page_event_by_event(self):
         FakeNagaya.second.clear()
         c = self.connect()
-        c.request("POST", "/council/v2/generations", body=b'{"stream": true}', headers={"content-type": "application/json"})
+        c.request("POST", "/v1/nagaya/generations", body=b'{"stream": true}', headers={"content-type": "application/json"})
         r = c.getresponse()
         self.assertEqual(r.getheader("content-type"), "text/event-stream")
         first = r.readline() + r.readline() + r.readline()
         self.assertEqual(first, b'event: progress\ndata: {"index": 0, "step": 1, "of": 2}\n\n')
         FakeNagaya.second.set()
         self.assertEqual(r.read(), b'event: done\ndata: {"outputs": []}\n\n')
-        self.assertEqual(FakeNagaya.seen[-1], ("/council/v2/generations", "application/json", {"stream": True}))
+        self.assertEqual(FakeNagaya.seen[-1], ("/v1/nagaya/generations", "application/json", {"stream": True}))
 
     def test_a_path_outside_the_nagaya_routes_is_a_404_and_does_not_pass(self):
         before = len(FakeNagaya.seen)
@@ -154,7 +179,7 @@ class Proxy(unittest.TestCase):
         dead = serve(http.server.ThreadingHTTPServer(("127.0.0.1", 0), nagaya_web.handler("http://127.0.0.1:9")))
         try:
             c = http.client.HTTPConnection("127.0.0.1", dead.server_address[1], timeout=10)
-            c.request("GET", "/council/v2/identity")
+            c.request("GET", "/v1/nagaya/identity")
             self.assertEqual(c.getresponse().status, 502)
         finally:
             dead.shutdown()
@@ -190,17 +215,17 @@ class Nagayas(unittest.TestCase):
         self.assertEqual(json.loads(body), {"nagayas": [{"name": n, "url": u} for n, u in self.nagayas]})
 
     def test_a_path_under_at_a_name_goes_to_that_nagaya_and_a_plain_path_to_the_first(self):
-        self.assertEqual(json.loads(self.get("/at/south/council/v2/identity")[1]), {"models": [{"model": "qwen-image-fusal"}]})
-        self.assertEqual(json.loads(self.get("/at/north/council/v2/identity")[1]), {"models": []})
-        self.assertEqual(json.loads(self.get("/council/v2/identity")[1]), {"models": []})
+        self.assertEqual(json.loads(self.get("/at/south/v1/nagaya/identity")[1]), {"models": [{"model": "qwen-image-fusal"}]})
+        self.assertEqual(json.loads(self.get("/at/north/v1/nagaya/identity")[1]), {"models": []})
+        self.assertEqual(json.loads(self.get("/v1/nagaya/identity")[1]), {"models": []})
 
     def test_a_redirect_under_at_a_name_keeps_the_name(self):
-        r, _ = self.get("/at/south/council/v2/objects/pending:" + "0" * 64)
-        self.assertEqual((r.status, r.getheader("location")), (308, "/at/south/council/v2/objects/blake3:ab"))
+        r, _ = self.get("/at/south/v1/nagaya/objects/pending:" + "0" * 64)
+        self.assertEqual((r.status, r.getheader("location")), (308, "/at/south/v1/nagaya/objects/blake3:ab"))
 
     def test_an_unknown_name_is_a_404_and_does_not_pass(self):
         before = len(FakeNagaya.seen)
-        r, body = self.get("/at/elsewhere/council/v2/identity")
+        r, body = self.get("/at/elsewhere/v1/nagaya/identity")
         self.assertEqual(r.status, 404)
         self.assertIn(b"north, south", body)
         r, _ = self.get("/at/south/elsewhere")
@@ -252,9 +277,9 @@ class TailscaleServe(unittest.TestCase):
     def test_a_request_without_a_login_is_a_401_on_each_route_and_does_not_pass(self):
         before = len(FakeNagaya.seen)
         for method, path in (("GET", "/"), ("GET", "/app/web/core.js"), ("GET", "/app/nagayas"),
-                             ("GET", "/council/v2/identity"), ("POST", "/council/v2/generations"),
-                             ("PUT", "/nagaya/v1/profile"), ("DELETE", "/nagaya/v1/engines/x"),
-                             ("HEAD", "/council/v2/identity")):
+                             ("GET", "/v1/nagaya/identity"), ("POST", "/v1/nagaya/generations"),
+                             ("PUT", "/v1/nagaya/profile"), ("DELETE", "/v1/nagaya/engines/x"),
+                             ("HEAD", "/v1/nagaya/identity")):
             for headers in ({}, {"Tailscale-User-Login": ""}, {"Tailscale-User-Login": "  "}):
                 status, body = self.request(method, path, headers, b"{}" if method in ("POST", "PUT") else None)
                 self.assertEqual(status, 401, (method, path, headers))
@@ -266,7 +291,7 @@ class TailscaleServe(unittest.TestCase):
         login = {"Tailscale-User-Login": "user@example.com"}
         log = io.StringIO()
         with contextlib.redirect_stderr(log):
-            status, body = self.request("GET", "/council/v2/identity", login)
+            status, body = self.request("GET", "/v1/nagaya/identity", login)
             page, _ = self.request("GET", "/", login)
         self.assertEqual((status, json.loads(body), page), (200, {"models": []}, 200))
         self.assertIn("user@example.com", log.getvalue())
@@ -276,7 +301,7 @@ class TailscaleServe(unittest.TestCase):
             f"http://127.0.0.1:{self.upstream.server_address[1]}")))
         try:
             c = http.client.HTTPConnection("127.0.0.1", app.server_address[1], timeout=10)
-            c.request("GET", "/council/v2/identity")
+            c.request("GET", "/v1/nagaya/identity")
             self.assertEqual(c.getresponse().status, 200)
         finally:
             app.shutdown()
@@ -306,7 +331,7 @@ class ClusterSeed(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         body = json.dumps(self.view).encode()
-        status = 200 if self.path == "/nagaya/v1/cluster" else 404
+        status = 200 if self.path == "/v1/nagaya/cluster" else 404
         self.send_response(status)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(body)))

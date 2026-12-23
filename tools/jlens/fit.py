@@ -53,7 +53,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--weight-hash",
         required=True,
-        help="blake3:<64 hex> weight_hash from nagaya GET /council/v2/identity",
+        help="blake3:<64 hex> weight_hash from nagaya GET /v1/nagaya/identity",
     )
     parser.add_argument(
         "--corpus",

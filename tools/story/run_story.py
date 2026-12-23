@@ -151,7 +151,7 @@ class Story:
             child = self.c.build(self.model, context(messages))
             prefill = time.monotonic() - t0
             t0 = time.monotonic()
-            exported = self.c.post("/nagaya/v1/lab/cartridges", {"model": self.model, "snapshot": child["head"],
+            exported = self.c.post("/v1/nagaya/lab/cartridges", {"model": self.model, "snapshot": child["head"],
                                                                   "after": parent["head"], "drop_start": 2, "drop_end": 1})
             records.append({"id": item_id, "name": item["name"], "header": header, "export": exported,
                             "compile": {"prefill_s": round(prefill, 2), "export_s": round(time.monotonic() - t0, 2),

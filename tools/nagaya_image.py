@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Make images with a served image model of a nagaya, through council v2 (spec 11.9a).
+"""Make images with a served image model of a nagaya, through `/v1/nagaya/` (spec 11.9a).
 
 The script loads the engine of the model when it is not ready, sends one generation, and writes each PNG. The PNG
 holds the A1111 `parameters` chunk, so A1111 and Civitai tools read its settings. With `--previews`, the script
@@ -49,7 +49,7 @@ def call(url, method="GET", body=None, timeout=900):
 
 def status_of(base, model):
     """The status of a served model in identity, or None when the server does not serve it."""
-    _, identity = call(f"{base}/council/v2/identity")
+    _, identity = call(f"{base}/v1/nagaya/identity")
     for served in identity["models"]:
         if served["model"] == model:
             return served["status"]
@@ -62,10 +62,10 @@ def load(base, model, wait_s, unload=()):
     that names the engines in its way (spec 3.3a, "Explicit layout")."""
     status = status_of(base, model)
     if status is None:
-        sys.exit(f"the server serves no model `{model}`; GET {base}/council/v2/identity lists the served models")
+        sys.exit(f"the server serves no model `{model}`; GET {base}/v1/nagaya/identity lists the served models")
     if status == "ready":
         return
-    code, reply = call(f"{base}/nagaya/v1/engines/{model}/load", "POST", {"unload": list(unload)})
+    code, reply = call(f"{base}/v1/nagaya/engines/{model}/load", "POST", {"unload": list(unload)})
     if code == 409:
         sys.exit(f"the load of `{model}` does not fit: {reply['error']['message']}; give each engine in the way with "
                  f"--unload")
@@ -109,7 +109,7 @@ def request_body(args):
 
 
 def fetch(base, object_id):
-    with urllib.request.urlopen(f"{base}/council/v2/objects/{object_id}", timeout=120) as response:
+    with urllib.request.urlopen(f"{base}/v1/nagaya/objects/{object_id}", timeout=120) as response:
         return response.read()
 
 
@@ -131,7 +131,7 @@ def events(response):
 def generate_stream(base, body, out, stem):
     """Stream a generation: print each `progress` event, write each preview as it comes, and give the `done` reply."""
     request = urllib.request.Request(
-        f"{base}/council/v2/generations",
+        f"{base}/v1/nagaya/generations",
         data=json.dumps(body).encode(),
         method="POST",
         headers={"content-type": "application/json"},
@@ -190,7 +190,7 @@ def main():
     if args.previews:
         done = generate_stream(base, request_body(args), out, stem)
     else:
-        code, done = call(f"{base}/council/v2/generations", "POST", request_body(args), timeout=3600)
+        code, done = call(f"{base}/v1/nagaya/generations", "POST", request_body(args), timeout=3600)
         if code != 200:
             sys.exit(f"the generation failed with {code}: {json.dumps(done)}")
     seconds = time.monotonic() - started
@@ -200,7 +200,7 @@ def main():
         print(path)
     print(f"{len(done['outputs'])} images in {seconds:.1f} s, seed {done.get('seed')}", file=sys.stderr)
     if args.unload_after:
-        code, reply = call(f"{base}/nagaya/v1/engines/{args.model}/unload", "POST")
+        code, reply = call(f"{base}/v1/nagaya/engines/{args.model}/unload", "POST")
         if code not in (200, 202):
             sys.exit(f"the unload of `{args.model}` failed with {code}: {reply}")
 

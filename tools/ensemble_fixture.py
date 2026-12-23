@@ -1,7 +1,7 @@
 """Writes the fixture of the ensemble rules (docs/lab.md, "`ensemble`"): three random logit rows, and the combined row
 of each rule, from NumPy in f64. The Rust test compares its f32 rows with these.
 
-    python3 -I tools/ensemble_fixture.py crates/nagaya-council/tests/fixtures/ensemble.json
+    python3 -I tools/ensemble_fixture.py crates/nagaya-model/tests/fixtures/ensemble.json
 """
 import json
 import sys

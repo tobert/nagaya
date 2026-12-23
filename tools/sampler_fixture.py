@@ -6,7 +6,7 @@ no server and no GPU. For each case it records the
 row of logits, the settings, the survivors with their probabilities, the uniform value that the reference drew, the reference's token, p and h.
 Run it with the venv of `tools/qwen38_reference/requirements.txt`:
 
-    PYTHONDONTWRITEBYTECODE=1 <venv>/bin/python -I tools/sampler_fixture.py crates/nagaya-council/tests/fixtures/sampler.json
+    PYTHONDONTWRITEBYTECODE=1 <venv>/bin/python -I tools/sampler_fixture.py crates/nagaya-model/tests/fixtures/sampler.json
 
 Logits are float32 values, as the engine gives them. JSON keeps each one exactly.
 """

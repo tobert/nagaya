@@ -1,5 +1,5 @@
 """Tests of the member `batch` of a recipe: a stage sends one request for each model, with `contexts` for the think
-agents and `forks` for the act forks (gogi "Several replies"). Thus a round makes few round trips."""
+agents and `forks` for the act forks (docs/spec.md). Thus a round makes few round trips."""
 import unittest
 
 from swarm import client, recipe, task

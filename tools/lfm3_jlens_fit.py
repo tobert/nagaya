@@ -11,7 +11,7 @@ runs on the CPU.
 --corpus is a JSON list of prose paragraphs. The first J-Lens fit, of Gemma 4 12B, used the WikiText-103
 paragraphs of more than 700 characters. The tool takes the first --n of one fixed permutation,
 so a larger --n resumes the checkpoint. --weight-hash is the `weight_hash` of the served model in
-`GET /council/v2/identity`. The route refuses a lens of other weights.
+`GET /v1/nagaya/identity`. The route refuses a lens of other weights.
 
 The cost on a Ryzen 9 9950X (16 threads) was 2.18 s for each backward pass, 256 passes for each prompt:
 9.3 minutes a prompt (2026-11-08). The checkpoint goes beside --out, every 5 prompts.

@@ -1,4 +1,4 @@
-"""A small client of the nagaya's council v2 and lab routes, for the cartridge and swarm demos (milestone 29 steps 5
+"""A small client of the nagaya's `/v1/nagaya/` and lab routes, for the cartridge and swarm demos (milestone 29 steps 5
 and 6). It uses the standard library only. Each call returns the decoded JSON body, or raises `Refused` with the
 status and the error body of the server.
 
@@ -71,35 +71,35 @@ class Client:
     def delete(self, route: str) -> object:
         return self._send("DELETE", route, None, "application/json")
 
-    # ---- council v2
+    # ---- /v1/nagaya/
 
     def build(self, model: str, context: dict, dry_run: bool = False) -> dict:
         """Build and hold a context. The response names its `head` snapshot and its `usage`."""
-        return self.post("/council/v2/contexts", {"model": model, "dry_run": dry_run, "context": context})
+        return self.post("/v1/nagaya/contexts", {"model": model, "dry_run": dry_run, "context": context})
 
     def generate(self, model: str, context: dict, max_tokens: int, temperature: float = 0.0, seed: int | None = None) -> dict:
         sample: dict = {"temperature": temperature}
         if seed is not None:
             sample["seed"] = seed
         body: dict = {"model": model, "context": context, "max_tokens": max_tokens, "sample": sample}
-        return self.post("/council/v2/generations", body)
+        return self.post("/v1/nagaya/generations", body)
 
     def snapshot(self, snapshot_id: str) -> dict:
-        return self.get(f"/council/v2/snapshots/{snapshot_id}")
+        return self.get(f"/v1/nagaya/snapshots/{snapshot_id}")
 
     def keep(self, owner: str, ids: list[str], expires_in_s: int = 3600) -> dict:
-        return self.put(f"/council/v2/keeps/{owner}", {"objects": ids, "ttl_s": expires_in_s})
+        return self.put(f"/v1/nagaya/keeps/{owner}", {"objects": ids, "ttl_s": expires_in_s})
 
     def keeps(self, owner: str) -> dict:
-        return self.get(f"/council/v2/keeps/{owner}")
+        return self.get(f"/v1/nagaya/keeps/{owner}")
 
     def drop_keep(self, owner: str) -> object:
-        return self.delete(f"/council/v2/keeps/{owner}")
+        return self.delete(f"/v1/nagaya/keeps/{owner}")
 
     def object_head(self, object_id: str) -> int:
         """The status of a ranged GET of one byte: 206 or 200 while the store holds the object."""
         request = urllib.request.Request(
-            self.url + f"/council/v2/objects/{object_id}", headers={"range": "bytes=0-0"}, method="GET"
+            self.url + f"/v1/nagaya/objects/{object_id}", headers={"range": "bytes=0-0"}, method="GET"
         )
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as reply:
@@ -111,7 +111,7 @@ class Client:
 
     def export(self, model: str, snapshot: str, after: str) -> dict:
         """Seal the positions of `snapshot` after `after` as a cartridge object (`docs/lab.md`)."""
-        return self.post("/nagaya/v1/lab/cartridges", {"model": model, "snapshot": snapshot, "after": after})
+        return self.post("/v1/nagaya/lab/cartridges", {"model": model, "snapshot": snapshot, "after": after})
 
 
 def user(text: str, snap: bool = False) -> dict:
@@ -154,7 +154,7 @@ CONTENT_DROP = {"drop_start": 2, "drop_end": 1}
 def export_content(client: Client, model: str, child: dict, parent: dict) -> dict:
     """The cartridge of the content of the last message of `child`, the build after `parent`."""
     return client.post(
-        "/nagaya/v1/lab/cartridges",
+        "/v1/nagaya/lab/cartridges",
         {"model": model, "snapshot": child["head"], "after": parent["head"], **CONTENT_DROP},
     )
 

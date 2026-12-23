@@ -38,8 +38,8 @@
       <p>Each file goes to the nagaya as an object, and the message names it. A spoken reply plays here, and the
         next turn sends it back as the assistant's audio (spec 11.11, "Assistant audio"). The reply mode
         "speech" reads the message aloud, in chunks of whole sentences, and it is not a turn of the chat.</p>
-      <p>A layer loop runs the layers from its start to its end more than once (gogi "Layer loops"). Cycles are
-        the count of cycles of a model that was built to cycle (gogi "Cycles"). An empty field is the count of
+      <p>A layer loop runs the layers from its start to its end more than once (docs/spec.md). Cycles are
+        the count of cycles of a model that was built to cycle (docs/spec.md). An empty field is the count of
         the model, and the page then sends no count.</p>
       <p>The start values follow the model card of LFM3: top k 50, and a low temperature. The card gives 0.1 for
         general work, and 1.0 with top p 0.95 and top k 20 for math. The nagaya has no repetition penalty, which

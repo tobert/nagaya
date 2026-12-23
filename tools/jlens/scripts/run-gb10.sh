@@ -64,7 +64,7 @@ case "${MODEL_KIND}" in
 esac
 
 if [ -z "${WEIGHT_HASH}" ]; then
-    echo "error: weight hash is unset; copy env.sh.example to env.sh and fill in the weight_hash from GET /council/v2/identity" >&2
+    echo "error: weight hash is unset; copy env.sh.example to env.sh and fill in the weight_hash from GET /v1/nagaya/identity" >&2
     exit 1
 fi
 
@@ -82,7 +82,7 @@ OUT_DIR="${DATA_DIR}/out"
 
 # Spec 3.1 GPU safety: refuse to start while another compute client holds the GPU.
 # When nvidia-smi is available, gate on active compute apps so a running nagaya.service
-# whose device 0 was released (POST /nagaya/v1/devices/0/release, spec 3.3b) can keep
+# whose device 0 was released (POST /v1/nagaya/devices/0/release, spec 3.3b) can keep
 # serving CPU engines and the object store. Otherwise fail closed on nagaya.service.
 check_gpu_free() {
     if command -v "${NVIDIA_SMI}" >/dev/null 2>&1; then
@@ -96,8 +96,8 @@ check_gpu_free() {
             echo "error: GPU compute processes are already running (spec 3.1):" >&2
             echo "${apps}" >&2
             echo "       Release device 0 (keeps CPU engines and object store online):" >&2
-            echo "         curl -sS -X POST http://<http_bind>/nagaya/v1/devices/0/release" >&2
-            echo "       (reclaim after: curl -sS -X POST http://<http_bind>/nagaya/v1/devices/0/reclaim)" >&2
+            echo "         curl -sS -X POST http://<http_bind>/v1/nagaya/devices/0/release" >&2
+            echo "       (reclaim after: curl -sS -X POST http://<http_bind>/v1/nagaya/devices/0/reclaim)" >&2
             echo "       Or stop the unit: systemctl --user stop nagaya.service" >&2
             exit 1
         fi
@@ -108,7 +108,7 @@ check_gpu_free() {
         svc_state="$(systemctl --user is-active nagaya.service 2>/dev/null || true)"
         if [ "${svc_state}" = "active" ]; then
             echo "error: nagaya.service is active and ${NVIDIA_SMI} is unavailable (spec 3.1: single compute client per GPU)." >&2
-            echo "       Release device 0 first: curl -sS -X POST http://<http_bind>/nagaya/v1/devices/0/release" >&2
+            echo "       Release device 0 first: curl -sS -X POST http://<http_bind>/v1/nagaya/devices/0/release" >&2
             echo "       Or stop it: systemctl --user stop nagaya.service" >&2
             exit 1
         fi

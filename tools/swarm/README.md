@@ -50,7 +50,7 @@ holds the hashes of those bodies.
 
 - **`system`.** A line of text. The context of each call of the stage starts with
   `{"role": "system", "content": ...}`. A top-level `system` acts on each stage that sets none.
-- **`sample`.** An object with any of `temperature`, `top_p`, `top_k` and `min_p`, the members of the council v2
+- **`sample`.** An object with any of `temperature`, `top_p`, `top_k` and `min_p`, the members of the `/v1/nagaya/`
   sampler. The driver sets the seed. `sample.temperature` and the member `temperature` of the stage are one setting,
   so a recipe that sets both is refused. The vote stays greedy, so `select` takes no `sample`.
 - **`sample.ladder`.** A list of one or more temperatures, each with the rules of `temperature`. Member `i` of the
@@ -67,11 +67,11 @@ The model card of LFM3-1.7B gives two sets of settings. For general work and cod
 ### Thinking and the prefill
 
 Each call of think, the vote, distill and act ends with a prefill: an open assistant message with `content`, such
-as `Idea:`. The council closes the thinking at a `content` member (gogi "Continuations"). The nagaya code shows this:
+as `Idea:`. The server closes the thinking at a `content` member (docs/spec.md). The nagaya code shows this:
 
-- `ReplyStart::of` (`crates/nagaya-council/src/family.rs`) starts the reply in the reasoning only when the open
+- `ReplyStart::of` (`crates/nagaya-model/src/family.rs`) starts the reply in the reasoning only when the open
   message has no `content` member.
-- `run_open` (`crates/nagaya-family-lfm3/src/council/mod.rs`) renders `<think>`, the open reasoning, `</think>`, then
+- `run_open` (`crates/nagaya-family-lfm3/src/model/mod.rs`) renders `<think>`, the open reasoning, `</think>`, then
   the prefill.
 
 Thus a prefilled call with `thinking` true writes no reasoning. Its `content` is the prefill and the new text, as
@@ -105,7 +105,7 @@ act fed 767 of 5,514. The runs of 2026-11-10 had no snapshots: they fed 60% to 1
 
 `batch` is a top-level member, true or false. The default is false. Each recipe in `recipes/` sets it to true.
 
-With `batch` true, a stage sends one request for each model, not one for each reply (gogi "Several replies"):
+With `batch` true, a stage sends one request for each model, not one for each reply (docs/spec.md):
 
 - The think agents of one model at one temperature are the `contexts` of one generation.
 - The act forks of one model are the `forks` of one generation, with one temperature for each fork.
@@ -144,7 +144,7 @@ markers.
 ## Latent steps
 
 `think.latent`, `distill.latent` and `act.latent` give the latent steps of the calls of that stage. With a value above
-0, a generation goes to `POST /nagaya/v1/lab/ensemble` with one context and `"latent": {"steps": N}`. The member
+0, a generation goes to `POST /v1/nagaya/lab/ensemble` with one context and `"latent": {"steps": N}`. The member
 `latent` of `ensemble` follows `docs/lab.md`, "Latent steps in a request". The driver sends it only when the
 value is above 0, so a nagaya without latent steps serves the other recipes.
 

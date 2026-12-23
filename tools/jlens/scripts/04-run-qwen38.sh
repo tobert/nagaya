@@ -57,7 +57,7 @@ esac
 : "${PROMPTS_N:?}" "${DIM_BATCH:?}" "${MAX_SEQ_LEN:?}"
 
 if [[ "${QWEN38_WEIGHT_HASH}" == *0000000000000000* ]]; then
-    echo "warning: QWEN38_WEIGHT_HASH looks like the placeholder; update env.sh from GET /council/v2/identity" >&2
+    echo "warning: QWEN38_WEIGHT_HASH looks like the placeholder; update env.sh from GET /v1/nagaya/identity" >&2
 fi
 
 VARS='${K8S_NAMESPACE} ${QWEN38_NUM_SHARDS} ${QWEN38_GPUS_PER_SHARD} ${QWEN38_MEM_REQUEST} ${QWEN38_MEM_LIMIT} ${IMAGE_QWEN38} ${QWEN38_WEIGHT_HASH} ${PROMPTS_N} ${DIM_BATCH} ${MAX_SEQ_LEN}'

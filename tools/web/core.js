@@ -26,7 +26,7 @@ let models = [], engines = [];
 // models the hash of their engine, not its name in the profile.
 let engineNames = {};
 
-/** Whether a served model thinks: only then does a context to it take `thinking: true` (gogi "Contexts"). */
+/** Whether a served model thinks: only then does a context to it take `thinking: true` (docs/spec.md). */
 const thinks = (name) => models.some((m) => m.model === name && m.capabilities?.includes("thinking"));
 const kindOf = (m) => {
   if (m.capabilities?.includes("embed")) return "embed";
@@ -92,7 +92,7 @@ async function call(method, path, body) {
   return v;
 }
 
-/** The Error of a gogi error body. The message names `param` when the nagaya's message does not. */
+/** The Error of an API error body. The message names `param` when the nagaya's message does not. */
 function failure(v, otherwise, status) {
   const param = v?.error?.param, text = v?.error?.message || otherwise;
   const error = new Error(param && !text.includes(param) ? `${param}: ${text}` : text);
@@ -123,7 +123,7 @@ async function events(response, on) {
 
 /** POST a streamed generation. Throws the error body of a refused one. */
 async function stream(body, signal, on) {
-  const r = await fetch(base() + "/council/v2/generations", {method: "POST", signal,
+  const r = await fetch(base() + "/v1/nagaya/generations", {method: "POST", signal,
     headers: {"content-type": "application/json"}, body: JSON.stringify({...body, stream: true})});
   if (!r.ok) {
     const v = await r.json().catch(() => ({}));
@@ -150,9 +150,9 @@ async function refresh() {
   const asked = host;
   let profile;
   try {
-    const [id, active, cluster] = await Promise.all([call("GET", "/council/v2/identity"),
-                                            call("GET", "/nagaya/v1/profile").catch(() => ({engines: []})),
-                                            call("GET", "/nagaya/v1/cluster").catch(() => ({nodes: []}))]);
+    const [id, active, cluster] = await Promise.all([call("GET", "/v1/nagaya/identity"),
+                                            call("GET", "/v1/nagaya/profile").catch(() => ({engines: []})),
+                                            call("GET", "/v1/nagaya/cluster").catch(() => ({nodes: []}))]);
     // A refresh that started before the choice of another nagaya ends with no effect.
     if (asked !== host) return;
     profile = active;
@@ -202,7 +202,7 @@ function modelSelect(id, accepts) {
 
 // ---- objects
 /** The path of an object on the nagaya `h`. An image or a LoRA keeps the name of its nagaya. */
-const objectUrl = (id, h = host) => `${base(h)}/council/v2/objects/${id}`;
+const objectUrl = (id, h = host) => `${base(h)}/v1/nagaya/objects/${id}`;
 
 // ---- content ids
 // The nagaya names an object and a snapshot by a content id: `blake3:` and 64 hex digits. The page shows the first 8.
@@ -213,13 +213,13 @@ const utf8Length = (text) => encodeURIComponent(text).replace(/%[0-9A-F]{2}/g, "
 /** A snapshot of a reply as a link to its record on the nagaya: its id, its tokens, its tier and its size. */
 function snapshotChip(s) {
   const facts = [`${s.tokens} tokens`, s.tier].concat(s.bytes == null ? [] : [sizeOf(s.bytes)]).filter(Boolean);
-  return `<a class="cid" href="${esc(base())}/council/v2/snapshots/${esc(s.id)}" target="_blank" ` +
+  return `<a class="cid" href="${esc(base())}/v1/nagaya/snapshots/${esc(s.id)}" target="_blank" ` +
     `title="${esc(s.id)}: the model state after this message. A request that starts with the same tokens starts ` +
     `from it.">${esc(shortId(s.id))}</a> <span class="note">${esc(facts.join(" · "))}</span>`;
 }
 /** A context record as a link to its context on the nagaya: the next request names this id as its parent. */
 function recordChip(id) {
-  return `<a class="cid" href="${esc(base())}/council/v2/contexts/${esc(id)}" target="_blank" title="${esc(id)}: ` +
+  return `<a class="cid" href="${esc(base())}/v1/nagaya/contexts/${esc(id)}" target="_blank" title="${esc(id)}: ` +
     `the record of this chat with this reply. The next turn names it and sends only its new message.">${
     esc(shortId(id))}</a>`;
 }
@@ -238,7 +238,7 @@ async function keepAll() {
   const objects = [...new Set(keepLists.flatMap((list) => list()).filter((x) => here(x.host)).map((x) => x.id))]
     .filter((id) => /^blake3:[0-9a-f]{64}$/.test(id));
   try {
-    await call("PUT", "/council/v2/keeps/nagaya-web", {objects, ttl_s: 30 * 86400});
+    await call("PUT", "/v1/nagaya/keeps/nagaya-web", {objects, ttl_s: 30 * 86400});
   } catch (e) {
     $("keep-error").textContent = `the keep failed: ${e.message}`;
   }

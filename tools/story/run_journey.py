@@ -183,7 +183,7 @@ def main() -> None:
         recollection = words.strip()
         p = j.c.build(args.model, context(ask))
         ch = j.c.build(args.model, context(ask + [assistant(recollection, snap=True)]))
-        memory_export = j.c.post("/nagaya/v1/lab/cartridges", {"model": args.model, "snapshot": ch["head"],
+        memory_export = j.c.post("/v1/nagaya/lab/cartridges", {"model": args.model, "snapshot": ch["head"],
                                                                "after": p["head"], "drop_start": 2, "drop_end": 1})
         print(f"  memory: {recollection}", flush=True)
         mounted_carts = ([{"id": "memory", "name": f"Memory of scene {n}", "kind": "memory", "export": memory["export"]}]

@@ -432,7 +432,7 @@ class RunGb10ScriptTests(unittest.TestCase):
     def test_refuses_when_nvidia_smi_reports_compute_process(self):
         proc = self._run_with_stubs(systemctl_out="active", nvidia_out="12345, nagaya\n")
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("/nagaya/v1/devices/0/release", proc.stderr)
+        self.assertIn("/v1/nagaya/devices/0/release", proc.stderr)
 
     def test_refuses_when_nvidia_smi_missing_and_nagaya_active(self):
         proc = self._run_with_stubs(systemctl_out="active", nvidia_out=None)

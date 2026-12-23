@@ -15,7 +15,7 @@ class ClientTest(unittest.TestCase):
     def test_a_generation_with_a_prefill(self):
         text, usage = self.c.generate("lfm3", "U", 48, 1.0, 7, task.IDEA_PREFILL)
         path, body = self.stub.calls[0]
-        self.assertEqual(path, "/council/v2/generations")
+        self.assertEqual(path, "/v1/nagaya/generations")
         self.assertEqual(body, {"model": "lfm3", "max_tokens": 48, "sample": {"temperature": 1.0, "seed": 7},
                                 "context": {"thinking": False, "messages": [
                                     {"role": "user", "content": "U"},
@@ -26,7 +26,7 @@ class ClientTest(unittest.TestCase):
     def test_latent_steps_go_to_ensemble_with_one_context(self):
         self.c.generate("lfm3", "U", 64, 0.7, 3, task.PLAN_PREFILL, latent=16)
         path, body = self.stub.calls[0]
-        self.assertEqual(path, "/nagaya/v1/lab/ensemble")
+        self.assertEqual(path, "/v1/nagaya/lab/ensemble")
         self.assertEqual(len(body["contexts"]), 1)
         self.assertEqual(body["combine"], "logprob_sum")
         self.assertEqual(body["latent"], {"steps": 16})

@@ -199,7 +199,7 @@ def run_reference(chatfmt, tok, thinking: bool, tools, ids: list[int], ending: s
 
 
 def check_rule(case: dict) -> dict:
-    """gogi's rule for pieces, as a diagnostic: the pieces of a phase, joined, equal the part up to strip().
+    """The rule for pieces (docs/spec.md), as a diagnostic: the pieces of a phase, joined, equal the part up to strip().
     Returns the parts that break it, for the token pieces and for the released segments."""
     out = {"piece": [], "released": []}
     for phase, key in (("think", "reasoning_content"), ("answer", "content")):
@@ -220,7 +220,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--gguf", type=Path, default=None, help="the first GGUF shard; else the first of QWEN38_SHARDS")
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
-    ap.add_argument("--report-rule", action="store_true", help="print the cases that break gogi's piece rule")
+    ap.add_argument("--report-rule", action="store_true", help="print the cases that break the piece rule (docs/spec.md)")
     args = ap.parse_args()
     sys.path.insert(0, str(TOOLS))
     import qwen38_reference
@@ -280,7 +280,7 @@ def main() -> None:
     if args.report_rule:
         for kind in ("piece", "released"):
             bad = [(c["name"], check_rule(c)[kind]) for c in cases if check_rule(c)[kind]]
-            print(f"{kind}: {len(bad)} of {len(cases)} cases break gogi's rule")
+            print(f"{kind}: {len(bad)} of {len(cases)} cases break the piece rule")
             for name, keys in bad[:12]:
                 print("  ", name, keys)
 

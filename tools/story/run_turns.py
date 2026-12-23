@@ -86,7 +86,7 @@ class Cast:
     def _export(self, parent: list[dict], child: list[dict]) -> dict:
         p = self.c.build(self.model, context(parent))
         ch = self.c.build(self.model, context(child))
-        return self.c.post("/nagaya/v1/lab/cartridges", {"model": self.model, "snapshot": ch["head"],
+        return self.c.post("/v1/nagaya/lab/cartridges", {"model": self.model, "snapshot": ch["head"],
                                                           "after": p["head"], "drop_start": 2, "drop_end": 1})
 
     def chain(self, setting: str, characters: list[str]) -> list[dict]:

@@ -6,7 +6,7 @@
 /** The served model of the tab, or undefined. */
 const chatModel = () => models.find((m) => m.model === $("chat-model").value);
 const declares = (m, capability) => !!m?.capabilities?.includes(capability);
-/** Whether a list of media types, each `type/subtype` or `type/*`, covers `mime` (gogi "Identity"). */
+/** Whether a list of media types, each `type/subtype` or `type/*`, covers `mime` (docs/spec.md). */
 const reads = (inputs, mime) => !!mime && inputs.some((t) => t === mime || (t.endsWith("/*") && mime.startsWith(t.slice(0, -1))));
 /** A model that speaks beside its text, such as LFM3-Omni-2B (spec 11.11). */
 const talks = (m) => !!m && kindOf(m) === "text" && (m.media?.outputs || []).some((o) => o.startsWith("audio/"));
@@ -59,7 +59,7 @@ function loopOf(m) {
   return {start: +$("chat-loop-start").value, end: +$("chat-loop-end").value, count: +$("chat-loop-count").value};
 }
 /** The `cycles` of a context: only for a model with `cycles`, and not at its `default`. A context with the count of
- *  the model leaves the member out, so its records match those of other clients (gogi "Snapshots and pins"). */
+ *  the model leaves the member out, so its records match those of other clients (docs/spec.md). */
 function cyclesOf(m) {
   const text = String($("chat-cycles").value).trim();
   if (!declares(m, "cycles") || text === "" || +text === m.cycles?.default) return undefined;
@@ -146,7 +146,7 @@ function dropSpokenPart(messages, e) {
 let chat = [], chatAbort = null;
 /**
  * What one turn cost, as the end of the status line of its reply, and as the hover text of that line. The page sent
- * the chat whole, or the id of its record and the new message (gogi "Context records"). The nagaya started from the
+ * the chat whole, or the id of its record and the new message (docs/spec.md). The nagaya started from the
  * longest snapshot that it holds, so it ran only the tokens after it. `others` are the snapshots of the turn that
  * belong to no message of the log, such as the one of the system message.
  */
@@ -183,8 +183,8 @@ function statusOf(m) {
 const filesOf = (m) => (m.files || []).map((f) =>
   (f.mime === "audio/wav" ? `<audio controls src="${esc(objectUrl(f.id, f.host))}"></audio>` : "") +
   `<div class="stat">${objectChip(f)}</div>`).join("");
-// The record of the chat with its last reply, when the nagaya names one: {id, host, system, loop, cycles} (gogi
-// "Context records"). The next turn names it as its parent and sends only its new message. A new system message
+// The record of the chat with its last reply, when the nagaya names one: {id, host, system, loop, cycles} (docs/spec.md).
+// The next turn names it as its parent and sends only its new message. A new system message
 // changes the first message, so that turn sends the chat whole.
 let chatRecord = null;
 function drawChat(live) {
@@ -229,7 +229,7 @@ async function speakTurn(model, text, system, control) {
                       .concat([{role: "user", content: chunk}])},
                     output: {mime: "audio/wav", options: {mode: "speech"}}};
       if (control) body.context.control = control;
-      const done = await call("POST", "/council/v2/generations", body);
+      const done = await call("POST", "/v1/nagaya/generations", body);
       for (const o of done.outputs || []) if (o.mime === "audio/wav") clips.push({id: o.id, mime: o.mime, host});
       ms += done.usage?.media?.written?.audio_ms || 0;
     }
@@ -275,7 +275,7 @@ $("chat-go").onclick = async () => {
     return context;
   };
   /** The record and the new message. The settings of this turn stand beside the parent and replace those of the
-   *  record; null drops a loop or a count of cycles that the record holds (gogi "Context records"). */
+   *  record; null drops a loop or a count of cycles that the record holds (docs/spec.md). */
   const byRecord = () => {
     const context = {parent: chatRecord.id, thinking, control: control || []};
     if (loop) context.loop = loop; else if (chatRecord.loop) context.loop = null;
@@ -429,7 +429,7 @@ async function chatSpeak(i) {
            context: {thinking: false, messages: [{role: "system", content: REPLY_SYSTEM.speech},
                                                  {role: "user", content: chunk}]},
            output: {mime: "audio/wav", options: {mode: "speech"}}};
-      const done = await call("POST", "/council/v2/generations", body);
+      const done = await call("POST", "/v1/nagaya/generations", body);
       const made = (done.outputs || []).filter((o) => o.mime === "audio/wav");
       if (made.length) {
         spoken.push({role: "user", content: chunk, snap: true},

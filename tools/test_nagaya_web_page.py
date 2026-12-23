@@ -101,21 +101,21 @@ function fetch(path, o) {
   path = path.replace(/^\/at\/north\//, "/");
   o = o || {}; calls.push([o.method || "GET", path, o.body || null]);
   if (path === "/app/nagayas") return reply(200, {nagayas: [{name: "north", url: "http://a"}, {name: "south", url: "http://b"}]});
-  if (path === "/at/south/council/v2/identity") return reply(200, {models: [{model: "qwen-image-fusal",
+  if (path === "/at/south/v1/nagaya/identity") return reply(200, {models: [{model: "qwen-image-fusal",
     engine: "qwen-image-fusal", status: "ready", capabilities: ["generate"],
     media: {inputs: [], outputs: ["image/png"], text_replies: false}}]});
-  if (path === "/at/south/nagaya/v1/profile") return reply(200, {engines: [{name: "qwen-image-fusal",
+  if (path === "/at/south/v1/nagaya/profile") return reply(200, {engines: [{name: "qwen-image-fusal",
     kind: "qwenimage21", devices: [0]}]});
-  if (path === "/council/v2/identity") return reply(200, IDENTITY);
+  if (path === "/v1/nagaya/identity") return reply(200, IDENTITY);
   // The cluster route names the served models of each engine of this node (spec 2.3).
-  if (path === "/nagaya/v1/cluster") return reply(200, {nodes: [
+  if (path === "/v1/nagaya/cluster") return reply(200, {nodes: [
     {name: "south", self: false, engines: [{name: "lfm3", state: "ready", models: ["elsewhere"]}]},
     {name: "north", self: true, engines: [{name: "lfm3-omni", state: "ready", models: ["lfm3-omni"]},
                                                {name: "lfm3", state: "ready", models: ["lfm3"]}]}]});
-  if (path === "/nagaya/v1/profile" && o.method === "PUT") {
+  if (path === "/v1/nagaya/profile" && o.method === "PUT") {
     return reply(202, {actions: JSON.parse(o.body).engines.map((e) => ({engine: e.name, action: "keep"})), restart: false});
   }
-  if (path === "/nagaya/v1/profile") return reply(200, PROFILE);
+  if (path === "/v1/nagaya/profile") return reply(200, PROFILE);
   const load = path.match(/^\/nagaya\/v1\/engines\/([^/]+)\/load$/);
   if (load) {
     // The message of a load that does not fit, as the nagaya writes it (process/loads.rs). It names the engines in the
@@ -125,9 +125,9 @@ function fetch(path, o) {
       "a load can name them in `unload`; the pinned engines `embeddinggemma-2` stay loaded"}});
     return reply(202, {engine: load[1], unload: JSON.parse(o.body).unload, load: [load[1]]});
   }
-  if (path === "/council/v2/objects/blake3:" + "e".repeat(64)) return reply(404, {error: {type: "not_found",
+  if (path === "/v1/nagaya/objects/blake3:" + "e".repeat(64)) return reply(404, {error: {type: "not_found",
     message: "no object has this id"}});
-  if (path === "/nagaya/v1/lab/project") {
+  if (path === "/v1/nagaya/lab/project") {
     const b = JSON.parse(o.body);
     return reply(200, {model: b.model, through: b.through, layers: [
       {layer: 12, up: [{id: 1, token: " sorry", score: 0.4}], down: [{id: 2, token: " Sure", score: -0.3}],
@@ -135,40 +135,40 @@ function fetch(path, o) {
       {layer: 23, up: [{id: 3, token: "I", score: 2.7}], down: [{id: 4, token: "<b>", score: -1.7}],
        end: [{id: 124900, token: "<|im_end|>", score: -0.16, rank: 82169}]}]});
   }
-  if (path === "/nagaya/v1/lab/trace") {
+  if (path === "/v1/nagaya/lab/trace") {
     const b = JSON.parse(o.body);
     return reply(200, {model: b.model, content: b.context.control ? "Hi there! <b>" : "Hi there!", finish: "max_tokens",
                        usage: {prompt: 17, completion: 4}, trace: TRACE_ID});
   }
-  if (path === "/council/v2/objects/" + TRACE_ID) {
+  if (path === "/v1/nagaya/objects/" + TRACE_ID) {
     return Promise.resolve({ok: true, status: 200, arrayBuffer: () => Promise.resolve(new Uint8Array(TRACE_BYTES).buffer)});
   }
-  if (path === "/council/v2/objects/" + META_VECTOR && o.headers && o.headers.range) {
+  if (path === "/v1/nagaya/objects/" + META_VECTOR && o.headers && o.headers.range) {
     return Promise.resolve({ok: true, status: 206, arrayBuffer: () => Promise.resolve(new Uint8Array(META_VECTOR_BYTES).buffer)});
   }
-  if (path === "/nagaya/v1/detokenize") {
+  if (path === "/v1/nagaya/detokenize") {
     const b = JSON.parse(o.body), id = b.tokens[0];
     return reply(200, {model: b.model, text: {41619: "Hi", 912: " there", 9: "!", 53841: "<b>"}[id] ?? `t${id}`});
   }
-  if (path === "/council/v2/control-vectors") {
+  if (path === "/v1/nagaya/control-vectors") {
     const b = JSON.parse(o.body);
     return reply(200, {model: b.model, vector: "blake3:" + "c".repeat(64), layers: 24, width: 2048,
                        contexts: {positive: b.positive.length, negative: b.negative.length}, usage: {prompt: 40}});
   }
-  if (path === "/council/v2/embeddings") {
+  if (path === "/v1/nagaya/embeddings") {
     // The query is [1, 0], and document i is at the angle i, so the cosine falls with i up to pi.
     const b = JSON.parse(o.body);
     const v = b.inputs.map((t, i) => b.task === "query" ? [1, 0] : [Math.cos(i), Math.sin(i)]);
     return reply(200, {embeddings: v.map((vector, index) => ({index, tokens: 3, vector}))});
   }
-  if (path === "/council/v2/generations" && JSON.parse(o.body).output?.options?.strength > 1) {
+  if (path === "/v1/nagaya/generations" && JSON.parse(o.body).output?.options?.strength > 1) {
     return reply(400, {error: {type: "invalid_request", param: "output.options.strength", message: "nothing ran: too much"}});
   }
-  if (/\/council\/v2\/generations$/.test(path) && JSON.parse(o.body).stream) {
+  if (/\/v1\/nagaya\/generations$/.test(path) && JSON.parse(o.body).stream) {
     return sse([["progress", {index: 0, step: 1, of: 1}],
                    ["done", {outputs: [{index: 0, id: "blake3:" + "d".repeat(64), mime: "image/png"}], seed: 7}]]);
   }
-  if (path === "/council/v2/generations") {
+  if (path === "/v1/nagaya/generations") {
     const b = JSON.parse(o.body);
     // A spoken reply of Omni holds its text and one WAV; a text reply holds no output.
     const outputs = b.model === "lfm3-omni" && !b.output ? []
@@ -288,7 +288,7 @@ class Page(unittest.TestCase):
         # Before the split of the page, the keep of the start read `vectors` before its declaration, and it never ran.
         vector = "blake3:" + "7" * 64
         out = self.run_page("""
-            out.keeps = calls.filter((c) => c[0] === "PUT" && c[1] === "/council/v2/keeps/nagaya-web").map((c) => c[2]);
+            out.keeps = calls.filter((c) => c[0] === "PUT" && c[1] === "/v1/nagaya/keeps/nagaya-web").map((c) => c[2]);
             out.failed = document.getElementById("keep-error").textContent;""",
                             before=f"localStorage.getItem = (key) => key === 'nagaya-vectors' ? "
                                    f"JSON.stringify([{{id: '{vector}', model: 'lfm3', name: 'v'}}]) : null;")
@@ -334,10 +334,10 @@ class Page(unittest.TestCase):
                               steps: 1});""")
         self.assertIn('<option value="south" title="http://b">south</option>', out["hosts"])
         self.assertEqual(out["models"], '<option value="qwen-image-fusal">qwen-image-fusal</option>')
-        self.assertEqual(out["paths"][-1], "/at/south/council/v2/identity")
-        self.assertIn('src="/at/south/council/v2/objects/blake3:bbbb', out["here"])
+        self.assertEqual(out["paths"][-1], "/at/south/v1/nagaya/identity")
+        self.assertIn('src="/at/south/v1/nagaya/objects/blake3:bbbb', out["here"])
         # An image from before the choice of nagayas belongs to the first nagaya, which serves the plain paths.
-        self.assertIn('src="/council/v2/objects/blake3:cccc', out["there"])
+        self.assertIn('src="/v1/nagaya/objects/blake3:cccc', out["there"])
 
     # The values of the image form, as a person sets them, for both kinds of image model.
     FORM = """
@@ -432,7 +432,7 @@ class Page(unittest.TestCase):
     def test_a_pin_puts_the_profile_with_the_engine_resident_and_pinned_and_changes_no_other_engine(self):
         out = self.run_page("""
             out.reply = await pinEngine("pony-0", true);
-            out.bodies = calls.filter((c) => c[0] === "PUT" && c[1] === "/nagaya/v1/profile").map((c) => JSON.parse(c[2]));""")
+            out.bodies = calls.filter((c) => c[0] === "PUT" && c[1] === "/v1/nagaya/profile").map((c) => JSON.parse(c[2]));""")
         self.assertEqual(len(out["bodies"]), 1)
         want = json.loads(json.dumps(PROFILE))
         want["engines"][4] = {"name": "pony-0", "kind": "mk-sdxl-bmg", "devices": [0], "pinned": True}
@@ -441,7 +441,7 @@ class Page(unittest.TestCase):
     def test_an_unpin_puts_the_profile_with_the_pin_off(self):
         out = self.run_page("""
             await pinEngine("embeddinggemma-2", false);
-            out.body = JSON.parse(calls.filter((c) => c[0] === "PUT" && c[1] === "/nagaya/v1/profile")[0][2]);""")
+            out.body = JSON.parse(calls.filter((c) => c[0] === "PUT" && c[1] === "/v1/nagaya/profile")[0][2]);""")
         self.assertEqual(out["body"]["engines"][3]["pinned"], False)
         self.assertEqual(out["body"]["engines"][:3], PROFILE["engines"][:3])
 
@@ -492,7 +492,7 @@ class Page(unittest.TestCase):
         self.assertEqual(out["failed"], "")
         user, reply = out["log"].split('<div class="msg assistant">')
         # The message of the person carries the content id of the snapshot at its end, as a link to the snapshot.
-        self.assertIn('href="/at/north/council/v2/snapshots/blake3:390ed0d6' + "1" * 56 + '"', user)
+        self.assertIn('href="/at/north/v1/nagaya/snapshots/blake3:390ed0d6' + "1" * 56 + '"', user)
         self.assertIn("390ed0d6", user)
         self.assertIn("18 tokens", user)
         self.assertIn("device", user)
@@ -505,11 +505,11 @@ class Page(unittest.TestCase):
         self.assertIn("message 0: blake3:8336d95c", reply)
         self.assertIn("1.1 MB", reply)
         self.assertIn("kept 18", reply)
-        # The hover text also has how sure the model was of its tokens (gogi "Generations", `stats`).
+        # The hover text also has how sure the model was of its tokens (docs/spec.md).
         self.assertIn("mean entropy 0.50 nats, at most 0.99", reply)
         self.assertIn("mean log probability -0.24, at least -0.63", reply)
 
-    # Two chat turns against a nagaya that names a context record in `done` (gogi "Context records"). `RECORDS` gives
+    # Two chat turns against a nagaya that names a context record in `done` (docs/spec.md). `RECORDS` gives
     # the `context` of each reply in turn; null is a nagaya from before the records. `refuse` makes the next request
     # that names a parent a 404, as after the nagaya dropped the record.
     TURNS = """
@@ -550,7 +550,7 @@ class Page(unittest.TestCase):
                                   "messages": [{"role": "user", "content": "two", "snap": True}]})
         # The reply shows that only the new message went, and the record of each reply as a link.
         self.assertEqual(out["log"].count("(new message only)"), 1)
-        self.assertIn(f'href="/at/north/council/v2/contexts/{self.R2}"', out["log"])
+        self.assertIn(f'href="/at/north/v1/nagaya/contexts/{self.R2}"', out["log"])
         self.assertEqual(out["log"].count("(whole chat)"), 1)
         # Each of the 4 messages has one status line or none.
         self.assertLessEqual(out["log"].count('class="stat"'), 4)
@@ -569,7 +569,7 @@ class Page(unittest.TestCase):
         out = self.turns([None, None], 'await say("one"); await say("two");')
         self.assertEqual([("parent" in c) for c in out["sent"]], [False, False])
         self.assertEqual(len(out["sent"][1]["messages"]), 4)
-        self.assertNotIn("/council/v2/contexts/", out["log"])
+        self.assertNotIn("/v1/nagaya/contexts/", out["log"])
 
     def test_a_reply_with_no_record_ends_the_use_of_the_record_before_it(self):
         # The record of turn 1 does not hold turn 2, so turn 3 must not name it.
@@ -647,7 +647,7 @@ class Page(unittest.TestCase):
             out.tray = document.getElementById("chat-tray").innerHTML;
             out.clips = document.getElementById("chat-job-0-clips").innerHTML;
             out.status = document.getElementById("chat-job-0-status").textContent;
-            out.keep = JSON.parse(calls.filter((c) => c[1] === "/council/v2/keeps/nagaya-web").pop()[2]).objects;""")
+            out.keep = JSON.parse(calls.filter((c) => c[1] === "/v1/nagaya/keeps/nagaya-web").pop()[2]).objects;""")
         (body,) = out["bodies"]
         self.assertEqual(body["model"], "voice")
         self.assertEqual(body["context"]["messages"], [{"role": "system", "content": "A calm voice.", "snap": True},
@@ -655,7 +655,7 @@ class Page(unittest.TestCase):
         self.assertEqual(body["output"], {"mime": "audio/wav", "options": {"language": "english"}})
         self.assertIn("message 2", out["tray"])
         self.assertIn("voice", out["tray"])
-        self.assertIn('<audio controls src="/at/north/council/v2/objects/blake3:' + "a" * 64 + '"', out["clips"])
+        self.assertIn('<audio controls src="/at/north/v1/nagaya/objects/blake3:' + "a" * 64 + '"', out["clips"])
         self.assertIn("1 clip", out["status"])
         self.assertIn("blake3:" + "a" * 64, out["keep"])
 
@@ -702,7 +702,7 @@ class Page(unittest.TestCase):
         self.assertEqual(body["context"]["messages"], [{"role": "user", "content": "Hello there. A red fox sits in the snow."}])
         self.assertEqual(body["output"], {"mime": "image/png", "options": {
             "width": 1024, "height": 1024, "steps": 30, "count": 1, "cfg": 7, "sampler": "dpm++ 2m karras", "negative": ""}})
-        self.assertIn('/council/v2/objects/blake3:' + "d" * 64, out["clips"])
+        self.assertIn('/v1/nagaya/objects/blake3:' + "d" * 64, out["clips"])
         self.assertIn("seed 7", out["status"])
         self.assertEqual(out["gallery"], [["pony-0", "Hello there. A red fox sits in the snow."]])
 
@@ -743,7 +743,7 @@ class Page(unittest.TestCase):
 
     def test_an_error_names_its_param_when_the_message_does_not(self):
         out = self.run_page("""
-            try { await call("POST", "/council/v2/generations", {output: {options: {strength: 2}}}); }
+            try { await call("POST", "/v1/nagaya/generations", {output: {options: {strength: 2}}}); }
             catch (e) { out.message = e.message; out.param = e.param; }""")
         self.assertEqual(out["message"], "output.options.strength: nothing ran: too much")
         self.assertEqual(out["param"], "output.options.strength")
@@ -756,7 +756,7 @@ class Page(unittest.TestCase):
             await document.getElementById("em-go").onclick();
             out.error_text = document.getElementById("em-error").textContent;
             out.ranked = document.getElementById("em-out").innerHTML.match(/<span>[^<]*<\\/span>/g);
-            out.bodies = calls.filter((c) => c[1] === "/council/v2/embeddings").map((c) => JSON.parse(c[2]));""")
+            out.bodies = calls.filter((c) => c[1] === "/v1/nagaya/embeddings").map((c) => JSON.parse(c[2]));""")
         self.assertEqual(out["error_text"], "")
         self.assertEqual(out["ranked"], ["<span>zero</span>", "<span>one</span>", "<span>two</span>"])
         self.assertEqual([(b["task"], b["dimensions"]) for b in out["bodies"]], [("document", 768), ("query", 768)])
@@ -788,9 +788,9 @@ class Page(unittest.TestCase):
             set("cv-model", "lfm3"); set("cv-toward", "the sea\\n\\n  waves  "); set("cv-away", "the desert");
             set("cv-name", "sea");
             await document.getElementById("cv-make").onclick();
-            const made = calls.filter((c) => c[1] === "/council/v2/control-vectors");
+            const made = calls.filter((c) => c[1] === "/v1/nagaya/control-vectors");
             out.body = JSON.parse(made[0][2]);
-            out.keep = JSON.parse(calls.filter((c) => c[1] === "/council/v2/keeps/nagaya-web").pop()[2]).objects;
+            out.keep = JSON.parse(calls.filter((c) => c[1] === "/v1/nagaya/keeps/nagaya-web").pop()[2]).objects;
             out.saved = vectors.map((v) => [v.name, v.id, v.model]);""")
         plain = lambda text: {"thinking": False, "messages": [{"role": "user", "content": text}]}
         self.assertEqual(out["body"], {"model": "lfm3", "positive": [plain("the sea"), plain("waves")],
@@ -801,7 +801,7 @@ class Page(unittest.TestCase):
     def test_a_chat_turn_sends_the_control_item_only_with_a_vector_of_its_model(self):
         out = self.run_page(f"""
             vectors = [{{name: "sea", id: "{self.VECTOR}", model: "lfm3", host}}];
-            const body = () => JSON.parse(calls.filter((c) => c[1] === "/council/v2/generations").pop()[2]);
+            const body = () => JSON.parse(calls.filter((c) => c[1] === "/v1/nagaya/generations").pop()[2]);
             set("chat-model", "lfm3");
             set("chat-vector", "{self.VECTOR}"); set("chat-op", "ablate"); set("chat-strength", "0.5");
             set("chat-input", "hi"); await document.getElementById("chat-go").onclick();
@@ -818,8 +818,8 @@ class Page(unittest.TestCase):
     def test_the_layers_of_a_chat_turn_give_the_strength_of_each_layer(self):
         out = self.run_page(f"""
             vectors = [{{name: "sea", id: "{self.VECTOR}", model: "lfm3", host}}];
-            const sent = () => calls.filter((c) => c[1] === "/council/v2/generations").length;
-            const body = () => JSON.parse(calls.filter((c) => c[1] === "/council/v2/generations").pop()[2]);
+            const sent = () => calls.filter((c) => c[1] === "/v1/nagaya/generations").length;
+            const body = () => JSON.parse(calls.filter((c) => c[1] === "/v1/nagaya/generations").pop()[2]);
             set("chat-model", "lfm3");
             set("chat-vector", "{self.VECTOR}"); set("chat-op", "ablate"); set("chat-strength", "1");
             set("chat-layers", "9-11, 14:0.5"); document.getElementById("chat-layers").oninput();
@@ -857,7 +857,7 @@ class Page(unittest.TestCase):
             set("cv-model", "lfm3"); set("cv-vector", "{self.VECTOR}"); set("cv-op", "add"); set("cv-strength", "4");
             set("cv-prompt", "Tell me about a place.");
             await document.getElementById("cv-try").onclick();
-            out.bodies = calls.filter((c) => c[1] === "/council/v2/generations").map((c) => JSON.parse(c[2]).context);""")
+            out.bodies = calls.filter((c) => c[1] === "/v1/nagaya/generations").map((c) => JSON.parse(c[2]).context);""")
         self.assertEqual(len(out["bodies"]), 2)
         self.assertNotIn("control", out["bodies"][0])
         self.assertEqual(out["bodies"][1]["control"], [{"vector": self.VECTOR, "op": "add", "strength": 4}])
@@ -871,7 +871,7 @@ class Page(unittest.TestCase):
             set("cv-toward", Array.from({length: 65}, (_, i) => `p${i}`).join("\\n"));
             await document.getElementById("cv-make").onclick();
             out.many = document.getElementById("cv-error").textContent;
-            out.sent = calls.filter((c) => c[1] === "/council/v2/control-vectors").length;""")
+            out.sent = calls.filter((c) => c[1] === "/v1/nagaya/control-vectors").length;""")
         self.assertIn("toward", out["empty"])
         self.assertIn("64", out["many"])
         self.assertEqual(out["sent"], 0)
@@ -882,7 +882,7 @@ class Page(unittest.TestCase):
             set("cv-model", "lfm3"); set("cv-add-id", "  {self.VECTOR}  "); set("cv-add-name", "late layers");
             await document.getElementById("cv-add").onclick();
             out.saved = vectors.map((v) => [v.name, v.id, v.model]);
-            out.keep = JSON.parse(calls.filter((c) => c[1] === "/council/v2/keeps/nagaya-web").pop()[2]).objects;
+            out.keep = JSON.parse(calls.filter((c) => c[1] === "/v1/nagaya/keeps/nagaya-web").pop()[2]).objects;
             set("cv-add-id", "blake3:" + "e".repeat(64)); await document.getElementById("cv-add").onclick();
             out.missing = document.getElementById("cv-error").textContent;
             set("cv-add-id", "not an id"); await document.getElementById("cv-add").onclick();
@@ -930,7 +930,7 @@ class Page(unittest.TestCase):
             vectors = [{{name: "refusal", id: "{self.VECTOR}", model: "lfm3", host}}];
             set("lab-model", "lfm3"); fillVectors(); set("lab-vector", "{self.VECTOR}"); set("lab-lens-k", "8");
             await document.getElementById("lab-project").onclick();
-            out.body = JSON.parse(calls.filter((c) => c[1] === "/nagaya/v1/lab/project").pop()[2]);
+            out.body = JSON.parse(calls.filter((c) => c[1] === "/v1/nagaya/lab/project").pop()[2]);
             out.html = document.getElementById("lab-lens").innerHTML;""")
         self.assertEqual(out["body"], {"model": "lfm3", "vector": self.VECTOR, "through": "unembed", "top_k": 8})
         self.assertIn("82169", out["html"])
@@ -944,7 +944,7 @@ class Page(unittest.TestCase):
             set("lab-model", "lfm3"); fillVectors(); set("lab-vector", "{self.VECTOR}"); set("lab-lens-k", "8");
             set("lab-through", "jlens");
             await document.getElementById("lab-project").onclick();
-            out.body = JSON.parse(calls.filter((c) => c[1] === "/nagaya/v1/lab/project").pop()[2]);
+            out.body = JSON.parse(calls.filter((c) => c[1] === "/v1/nagaya/lab/project").pop()[2]);
             out.html = document.getElementById("lab-lens").innerHTML;""")
         self.assertEqual(out["body"]["through"], "jlens")
         self.assertIn("J-Lens", out["html"])
@@ -957,7 +957,7 @@ class Page(unittest.TestCase):
         self.assertNotIn("lfm3-omni", out["speech"])
         self.assertIn('value="voice"', out["speech"])
 
-    # Two served models with the members of gogi "Identity, limits, capabilities": one with cycles, as Inkling 2 Mini
+    # Two served models with the members of docs/spec.md: one with cycles, as Inkling 2 Mini
     # declares them, and one with layer loops. `before` adds them to the identity of a page.
     MORE_MODELS = """
         IDENTITY.models.push(
@@ -1014,7 +1014,7 @@ class Page(unittest.TestCase):
         fetch = (path, o) => {
           const b = /generations$/.test(path) ? JSON.parse(o.body) : null;
           if (!b?.stream) return real(path, o);
-          calls.push(["POST", "/council/v2/generations", o.body]);
+          calls.push(["POST", "/v1/nagaya/generations", o.body]);
           const outputs = b.output ? [{index: 0, id: "blake3:" + "a".repeat(64), mime: "audio/wav"}] : [];
           const context = RECORDS[turn++];
           return sse([["token", {phase: "content", piece: "A <b>cat</b>.", n: 5}],
@@ -1022,7 +1022,7 @@ class Page(unittest.TestCase):
                                 usage: {prompt: 90, fed: 90, completion: 5, media: {written: {audio_ms: 1680}}},
                                 ...(context ? {context} : {})}]]);
         };
-        const sent = () => calls.filter((c) => c[1] === "/council/v2/generations").map((c) => JSON.parse(c[2]));
+        const sent = () => calls.filter((c) => c[1] === "/v1/nagaya/generations").map((c) => JSON.parse(c[2]));
         const say = async (text) => { set("chat-input", text); await document.getElementById("chat-go").onclick(); };"""
 
     # The values of the chat form, as a person sets them for a model that reads media, with one image attached.
@@ -1036,7 +1036,7 @@ class Page(unittest.TestCase):
             await say("What is this?");
             out.body = sent()[0]; out.log = document.getElementById("chat-log").innerHTML;
             out.err = document.getElementById("chat-error").textContent;
-            out.keep = JSON.parse(calls.filter((c) => c[1] === "/council/v2/keeps/nagaya-web").pop()[2]).objects;
+            out.keep = JSON.parse(calls.filter((c) => c[1] === "/v1/nagaya/keeps/nagaya-web").pop()[2]).objects;
             set("chat-output", "");
             await say("And now?");
             out.second = sent()[1];""")
@@ -1056,7 +1056,7 @@ class Page(unittest.TestCase):
         self.assertIn("A &lt;b&gt;cat&lt;/b&gt;.", out["log"])
         self.assertNotIn("<b>cat", out["log"])
         self.assertIn("<audio controls", out["log"])
-        self.assertIn('/council/v2/objects/blake3:' + "a" * 64 + '"', out["log"])
+        self.assertIn('/v1/nagaya/objects/blake3:' + "a" * 64 + '"', out["log"])
         self.assertIn("1.7 s of speech", out["log"])
         self.assertIn("blake3:" + "a" * 64, out["keep"])
         self.assertIn("blake3:" + "f" * 64, out["keep"])
@@ -1094,7 +1094,7 @@ class Page(unittest.TestCase):
             fetch = (path, o) => {
               const b = /generations$/.test(path) ? JSON.parse(o.body) : null;
               if (b?.context?.messages?.[1]?.content?.length === 2) {
-                refused++; calls.push(["POST", "/council/v2/generations", o.body]);
+                refused++; calls.push(["POST", "/v1/nagaya/generations", o.body]);
                 return reply(404, {error: {type: "not_found", param: "messages[1].content[1]", message: "no codes"}});
               }
               return media(path, o);
@@ -1152,7 +1152,7 @@ class Page(unittest.TestCase):
             document.getElementById("chat-output").onchange();
             set("chat-input", {json.dumps(long)});
             await document.getElementById("chat-go").onclick();
-            out.bodies = calls.filter((c) => c[1] === "/council/v2/generations").map((c) => JSON.parse(c[2]));
+            out.bodies = calls.filter((c) => c[1] === "/v1/nagaya/generations").map((c) => JSON.parse(c[2]));
             out.log = document.getElementById("chat-log").innerHTML;
             out.err = document.getElementById("chat-error").textContent;
             out.chunks = speechChunks("one two. " + "w ".repeat(90).trim() + ". three.");""")
@@ -1210,7 +1210,7 @@ class Page(unittest.TestCase):
         self.assertEqual((out["five"], out["one"], out["other"]), (5, 1, "absent"))
 
     def test_cycles_and_a_loop_beside_a_parent_replace_those_of_the_record_and_null_drops_them(self):
-        # gogi "Context records": a member beside `parent` replaces the parent's, and `cycles: null` or `loop: null`
+        # docs/spec.md: a member beside `parent` replaces the parent's, and `cycles: null` or `loop: null`
         # drops it. A record that holds no count gets no member, so its records match those of other clients.
         records = [self.R1, self.R2, self.R1, self.R2]
         out = self.run_page(f"const RECORDS_OF = {json.dumps(records)};" + self.MEDIA + """
@@ -1262,7 +1262,7 @@ class Page(unittest.TestCase):
         set("lab-vector", LAB_VECTOR); set("lab-op", "ablate"); set("lab-strength", "0.5");
         set("lab-prompt", "Say hi."); set("lab-max", "4"); set("lab-temp", "0.7"); set("lab-k", "3");
         set("lab-use-lens", "logit");
-        const traced = () => calls.filter((c) => c[1] === "/nagaya/v1/lab/trace").map((c) => JSON.parse(c[2]));"""
+        const traced = () => calls.filter((c) => c[1] === "/v1/nagaya/lab/trace").map((c) => JSON.parse(c[2]));"""
 
     def test_a_trace_runs_the_prompt_plain_and_then_steered_with_one_seed_and_the_vector_in_along(self):
         out = self.run_page(self.LAB + """
@@ -1297,7 +1297,7 @@ class Page(unittest.TestCase):
             set("lab-use-lens", "jlens");
             await document.getElementById("lab-trace").onclick();
             out.bodies = traced();
-            out.keep = JSON.parse(calls.filter((c) => c[1] === "/council/v2/keeps/nagaya-web").pop()[2]).objects;
+            out.keep = JSON.parse(calls.filter((c) => c[1] === "/v1/nagaya/keeps/nagaya-web").pop()[2]).objects;
             out.saved = traces.map((x) => [x.id, x.model]);""")
         self.assertEqual([b["trace"]["lens"] for b in out["bodies"]], ["jlens", "jlens"])
         self.assertIn(TRACE_ID, out["keep"])
@@ -1311,7 +1311,7 @@ class Page(unittest.TestCase):
             out.replies = document.getElementById("lab-replies").innerHTML;
             await labStep(3);
             out.step = document.getElementById("lab-step").innerHTML;
-            out.asked = calls.filter((c) => c[1] === "/nagaya/v1/detokenize").map((c) => JSON.parse(c[2]).tokens[0]);""")
+            out.asked = calls.filter((c) => c[1] === "/v1/nagaya/detokenize").map((c) => JSON.parse(c[2]).tokens[0]);""")
         for name in ("entropy", "plain", "steered", "<svg", "<polyline"):
             self.assertIn(name, out["charts"])
         # Both runs, each with its 4 steps, and each token a button for its step.
@@ -1348,7 +1348,7 @@ class Page(unittest.TestCase):
         const fault = () => document.getElementById("cv-error").textContent;
         const shown = (side) => !document.getElementById(`cv-${side}-pick`).hidden;
         const sent = async () => { set("cv-model", "lfm3"); await document.getElementById("cv-make").onclick();
-          const b = JSON.parse(calls.filter((c) => c[1] === "/council/v2/control-vectors").pop()[2]);
+          const b = JSON.parse(calls.filter((c) => c[1] === "/v1/nagaya/control-vectors").pop()[2]);
           return [b.positive.map((c) => c.messages[0].content), b.negative.map((c) => c.messages[0].content)]; };
         set("cv-model", "lfm3");"""
 

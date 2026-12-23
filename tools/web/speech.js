@@ -37,7 +37,7 @@ $("sp-go").onclick = async () => {
   try {
     await ready(model, (t) => { $("sp-error").textContent = t; });
     $("sp-error").textContent = "speaking…";
-    const done = await call("POST", "/council/v2/generations", body);
+    const done = await call("POST", "/v1/nagaya/generations", body);
     lines.push({text, host, id: done.outputs[0].id, ms: done.usage?.media?.written?.audio_ms}); $("sp-input").value = ""; drawLines();
     $("sp-lines").querySelector(".line:last-child audio")?.play().catch(() => {});
     $("sp-error").textContent = "";

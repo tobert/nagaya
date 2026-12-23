@@ -41,7 +41,7 @@ Because a J-Lens is simply the **mean** over $N$ prompts, shards run independent
 - `git`, `docker` (or `podman`), `kubectl`, `envsubst` (`gettext`)
 - A Hugging Face token (`HF_TOKEN`) with read access (and write access if uploading results)
 - A Kubernetes cluster with GPU nodes and a shared `ReadWriteMany` (RWX) StorageClass (`kubectl get sc`)
-- The `weight_hash` of your served models from `GET /council/v2/identity` on your nagaya nodes (or use a placeholder for an exploratory run and re-stamp later—note nagaya refuses a lens whose `weight_hash` does not match the served model)
+- The `weight_hash` of your served models from `GET /v1/nagaya/identity` on your nagaya nodes (or use a placeholder for an exploratory run and re-stamp later—note nagaya refuses a lens whose `weight_hash` does not match the served model)
 
 ### Step 0: Configure `env.sh`
 
@@ -50,7 +50,7 @@ cp tools/jlens/scripts/env.sh.example tools/jlens/scripts/env.sh
 # Edit tools/jlens/scripts/env.sh:
 #   - IMAGE_REGISTRY (your container registry)
 #   - STORAGE_CLASS (from `kubectl get sc`)
-#   - INKLING2_WEIGHT_HASH / QWEN38_WEIGHT_HASH (from `GET /council/v2/identity`)
+#   - INKLING2_WEIGHT_HASH / QWEN38_WEIGHT_HASH (from `GET /v1/nagaya/identity`)
 #   - QWEN38_TOPOLOGY (8xh100 | 8xb200 | 8xb300 | 4xh100)
 #   - Optional: HF_UPLOAD_ORG if you want Step 5 to upload validated lenses to HF
 ```
@@ -119,7 +119,7 @@ The Kubernetes Dockerfile targets `x86_64` CUDA 12.8. On an `aarch64` DGX Spark 
 
 ```bash
 # Free device 0 while keeping CPU engines and the object store online (spec 3.1, 3.3b)
-curl -sS -X POST http://<http_bind>/nagaya/v1/devices/0/release
+curl -sS -X POST http://<http_bind>/v1/nagaya/devices/0/release
 nvidia-smi   # confirm 0 compute processes
 # (Alternative: systemctl --user stop nagaya.service)
 
@@ -129,7 +129,7 @@ DATA_DIR=/srv/nagaya/jlens ./tools/jlens/scripts/run-gb10.sh --mode venv --model
 DATA_DIR=/srv/nagaya/jlens ./tools/jlens/scripts/run-gb10.sh --mode docker --model-kind inkling2-base
 
 # Reclaim device 0 once complete (or systemctl --user start nagaya.service)
-curl -sS -X POST http://<http_bind>/nagaya/v1/devices/0/reclaim
+curl -sS -X POST http://<http_bind>/v1/nagaya/devices/0/reclaim
 ```
 
 `run-gb10.sh` reads `tools/jlens/scripts/env.sh` when present (`INKLING2_BASE_WEIGHT_HASH`, `INKLING2_BASE_REVISION`, `PROMPTS_N`, `DIM_BATCH`, `MAX_SEQ_LEN`), refuses to run while `nvidia-smi` reports any GPU compute process (or while `nagaya.service` is active if `nvidia-smi` is absent), and merges + validates both `runs` (`48 × [2304, 2304]`) and `layers` (`24 × [2304, 2304]`) canonical D10 files.

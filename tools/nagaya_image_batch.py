@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render a batch of images from one job file, through council v2 (spec 11.9a).
+"""Render a batch of images from one job file, through `/v1/nagaya/` (spec 11.9a).
 
 The job is one TOML file. It names a served image model, the prompts, the seeds, and the variants. A variant names
 its own model or changes the render settings. Renders run seed-major, so a batch stopped early still holds complete
@@ -260,7 +260,7 @@ def run(job, job_path, out, base, no_load, unload_after, load_wait):
             previews.mkdir(exist_ok=True)
             done = nagaya_image.generate_stream(base, render.body(), previews, render.stem)
         else:
-            code, done = nagaya_image.call(f"{base}/council/v2/generations", "POST", render.body(), timeout=3600)
+            code, done = nagaya_image.call(f"{base}/v1/nagaya/generations", "POST", render.body(), timeout=3600)
             if code != 200:
                 sys.exit(f"the generation failed with {code}: {json.dumps(done)}")
         if len(done["outputs"]) != 1:
@@ -287,7 +287,7 @@ def run(job, job_path, out, base, no_load, unload_after, load_wait):
         print(target)
     if unload_after:
         for model in models_used:
-            code, reply = nagaya_image.call(f"{base}/nagaya/v1/engines/{model}/unload", "POST")
+            code, reply = nagaya_image.call(f"{base}/v1/nagaya/engines/{model}/unload", "POST")
             if code not in (200, 202):
                 sys.exit(f"the unload of `{model}` failed with {code}: {reply}")
 

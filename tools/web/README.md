@@ -22,7 +22,7 @@ The scripts are classic scripts, not modules. They share one scope, and they loa
 ## The controls of the Chat tab
 
 The Chat tab lists each served model whose replies hold text. A control shows only for a model that declares it in
-its identity (gogi "Identity, limits, capabilities"):
+its identity (docs/spec.md):
 
 | Control | The model declares | The context gets |
 |---|---|---|

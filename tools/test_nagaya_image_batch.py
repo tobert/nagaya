@@ -129,7 +129,7 @@ class RequestBody(unittest.TestCase):
 
     def test_previews_make_the_request_a_stream(self):
         body = self.first_render(JOB.replace("clip_skip = 2", "previews = true")).body()
-        # `previews` is a member of the request, not an option of the output (gogi "Steps and previews").
+        # `previews` is a member of the request, not an option of the output (docs/spec.md).
         self.assertTrue(body["stream"])
         self.assertTrue(body["previews"])
         self.assertNotIn("previews", body["output"]["options"])
@@ -153,9 +153,9 @@ class FakeServer(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
-        if self.path == "/council/v2/identity":
+        if self.path == "/v1/nagaya/identity":
             self.send_json(200, {"models": [{"model": "pony-0", "status": "ready"}, {"model": "autismmix-1", "status": "ready"}]})
-        elif self.path.startswith("/council/v2/objects/"):
+        elif self.path.startswith("/v1/nagaya/objects/"):
             self.send_response(200)
             self.send_header("content-length", str(len(self.png)))
             self.end_headers()

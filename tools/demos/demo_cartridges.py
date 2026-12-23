@@ -64,7 +64,7 @@ def main() -> None:
     # 1. Compile.
     parent, t_parent = timed(c.build, m, context([header]))
     child, t_child = timed(c.build, m, context([header, body]))
-    exported, t_export = timed(c.post, "/nagaya/v1/lab/cartridges",
+    exported, t_export = timed(c.post, "/v1/nagaya/lab/cartridges",
                                {"model": m, "snapshot": child["head"], "after": parent["head"], **DROP})
     step("1. compile", parent_positions=parent["usage"]["prompt"], child_positions=child["usage"]["prompt"],
          prefill_s=round(t_parent + t_child, 2), export_s=round(t_export, 2), cartridge=exported["id"],
@@ -120,7 +120,7 @@ def main() -> None:
         except Refused as refused:
             refusals[label] = f"{refused.status}: {refused.body.get('error', {}).get('message', '')[:160]}"
     try:
-        c.post("/nagaya/v1/lab/cartridges",
+        c.post("/v1/nagaya/lab/cartridges",
                {"model": m, "snapshot": child["head"], "after": parent["head"],
                 # Two positions are left: one fewer than the state of a convolution needs.
                 "drop_start": child["usage"]["prompt"] - parent["usage"]["prompt"] - 2})
@@ -128,7 +128,7 @@ def main() -> None:
     except Refused as refused:
         refusals["span too short"] = f"{refused.status}: {refused.body.get('error', {}).get('message', '')[:160]}"
     try:
-        c.post("/nagaya/v1/lab/cartridges", {"model": m, "snapshot": parent["head"], "after": child["head"]})
+        c.post("/v1/nagaya/lab/cartridges", {"model": m, "snapshot": parent["head"], "after": child["head"]})
         refusals["child before parent"] = "accepted (unexpected)"
     except Refused as refused:
         refusals["child before parent"] = f"{refused.status}: {refused.body.get('error', {}).get('message', '')[:160]}"

@@ -2,9 +2,9 @@
 its text and its usage, so the driver counts the tokens of each stage."""
 import numpy as np
 
-GENERATIONS = "/council/v2/generations"
-ENSEMBLE = "/nagaya/v1/lab/ensemble"
-EMBEDDINGS = "/council/v2/embeddings"
+GENERATIONS = "/v1/nagaya/generations"
+ENSEMBLE = "/v1/nagaya/lab/ensemble"
+EMBEDDINGS = "/v1/nagaya/embeddings"
 
 
 def usage_of(reply):
@@ -22,9 +22,9 @@ def groups(keys):
 
 
 def _context(user, prefill, system=None, thinking=False):
-    """A council v2 context. `user` is one user message, or a list of messages in order. A system prompt goes
+    """A `/v1/nagaya/` context. `user` is one user message, or a list of messages in order. A system prompt goes
     first. A prefill is an open assistant message with a `content` member. With thinking on, that member closes the
-    thinking (gogi "Continuations"), so the reply after a prefill has no reasoning."""
+    thinking (docs/spec.md), so the reply after a prefill has no reasoning."""
     messages = [{"role": "user", "content": user}] if isinstance(user, str) else [dict(m) for m in user]
     if system is not None:
         messages.insert(0, {"role": "system", "content": system})
@@ -74,7 +74,7 @@ class Client:
 
     def generate_each(self, model, users, max_tokens, temperature, seed, prefill=None, system=None, sample=None,
                       thinking=False):
-        """One reply after each of `users`, from one request with `contexts` (gogi "Several replies"). Reply `i` has
+        """One reply after each of `users`, from one request with `contexts` (docs/spec.md). Reply `i` has
         the seed `seed + i`. The nagaya feeds what the contexts share once."""
         body = {"model": model, "max_tokens": max_tokens, "sample": _sample(temperature, seed, sample),
                 "contexts": [_context(u, prefill, system, thinking) for u in users]}
