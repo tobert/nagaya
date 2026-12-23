@@ -30,9 +30,12 @@ IDENTITY = {"models": [
      "capabilities": ["generate", "thinking"]},
     # As on that machine, identity gives an LFM3 model the hash of its engine, not the name of the engine in the profile.
     {"model": "lfm3-omni", "engine": "nagaya:f3f9adb00b28ace0", "status": "ready",
+     "weight_hash": "blake3:" + "1" * 64,
      "capabilities": ["generate", "control_vectors"],
      "media": {"inputs": ["image/png", "image/jpeg", "audio/wav"], "outputs": ["audio/wav"], "text_replies": True}},
-    {"model": "lfm3", "engine": "nagaya:e974350551901f8c", "status": "ready", "capabilities": ["generate", "thinking", "control_vectors"],
+    {"model": "lfm3", "engine": "nagaya:e974350551901f8c", "status": "ready",
+     "weight_hash": "blake3:" + "2" * 64,
+     "capabilities": ["generate", "thinking", "control_vectors"],
      "limits": {"control_vector_contexts": 64}},
     {"model": "sdxl-0", "engine": "sdxl-0", "status": "unloaded", "capabilities": ["generate"],
      "media": {"inputs": [], "outputs": ["image/png"], "text_replies": False}},
@@ -62,6 +65,9 @@ PROFILE = {"engines": [
 TRACE_BYTES = list(pathlib.Path(__file__).with_name("fixtures").joinpath("lab_trace.safetensors").read_bytes())
 LAB_VECTOR = "blake3:58c25c11d174204c4e0a0f1f37574c25136e08828fa6167a81a9ad4ccf7760b3"
 TRACE_ID = "blake3:a44f076e76b36e55d9e54733d4167b472e14d1ef0515952df120d842be072259"
+META_VECTOR = "blake3:" + "7" * 64
+_META_HEADER = json.dumps({"__metadata__": {"model": "lfm3", "weight_hash": "blake3:" + "2" * 64}}).encode()
+META_VECTOR_BYTES = list(len(_META_HEADER).to_bytes(8, "little") + _META_HEADER)
 
 # A stub of the DOM that holds each element by id, and a fetch that answers as the nagaya does.
 STUB = r"""
@@ -136,6 +142,9 @@ function fetch(path, o) {
   }
   if (path === "/council/v2/objects/" + TRACE_ID) {
     return Promise.resolve({ok: true, status: 200, arrayBuffer: () => Promise.resolve(new Uint8Array(TRACE_BYTES).buffer)});
+  }
+  if (path === "/council/v2/objects/" + META_VECTOR && o.headers && o.headers.range) {
+    return Promise.resolve({ok: true, status: 206, arrayBuffer: () => Promise.resolve(new Uint8Array(META_VECTOR_BYTES).buffer)});
   }
   if (path === "/nagaya/v1/detokenize") {
     const b = JSON.parse(o.body), id = b.tokens[0];
@@ -265,7 +274,8 @@ class Page(unittest.TestCase):
         context = quickjs.Context()
         context.eval(f"var IDENTITY = {json.dumps(IDENTITY)}, PROFILE = {json.dumps(PROFILE)}, "
                      f"TRACE_BYTES = {json.dumps(TRACE_BYTES)}, TRACE_ID = {json.dumps(TRACE_ID)}, "
-                     f"LAB_VECTOR = {json.dumps(LAB_VECTOR)};" + STUB + before + script +
+                     f"LAB_VECTOR = {json.dumps(LAB_VECTOR)}, META_VECTOR = {json.dumps(META_VECTOR)}, "
+                     f"META_VECTOR_BYTES = {json.dumps(META_VECTOR_BYTES)};" + STUB + before + script +
                      "var out = {}; (async () => { await refresh();" + test +
                      "})().catch((e) => { out.error = String(e); });")
         while context.execute_pending_job():
@@ -883,6 +893,36 @@ class Page(unittest.TestCase):
         self.assertIn("does not hold", out["missing"])
         self.assertIn("blake3:", out["bad"])
         self.assertEqual(out["count"], 1)
+
+    def test_a_vector_added_by_id_reads_its_safetensors_header_to_match_its_model_and_heals_old_entries(self):
+        lfm3_hash = "blake3:" + "2" * 64
+        out = self.run_page(f"""
+            set("cv-model", "lfm3-omni"); set("cv-add-id", "  {META_VECTOR}  "); set("cv-add-name", "dragon");
+            await document.getElementById("cv-add").onclick();
+            out.added = vectors.map((v) => [v.name, v.id, v.model, v.weight_hash]);
+            out.cv_model = document.getElementById("cv-model").value;
+            out.cv_vector = document.getElementById("cv-vector").value;
+            set("chat-model", "lfm3"); fillVectors();
+            out.chat_lfm3 = document.getElementById("chat-vector").innerHTML;
+            set("chat-model", "lfm3-omni"); fillVectors();
+            out.chat_omni = document.getElementById("chat-vector").innerHTML;
+            out.status = document.getElementById("cv-status").textContent;
+            // Self-heal a legacy entry saved under the wrong model without weight_hash.
+            vectors = [{{name: "legacy", id: "{META_VECTOR}", model: "lfm3-omni", host, toward: "?", away: "?"}}];
+            probedVectors.clear();
+            await refresh();
+            await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+            out.healed = vectors.map((v) => [v.name, v.model, v.weight_hash]);
+            set("chat-model", "lfm3"); fillVectors();
+            out.healed_chat = document.getElementById("chat-vector").innerHTML;""")
+        self.assertEqual(out["added"], [["dragon", META_VECTOR, "lfm3", lfm3_hash]])
+        self.assertEqual(out["cv_model"], "lfm3")
+        self.assertEqual(out["cv_vector"], META_VECTOR)
+        self.assertIn("dragon", out["chat_lfm3"])
+        self.assertNotIn("dragon", out["chat_omni"])
+        self.assertIn("lfm3", out["status"])
+        self.assertEqual(out["healed"], [["legacy", "lfm3", lfm3_hash]])
+        self.assertIn("legacy", out["healed_chat"])
 
 
     def test_the_lab_projects_a_saved_vector_and_shows_each_layer_with_its_end_rank_escaped(self):

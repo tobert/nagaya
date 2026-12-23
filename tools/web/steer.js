@@ -8,9 +8,45 @@ let vectors = recallJson("nagaya-vectors", []);
 const saveVectors = () => rememberJson("nagaya-vectors", vectors);
 /** Whether a served model takes a control list in its contexts (gogi "Contexts", spec 11.12). */
 const steers = (name) => models.some((m) => m.model === name && m.capabilities?.includes("control_vectors"));
+/** Whether a saved vector fits the served model `name`: by `weight_hash` when both have one, and else by name. */
+function fitsModel(v, name) {
+  if (!name || !here(v.host)) return false;
+  const m = models.find((x) => x.model === name);
+  if (v.weight_hash && m?.weight_hash) return v.weight_hash === m.weight_hash;
+  return v.model === name;
+}
+/** Read `__metadata__` from the safetensors header of a control vector object, or `{}` when a stub gives no bytes. */
+async function readVectorMeta(id) {
+  const r = await fetch(base() + `/council/v2/objects/${id}`, {headers: {range: "bytes=0-16383"}});
+  if (!r.ok) throw new Error(`the nagaya does not hold ${id} (GET returned ${r.status})`);
+  if (typeof r.arrayBuffer !== "function") return {};
+  const buffer = await r.arrayBuffer();
+  if (!buffer || buffer.byteLength < 8) return {};
+  const view = new DataView(buffer);
+  const n = view.getUint32(0, true) + view.getUint32(4, true) * 2 ** 32;
+  if (n > buffer.byteLength - 8) return {};
+  try {
+    return JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, 8, n))).__metadata__ || {};
+  } catch (e) {
+    return {};
+  }
+}
+/** The served model with `control_vectors` that matches `meta` by `weight_hash` or `model`, or `fallback`. */
+function modelForMeta(meta, fallback) {
+  const candidates = models.filter((m) => steers(m.model));
+  if (meta.weight_hash) {
+    const exact = candidates.find((m) => m.weight_hash === meta.weight_hash &&
+      (m.model === fallback || m.model === meta.model));
+    if (exact) return exact.model;
+    const byHash = candidates.find((m) => m.weight_hash === meta.weight_hash);
+    if (byHash) return byHash.model;
+  }
+  if (meta.model && candidates.some((m) => m.model === meta.model)) return meta.model;
+  return meta.model || fallback;
+}
 /** The control list of a context: one item when a saved vector of the model is chosen, and else none. */
 function controlOf(model, id, op, strength, layers) {
-  const v = vectors.find((x) => x.id === id && x.model === model && here(x.host));
+  const v = vectors.find((x) => x.id === id && fitsModel(x, model));
   if (!steers(model) || !v) return undefined;
   const item = {vector: v.id, op, strength: +strength};
   if (layers) item.layers = layers;
@@ -41,7 +77,7 @@ const plainContext = (text) => ({thinking: false, messages: [{role: "user", cont
 function fillVectors() {
   for (const [id, model] of [["cv-vector", $("cv-model").value], ["chat-vector", $("chat-model").value],
                             ["lab-vector", $("lab-model").value]]) {
-    const list = vectors.filter((v) => v.model === model && here(v.host));
+    const list = vectors.filter((v) => fitsModel(v, model));
     const none = {"chat-vector": "none", "lab-vector": "none: trace plain only"}[id]
       || "choose a vector";
     const html = `<option value="">${none}</option>` +
@@ -297,9 +333,11 @@ $("cv-make").onclick = async () => {
     const r = await call("POST", "/council/v2/control-vectors",
                          {model, positive: positive.map(plainContext), negative: negative.map(plainContext)});
     const name = $("cv-name").value.trim() || `vector ${vectors.length + 1}`;
-    vectors = [{name, id: r.vector, model, host, toward: positive.length, away: negative.length}]
-      .concat(vectors.filter((v) => v.id !== r.vector));
-    saveVectors(); fillVectors(); await keepAll();
+    const weight_hash = r.identity?.weight_hash || models.find((m) => m.model === model)?.weight_hash;
+    const entry = {name, id: r.vector, model, host, toward: positive.length, away: negative.length};
+    if (weight_hash) entry.weight_hash = weight_hash;
+    vectors = [entry].concat(vectors.filter((v) => v.id !== r.vector));
+    saveVectors(); fillVectors(); $("cv-vector").value = r.vector; await keepAll();
     status(`${name}: ${r.layers} layers of ${r.width}, from ${positive.length + negative.length} prompts, ${
       ((performance.now() - started) / 1000).toFixed(1)} s`);
   } catch (e) {
@@ -312,16 +350,23 @@ $("cv-add").onclick = async () => {
   $("cv-error").textContent = "";
   if (!/^blake3:[0-9a-f]{64}$/.test(id)) { $("cv-error").textContent = "an id is blake3: and 64 hex digits"; return; }
   if (!model) { $("cv-error").textContent = "the nagaya serves no model with control_vectors"; return; }
+  let meta;
   try {
-    const r = await fetch(base() + `/council/v2/objects/${id}`, {method: "HEAD"});
-    if (!r.ok) { $("cv-error").textContent = `the nagaya does not hold ${id} (HEAD returned ${r.status})`; return; }
+    meta = await readVectorMeta(id);
   } catch (e) {
     $("cv-error").textContent = e.message; return;
   }
+  const target = modelForMeta(meta, model);
   const name = $("cv-add-name").value.trim() || `vector ${vectors.length + 1}`;
-  vectors = [{name, id, model, host, toward: "?", away: "?"}].concat(vectors.filter((v) => v.id !== id));
-  saveVectors(); fillVectors(); await keepAll();
-  $("cv-status").textContent = `${name} added for ${model}`;
+  const entry = {name, id, model: target, host, toward: "?", away: "?"};
+  if (meta.weight_hash) entry.weight_hash = meta.weight_hash;
+  vectors = [entry].concat(vectors.filter((v) => v.id !== id));
+  if (steers(target)) {
+    $("cv-model").value = target;
+    remember("nagaya-cv-model", target);
+  }
+  saveVectors(); fillVectors(); $("cv-vector").value = id; await keepAll();
+  $("cv-status").textContent = `${name} added for ${target}`;
 };
 $("cv-try").onclick = async () => {
   const model = $("cv-model").value, text = $("cv-prompt").value.trim();
@@ -350,6 +395,27 @@ $("cv-try").onclick = async () => {
   }
   $("cv-try").disabled = false;
 };
+const probedVectors = new Set();
+async function healVectors() {
+  if (!models.length) return;
+  let changed = false;
+  for (const v of vectors) {
+    if (v.weight_hash || v.toward !== "?" || !here(v.host) || !/^blake3:[0-9a-f]{64}$/.test(v.id)) continue;
+    const key = `${v.host || ""}\n${v.id}`;
+    if (probedVectors.has(key)) continue;
+    probedVectors.add(key);
+    try {
+      const meta = await readVectorMeta(v.id);
+      if (!meta.weight_hash && !meta.model) continue;
+      if (meta.weight_hash) v.weight_hash = meta.weight_hash;
+      const fixed = modelForMeta(meta, v.model);
+      if (fixed && fixed !== v.model) v.model = fixed;
+      changed = true;
+    } catch (e) {}
+  }
+  if (changed) { saveVectors(); fillVectors(); }
+}
 modelSelect("cv-model", (m) => steers(m.model));
 onRefresh(fillVectors);
+onRefresh(() => { healVectors(); });
 keeps(() => vectors);
