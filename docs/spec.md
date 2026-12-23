@@ -5228,6 +5228,26 @@ model (milestone 35, engine-abi "Inkling 2"). Reason: each is the rule of the LF
   - A queue read holds no image. An image part of its context, or a `case_media`, is a 400 that names it.
 - **Cycles.** The served model declares `cycles` with the limit of the engine (11.17). The research model is trained
   at 1 to 5 cycles. Mini is post-trained at 3, so another count on Mini runs outside its training.
+- **Base models (**Proposed**, 2026-12-23).** A pretrained Inkling 2 checkpoint without `chat_template.jinja`
+  (such as `Inkling-2-Mini-Base`), or an engine whose `[engines.config]` sets `mode = "base"` (optionally with
+  `template = "/path/to/custom.jinja"`), reports `Identity::family = "inkling2-base"` and `Identity::template` equal
+  to the built-in `BASE_RAW_TEMPLATE` or the custom template file.
+  - `BASE_RAW_TEMPLATE` renders a single message verbatim and joins multiple messages with `"\n\n"`, expanding image
+    parts via `<|unused_200054|>` with no chat markers.
+  - A custom `.jinja` template receives `messages`, `tools`, and `add_generation_prompt` (`bool`). When
+    `add_generation_prompt` appends no tokens after `end` (`rendering.end == rendering.tokens.len()`),
+    `POST /council/v2/control-vectors` taps the final token of the rendered prompt, and `POST /council/v2/generations`
+    builds boundaries strictly before `rendering.end` and feeds the trailing span for the first logit row.
+  - `thinks()` is `false`. The reply parser starts directly in `Content`, emits non-stop tokens verbatim, and stops on
+    `eos_token_id` and `<|endoftext|>` (`199,999`).
+  - Plain `decision_read` prompts end with `"\n\nAnswer:"` (no `<|message_model|><|content_text|>`).
+  - For base checkpoints, `config.json` may declare `text_config.model_max_length` of `524,288` or `1,048,576`, and
+    `generation_config.json` may declare `pad_token_id` of `199,998` (`<|unused|>`) or `199,999` (`<|endoftext|>`).
+    Slots are bounded by the model's `model_max_length`. Latent spans still use `<|endoftext|>` (`199,999`).
+  - The opener of `inkling2-base` reads `tokenizer.json`, `config.json`, and `generation_config.json` from
+    `[engines.family].model_dir` or `INKLING2_MODEL_DIR`, and takes `files.template = identity.template` so an
+    on-demand base engine shares the tokenizer folder with `Inkling-2-Mini` without needing a separate `[engines.family]`
+    table.
 
 **11.19 Beats.** Reason: kaijutsu needs the beat and downbeat times of audio while it plays
 (the clock-in of its time model) and of whole clips. More specialized models of analysis will follow, so they share
