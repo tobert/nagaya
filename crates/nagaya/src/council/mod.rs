@@ -1100,7 +1100,9 @@ impl Service {
         let mut found: Vec<Node> = Vec::new();
         let store = self.store();
         while let Some(node) = stack.pop() {
-            if let Some(next) = plan.boundaries.iter().find(|boundary| boundary.tokens > node.at) {
+            let next = plan.boundaries.iter().find(|boundary| boundary.tokens > node.at);
+            let ceiling = next.map_or(limit, |boundary| boundary.tokens.min(limit));
+            if let Some(next) = next {
                 let recipe = range_recipe(&node.recipe, tokens, &plan.media, node.at, next.tokens)?;
                 if seen.insert(recipe) {
                     stack.push(Node {
@@ -1118,7 +1120,7 @@ impl Service {
                 let Some(at) = entry.coverage.iter().map(|span| span.end).max().map(|end| end as usize) else {
                     continue;
                 };
-                if !usable || at <= node.at || at > limit {
+                if !usable || at <= node.at || at > ceiling {
                     continue;
                 }
                 if range_recipe(&node.recipe, tokens, &plan.media, node.at, at)? != entry.recipe {

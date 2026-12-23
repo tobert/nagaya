@@ -395,3 +395,85 @@ fn a_marked_message_that_renders_no_token_is_no_boundary() {
     let built = f.service.build(&context(&value), false, Default::default()).unwrap();
     assert!(built.snapshots.iter().all(|s| s.tokens > 0), "{:?}", built.snapshots);
 }
+
+#[test]
+fn a_held_cut_that_skips_a_marked_boundary_is_ignored() {
+    let family = Arc::new(nagaya_family_toy::ToyFamily::new());
+    let (f, _) = fixture(family.clone());
+    // Unmarked system seals 0 -> T_u1 directly from root.
+    let unmarked = json!({"thinking": false, "messages": [
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": "Hello."}]});
+    let first = f.service.build(&context(&unmarked), false, Default::default()).unwrap();
+    let t_u1 = first.snapshots.last().unwrap().tokens;
+
+    // Marking system introduces a boundary T_sys < T_u1. The 0 -> T_u1 snapshot skipped T_sys and must be ignored.
+    let marked = json!({"thinking": false, "messages": [
+        {"role": "system", "content": "Be brief.", "snap": true},
+        {"role": "user", "content": "Hello."},
+        {"role": "assistant", "content": "Hi."},
+        {"role": "user", "content": "Next."}]});
+    let rendered = family.render(&context(&marked), false).unwrap();
+    let t_sys = rendered.boundaries[0].tokens as u64;
+    assert!(t_sys > 0 && t_sys < t_u1, "t_sys={t_sys}, t_u1={t_u1}");
+
+    let dry = f.service.build(&context(&marked), true, Default::default()).unwrap();
+    assert_eq!(dry.usage.kept, 0, "{:?}", dry.usage);
+    let built = f.service.build(&context(&marked), false, Default::default()).unwrap();
+    assert_eq!(built.usage.kept, 0, "{:?}", built.usage);
+    let held_tokens: Vec<u64> = built.snapshots.iter().map(|s| s.tokens).collect();
+    assert!(held_tokens.contains(&t_sys), "{held_tokens:?}");
+    assert!(held_tokens.contains(&(rendered.end as u64)), "{held_tokens:?}");
+}
+
+#[test]
+fn an_open_continuation_ignores_a_cut_that_skips_a_marked_boundary() {
+    let family = Arc::new(nagaya_family_toy::ToyFamily::new());
+    let (f, script) = fixture(family.clone());
+    // Generate a cut reply with unmarked system so the store holds 0 -> T_u1 -> T_seam.
+    let unmarked = json!({"thinking": false, "messages": [
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": "Hello."}]});
+    let prompt = family.render(&context(&unmarked), true).unwrap().tokens.len();
+    let mut reply_tokens = family.tokenize("Sure, here is a longer reply.").unwrap();
+    reply_tokens.push(gogi_toy::END);
+    script.set(prompt, reply_tokens.clone());
+    let cut = generate(&f, &unmarked, (reply_tokens.len() - 3) as u32);
+    assert_eq!(cut.finish, Finish::MaxTokens);
+    assert!(cut.head.is_some(), "expected a cut reply head");
+
+    // Re-send the open continuation with system marked (snap: true): the 0 -> T_u1 -> T_seam chain skipped T_sys.
+    let open = json!({"thinking": false, "messages": [
+        {"role": "system", "content": "Be brief.", "snap": true},
+        {"role": "user", "content": "Hello."},
+        {"role": "assistant", "content": cut.content, "continue": true}]});
+    let dry = f.service.build(&context(&open), true, Default::default()).unwrap();
+    assert_eq!(dry.usage.kept, 0, "{:?}", dry.usage);
+    let open_prompt = family.render(&context(&open), false).unwrap().tokens.len();
+    script.set(open_prompt, vec![gogi_toy::END]);
+    let resumed = generate(&f, &open, 4);
+    assert_eq!(resumed.usage.kept, 0, "{:?}", resumed.usage);
+}
+
+#[test]
+fn a_cut_before_a_marked_boundary_and_a_boundary_chained_from_it_still_start() {
+    let family = Arc::new(nagaya_family_toy::ToyFamily::new());
+    let (f, _) = fixture(family.clone());
+    // System marked seals 0 -> T_sys -> T_u1.
+    let first = json!({"thinking": false, "messages": [
+        {"role": "system", "content": "Be brief.", "snap": true},
+        {"role": "user", "content": "Hello."}]});
+    let built = f.service.build(&context(&first), false, Default::default()).unwrap();
+    let t_u1 = built.snapshots.last().unwrap().tokens;
+
+    // System unmarked, user marked: T_sys is an inserted cut, and T_u1 chains from it (at == ceiling).
+    let second = json!({"thinking": false, "messages": [
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": "Hello.", "snap": true},
+        {"role": "assistant", "content": "Hi."},
+        {"role": "user", "content": "Next."}]});
+    let dry = f.service.build(&context(&second), true, Default::default()).unwrap();
+    assert_eq!(dry.usage.kept, t_u1, "{:?}", dry.usage);
+    let built2 = f.service.build(&context(&second), false, Default::default()).unwrap();
+    assert_eq!(built2.usage.kept, t_u1, "{:?}", built2.usage);
+}
