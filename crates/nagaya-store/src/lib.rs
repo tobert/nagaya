@@ -1669,7 +1669,8 @@ impl Store {
         Ok(())
     }
 
-    /// The tripwire path: store the new entry and quarantine both content ids.
+    /// The tripwire path: persist any host-tier conflicting entries and the new entry to `blobs/` in the NVMe tier,
+    /// then quarantine all of them so a spec 8.5 exit and restart keep every blob and content id (spec 6.7, 6.8).
     fn put_tripwire(
         &mut self,
         put: Put<'_>,
@@ -1677,20 +1678,67 @@ impl Store {
         id: ContentId,
         coverage: Vec<PartCoverage>,
     ) -> Result<ContentId, StoreError> {
-        self.store_bytes(put.tier, bytes, &id)?;
+        let conflicting: Vec<(ContentId, Option<Arc<[u8]>>)> = self
+            .index
+            .entries
+            .values()
+            .filter(|entry| {
+                entry.recipe == put.recipe
+                    && entry.coverage == coverage
+                    && entry.state == EntryState::Live
+                    && entry.tripwire_on()
+            })
+            .map(|entry| {
+                let host = if entry.tier == Tier::Host {
+                    Some(self.read_bytes(&entry.content_id)?)
+                } else {
+                    None
+                };
+                Ok((entry.content_id, host))
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        let needs_write = |path: &Path, expected_id: &ContentId| -> bool {
+            match std::fs::read(path) {
+                Ok(disk) => content_id(&disk) != *expected_id,
+                Err(_) => true,
+            }
+        };
+        let mut written: Vec<ContentId> = Vec::new();
+        let cleanup = |dir: &Path, written: &[ContentId]| {
+            for cid in written {
+                let _ = std::fs::remove_file(dir.join("blobs").join(cid.hex()));
+            }
+        };
+        for (cid, host_bytes) in &conflicting {
+            if let Some(host_bytes) = host_bytes
+                && needs_write(&self.blob_path(cid), cid)
+            {
+                if let Err(error) = self.write_blob(host_bytes, cid) {
+                    cleanup(&self.dir, &written);
+                    return Err(error);
+                }
+                written.push(*cid);
+            }
+        }
+        if needs_write(&self.blob_path(&id), &id) {
+            if let Err(error) = self.write_blob(bytes, &id) {
+                cleanup(&self.dir, &written);
+                return Err(error);
+            }
+            written.push(id);
+        }
         let mut index = self.index.clone();
         let epoch = self.index.epoch;
         prune_pins(&mut index, put.now_ms);
         let mut ids = vec![id];
-        for entry in index.entries.values_mut() {
-            if entry.recipe == put.recipe
-                && entry.coverage == coverage
-                && entry.state == EntryState::Live
-                && entry.tripwire_on()
-            {
+        for (cid, host_bytes) in &conflicting {
+            if let Some(entry) = index.entries.get_mut(cid) {
                 entry.state = EntryState::Quarantined;
                 entry.quarantine = Some(Quarantine::Tripwire);
-                ids.push(entry.content_id);
+                if host_bytes.is_some() {
+                    entry.tier = Tier::Nvme;
+                }
+                ids.push(*cid);
             }
         }
         let size = bytes.len() as u64;
@@ -1699,7 +1747,7 @@ impl Store {
             recipe: put.recipe,
             parent: put.snapshot.parent,
             coverage,
-            tier: put.tier,
+            tier: Tier::Nvme,
             size,
             owner: put.owner,
             created_ms: put.now_ms,
@@ -1723,10 +1771,27 @@ impl Store {
         });
         index.refused.insert(put.recipe);
         let previous = std::mem::replace(&mut self.index, index);
-        if let Err(error) = self.persist() {
-            self.index = previous;
-            return Err(self.rollback_blob(&id, put.tier, error));
+        if let Err((renamed, error)) = self.persist_with_commit_state() {
+            if !renamed {
+                self.index = previous;
+                cleanup(&self.dir, &written);
+            } else {
+                // index.json is already visible on disk naming these NVMe blobs; keep them and drop the RAM copies.
+                for (cid, host_bytes) in &conflicting {
+                    if host_bytes.is_some() {
+                        self.host_blobs.remove(cid);
+                    }
+                }
+                self.host_blobs.remove(&id);
+            }
+            return Err(error);
         }
+        for (cid, host_bytes) in &conflicting {
+            if host_bytes.is_some() {
+                self.host_blobs.remove(cid);
+            }
+        }
+        self.host_blobs.remove(&id);
         ids.sort();
         Err(StoreError::Tripwire {
             recipe: put.recipe,
@@ -2778,21 +2843,26 @@ impl Store {
     }
 
     fn persist(&self) -> Result<(), StoreError> {
+        self.persist_with_commit_state().map_err(|(_, error)| error)
+    }
+
+    /// Persist `index.json`; on error, reports whether the new index was already renamed into place.
+    fn persist_with_commit_state(&self) -> Result<(), (bool, StoreError)> {
         let path = self.dir.join("index.json");
         let temp = self.dir.join("index.json.tmp");
-        let bytes = serde_json::to_vec(&self.index).map_err(json_error)?;
+        let bytes = serde_json::to_vec(&self.index).map_err(|e| (false, json_error(e)))?;
         if self.fail_point.get() == Some(FailPoint::IndexWrite) {
             self.fail_point.set(None);
-            return Err(StoreError::Io("injected index write".to_owned()));
+            return Err((false, StoreError::Io("injected index write".to_owned())));
         }
-        write_synced(&temp, &bytes).map_err(io_error)?;
+        write_synced(&temp, &bytes).map_err(|e| (false, io_error(e)))?;
         if self.fail_point.get() == Some(FailPoint::IndexRename) {
             self.fail_point.set(None);
             let _ = std::fs::remove_file(&temp);
-            return Err(StoreError::Io("injected index rename".to_owned()));
+            return Err((false, StoreError::Io("injected index rename".to_owned())));
         }
-        std::fs::rename(&temp, &path).map_err(io_error)?;
-        sync_dir(&self.dir).map_err(io_error)?;
+        std::fs::rename(&temp, &path).map_err(|e| (false, io_error(e)))?;
+        sync_dir(&self.dir).map_err(|e| (true, io_error(e)))?;
         Ok(())
     }
 

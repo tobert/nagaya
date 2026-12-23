@@ -2728,32 +2728,91 @@ fn evict_removes_the_pins_of_its_victims() {
 }
 
 #[test]
+fn a_host_tripwire_survives_a_restart_and_clears_to_quarantine() {
+    let dir = tempfile::tempdir().unwrap();
+    let recipe = recipe(182);
+    let (first, second, expected_ids) = {
+        let mut store = Store::open(dir.path()).unwrap();
+        let first = put_in(&mut store, &base_snapshot(1), recipe, 1, Tier::Host);
+        let error = try_put(&mut store, &base_snapshot(2), recipe, None, 1, Tier::Host, 10).unwrap_err();
+        let ids = match error {
+            StoreError::Tripwire { ids, .. } => ids,
+            other => panic!("expected the tripwire, got {other:?}"),
+        };
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&first));
+        let second = ids.iter().copied().find(|id| *id != first).unwrap();
+        assert_eq!(store.host_resident_bytes(), 0);
+        for id in [first, second] {
+            let entry = store.entries().get(&id).unwrap();
+            assert_eq!(entry.tier, Tier::Nvme);
+            assert_eq!(entry.state, EntryState::Quarantined);
+            assert_eq!(entry.quarantine, Some(Quarantine::Tripwire));
+            assert!(dir.path().join("blobs").join(id.hex()).exists());
+        }
+        (first, second, ids)
+    };
+
+    // Simulate spec 8.5 exit(1) and restart: both quarantined blobs and ids must survive.
+    let mut store = Store::open(dir.path()).unwrap();
+    assert_eq!(store.entries().len(), 2);
+    assert!(store.refused().contains(&recipe));
+    match lookup(&mut store, recipe) {
+        Err(StoreError::Tripwire { ids, .. }) => assert_eq!(ids, expected_ids),
+        other => panic!("expected tripwire with both ids after restart, got {other:?}"),
+    }
+    match try_put(&mut store, &base_snapshot(3), recipe, None, 1, Tier::Host, 20) {
+        Err(StoreError::Tripwire { ids, .. }) => assert_eq!(ids, expected_ids),
+        other => panic!("expected tripwire with both ids on retry, got {other:?}"),
+    }
+
+    store.clear_refusal(recipe).unwrap();
+    assert!(store.entries().is_empty());
+    assert!(store.refused().is_empty());
+    for id in [first, second] {
+        assert!(!dir.path().join("blobs").join(id.hex()).exists());
+        assert!(dir.path().join("quarantine").join(id.hex()).exists());
+    }
+    let fresh = put_in(&mut store, &base_snapshot(3), recipe, 1, Tier::Host);
+    assert_eq!(lookup(&mut store, recipe).unwrap(), vec![fresh]);
+}
+
+#[test]
 fn a_failed_quarantine_write_loses_no_host_bytes() {
-    // Kaibo job 2, finding 4 (6.8): a failure never deletes content. A host entry has only its bytes in memory.
-    use std::os::unix::fs::PermissionsExt;
+    // 6.7/6.8: a failure never deletes content. A tripwire on Tier::Host persists both blobs to disk atomically;
+    // if writing a blob or the index fails, host bytes stay live in memory and no leaked blob remains.
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path()).unwrap();
     let recipe = recipe(180);
     let first = put_in(&mut store, &base_snapshot(1), recipe, 1, Tier::Host);
-    let error = try_put(&mut store, &base_snapshot(2), recipe, None, 1, Tier::Host, 10).unwrap_err();
-    assert!(matches!(error, StoreError::Tripwire { .. }));
     let held = store.host_resident_bytes();
     assert!(held > 0);
-    let quarantine = dir.path().join("quarantine");
-    std::fs::set_permissions(&quarantine, std::fs::Permissions::from_mode(0o500)).unwrap();
-    assert!(
-        std::fs::File::create(quarantine.join("probe")).is_err(),
-        "this test needs a directory that refuses writes; run it as a user other than root"
-    );
-    let result = store.clear_refusal(recipe);
-    std::fs::set_permissions(&quarantine, std::fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(result.is_err(), "the write failed, so clear_refusal fails");
-    assert_eq!(store.host_resident_bytes(), held, "the bytes are still in memory");
-    assert!(store.entries().contains_key(&first));
-    assert!(store.refused().contains(&recipe));
-    // The retry saves both entries.
-    store.clear_refusal(recipe).unwrap();
+    for point in [nagaya_store::FailPoint::BlobWrite, nagaya_store::FailPoint::IndexWrite] {
+        store.fail_next(point);
+        let result = try_put(&mut store, &base_snapshot(2), recipe, None, 1, Tier::Host, 10);
+        assert!(matches!(result, Err(StoreError::Io(_))), "{point:?}: {result:?}");
+        assert_eq!(
+            store.host_resident_bytes(),
+            held,
+            "{point:?}: host bytes remain in memory"
+        );
+        let entry = store.entries().get(&first).unwrap();
+        assert_eq!(entry.state, EntryState::Live, "{point:?}");
+        assert_eq!(entry.tier, Tier::Host, "{point:?}");
+        assert!(store.refused().is_empty(), "{point:?}");
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("blobs")).unwrap().count(),
+            0,
+            "{point:?}: no leaked blobs"
+        );
+    }
+    // The retry persists both entries to blobs/, and clear_refusal moves them to quarantine/.
+    let error = try_put(&mut store, &base_snapshot(2), recipe, None, 1, Tier::Host, 10).unwrap_err();
+    assert!(matches!(error, StoreError::Tripwire { .. }));
     assert_eq!(store.host_resident_bytes(), 0);
+    let quarantine = dir.path().join("quarantine");
+    assert_eq!(std::fs::read_dir(dir.path().join("blobs")).unwrap().count(), 2);
+    store.clear_refusal(recipe).unwrap();
     assert!(quarantine.join(first.hex()).exists());
     assert_eq!(std::fs::read_dir(&quarantine).unwrap().count(), 2);
 }

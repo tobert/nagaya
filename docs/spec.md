@@ -1330,6 +1330,10 @@ per-process store can hold two equal-coverage entries under one recipe.
 recipe with the same coverage are a defect. The store quarantines both entries, refuses that recipe, and reports
 it. A person clears the refusal after the cause is known.
 
+When the tripwire fires on an entry in the `host` tier, the store writes both quarantined entries to `blobs/` in the
+`nvme` tier before it returns the error, so a process stop (8.5) and restart (6.11) keep both blobs and content ids
+until `clear_refusal` moves them to `quarantine/`.
+
 Clearing a tripwire refusal removes the recipe's quarantined entries from the index and
 moves their blobs to the store's `quarantine/` directory. The blobs stay there until a person removes them. No budget
 counts that directory, and no lookup, restore or eviction reads it. It does not clear a content-id quarantine;
