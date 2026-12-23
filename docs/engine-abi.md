@@ -430,7 +430,7 @@ The binding makes these choices. Each is the simplest choice that fits the ABI.
   - The factory reads `QWEN38_SHARDS` from the environment. The engine is in the binary, so no variable names a library.
   - `plan` refuses a missing `QWEN38_SHARDS`, or a shard that is not a file. The message names the variable.
   - The kind in the profile is `mk-qwen38-gfx1151`. A build with the feature `hip` registers it.
-- **The pool is 12 contexts of 4,096 tokens and 4 of 32,768.** Reason: a context of a council v2 client needs
+- **The pool is 12 contexts of 4,096 tokens and 4 of 32,768.** Reason: a context of a `/v1/nagaya` client needs
   thousands of tokens.
   - The count stays 16, which equals `max_segments`. A pass can hold one segment for each context.
   - The Qwen3.8 engine takes any capacity that is a multiple of 256, up to 32,768 (`context.rs` `ctx_new`).
@@ -837,7 +837,7 @@ ABI keeps `rows` and `tokens+rows` for audio rows, diffusion latents and media (
 
 **D3. Snapshots are named by content ids.** There are two keys:
 
-- The **content id** names a stored snapshot: the BLAKE3 hash of its sealed bytes (`blake3:<hex>` in council v2).
+- The **content id** names a stored snapshot: the BLAKE3 hash of its sealed bytes (`blake3:<hex>` in `/v1/nagaya`).
   When the snapshot is a piece of a chain, the hash also covers its parent's content id. The Qwen3.8 engine stores
   snapshots whole, so its ids have no parent. Dedup, integrity, pins, and moves of snapshots between machines all use
   the content id.
@@ -947,7 +947,7 @@ Before this rule, the watchdog did not read `max_quantum_ms`. It stopped the pro
 - The watchdog arms a deadline for that pass alone: its start plus the larger of the timeout and `b` plus the beat
   interval. An ordinary pass keeps the timeout of 30 s. A pass past `b` gives one report. A pass past the deadline
   stops the process, as a stall does. A result that returns after its deadline is never published.
-- The read-only route `GET /nagaya/v1/devices/{id}/busy` shows the long pass to other clients: the group, the devices,
+- The read-only route `GET /v1/nagaya/devices/{id}/busy` shows the long pass to other clients: the group, the devices,
   `bound_ms`, `elapsed_ms` and `overdue`.
 - The scheduler does not read the bound. It chooses by the order of classes, as for each quantum. The bound comes
   from the segments, and the body of a job builds them in its quantum, after the choice. Decided 2026-11-22.
@@ -1175,7 +1175,7 @@ embed(ids) -> vector | why      runs one input and gives its pooled vector
   For EmbeddingGemma 2, the last output is that of `embedding_projection`. The nagaya normalizes (spec 11.10).
 - **State.** None. A call holds nothing after it ends. The engine declares no part, no slot and no context.
 - **Determinism.** The same identity and ids give the same bits. A call does not depend on the calls before it. Thus
-  the vector of an input does not depend on the other inputs of its request, as gogi's rule asks.
+  the vector of an input does not depend on the other inputs of its request, as `nagaya-api`'s rule asks.
 - **Batches.** One call runs one input. A later engine may run several inputs in one call only when each vector keeps
   the bits of its call alone. Reason: in the oracle, a padded batch of 4 differed from one input at a time by
   2.4e-7 (`cases.json`, `batch_vs_single_max_abs`). A batch that pads as torch does breaks the rule.
@@ -1581,7 +1581,7 @@ segment.decode_rows: bool                                               each row
 
 ## Layer loops
 
-This section holds the engine's part of the rules of layer loops (spec 11.16, gogi "Layer loops").
+This section holds the engine's part of the rules of layer loops (spec 11.16, `nagaya-api`).
 
 ```
 limits().layer_loops: {layers, bounds, count, extra_runs}?   the spans that the engine runs more than once
@@ -1647,7 +1647,7 @@ engine declares no `layer_loops`.
   holds keys and values that a later position reads.
 - The ABI has `Capability::Cycles`, `CyclesLimit {min, max, default, start, end}` and `Segment.cycles`, a count or
   none (`Limits::check_segment_cycles`). A segment names a loop or cycles, and not both.
-- gogi has the context member `cycles` (gogi "Cycles"). The council passes it to `segment.cycles` (spec 11.17).
+- `nagaya-api` has the context member `cycles`. The service passes it to `segment.cycles` (spec 11.17).
 - **A slot keeps its count.** A slot that holds positions refuses a pass at another count, and the error names
   both counts. A clear drops the count, and the next pass sets it.
 - **The part `cycles`.** It is the last part of a state: a fixed part, `u32 [1]`. A read gives the count of the

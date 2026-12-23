@@ -16,19 +16,16 @@ The docs name these other projects. Each one is defined here and nowhere else.
 
 **The first Gemma 4 engine.** The practice engine whose code the nagaya copied into `nagaya-mk-gemma4-bmg`.
 
-**gogi.** The council v2 contract (github.com/tobert/gogi): the text `docs/council-api.md`, the types in `gogi-proto`,
-the suite `gogi-conformance`, and the toy family `gogi-toy`. gogi is normative today. When `docs/spec.md` and gogi
-differ about the API, gogi is the rule (`docs/spec.md` 11.1).
+**gogi (retired).** The former external contract repo for the old `/council/v2` API. As of 2026-12-23, `nagaya-api` and `docs/spec.md` are normative in-tree for OpenAI-compatible `/v1/*` and native `/v1/nagaya/*` routes.
 
-**kaijutsu.** The agent. It coordinates models through council v2: casts, seats, judges and bumps (`docs/spec.md`
-1). It is the first client of the nagaya, and the nagaya follows its telemetry conventions (`docs/spec.md` 9).
+**kaijutsu.** The agent. It coordinates models through `/v1` and `/v1/nagaya` (through `nagaya-client`): casts, seats, judges and bumps (`docs/spec.md` 1). It is the first client of the nagaya, and the nagaya follows its telemetry conventions (`docs/spec.md` 9).
 
 ## Places
 
 **Machine.** One computer. It runs one nagaya process, and that process owns all of the machine's GPUs. The machines
 today are a Strix Halo machine and a B70 machine (`docs/spec.md` 2.1), plus rented machines. The processes gossip their
 inventory, active profile, and engine identities through `chitchat` (`docs/spec.md` 2.3). Any machine can act as the
-**coordinator** for a client request (`docs/spec.md` 11.1).
+**coordinator** for a client request on `/v1` or `/v1/nagaya` (`docs/spec.md` 11.1).
 
 **Device.** One thing that runs quanta: a GPU, or the CPU when an engine runs work there.
 A **device group** is the set of devices that one or more engines use. Each device group has one long-lived nagaya
@@ -61,12 +58,13 @@ holds the model, the checkpoint digest of its weights, and its tokenizer and tem
 every setting that changes bits (`docs/spec.md` 12.1). Two runs with different identities are not expected to match.
 
 An engine is **fatal** after a canary mismatch or a fourth timeout in 600 s at runtime. The nagaya refuses its
-later jobs, and the other engines continue (`docs/spec.md` 8.2). Its served models report the council status
-`unloaded` (`docs/spec.md` 11.1).
+later jobs, and the other engines continue (`docs/spec.md` 8.2). Its served models report the status
+`unloaded` (`docs/spec.md` 11.1, `/v1/nagaya/identity`).
 
 **Family.** The text rules that a set of models share. They are a tokenizer, a chat template, the escapes for
 special tokens, and the parsers for tool calls and thinking. Qwen, Gemma and LFM are families. The nagaya holds one
-library per family and selects it by the engine identity. An engine never sees text (`docs/spec.md` 11.3).
+library per family and selects it by the engine identity. An engine never sees text (`docs/spec.md` 11.3,
+`/v1/nagaya/render`, `/v1/nagaya/tokenize`, `/v1/nagaya/detokenize`).
 
 **Plan table.** An engine's record of its free evaluation choices, such as the GEMM algorithm for each shape. Each
 choice is valid, but different choices give different bits, so the table is part of the identity. The table is
@@ -101,7 +99,7 @@ snapshot as pieces of its chain, and each piece names its parent's content id. T
 whole, about 316 MB at n = 3584. The Gemma 4 engine stores chains and joins them for a slot
 (`KvSnapshot::join`).
 
-**Boundary.** A position in a chain where a context may be sealed. Clients mark boundaries: council's `snap: true`
+**Boundary.** A position in a chain where a context may be sealed. Clients mark boundaries: `/v1/nagaya`'s `snap: true`
 messages and spec layers.
 
 **Seal.** The engine's rule at a boundary. It may change bits: the Qwen3.8 engine rounds the GDN recurrent state to bf16
@@ -125,14 +123,16 @@ An object also has a content id. The printed form of each content id is `blake3:
 
 **Object.** Bytes and a media type that a client or an engine gives to the store: an image, a sound, a video, a MIDI
 file. It is named by its content id. The store can evict a **cached** object. A **kept** object has a **keep**: a
-lease with an owner and an expiry (`docs/spec.md` 6.15). kaijutsu's CAS holds the same kind of thing.
+lease with an owner and an expiry (`docs/spec.md` 6.15, `/v1/nagaya/objects`, `/v1/nagaya/keeps`). kaijutsu's CAS
+holds the same kind of thing.
 
 **Control vector.** An object that holds one vector for each layer of one model. A context names it with an
-operation and a strength, and the engine changes the residual after each such layer (`docs/spec.md` 11.12). Other
-texts call it a steering vector.
+operation and a strength, and the engine changes the residual after each such layer (`docs/spec.md` 11.12,
+`/v1/nagaya/control-vectors`). Other texts call it a steering vector.
 
 **Layer loop.** A span of a model's layers that runs more than once for each position, as a context's `loop` names
-it (`docs/spec.md` 11.16). Other texts call it a looped or recurrent block, or layer duplication.
+it (`docs/spec.md` 11.16, `/v1/nagaya/generations`). Other texts call it a looped or recurrent block, or layer
+duplication.
 
 **Run.** One execution of one layer for one position. A layer outside a loop has one run, and a layer inside it has
 `count` runs. Each run has its own state: keys and values, or a recurrent state.
@@ -149,9 +149,9 @@ from it, so the nagaya can ask "do we already have this?" before it builds.
 approximation has a quality budget that its approver measured once. A snapshot made by an approximation has its own
 recipe, tagged with the method. A lookup returns only snapshots in the served model's tolerance.
 
-A **served model** is one name that clients send in council v2's `model` field (gogi). It names an engine and a
-tolerance. A request never carries a tolerance. An approximation is a served model of its own, with its own name
-(gogi `docs/council-api.md`, "Served models").
+A **served model** is one name that clients send in the `model` field of `/v1/*` and `/v1/nagaya/*` requests. It names
+an engine and a tolerance. A request never carries a tolerance. An approximation is a served model of its own, with its
+own name (`docs/spec.md` 11.1).
 
 **Store.** The one content-addressed store on each machine. It holds the snapshots of every engine in host memory
 and on NVMe, with budgets from the ledger (`docs/spec.md` section 6).
@@ -203,7 +203,8 @@ Qwen3.8 engine takes up to 16 segments in a pass (`Segment` in `engine.h`). The 
 segment. It puts a prefix and its branches in one slot, and the next forward overwrites the branch rows
 (`branch_block`).
 
-**Job.** The quanta of one request, in order, with a class. A council decision is prefill quanta, then read quanta.
+**Job.** The quanta of one request, in order, with a class. A decision on `/v1/nagaya/decisions` is prefill quanta,
+then read quanta.
 A generation is prefill, then one decode quantum per token. An image is encode, steps, decode. Training is
 micro-batch quanta.
 

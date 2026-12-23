@@ -173,7 +173,7 @@ under the second grant. The ports are those of the examples; use yours.
 }
 ```
 
-A client that calls council v2 directly, such as `tools/swarm/` or a gogi client, needs a grant to the HTTP port too.
+A client that calls the native API directly, such as `tools/swarm/` or a `nagaya-api` client, needs a grant to the HTTP port too.
 Add its user or tag to the `src` of a third grant with `tcp:<http port>`.
 
 ## Check a start
@@ -188,11 +188,11 @@ Add its user or tag to the `src` of a third grant with `tcp:<http port>`.
    The log has the line "ready with N engines", with the count of resident engines. On the B70 example, it also has
    a line for the ignored iGPU.
 
-2. Ask for the identity, and run gogi's conformance suite.
+2. Ask for the identity, and run the conformance suite.
 
    ```
-   curl -s http://<address>:<port>/council/v2/identity
-   cargo run --release -p gogi-conformance -- http://<address>:<port>
+   curl -s http://<address>:<port>/v1/nagaya/identity
+   cargo run --release -p nagaya-api-conformance -- http://<address>:<port>
    ```
 
    Run the restart check of the suite with `--allow-restart 'systemctl --user restart nagaya.service'`. The HTTP
@@ -294,10 +294,10 @@ kaijutsu is a client whose gate council reads decisions from a nagaya. Its gate 
 nagaya in its `[council]` table, for example `server = "http://<address>:8090"`. Each client that holds a threshold
 does the same check.
 
-A threshold is fitted for one identity (gogi `docs/council-api.md`). A threshold that names only its spec, and no
+A threshold is fitted for one identity (`docs/spec.md`, `nagaya-api`). A threshold that names only its spec, and no
 identity fields, stays valid after a new engine identity. Do these steps after each deploy:
 
-1. Read the identity from `GET /council/v2/identity`.
+1. Read the identity from `GET /v1/nagaya/identity`.
 2. If a `[[council.threshold]]` entry names `weight_hash`, `engine`, `tokenizer_hash` or `template`, compare them.
 3. If one differs, the gate has no threshold for that identity. Fit the threshold again, or remove the entry.
 
@@ -340,14 +340,14 @@ The Qwen3.8 engine and Qwen-Image share the unified memory of the Strix Halo mac
 the API manages the swaps. The example keeps one resident and one on demand.
 
 - The start loads `qwen-image-fusal` only. A client swaps to the Qwen3.8 engine with
-  `POST /nagaya/v1/engines/qwen38/load` and the body `{"unload": ["qwen-image-fusal"]}`. The way back is the same.
+  `POST /v1/nagaya/engines/qwen38/load` and the body `{"unload": ["qwen-image-fusal"]}`. The way back is the same.
 - The open of the Qwen3.8 engine needs the bytes of its shards and its floor in MemAvailable: 93.68 GB and 12.88 GB.
   With Qwen-Image loaded, the machine has less, so a load of the Qwen3.8 engine beside it fails. To have both, load
   the Qwen3.8 engine first.
 - With both loaded, MemAvailable is about 16 GiB. The engine stops a pass below 12 GiB. KFD stops its queues when
   the kernel moves the pages of its arena. A large build on the machine can do this, so do no build while both are
   loaded.
-- Before a large build, unload `qwen-image-fusal` with `POST /nagaya/v1/engines/qwen-image-fusal/unload`
+- Before a large build, unload `qwen-image-fusal` with `POST /v1/nagaya/engines/qwen-image-fusal/unload`
   (spec 3.3b), or stop the nagaya.
 
 ## The weights size
@@ -411,7 +411,7 @@ and one of 65,536, and a block holds 512 tokens. It is on demand, and it loads o
 (spec 3.3b). It does not fit beside the other engines that are not pinned, so its load names them in `unload`:
 
 ```
-curl -s -X POST http://<address>:8091/nagaya/v1/engines/gemma/load \
+curl -s -X POST http://<address>:8091/v1/nagaya/engines/gemma/load \
   -d '{"unload": ["autismmix-1", "lfm3-omni", "lfm3"]}'
 ```
 
@@ -425,11 +425,11 @@ positions and the reserve of 3 cycles, so it takes 25,543,784,132 bytes of its c
 fit beside `lfm3`:
 
 ```
-curl -s -X POST http://<address>:8091/nagaya/v1/engines/inkling2-mini/load -d '{"unload": ["lfm3"]}'
+curl -s -X POST http://<address>:8091/v1/nagaya/engines/inkling2-mini/load -d '{"unload": ["lfm3"]}'
 ```
 
 The way back is a load of `lfm3` with `{"unload": ["inkling2-mini"]}`. The start describes the engine with no load, so
-the council serves it as `unloaded` (spec 3.3a). The description reads each tensor of the checkpoint for its digest,
+the service serves it as `unloaded` (spec 3.3a). The description reads each tensor of the checkpoint for its digest,
 about 20 GB at each start. The research model is a second engine of the same kind, with its own folder. A reserve of
 48 runs (`extra_runs = 48`) lets a context run 1 to 5 cycles, and it adds 1,578,975,232 bytes to each slot.
 
@@ -498,10 +498,10 @@ What changes:
 
 A card test needs a card that no loaded engine uses (spec 3.1). Release the card, run the test, and reclaim it:
 
-1. `POST /nagaya/v1/devices/0/release` unloads each engine that names device 0 (spec 3.3b, "The release of a
+1. `POST /v1/nagaya/devices/0/release` unloads each engine that names device 0 (spec 3.3b, "The release of a
    device").
 2. Run the test with `NAGAYA_TEST_CARDS` set to the PCI address of that card only.
-3. `POST /nagaya/v1/devices/0/reclaim` loads the resident engines of the device again.
+3. `POST /v1/nagaya/devices/0/reclaim` loads the resident engines of the device again.
 
 A pinned engine blocks a release. The release is not stored, so a start of the unit ends it.
 
@@ -510,7 +510,7 @@ A pinned engine blocks a release. The release is not stored, so a start of the u
 The process reads the copy in the store directory, so a new example file in `deploy/` changes nothing alone. Use one
 of these two ways:
 
-- Send the profile as JSON with `PUT /nagaya/v1/profile` (spec 2.3). The process writes the new copy. A change that
+- Send the profile as JSON with `PUT /v1/nagaya/profile` (spec 2.3). The process writes the new copy. A change that
   loads or reloads an engine restarts the process with exit 4.
 - Stop the unit, copy the new file, and start the unit. On the B70 example, the stop clears the stored arenas, so
   `gemma` loads cold.

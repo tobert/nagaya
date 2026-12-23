@@ -19,9 +19,9 @@ This is the order:
 8. Milestone 29 steps 5 and 6, the merge and the latent swarm, on Inkling 2 (B70): started on 2026-11-29. The plan is
    in "Milestone 29 steps 5 and 6" below.
 9. Milestone 38, Qwen4-35B-A3B on `gfx1151`: done on 2026-12-05 on Strix Halo (`Qwen/Qwen4-35B-A3B-FP8`: text, 27-layer ViT vision, 1-layer MTP drafts, lab routes).
-10. Milestone 39, multimodal summarize (`POST /nagaya/v1/analysis/summarize`), on LFM3 and LFM3-Omni: planned on 2026-12-21. The design is in `docs/summarize.md`.
+10. Milestone 39, multimodal summarize (`POST /v1/nagaya/analysis/summarize`), on LFM3 and LFM3-Omni: planned on 2026-12-21. The design is in `docs/summarize.md`.
 
-Milestone 32, context records, starts in gogi and runs beside these. It changes the contract, so it must be done
+Milestone 32, context records, starts in `nagaya-api` and runs beside these. It changes the contract, so it must be done
 before the publication.
 
 These steps of the older milestones are open. Do not start one of them unless @tobert asks:
@@ -156,7 +156,7 @@ Do the steps in this order. Each step ends with the checks green.
    decision out of the public tree.
 4. **Machines.** Tests take what they need from config: a card, a model folder, an address. Tools take their
    hosts from flags. `deploy/` becomes a set of examples.
-5. **Build.** gogi comes from its GitHub URL, not from a local path. Remove home paths from the fixtures and from
+5. **Build.** Dependencies resolve from their repository URLs, not from local paths. Remove home paths from the fixtures and from
    `Cargo.lock`. Add a workflow that runs the checks that need no GPU.
 6. **License.** Add the MIT license file when @tobert says so. Keep the notice of each copied source, such as the ggml
    notice of the GGUF code. Write the source of each fixture that comes from a model file.
@@ -168,15 +168,15 @@ Each stop and start of `nagaya.service` goes into the handoff note of the sessio
 
 ## Milestone 32: context records
 
-A change of the gogi contract. She chose the shape by interview with the session of the web app.
+A change of the API contract. She chose the shape by interview with the session of the web app.
 
 - The server holds each context as a record, and a content id names it.
 - A reply returns the id of "this context and my reply".
 - The next request sends `parent` with that id, and only its new messages.
 - A miss is a 404 that names `context.parent`. Then the client sends the whole context.
 
-gogi `docs/council-api.md`, "Context records", has each rule. The rules below the shape are senpai's, and each is
-Proposed. `gogi-proto` has them as code in `record`: `context_id`, `resolve_request` and `with_reply`.
+`docs/spec.md` (`nagaya-api`), context records, has each rule. The rules below the shape are senpai's, and each is
+Proposed. `nagaya-api` has them as code in `record`: `context_id`, `resolve_request` and `with_reply`.
 
 Its cause is a finding of the swarm trials of 2026-11-10. The driver marked no boundary, so each run fed 60% to
 100% of each prompt again. The recipe member `snapshots` marks them now.
@@ -186,22 +186,21 @@ nagaya runs again, and the count of round trips.
 
 Do the steps in this order. Each step ends with the checks green.
 
-1. **gogi.** The contract, `gogi-proto`, `gogi-fake` and the suite checks. Done on 2026-11-11. gogi main is
-   pushed.
+1. **Contract (`nagaya-api`).** The contract, `nagaya-api`, `nagaya-api-fake` and the suite checks. Done on 2026-11-11.
 2. **Spec.** Where the nagaya holds a record, its budget, and its life through a restart (spec 6 and 10). The
    forward of a request that names a `parent` (spec 11.1a). The lab routes that read contexts (`docs/lab.md`). @tobert
    decides each Proposed note.
-3. **Host code.** Move the pin. Make each context that names a `parent` whole before a council route decodes its
-   body. Hold a record of each context that a request reads. Serve `GET /council/v2/contexts/{id}`, the pin of a
-   record and the limit `context_records`. Gate: the gogi suite with the toy engine.
+3. **Host code.** Move the pin. Make each context that names a `parent` whole before a route decodes its
+   body. Hold a record of each context that a request reads. Serve `GET /v1/nagaya/contexts/{id}`, the pin of a
+   record and the limit `context_records`. Gate: the conformance suite with the toy engine.
 4. **The head after a reply.** A generation of LFM3 gives `head: null` now, so the next turn feeds the reply again.
    Decided 2026-11-11: hold the decoded state as a head with its own recipe (spec 6.14, "The decoded
    head"). Do this step after steps 5 and 6. Card gates: a second turn by `parent` feeds only its new message. The
    same request from the same head gives the same bits. The gate measures the difference from a build of the text.
 5. **A shared prefix.** Two requests in flight whose contexts begin with the same tokens feed those tokens once
-   (gogi "Contexts", "Requests in flight share a prefix"). Thus a client builds no context only for its snapshot.
-6. **Several replies.** A generation with `forks` or `contexts` (gogi "Several replies"). Move the pin to the gogi
-   commit that has them. The host splits the request with `gogi_proto::replies::split`, runs each reply as a job, and
+   (`nagaya-api` contexts). Thus a client builds no context only for its snapshot.
+6. **Several replies.** A generation with `forks` or `contexts` (`nagaya-api` replies). Move the pin to the commit
+   that has them. The host splits the request with `nagaya_api::replies::split`, runs each reply as a job, and
    joins them. The decode quanta of the replies join in one pass, as milestone 27 built.
 7. **Clients.** The chat of the web app sends `parent` and its new message: done. The swarm driver uses
    `contexts`, `forks` and `parent`, and it loses its build call. Each client sends the whole context after a 404.
@@ -1220,7 +1219,7 @@ Do the steps in this order. Each step ends with the checks green.
       - The conformance gate `decode_rows_alone_bits` checks the declaration of D11 rule 8 (`cuda_engine_conformance`
         runs it at 2 rows).
 13. **Vision and the lab.** The vision tower, the taps and the control vectors.
-14. **Deploy and review.** Add `deploy/dgx-spark/` and a `nagaya.service` on the GB10 machine. Run `gogi-conformance`.
+14. **Deploy and review.** Add `deploy/dgx-spark/` and a `nagaya.service` on the GB10 machine. Run `nagaya-api-conformance`.
     Run kaibo review rounds with a cast of another model family.
 
 ### The tuning list
@@ -1349,10 +1348,10 @@ Do the steps in this order. Each step ends with the workspace checks green:
 
 1. **Docs & crate scaffolding.** Done on 2026-12-04. Added `docs/engine-abi.md` "Qwen4", Milestone 38, and host-testable `nagaya-family-qwen4` (`tiktoken.model` BPE + `Qwen4ChatEncoder` segment encoder + reply parser) and `nagaya-mk-qwen4-gfx1151` (`spec.rs`, `formats.rs` FP8 E4M3 `[128, 128]` expansion, `ple.rs` n-gram hash/prime table, `safetensors.rs` strict sharded reader). Validated all 33 shards, `config.json`, and `tiktoken.model` against the downloaded checkpoint.
 2. **CPU oracle & fixtures.** Done on 2026-12-04. Captured five CPU oracle prompts (top-64 logits, logsumexp, intermediate layer residuals) and `Qwen4Tokenizer` / `Qwen4ChatEncoder` / `parse_assistant_response_ids` fixtures in `tools/qwen4_reference.py`, `tools/qwen4_oracle_fixture.py`, and `tools/qwen4_family_fixture.py`.
-3. **Complete family crate (`nagaya-family-qwen4`).** Done on 2026-12-04. Implemented `nagaya_council::family::Family` (council rendering, decision/raw reads, streaming `ReplyParser`, template id, noncharacter checks) gated bit-for-bit against the reference fixtures.
+3. **Complete family crate (`nagaya-family-qwen4`).** Done on 2026-12-04. Implemented `nagaya_model::family::Family` (context rendering, decision/raw reads, streaming `ReplyParser`, template id, noncharacter checks) gated bit-for-bit against the reference fixtures.
 4. **Host `f32` reference forward (`nagaya-mk-qwen4-gfx1151/src/host.rs`).** Done on 2026-12-04. Pure Rust text forward (PLE gather, hyper-connections, GDN with sigmoid output gate, QSA + 4x compressed indexer, MoE with FP8 `[128, 128]` dequant) verified against the CPU oracle.
 5. **HIP device ops & megakernel (`hip/`, `--features hip`).** Done on 2026-12-04; kernel perf passes 1–3 done on 2026-12-05. Persistent megakernel (`k_mega`, 189 VGPRs, 107 SGPRs, 0 B scratch, 0 VGPR spills, 9,424 B LDS) with exact F32 (`QWEN4_FAST_MM=0`: 197 tok/s prefill, 18.0 tok/s batch=1, 28.7 tok/s batch=2, `max_top64_diff <= 2.5e-5`) and load-time 16-row tiled 8-wave WMMA + fused MoE SwiGLU + one-shot MoE LDS staging (`QWEN4_FAST_MM=1`: 828.8 tok/s prefill, 21.0 tok/s batch=1, 34.9 tok/s batch=2, split bit-exact `0.0000e0`), `residual`/`fold` taps, device control vectors (`Add`/`Ablate`/`Clamp`), recorded canaries for both modes, and 8/8 passing `nagaya-conformance` gates.
-6. **Council integration & deploy.** Done on 2026-12-04. `Qwen4Factory` and `FamilyRegistry` wired under `--features hip`, example Strix Halo profile/unit updated (`2×32K + 2×256K` default slots), gated by `hip_qwen4_process` (**490 OK, 15 SKIP, 0 FAIL** in `gogi-conformance` with clean park-and-restart).
+6. **Service integration & deploy.** Done on 2026-12-04. `Qwen4Factory` and `FamilyRegistry` wired under `--features hip`, example Strix Halo profile/unit updated (`2×32K + 2×256K` default slots), gated by `hip_qwen4_process` (**490 OK, 15 SKIP, 0 FAIL** in `nagaya-api-conformance` with clean park-and-restart).
 7. **Vision, MTP drafts, and lab routes.** Done on 2026-12-05.
    - **Lab routes & latent steps:** `project`, `trace`, `compose`, and `ensemble` with `fold`-tap latent steps (`LatentMap::from_fold`, `nagaya-mk-qwen4-gfx1151/src/lab.rs`, `tests/hip_lab.rs`) verified bit-exact on `gfx1151`.
    - **MTP speculative drafting (`spec 6.14`):** Optional `mtp = true` 1-layer QSA + 256-expert FP8 MoE drafter (`mtp.*`, 0.85 GiB sealed arena, 4-slot recurrent rewind snapshots, device-side `argmax.hip`, `K = 3`, `rows_exact = true`, `block_cost = [1.0, 1.16, 1.22, 1.27]`, `draft_cost = 0.40`) passed 9/9 `nagaya-conformance` gates including `drafts_rewind_bits`, 64/64 exact token match at `T = 0` and `T = 0.7`, and **27.18 vs 20.77 tok/s (1.31x speedup)** in `tests/hip_drafts.rs`.
@@ -1360,7 +1359,7 @@ Do the steps in this order. Each step ends with the workspace checks green:
 
 ## Milestone 39: multimodal summarize
 
-One deterministic extension route (`POST /nagaya/v1/analysis/summarize`, `spec 11.20`) turns text, context records, and
+One deterministic extension route (`POST /v1/nagaya/analysis/summarize`, `spec 11.20`) turns text, context records, and
 content-addressed media objects (`image/png`, `image/jpeg`, `audio/wav`, `video/mp4`, `video/webm`, and UTF-8 text
 objects) into compact renditions for kaijutsu's shadow cache. The contract is in `docs/spec.md` 11.20 and
 `docs/summarize.md`.
@@ -1369,7 +1368,7 @@ Do the steps in this order. Each step ends with the workspace checks green:
 
 1. **Spec and design.** Done on 2026-12-21 (`docs/summarize.md`, `docs/spec.md` 11.20 Proposed).
 2. **Deterministic media windowing and `rendition_id` planner.** Done on 2026-12-21 (`nagaya-family-lfm3/src/media/window.rs`,
-   `nagaya-council/src/summarize.rs`): beat-snapped and silence-snapped WAV cutter producing in-memory `AudioRows` spans
+   `nagaya-model/src/summarize.rs`): beat-snapped and silence-snapped WAV cutter producing in-memory `AudioRows` spans
    up to 1,800 s, long-video soundtrack windowing aligned to `<t seconds>` frame-pair markers, UTF-8 text object reader,
    context-record flattener, token-budget chunker, and `rendition_id` derivation (`nagaya summarize rendition v1`). Pure
    host unit and mutation tests.
@@ -1377,12 +1376,12 @@ Do the steps in this order. Each step ends with the workspace checks green:
    (`crates/nagaya/src/summarize.rs`, `crates/nagaya/src/http/summarize.rs`): supporting `brief` / `bullets` /
    `sections` (via in-memory `describe`), `loop`, `keep_record`, `audio_out`, and peer + object forwarding
    (`spec 11.1a`). Fake-engine HTTP conformance, real `Lfm3Family` multi-window WAV, and mutation tests.
-4. **Provenance and grounding (`cite: true`).** Done on 2026-12-21 (`nagaya-council/src/summarize.rs`,
+4. **Provenance and grounding (`cite: true`).** Done on 2026-12-21 (`nagaya-model/src/summarize.rs`,
    `nagaya/src/summarize.rs`): claim extraction, log-space binary log-probability gain vs. empty-input baseline via
    batched in-memory `decide_summarize` (`PoolMethod::Loglinear`), max-gain deduplication, ranking, and ungrounded
    flagging; pure unit, fake-engine route, real `Lfm3Family`, and mutation tests.
 5. **Card trial, music workflow integration, and review.** Done on 2026-12-22 (`51883c15`, `docs/summarize.md` "Live
-   trial"). Promoted working specs to normative contract, moved section cleaning to `nagaya-council`, tightened
+   trial"). Promoted working specs to normative contract, moved section cleaning to `nagaya-model`, tightened
    `cite: true` grounding (`P(yes | source) > 0.5` and `score >= 0.05`), added refcounted immutable
    `EphemeralMediaGuard` and bounded `VideoWindow` slicing, and completed the `kaibo` (`gpt-plan` / `gpt-6.2-sol`)
    review round (`docs/reviews.md`). Live `v2` verification caught a grounding collapse on `lfm3` with `loop: true`
@@ -1398,7 +1397,7 @@ Done on 2026-12-22:
 
 1. **Summarize `v4` spoken briefing cap (`de01da72`).** Cap `audio_out: true` frames proportionally to summary length
    via `(words * 8 + 50).clamp(100, 500)` (`8.0..=40.0 s` at `12.5 fps`, flushing `CodecEnd` cleanly), leaving plain
-   `/council/v2/generations` speech mode uncapped, and bump `PROMPT_SCHEMA_VERSION = "v4"`.
+   `/v1/nagaya/generations` speech mode uncapped, and bump `PROMPT_SCHEMA_VERSION = "v4"`.
 2. **Preflight `PassErrorKind::Refused` returns `400` (`292f4e7f`).** Return `400 invalid_request` (`"nothing ran: ..."`)
    and log `Ran::Refused` when nothing ran and no state changed (`!joined_batch`, `stage == 0`, no pass in flight,
    `fed.len() == kept`). Keep `500` and `spec 8.5` hard exit for post-mutation, mid-pipeline, joined-batch, and

@@ -12,10 +12,10 @@ so kaijutsu can act on the text. The same path keeps a plain recording.
 - `lfm3-omni` reads `audio/wav` parts in a context: 16 kHz mono, at most 4,096 mel frames, which is about 41 s
   (engine-abi "The longest clip"). A generation with a clip and an instruction gives text. There is no transcription
   contract, no timestamps and no word times.
-- The route `POST /nagaya/v1/analysis/beats` (spec 11.19) is the pattern for a specialized model. It takes the
+- The route `POST /v1/nagaya/analysis/beats` (spec 11.19) is the pattern for a specialized model. It takes the
   content id of a WAV object and gives JSON. The family reads the WAV and splits it into chunks, and each chunk is one
   quantum on the CPU group (3.2c). The engine sees feature rows only.
-- Objects are whole and content-addressed (6.15, gogi "Objects and keeps"). The API streams output (server-sent
+- Objects are whole and content-addressed (6.15, `nagaya-api` objects and keeps). The API streams output (server-sent
   events of a generation) but no input. Nothing appends to an object, and no request holds a session open.
 
 **In kaijutsu:**
@@ -118,28 +118,27 @@ a few of our own clips.
 - **Objects.** Each WAV is a file of the store (6.15). It stays across restarts. A cached object leaves only when the
   budget of objects is full (200 GiB on the B70 host), least recently used first. A forwarded request copies it to
   the target node (11.1a).
-- **Context records.** Each generation holds a record (6.17, gogi "Context records"): its context, with the object
+- **Context records.** Each generation holds a record (6.17, `nagaya-api` context records): its context, with the object
   id, and its reply, which is the transcript. The book holds 10,000 records and drops the least recently named.
 - **Snapshots.** Model state from the audio, in the store, evicted by budget. A pin lasts at most a day.
 - **Logs.** A sample of the failures of 2026-11-26 holds counts and the text of the failure, with no audio, no
   transcript and no object id. No rule of the spec forbids content in a log.
-- **Deletion.** The council has `DELETE` for specs, pins and keeps. It has none for objects or records.
+- **Deletion.** The API has `DELETE` for specs, pins and keeps. It has none for objects or records.
 
 **Proposed rules of retention.**
 
 1. Kaijutsu owns the recording. The nagaya holds voice audio as cache only: no keeps on it.
-2. gogi gains `DELETE /council/v2/objects/{id}` (a 409 while a keep holds it; the delete reaches each node that holds
-   a copy, and drops each snapshot whose recipe names the object) and `DELETE /council/v2/contexts/{id}`.
+2. The API gains `DELETE /v1/nagaya/objects/{id}` (a 409 while a keep holds it; the delete reaches each node that holds
+   a copy, and drops each snapshot whose recipe names the object) and `DELETE /v1/nagaya/contexts/{id}`.
 3. Until then, a profile key bounds the age of cached objects and records of a media type, such as `audio/*` at 24
    hours. The spec gains a rule: logs and spans carry ids and counts, never media bytes, message text or reply text.
 4. The transcribe route of phase 1 holds no context record. Its reply is the one copy of the text.
 
 ### Phase 1: two routes of analysis
 
-Both follow 11.19: an extension of the nagaya (11.4a), one route per task, moved to `/council/v2/analysis/<task>` when
-gogi has the contract.
+Both follow 11.19: one route per task under `/v1/nagaya/analysis/<task>` (`docs/spec.md`).
 
-**`POST /nagaya/v1/analysis/speech`**
+**`POST /v1/nagaya/analysis/speech`**
 
 ```json
 {"model": "silero-vad", "audio": "blake3:…", "turn_model": "smart-turn", "class": "interactive"}
@@ -151,7 +150,7 @@ gogi has the contract.
 - The work is small: about 1 ms of Silero for each 32 ms of audio. One quantum holds a whole request up to the bound
   of 11.19 (600 s).
 
-**`POST /nagaya/v1/analysis/transcribe`**
+**`POST /v1/nagaya/analysis/transcribe`**
 
 ```json
 {"model": "qwen3-asr", "audio": "blake3:…", "language": "en", "prompt": "names: kaijutsu, nagaya",
@@ -173,10 +172,10 @@ gogi has the contract.
 This is the one change of the API's shape: input that arrives over time. A stream lives for one recording.
 
 ```
-POST   /nagaya/v1/streams                 {"rate": 16000, "speech": {…}, "transcribe": {…}} -> {"id": "stream:…"}
-PUT    /nagaya/v1/streams/{id}/chunks/{n} <PCM s16le, mono>              -> 204
-GET    /nagaya/v1/streams/{id}/events     server-sent events
-POST   /nagaya/v1/streams/{id}/end        -> {"audio": "blake3:…", "finals": [...]}
+POST   /v1/nagaya/streams                 {"rate": 16000, "speech": {…}, "transcribe": {…}} -> {"id": "stream:…"}
+PUT    /v1/nagaya/streams/{id}/chunks/{n} <PCM s16le, mono>              -> 204
+GET    /v1/nagaya/streams/{id}/events     server-sent events
+POST   /v1/nagaya/streams/{id}/end        -> {"audio": "blake3:…", "finals": [...]}
 ```
 
 - **Chunks** are numbered from 0. A chunk is 20 ms to 1 s of PCM. A chunk out of order waits for the gap; a repeat of
@@ -223,7 +222,7 @@ Four steps, cheapest first. Each needs the one before it to measure against.
    that the user corrected.
 2. **The corrections are the training data.** Each final gives a triple: the content id of the audio segment, the raw
    text, and the text that the user kept after the edit. Kaijutsu keeps the triples, and the nagaya keeps the audio
-   (keeps, gogi "Objects and keeps"). This costs nothing at the time and is the input of steps 3 and 4. It is also the
+   (keeps, `nagaya-api` objects and keeps). This costs nothing at the time and is the input of steps 3 and 4. It is also the
    test set: a WER on the user's own speech, before and after each change.
 3. **Few-shot in the prompt.** A few of the user's own segments with their kept text, in the context of the request.
    Research shows it for atypical speech; for a typical voice the gain is not known. Cheap to try once step 2 holds
@@ -235,9 +234,9 @@ Four steps, cheapest first. Each needs the one before it to measure against.
    (11.9c). Thus the engine for the ASR model takes a LoRA from its first version. The text engines of the nagaya
    take no LoRA today.
 
-## For gogi
+## For `nagaya-api`
 
-The council contract needs these, when the routes move from the nagaya to gogi:
+The API contract needs these (`docs/spec.md`):
 
 - The capabilities `speech`, `transcribe` and `streams` in identity, and the limits above.
 - The analysis routes as a family of routes, each with its own request and reply (11.19 begins this).

@@ -3,7 +3,7 @@
 This doc is the checklist for the next engine, family, card or machine. Each item has its reason. The rules are in
 `docs/spec.md`, `docs/engine-abi.md` and `AGENTS.md`. This doc points at them and does not repeat them.
 
-This doc names the first Gemma 4 engine, gogi and kaijutsu. `docs/ontology.md`, "The other projects", defines each one.
+This doc names the first Gemma 4 engine, `nagaya-api` and kaijutsu. `docs/ontology.md`, "The other projects", defines each one.
 
 Read `AGENTS.md` first. Its rules apply to every step here: a test first, a falsified test, no silent fallback, and
 no edit in another repository.
@@ -48,7 +48,7 @@ A port adds these things:
 | the install and the roll back | `docs/deploy.md` |
 | the rows and the sections of `AGENTS.md` | section 8 below |
 
-**Pure logic stays out of the engine crate.** The ledger, the store, the scheduler and the council logic run in tests
+**Pure logic stays out of the engine crate.** The ledger, the store, the scheduler and the model/API logic run in tests
 with no GPU (`AGENTS.md`, "Layout"). The engine crate holds the device code and the trait on it. Its `spec.rs`
 holds the plan, the limits and the checks that need no card (`crates/nagaya-mk-gemma4-bmg/src/spec.rs:3`). Reason:
 the host checks run on every machine, and a defect in a plan shows before a card is busy.
@@ -58,7 +58,7 @@ the host checks run on every machine, and a defect in a plan shows before a card
 The family library turns text into tokens and tokens into text. The engine never sees text (spec 11.3, D2). One
 library serves every engine of its family, on any vendor's card.
 
-**The interface.** The library implements `Family` in `crates/nagaya-council/src/family.rs:297`: `render`,
+**The interface.** The library implements `Family` in `crates/nagaya-model/src/family.rs:297`: `render`,
 `decision_read`, `raw_read`, `reply_parser`, `tokenize`, `tokenize_special`, `detokenize`, `pieces`, `template_id`
 and `vocab_size`. The vocabulary size is here, not in `limits()` (engine-abi "Logit outputs").
 
@@ -74,13 +74,13 @@ and `vocab_size`. The vocabulary size is here, not in `limits()` (engine-abi "Lo
   character and its offset in the error (spec 11.3, "The Gemma 4 choices").
 - **Reply parser.** Write it from the rules of spec 11.3 ("The finish", "The reply parser"), with the parsers in
   this tree as the pattern: `crates/nagaya-family-qwen38/src/reply.rs` and
-  `crates/nagaya-family-gemma4/src/council/reply.rs`. Name its stop tokens, its phases and the finish map. Test it
+  `crates/nagaya-family-gemma4/src/model/reply.rs`. Name its stop tokens, its phases and the finish map. Test it
   against a fixture of the reference implementation (`tools/reply_fixture.py`).
-- **Council rendering.** Follow spec 11.3a with the family's tokens. The code is in this tree:
-  `crates/nagaya-family-qwen38/src/council/` and `crates/nagaya-family-gemma4/src/council/`. Keep one form across
+- **Context rendering.** Follow spec 11.3a with the family's tokens. The code is in this tree:
+  `crates/nagaya-family-qwen38/src/model/` and `crates/nagaya-family-gemma4/src/model/`. Keep one form across
   families. A failed tool result renders as `Error: ` and the content, unless the model's template has its own form
   (spec 11.3, "One form in every family").
-- **Template id.** `nagaya-council:<hash>+<family>-chat:<hash>` (`crates/nagaya-council/src/template_id.rs`). The
+- **Template id.** `nagaya:<hash>+<family>-chat:<hash>` (`crates/nagaya-model/src/template_id.rs`). The
   first hash is over the tokens of a fixed set of test renders that the library keeps. Test that a comment edit keeps
   the id, and that a token change changes it. Reason: a client's thresholds are
   fitted to one id.
@@ -279,7 +279,7 @@ service only as `AGENTS.md`, "The lab", allows (`AGENTS.md`, "The Qwen3.8 engine
 cards"). Do not close the engine in a test when the runtime's teardown segfaults (spec 3.3).
 
 **Process tests.** A process test starts the binary with the profile of the machine on a free loopback port. It serves a
-decision and a generation, and it runs gogi's conformance suite (`crates/nagaya/tests/xe_process.rs`). A restart test
+decision and a generation, and it runs the conformance suite (`crates/nagaya/tests/xe_process.rs`). A restart test
 plays systemd: it keeps the fds of `FDSTORE=1` and starts the next process with them at fd 3 and up
 (`crates/nagaya/tests/xe_restart.rs`).
 
@@ -287,7 +287,7 @@ plays systemd: it keeps the fds of `FDSTORE=1` and starts the next process with 
 "Checks"). It opens the engine once and exits 1 when a tolerance breaks.
 
 **The report.** Name the tests run, the tests passed, and the tests that skipped for a missing model. Name each thing
-that you chose not to do (`AGENTS.md`, "Rules"). On the card, give the counts of `gogi-conformance`: ok, FAIL and skip
+that you chose not to do (`AGENTS.md`, "Rules"). On the card, give the counts of `nagaya-api-conformance`: ok, FAIL and skip
 (`docs/deploy.md`).
 
 ## 7. The machine
@@ -349,7 +349,7 @@ start has these steps:
 1. Check the GPU clients.
 2. Enable the unit, and read the log.
 3. Ask for the identity.
-4. Run `gogi-conformance`.
+4. Run `nagaya-api-conformance`.
 5. Read the kernel log for card errors.
 6. Check that the clients' fitted thresholds match the served `template` id. The id changes only when the rendered
    tokens change (spec 11.3a). kaijutsu's gate holds such thresholds (`docs/deploy.md`, "The kaijutsu gate").

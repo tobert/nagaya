@@ -5,12 +5,12 @@ A *nagaya* (長屋（ながや）) is a traditional Japanese row house: one buil
 nagaya is three things:
 
 - **An exokernel for megakernels.** Each engine runs a model pass as a persistent GPU kernel and keeps its own KV layout, recurrent state, quantization format, and kernels. nagaya never inspects or alters what a model computes—it governs device memory, host memory, NVMe, and GPU time across engines.
-- **A Rust reference implementation.** A 30-crate Cargo workspace with custom megakernel engines across three GPU vendors (AMD HIP, Intel Level Zero / OpenCL C, and NVIDIA CUDA / PTX).
-- **A [council v2](https://github.com/tobert/gogi) server.** Clients speak the council v2 protocol (defined by [gogi](https://github.com/tobert/gogi)) to any node in a cluster. Machine and lifecycle controls live under `/nagaya/v1`.
+- **A Rust reference implementation.** A 41-crate Cargo workspace with custom megakernel engines across three GPU vendors (AMD HIP, Intel Level Zero / OpenCL C, and NVIDIA CUDA / PTX).
+- **An OpenAI-compatible `/v1` and native `/v1/nagaya` HTTP server.** Clients speak standard OpenAI-compatible `/v1/*` routes or lossless native `/v1/nagaya/*` routes to any node in a cluster. Machine, lab, and lifecycle controls live under `/v1/nagaya/*`.
 
 ```mermaid
 flowchart LR
-    Clients["Clients & Web UI<br/>(council v2 · /nagaya/v1)"] --> Coord["nagaya process<br/>HTTP · Gossip (chitchat)"]
+    Clients["Clients & Web UI<br/>(OpenAI /v1 · native /v1/nagaya)"] --> Coord["nagaya process<br/>HTTP · Gossip (chitchat)"]
     Coord <--> Peers["Peer machines<br/>(heterogeneous GPUs)"]
     Coord --> Core["Exokernel core<br/>Ledger · Scheduler · BLAKE3 Store"]
     Core --> HIP["gfx1151 (HIP)<br/>Qwen3.8 · Qwen-Image 2.1"]
@@ -20,16 +20,18 @@ flowchart LR
 
 ## What the API and kernels support
 
-nagaya implements the [council v2](https://github.com/tobert/gogi) contract and exposes kernel-level capabilities that standard chat-completion servers hide:
+nagaya implements standard OpenAI-compatible `/v1/*` routes and exposes lossless, kernel-level capabilities under `/v1/nagaya/*` that standard chat-completion servers hide:
 
-- **Decision API & raw reads (`/council/v2/specs`, `/decisions`, `/reads`):** Define reusable question specs (up to 26 choices, free-text `describe`, and leave-one-out ablation) and read exact log-probabilities directly from model logits across up to 8 contexts in one call—no sampling noise or JSON-parsing hacks.
-- **Generations, continuations & batched replies (`/council/v2/generations`):** Streaming and non-streaming generation with explicit `thinking` control, tool calling, parallel multi-reply fan-out (up to 8 replies per call in batched decode passes), and cheap continuation from saved snapshots.
-- **Content-addressed contexts, snapshots & media (`/contexts`, `/snapshots`, `/objects`):** Build contexts with explicit `snap: true` boundaries, pin BLAKE3-addressed snapshots across restarts, and pass content-addressed media objects (`image/png`, `image/jpeg`, `audio/wav`, `video/mp4`, `video/webm`) with lease-based keeps.
-- **Multimodal, image, speech & embeddings (`/generations`, `/embeddings`):** Native image generation (SDXL with inpainting/LoRA, Qwen-Image 2.1), speech synthesis (Qwen3-TTS, LFM3-Omni), multimodal vision/audio/video inputs, and task-conditioned Matryoshka embeddings (EmbeddingGemma 2 at 768/512/256/128 dims).
-- **In-kernel steering, looping & interpretability (`/control-vectors`, `/nagaya/v1/lab/*`):**
+- **Standard OpenAI-compatible API (`/v1/*`):** Drop-in endpoints for `GET /v1/models`, `GET /v1/models/{model}`, `POST /v1/chat/completions`, `POST /v1/embeddings`, `POST /v1/images/generations`, `POST /v1/images/edits`, and `POST /v1/audio/speech`.
+- **Decision API & raw reads (`/v1/nagaya/specs`, `/decisions`, `/reads`):** Define reusable question specs (up to 26 choices, free-text `describe`, and leave-one-out ablation) and read exact log-probabilities directly from model logits across up to 8 contexts in one call—no sampling noise or JSON-parsing hacks.
+- **Generations, continuations & batched replies (`/v1/nagaya/generations`):** Streaming and non-streaming generation with explicit `thinking` control, tool calling, parallel multi-reply fan-out (up to 8 replies per call in batched decode passes), and cheap continuation from saved snapshots.
+- **Content-addressed contexts, snapshots & media (`/v1/nagaya/contexts`, `/snapshots`, `/pins`, `/objects`, `/keeps`):** Build contexts with explicit `snap: true` boundaries, pin BLAKE3-addressed snapshots across restarts, and pass content-addressed media objects (`image/png`, `image/jpeg`, `audio/wav`, `video/mp4`, `video/webm`) with lease-based keeps.
+- **Multimodal, image, speech, embeddings & text/analysis helpers (`/v1/nagaya/generations`, `/embeddings`, `/render`, `/tokenize`, `/detokenize`, `/analysis/{beats,summarize}`):** Native image generation (SDXL with inpainting/LoRA, Qwen-Image 2.1), speech synthesis (Qwen3-TTS, LFM3-Omni), multimodal vision/audio/video inputs, task-conditioned Matryoshka embeddings (EmbeddingGemma 2 at 768/512/256/128 dims), chat rendering/tokenization, and beat/summary analysis.
+- **In-kernel steering, looping & interpretability (`/v1/nagaya/control-vectors`, `/v1/nagaya/lab/*`):**
   - **Control vectors:** Extract difference-of-means steering vectors from positive/negative context sets and apply them per-layer inside the forward pass.
   - **Layer loops & recurrent cycles:** Re-run spans of middle layers per token (`layer_loops` on LFM3) or adjust native recurrent reasoning depth (`cycles` 1–5 on Inkling 2).
-  - **Lab inspection:** Logit-lens and J-Lens weight projections (`/lab/project`), per-step/per-layer traces (`/lab/trace`), ensembles (`/lab/ensemble`), vector composition (`/lab/compose`), soft inputs, and latent steps.
+  - **Lab inspection:** Logit-lens and J-Lens weight projections (`/v1/nagaya/lab/project`), per-step/per-layer traces (`/v1/nagaya/lab/trace`), ensembles (`/v1/nagaya/lab/ensemble`), vector composition (`/v1/nagaya/lab/compose`), soft inputs, and latent steps.
+- **Identity, cluster & lifecycle control (`/v1/nagaya/identity`, `/engines/*`, `/devices/*`, `/profile`, `/cluster`):** Inspect served model identities and cluster topology, load/unload engines, query device busy state, and manage placement profiles.
 
 ## Core design
 
@@ -37,7 +39,7 @@ nagaya implements the [council v2](https://github.com/tobert/gogi) contract and 
 - **Explicit memory ledger.** Engines declare mandatory and elastic memory terms up front. The ledger admits allocations against configured tier budgets before any GPU memory is claimed—never by probing free VRAM.
 - **Bounded-quantum scheduling.** Engines run in bounded quanta (`interactive`, `batch`, `filler`) and yield between them. Preempted contexts park bit-for-bit across device memory, host memory, and NVMe without altering downstream outputs.
 - **Surviving weight arenas & chain joining.** Sealed snapshots are stored as canonical safetensors indexed by BLAKE3 content ID and recipe, with owner quotas and chain joining. On supported targets, weight arenas survive service restarts through systemd's file-descriptor store.
-- **Heterogeneous clustering.** Nodes discover each other via UDP gossip (`chitchat`), share inventory and model status, and route council v2 requests transparently across AMD, Intel, and NVIDIA machines. Any node can serve as coordinator.
+- **Heterogeneous clustering.** Nodes discover each other via UDP gossip (`chitchat`), share inventory and model status, and route `/v1` and `/v1/nagaya` requests transparently across AMD, Intel, and NVIDIA machines. Any node can serve as coordinator.
 
 ## Hardware targets & engines
 
@@ -83,14 +85,14 @@ See [`docs/deploy.md`](docs/deploy.md) for systemd user unit installation, boots
   python3 tools/nagaya_web.py --seed http://192.0.2.10:8091
   ```
   To share it on a tailnet with a login, run it as `deploy/nagaya-web.service` behind `tailscale serve`; see [`docs/deploy.md`, "The web app"](docs/deploy.md#the-web-app).
-- **Swarm driver (`tools/swarm/`):** Recipe-driven batch and multi-context execution driver against council v2.
+- **Swarm driver (`tools/swarm/`):** Recipe-driven batch and multi-context execution driver against `/v1/nagaya`.
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
 | `crates/nagaya-abi`, `nagaya-ledger`, `nagaya-sched`, `nagaya-store`, `nagaya-telemetry`, `nagaya-conformance` | Pure-Rust exokernel core, memory ledger, scheduler, content-addressed store, OpenTelemetry export, and engine conformance suite |
-| `crates/nagaya-council`, `nagaya-jinja`, `nagaya-family-*` | Council v2 request logic, Jinja2-compatible template engine, and GPU-free model family libraries |
+| `crates/nagaya-api`, `nagaya-client`, `nagaya-model`, `nagaya-toy`, `nagaya-api-fake`, `nagaya-api-conformance`, `nagaya-jinja`, `nagaya-family-*` | HTTP wire types, typed async HTTP client, model/request logic, toy reference family, fake server, API conformance suite, Jinja2-compatible template engine, and GPU-free model family libraries |
 | `crates/nagaya-mk-hip`, `nagaya-mk-bmg`, `nagaya-mk-cuda`, `crates/nagaya-mk-*-*` | Shared GPU interpreters and model-specific megakernel engines (HIP, OpenCL C, CUDA C++/PTX) |
 | `crates/nagaya` | Main daemon: hardware inventory probe, device threads, HTTP server, gossip, systemd lifecycle |
 | `deploy/` | Example configs, placement profiles, and systemd user units for Strix Halo, B70 pair, and DGX Spark |
@@ -104,7 +106,7 @@ See [`docs/deploy.md`](docs/deploy.md) for systemd user unit installation, boots
 
 ## Status & security
 
-nagaya is an active research project running daily on a three-machine home lab (AMD Strix Halo, dual Intel Arc Pro B70, NVIDIA DGX Spark). The council v2 endpoints track [gogi](https://github.com/tobert/gogi); internal control routes under `/nagaya/v1` may change without notice.
+nagaya is an active research project running daily on a three-machine home lab (AMD Strix Halo, dual Intel Arc Pro B70, NVIDIA DGX Spark). The OpenAI-compatible `/v1/*` and native `/v1/nagaya/*` routes are defined in-tree by `nagaya-api` and `docs/spec.md`; internal lab and control routes under `/v1/nagaya/*` may change without notice.
 
 **Network trust:** nagaya has **no authentication** on its HTTP or gossip ports. Bind `http_bind` and `gossip_bind` only to a private network or VPN (such as a tailnet) that you trust. `tools/nagaya_web.py` has no login by default either. With `--auth tailscale-serve` it binds only to loopback behind [`tailscale serve`](https://tailscale.com/kb/1312/serve) and answers each request without serve's `Tailscale-User-Login` with 401 (see its docstring). That gates the web app only: limit who reaches the nagaya ports with tailnet ACLs.
 

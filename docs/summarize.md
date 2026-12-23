@@ -1,6 +1,6 @@
 # Summarize: deterministic multimodal renditions on LFM3 and LFM3-Omni
 
-Normative reference for `POST /nagaya/v1/analysis/summarize` (`spec 11.20`, Decided 2026-12-22): one deterministic
+Normative reference for `POST /v1/nagaya/analysis/summarize` (`spec 11.20`, Decided 2026-12-22): one deterministic
 extension route that turns text, context records, or content-addressed media objects (`image/png`, `image/jpeg`,
 `audio/wav`, `video/mp4`, `video/webm`, or UTF-8 text objects) — singly or in mixed bundles — into a compact rendition
 for kaijutsu's rendition shadow cache (`kind = 'summary'`).
@@ -19,7 +19,7 @@ for kaijutsu's rendition shadow cache (`kind = 'summary'`).
     (`HeldAudio`), plus an 8-entry host LRU cache of `AudioRows` keyed by `ContentId` and 4-thread bit-identical mel
     extraction.
   - `lfm3-omni` also supports spoken `audio/wav` output (`LiquidCodec`, 24 kHz mono PCM, 1,920 samples/frame).
-- **Beats (`spec 11.19`):** `POST /nagaya/v1/analysis/beats` returns deterministic beat and downbeat timestamps in
+- **Beats (`spec 11.19`):** `POST /v1/nagaya/analysis/beats` returns deterministic beat and downbeat timestamps in
   seconds for music tracks.
 - **Objects, records, and forwarding (`spec 6.15`, `6.17`, `11.1a`):** Objects and context records are
   content-addressed, and peer forwarding copies missing objects with forwarded requests.
@@ -37,8 +37,7 @@ for kaijutsu's rendition shadow cache (`kind = 'summary'`).
 
 ## Request and reply contract
 
-`POST /nagaya/v1/analysis/summarize` (extension route under `spec 11.4a`; moves to `/council/v2/analysis/summarize`
-when gogi adopts the contract).
+`POST /v1/nagaya/analysis/summarize` (native route under `spec 11.20`).
 
 ### Request
 
@@ -64,10 +63,10 @@ when gogi adopts the contract).
 }
 ```
 
-- `model`: name of a served council model (on any node in the cluster; forwards under `spec 11.1a`).
+- `model`: name of a served model (on any node in the cluster; forwards under `spec 11.1a`).
 - `inputs`: `1..=64` items in order:
   - `{"type": "text", "text": string, "label"?: string}`
-  - `{"type": "object", "id": "blake3:...", "mime": string, "label"?: string}` (checked by gogi object rules 1–4;
+  - `{"type": "object", "id": "blake3:...", "mime": string, "label"?: string}` (checked by `nagaya-api` object rules 1–4;
     accepts the model's `media.inputs` plus UTF-8 `text/plain`, `text/markdown`, and `application/json`).
   - `{"type": "context", "id": "blake3:...", "label"?: string}` (resolved from the local context-record book; 404
     naming `inputs[i]` when absent).
@@ -76,7 +75,7 @@ when gogi adopts the contract).
 - `focus`: optional instruction fragment, at most 512 bytes.
 - `max_tokens`: optional positive integer within the model's generation limit.
 - `window_s`: optional target window length in seconds (`5.0..=40.0`, default `30.0` when windowing triggers).
-- `beats`: optional strictly rising `f64` timestamps in seconds (e.g. downbeats from `POST /nagaya/v1/analysis/beats`).
+- `beats`: optional strictly rising `f64` timestamps in seconds (e.g. downbeats from `POST /v1/nagaya/analysis/beats`).
 - `loop`: optional `bool` or `{"start": u32, "end": u32, "count": u32}`. `true` resolves to `{start: 6, end: 10,
   count: 2}` on a 24-layer LFM3 model when `layer_loops` covers it; refused with 400 naming `loop` when unsupported.
 - `cite`: optional `bool` (default `false`).
@@ -129,7 +128,7 @@ to `ObjectStore`).
   (`clip_samples`). A clip within `MAX_FRAMES` enters as a single span `[00:00.0–mm:ss.t]` unless both `beats` and
   `window_s` request musical section windows; single-window clips reuse their real `ObjectStore` id in a refcounted
   immutable in-memory guard (`EphemeralMediaGuard`) carrying `(rows, resampled)` so validation and `recipe_mime` never
-  lose metadata on eviction, KV snapshots share with `/council/v2/generations`, and `keep_record` keeps the real object
+  lose metadata on eviction, KV snapshots share with `/v1/nagaya/generations`, and `keep_record` keeps the real object
   id. Longer clips cut deterministically into windows of at most `window_s` (and at most `MAX_FRAMES` mel frames):
   1. **Beat-snapped (music):** When `beats` is provided, cut at the latest beat in `[cursor + 0.5 * window_s,
      cursor + window_s]`, falling back to silence snap if no beat falls in range, so stems and songs do not split
@@ -171,7 +170,7 @@ to `ObjectStore`).
   `interleaved`, matching `spec 11.11`, "The generation modes") from the finished `summary`, enforcing `timeout_ms` via
   `Service::speak_with_deadline` and capping generated frames proportionally to summary word count via
   `(words * 8 + 50).clamp(100, 500)` (`8.0..=40.0 s` at `12.5 fps`, flushing `CodecEnd` cleanly; Decided 2026-12-22),
-  and returns the sealed output object's `ContentId` and duration. Plain `/council/v2/generations` speech mode stays
+  and returns the sealed output object's `ContentId` and duration. Plain `/v1/nagaya/generations` speech mode stays
   uncapped.
 
 ## Provenance and grounding (`cite: true`)
@@ -212,8 +211,8 @@ to `ObjectStore`).
 ## Kaijutsu integration
 
 - **Rendition shadow cache:** `(cas_hash, 'summary', 'nagaya', model, preset)` maps directly to `rendition_id`.
-- **Music workflows:** Call `POST /nagaya/v1/analysis/beats` on a track to get downbeats, then pass the track object,
-  `beats`, and optional stem/chart/notes inputs to `POST /nagaya/v1/analysis/summarize`.
+- **Music workflows:** Call `POST /v1/nagaya/analysis/beats` on a track to get downbeats, then pass the track object,
+  `beats`, and optional stem/chart/notes inputs to `POST /v1/nagaya/analysis/summarize`.
 - **Mobile voice briefings:** Set `audio_out: true` on `lfm3-omni` to get both markdown text and a playable
   `audio/wav` summary in one round trip.
 
@@ -260,7 +259,7 @@ MP4 `1,856 ms` (`4/4`), mixed + `audio_out` `6,099 ms` (`3/3`, `17.84 s`).
 
 ## Decided (2026-12-22)
 
-- **Reply caching:** Keep `POST /nagaya/v1/analysis/summarize` stateless per call; caching finished JSON replies
+- **Reply caching:** Keep `POST /v1/nagaya/analysis/summarize` stateless per call; caching finished JSON replies
   keyed by `rendition_id` belongs exclusively in kaijutsu's shadow cache.
 - **LFM3 KV cartridges:** Deferred / not pursued. LFM3's `theta = 1e6` RoPE and 18 gated short-conv layers break
   splice bit-exactness, and `snap: true` prefix snapshots on LFM3 are already fast and bit-exact.

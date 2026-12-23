@@ -1,4 +1,4 @@
-//! The process with `LFM3-Omni-2B` resident on card 0 speaks through council v2 (milestone 24 step 9, spec 11.11): a
+//! The process with `LFM3-Omni-2B` resident on card 0 speaks through `/v1/nagaya` (milestone 24 step 9, spec 11.11): a
 //! generation with an `output` of `audio/wav`, in `speech` and `interleaved` mode, with the prompts of the oracle
 //! replies `tts` and `mixed` (`target/lfm3-golden`, `tools/lfm3_reference.py`). Then gogi's suite runs on the model.
 //!

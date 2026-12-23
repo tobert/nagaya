@@ -11,9 +11,9 @@ nagaya can carry the tool, and what the tool costs. It is a design note, not a m
 @tobert decided these rules by interview, for milestone 25 (`AGENTS.md`). Spec 11.12 and engine-abi "Control vectors"
 hold the rules.
 
-- A council v2 context names its control vectors, beside `thinking`. This replaces the note on choice 1 below.
+- A `/v1/nagaya` context names its control vectors, beside `thinking`. This replaces the note on choice 1 below.
 - One op gives `add`, `ablate` and `clamp`.
-- The nagaya makes a vector on the card, with a residual tap and a job. The route is council v2, in gogi.
+- The nagaya makes a vector on the card, with a residual tap and a job. The route is in `/v1/nagaya` (`nagaya-api`).
 - The first prompt sets are public.
 - `LFM3-1.7B` comes first, and Omni follows. @tobert sets each strength by hand.
 
@@ -38,7 +38,7 @@ Reason: it names the file and its strengths together, and llama.cpp uses that na
 
 The residual is the stream of rows that each layer reads and adds to. A control vector changes the residual after
 layer `l`, before layer `l + 1` reads it. Let `h` be one row of the residual, `v` the vector of the layer, `v̂` its
-unit vector, and `α` the strength. mkviolet `docs/06-council-jlens-extensions.md` names three operations:
+unit vector, and `α` the strength. An earlier design draft named three operations:
 
 | Operation | Change to the row | Use |
 |---|---|---|
@@ -98,11 +98,11 @@ There are two places to choose a control vector. They have different costs.
    strengths starts a new root recipe, with no prefix reuse.
 
 Build choice 1 first. Leave choice 2 as a design. Reason: choice 1 needs
-no change to the council v2 contract. Its cache rule is the rule of a served model today. @tobert decides.
+no change to the `/v1/nagaya` contract. Its cache rule is the rule of a served model today. @tobert decides.
 
-A request route needs a contract in gogi first (spec 11.1). mkviolet `docs/06-council-jlens-extensions.md` drafted
+A request route needs a contract in `nagaya-api` first (spec 11.1). An earlier design draft sketched
 `steer` for council v1, with a rule that a steered decision says `"steered": true` in its identity. That draft is a
-start for the gogi text.
+start for the `nagaya-api` text.
 
 ## How a control vector is made
 

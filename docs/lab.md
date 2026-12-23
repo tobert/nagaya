@@ -21,7 +21,7 @@ badly by hand, and a model of 1.7 billion weights is too large to read raw.
 needs no context and no pass. It reads the weights only.
 
 ```json
-POST /nagaya/v1/lab/project
+POST /v1/nagaya/lab/project
 {"model": "lfm3", "vector": "blake3:…", "layers": [12, 23], "through": "unembed", "top_k": 20}
 -> {"model": "lfm3", "through": "unembed",
     "layers": [{"layer": 12, "up": [{"id": 62590, "token": " seawater", "score": 1.84}, …], "down": […]}, …]}
@@ -38,7 +38,7 @@ To study a loop, project a refusal vector through `unembed`, and look at the ran
 ### The rules of `project`
 
 ```json
-POST /nagaya/v1/lab/project
+POST /v1/nagaya/lab/project
 {"model": "lfm3", "vector": "blake3:…", "through": "unembed"}
 -> {"model": "lfm3", "through": "unembed",
     "layers": [{"layer": 23,
@@ -94,11 +94,11 @@ The test allows a swap only within the bounds of the two scores.
 
 ## `trace`: a generation with its numbers
 
-`trace` is a generation (gogi "Generations") that also writes a trace object. The request is a generation request with
+`trace` is a generation (`docs/spec.md`, `nagaya-api`) that also writes a trace object. The request is a generation request with
 one more member.
 
 ```json
-POST /nagaya/v1/lab/trace
+POST /v1/nagaya/lab/trace
 {"model": "lfm3", "context": {"thinking": false, "control": [...], "messages": [...]},
  "max_tokens": 400, "sample": {"temperature": 0},
  "trace": {"layers": "all", "vectors": ["blake3:…"], "top_k": 8, "lens": "logit", "rows": false}}
@@ -126,7 +126,7 @@ For a loop, the trace shows which number collapses first. The entropy can fall, 
 
 ### The rules of `trace`
 
-- **Members.** The request is a generation request (gogi "Generations") and the member `trace`, which is required. The
+- **Members.** The request is a generation request (`nagaya-api`) and the member `trace`, which is required. The
   members of `trace` are `layers`, `vectors`, `top_k`, `lens` and `rows`, and each one is optional. Another member of
   `trace` is a 400 that names it, such as `trace.layer`.
 - **Models.** The route serves a model of the engine kind `mk-lfm3-bmg`, `mk-inkling2-bmg`, or `mk-qwen4-gfx1151`
@@ -239,7 +239,7 @@ An agent composes a control vector set and tunes it with the J-Lens. Reason for 
 projection can show, and the result is a plain control vector object. Thus every client can use it with no new member.
 
 ```json
-POST /nagaya/v1/lab/compose
+POST /v1/nagaya/lab/compose
 {"model": "lfm3",
  "parts": [{"vector": "blake3:…", "weight": 1.0, "layers": [15, 16, 17, 18, 19, 20, 21, 22]},
            {"words": [" story", " imagine"], "through": "jlens", "weight": 4.0, "layers": [14, 15, 16]},
@@ -264,8 +264,8 @@ POST /nagaya/v1/lab/compose
 
 **The loop of an agent.** These are the steps of one round:
 
-1. Make a vector from two prompt sets: `POST /council/v2/control-vectors`.
-2. Read it through the J-Lens at each layer: `POST /nagaya/v1/lab/project` with `through: "jlens"`. Note the layers
+1. Make a vector from two prompt sets: `POST /v1/nagaya/control-vectors`.
+2. Read it through the J-Lens at each layer: `POST /v1/nagaya/lab/project` with `through: "jlens"`. Note the layers
    where it reads as the idea you want, and the words that you do not want.
 3. Compose: keep those layers, take out a direction of the words that you do not want, or add a direction toward words.
 4. Try it: a generation with a control item, with `layers` for the strength of each layer (spec 11.12).
@@ -387,7 +387,7 @@ does not show a broken word.
 
 - **`force`** is a member of `ensemble`: a text that the reply takes in place of the samples. The family tokenizes
   it, and each token goes into the reply as if the sampler had picked it.
-- **The score** is `stats` of the response, as gogi gives it for a generation. Each token gives its untempered
+- **The score** is `stats` of the response, as `nagaya-api` gives it for a generation. Each token gives its untempered
   probability in the logit row before it. Thus a generation and the force of its own text give the same `stats`.
 - **The response** of `ensemble` gives `stats` and `reasoning` for each request, with `force` or without it.
 - **The end.** The reply ends after the last token of the text, or before it when the parser ends the reply.
@@ -401,12 +401,12 @@ These two routes are the parts of a swarm. Reason for the shape: each route make
 a decision or another route continues from it with no new member.
 
 ```json
-POST /nagaya/v1/lab/latent
+POST /v1/nagaya/lab/latent
 {"model": "lfm3", "from": "blake3:…", "steps": 40, "read": true}
 -> {"model": "lfm3", "snapshot": "blake3:…", "steps": 40, "mean": "blake3:…",
     "read": [{"id": 3290, "text": " story"}, …]}
 
-POST /nagaya/v1/lab/merge
+POST /v1/nagaya/lab/merge
 {"model": "lfm3", "parts": [{"from": "blake3:…", "start": 0, "end": 410},
                             {"from": "blake3:…", "start": 380, "end": 420}, …]}
 -> {"model": "lfm3", "snapshot": "blake3:…", "positions": 1610}
@@ -435,7 +435,7 @@ On the B70 Inkling 2 engine, a merge is a context with cartridge parts
 route of its own, and the store, the mount and the refusals are those of a cartridge.
 
 ```json
-POST /nagaya/v1/lab/cartridges
+POST /v1/nagaya/lab/cartridges
 {"model": "inkling2-mini", "snapshot": "blake3:…", "after": "blake3:…", "drop_start": 2, "drop_end": 1}
 -> {"id": "blake3:…", "source_digest": "blake3:…", "from": 412, "to": 655, "tokens": 243,
     "bytes": 98765432, "created": true}
@@ -445,7 +445,7 @@ POST /nagaya/v1/lab/cartridges
   prefix of `snapshot`: each cells part holds the same bytes for its positions. The cartridge holds the positions
   `from..to` between them, and the state of the sliding runs and the convolutions at `to`.
 - **The object** is held in the object store with the media type `application/vnd.nagaya.cartridge`. A context names
-  it with `{"type": "cartridge", "id": …, "source_digest": …}`. A keep (`PUT /council/v2/keeps/{owner}`) holds it
+  it with `{"type": "cartridge", "id": …, "source_digest": …}`. A keep (`PUT /v1/nagaya/keeps/{owner}`) holds it
   past eviction. The source digest names the snapshot and the two bounds, not a text.
 - **No rotation.** The keys of Inkling 2 carry no absolute position, so a row mounts at its new position as it is. A
   mount behind the same prefix at the same position gives the bits of the context (`xe_span`). Behind another prefix
@@ -478,10 +478,10 @@ POST /nagaya/v1/lab/cartridges
 ## `ensemble`: joined forks
 
 Joined forks are one way to code a plan, or to distill ideas into one plan. Reason for a lab route: the rules of
-the combination are a trial, and a council v2 contract can follow when one rule wins.
+the combination are a trial, and a `nagaya-api` contract can follow when one rule wins.
 
 ```json
-POST /nagaya/v1/lab/ensemble
+POST /v1/nagaya/lab/ensemble
 {"model": "lfm3", "contexts": [{"thinking": false, "messages": [...]}, …],
  "combine": "logprob_sum", "weights": [1.0, 1.0], "strength": 0.5,
  "max_tokens": 96, "sample": {"temperature": 1.0, "seed": 7}}
@@ -491,7 +491,7 @@ POST /nagaya/v1/lab/ensemble
 - **The job.** One job holds each context in its own slot. Each step is one batched pass, with one row of each
   context. The job combines the logit rows into one row, and the sampler of spec 11.2 picks one token from it. Each
   context takes that token at the next step.
-- **`contexts`.** 1 to 8 council v2 contexts of the model, with the same control list. A prefill with `continue: true`
+- **`contexts`.** 1 to 8 `/v1/nagaya` contexts of the model, with the same control list. A prefill with `continue: true`
   is allowed. The store shares their prefixes, as it does for generations.
 - **`combine`.** Let `l_k` be the log softmax of row `k`, in `f64`, over the whole vocabulary. Then:
   - `logprob_sum`: the row is `sum_k w_k l_k`. A token needs the support of every context.
@@ -522,11 +522,11 @@ POST /nagaya/v1/lab/ensemble
 
 ## Context records in the lab routes
 
-`trace` and `ensemble` read council v2 contexts, so they take a context that names a `parent` (gogi "Context records",
+`trace` and `ensemble` read `/v1/nagaya` contexts, so they take a context that names a `parent` (`nagaya-api`,
 spec 11.13). Reason: a client of a swarm names the record of its shared head in each route that reads it.
 
 - **Whole before the decode.** Each route makes each context whole before it decodes the body, as a generation does.
-  A parent that the node does not hold is gogi's 404. It names `context.parent` for `trace`, and
+  A parent that the node does not hold is a 404. It names `context.parent` for `trace`, and
   `contexts[i].parent` for `ensemble`.
 - **An open parent.** A context that is its parent alone continues the open message of the parent, as in a
   generation.
@@ -539,7 +539,7 @@ spec 11.13). Reason: a client of a swarm names the record of its shared head in 
 
 ## Layer loops
 
-A context's `loop` runs a span of layers more than once (spec 11.16, gogi "Layer loops"). It is a council member, not
+A context's `loop` runs a span of layers more than once (spec 11.16, `nagaya-api`). It is a native API member, not
 a lab route, but its first use is a trial of the lab. This section holds what other runtimes do, what the papers
 found, and the first trial on `lfm3`. The research is of 2026-11-18.
 
@@ -634,16 +634,16 @@ papers above.
 
 ## Where the routes live
 
-`project` and `trace` are nagaya routes under `/nagaya/v1/lab/`. `trace` can move into gogi when its shape settles
-and a client needs it. The routes that read tensors stay in the nagaya.
+`project` and `trace` are routes under `/v1/nagaya/lab/`. `trace` can move to `/v1/nagaya/` when its shape settles
+and a client needs it. The routes that read tensors stay in the lab.
 
 - `project` and `trace` use ideas that each language model has: layers, a residual width, an unembedding and tokens.
-  gogi already has layers and widths in its control vectors, so they can go there later.
-- A tool that is still changing costs less in the nagaya. A gogi route needs a contract, the fake and suite checks
+  `nagaya-api` already has layers and widths in its control vectors, so they can go there later.
+- A tool that is still changing costs less in the lab. A core `nagaya-api` route needs a contract, the fake and suite checks
   before its first use.
-- A route that names tensors exposes the engine's own layout. That is not part of a council contract.
-- The requests use gogi's types now: a context, a control list, object ids and a generation request. Thus a move to
-  gogi changes the path, and little else.
+- A route that names tensors exposes the engine's own layout. That is not part of the portable contract.
+- The requests use `nagaya-api`'s types now: a context, a control list, object ids and a generation request. Thus a promotion
+  changes the path, and little else.
 
 ## Tests
 

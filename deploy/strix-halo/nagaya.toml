@@ -5,7 +5,7 @@
 # The addresses are of RFC 5737, for examples. Use an address that only your clients can reach: the routes have no
 # authentication (README.md).
 
-# The HTTP address of council v2 and of `/nagaya/v1`.
+# The HTTP address of the OpenAI-compatible /v1 and native /v1/nagaya HTTP API.
 http_bind = "192.0.2.10:8090"
 
 # The gossip address. It is a UDP port on the same address, and the node advertises it to peers (spec 2.3). The

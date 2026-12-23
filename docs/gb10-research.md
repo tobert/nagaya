@@ -601,7 +601,7 @@ the GPU report `cuda_block_cost` of the engine crate.
   and the model's own config and sglang patch. No code or constant table was copied.
 
 - Measured 2026-12-01, stage f (the speed gates, `DESIGN-DFLASH2.md` section 7), through the real job: the release
-  `nagaya` on the card, `/council/v2/generations` streamed, one request at a time, the `e4m3` cache, one slot of
+  `nagaya` on the card, `/v1/nagaya/generations` streamed, one request at a time, the `e4m3` cache, one slot of
   131,072 positions, 3 cycles. Rate = reply tokens after the first / the client's time from the first to the last
   token (the prefill is left out), summed over the texts. Three configs: **A** the deployed profile (`dense = mxfp8`,
   no drafter), **B** `bf16` dense with no drafter, **C** `bf16` dense with the drafter, drafts on (the drafter
@@ -961,7 +961,7 @@ calls among indexed excerpts. A repository-scale test should index whole
 files and measure resolution with duplicate names, aliases, and missing
 or ambiguous references.
 
-**Whole-file replay.** Index complete `park.rs`, `council/build.rs`, and
+**Whole-file replay.** Index complete `park.rs`, `service/build.rs`, and
 `nagaya-store/src/lib.rs` source files and map definition lines to BF16
 cache pages. The three files filled 72,687 tokens. Resolve the named caller,
 follow explicit imports and qualified calls, and select one window per

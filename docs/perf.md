@@ -81,7 +81,7 @@ The same question is open for the Qwen3.8 engine. There, 8 contexts gave 46.6 to
 
 After a pass, one device thread ends each member in turn (`crates/nagaya/src/jobs.rs`, `run_joined_bodies`). The card
 does no work in that time. For each member, the sampler does this on a row of 125,033 logits
-(`crates/nagaya-council/src/sampler.rs`, `candidates` and `pick_with_except`):
+(`crates/nagaya-model/src/sampler.rs`, `candidates` and `pick_with_except`):
 
 - It copies the row to `f64`, and it builds a sort key for each logit.
 - With no `top_k`, it sorts every key. With `top_k`, it selects the top keys first, and it sorts only them.
@@ -315,9 +315,9 @@ clip. A clip of 41 s or less is in one block of 512.
 ## Other open things from the same day
 
 - The test file `crates/nagaya/tests/council_media.rs` fails 9 of its 10 tests when `LFM3_OMNI_MODEL_DIR` is set.
-  The checks skip it on a machine with no model. 7 tests build a context with no `thinking`, which gogi requires.
+  The checks skip it on a machine with no model. 7 tests build a context with no `thinking`, which `nagaya-api` requires.
   1 test expects 3 media inputs, and a build with the feature `video` has 5. 1 test gets "post the spec first".
-- Gemma 4 fails 3 checks of the gogi suite at pin `8830357`: a reply to an unmarked message holds no head. The
+- Gemma 4 fails 3 checks of the conformance suite at pin `8830357`: a reply to an unmarked message holds no head. The
   Qwen3.8 engine got this repair in milestone 34 step 1.
 - One generation of `lfm3-omni` with an audio part stopped the process with a Level Zero error `0x70000003`. The
   process had run for 43 hours. The same request passed 4 times after the restart. The cause is not known.
@@ -327,5 +327,5 @@ clip. A clip of 41 s or less is in one block of 512.
 They are not in the repository yet. Each is short, and a later session can write it again:
 
 - A client that times a request of `forks` at two values of `max_tokens`, for each member count and sampler.
-- A bench of `nagaya_council::sampler::pick` on rows of 125,033 logits.
+- A bench of `nagaya_model::sampler::pick` on rows of 125,033 logits.
 - A reader of `act_freq` of a card each 5 ms (`docs/beats.md`, "The speed of a swarm").

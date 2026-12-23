@@ -1,5 +1,5 @@
 //! Objects: bytes and a media type that a client or an engine gives to the store, named by the content id of the
-//! bytes (spec 6.15, gogi "Objects and keeps").
+//! bytes (spec 6.15, "Objects and keeps").
 //!
 //! Objects have their own budget, apart from the snapshots. Half of it is for keeps, so a put always fits after the
 //! store evicts cached objects. The store evicts the cached object that was used least recently first. Each object is
@@ -25,7 +25,7 @@ const STAGING: &str = "staging";
 /// An error of the object store.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ObjectError {
-    /// A put or a keep set is past a limit, named as gogi names it (`object_bytes` or `keep_bytes`).
+    /// A put or a keep set is past a limit, named as `nagaya-api` names it (`object_bytes` or `keep_bytes`).
     TooLarge {
         /// The limit.
         limit: &'static str,

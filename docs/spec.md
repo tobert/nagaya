@@ -32,7 +32,7 @@ rule.
 ## 1. Scope
 
 The nagaya is an exokernel for megakernels. This repository holds its spec (this doc and `docs/engine-abi.md`), its
-reference implementation (`crates/`), and the council v2 API that it serves (section 11).
+reference implementation (`crates/`), and the client API that it serves (section 11).
 
 The nagaya is one process on each machine. It owns the machine's GPUs, and engines run inside it. It decides three
 things: where engines and state live, what runs next on each device, and what the store keeps. It does not decide
@@ -316,7 +316,7 @@ gossip alone (11.1a). Thus gossip must hold each served model, the HTTP address 
 - **The seeds.** A node that reaches no seed serves alone. It joins when a seed answers. A seed is only an address,
   and a node does not wait for its seeds before it serves.
 - **`served`.** The value of `engine:<name>` gets the member `served`. It lists the served models of the engine, each
-  in the shape of a gogi identity entry, without `status`. The state of the engine gives the status (11.1).
+  in the shape of an API identity entry (`nagaya-api`), without `status`. The state of the engine gives the status (11.1).
 - An engine that is not a served model (11.7) has an empty `served` list. An engine on demand that its factory
   describes (11.1, "A text engine on demand") lists its model from the description.
 - **`server`.** A new key `server` holds `{"http", "limits", "capabilities"}`. They are the HTTP address of the node,
@@ -348,12 +348,12 @@ model in the whole cluster, so two served models never share a name. A name is a
 
 **Shared aliases and ordered failover.** Primary `model` names remain globally unique
 across the cluster. An alias that equals any served model's primary `model` name is still refused at
-`PUT /nagaya/v1/profile` and at cold start, and treated as a clash in gossip.
+`PUT /v1/nagaya/profile` and at cold start, and treated as a clash in gossip.
 
 - Two or more served models (across peers or within one profile) may declare the same **alias** (for example,
   `aliases = ["embeddinggemma2"]` on `embeddinggemma-2`, `embeddinggemma-2-b70host`, `embeddinggemma-2-gfx1151host`
   and `embeddinggemma-2-sm121host`). That is not a clash: `model:conflict` is not written, no clash error is logged,
-  and `PUT /nagaya/v1/profile` and cold start accept it.
+  and `PUT /v1/nagaya/profile` and cold start accept it.
 - Each engine still publishes its full configured `aliases` in its `engine:<name>` gossip entry so peers always see
   every standby.
 - From each gossip view (and locally when standalone), every node deterministically picks the single **active holder**
@@ -362,7 +362,7 @@ across the cluster. An alias that equals any served model's primary `model` name
   - `1`: live, non-duplicate node with `status != ready` (`loading`, `draining`, `unloaded`)
   - `2`: live node marked `duplicate`
   - `3`: departed (`!live`) node retained from `previous`
-- Only the active holder retains `A` in its `ServedModel.aliases` in `GET /council/v2/identity` (preserving unique
+- Only the active holder retains `A` in its `ServedModel.aliases` in `GET /v1/nagaya/identity` (preserving unique
   names and aliases across `identity.models`, and answering requests to `A` with `"model": holder.model`).
 
 **The check of a name.** Reason: the ledger knows no served model name
@@ -383,7 +383,7 @@ before an engine opens, and the rule above needs the names of a new profile.
 
 **2.4 Placement profile.** A placement profile names a machine's engines, their devices, their config, each tier's
 budget (4.1), each engine's share (D9), and pinned identities (12.1). A client reads or updates a machine's profile
-through `GET` and `PUT /nagaya/v1/profile` on any machine in the cluster. The target machine persists its accepted
+through `GET` and `PUT /v1/nagaya/profile` on any machine in the cluster. The target machine persists its accepted
 profile in its store directory, so it starts with that profile after a restart.
 
 Before the nagaya applies a profile, it calls `plan(config)` for each engine, which gives the engine's limits without
@@ -442,7 +442,7 @@ check.
 **The routes of a profile for another host.** Reason: the path is gossip, so the coordinator cannot wait for the
 answer of the target.
 
-- The query `host` names the target: `PUT /nagaya/v1/profile?host=<name>&version=7`. The body is the profile as JSON,
+- The query `host` names the target: `PUT /v1/nagaya/profile?host=<name>&version=7`. The body is the profile as JSON,
   as for a local `PUT` (3.3).
 - A `host` equal to the name of this node is a local `PUT`. A `version` with it is a 400 `invalid_request` that names
   `version`.
@@ -456,7 +456,7 @@ answer of the target.
 - The target handles a desired profile with the actions of 3.3, as for a local `PUT`. A version that comes while a
   swap waits is refused with the reason `busy`. It counts as handled, so the client sends a higher version.
 - This rule replaces the stop on each change of 2.3, which `desired_profile` in `crates/nagaya/src/main.rs` does today.
-- `GET /nagaya/v1/profile?host=<name>` gives the `profile:active` of that live node, from gossip. A `host` that no live
+- `GET /v1/nagaya/profile?host=<name>` gives the `profile:active` of that live node, from gossip. A `host` that no live
   node has is a 404 that names `host`.
 
 ## 3. Process
@@ -644,7 +644,7 @@ systemd starts it again. An engine whose `close()` is safe loads and unloads in 
 below). The Qwen3.8 engine has a `close`: it frees its weights and keeps the HIP runtime (engine-abi "The close of the
 Qwen3.8 engine").
 
-**A profile change in place.** Reason: a client sets the work of the fleet with one `PUT /nagaya/v1/profile` to each
+**A profile change in place.** Reason: a client sets the work of the fleet with one `PUT /v1/nagaya/profile` to each
 machine. A named set of profiles, such as agent time or live performance,
 is the client's policy. The nagaya keeps no such name.
 
@@ -677,7 +677,7 @@ group thread.
 **The profile routes.**
 Reason: a client needs a fixed shape for the change of 3.3, and for a read of the active profile.
 
-- `PUT /nagaya/v1/profile` takes the profile as JSON, in the shape of `profile.toml`. It changes only this machine.
+- `PUT /v1/nagaya/profile` takes the profile as JSON, in the shape of `profile.toml`. It changes only this machine.
   A `PUT` for another machine follows 2.4, "The routes of a profile for another host".
 - A profile that does not parse, or that breaks a rule of 2.4 or 3.3a, is a 400 `invalid_request` with the param
   `profile`. A profile that does not fit is a 507 with the type `too_large`, the param `profile` and `shortfall`.
@@ -688,7 +688,7 @@ Reason: a client needs a fixed shape for the change of 3.3, and for a read of th
 - An engine that unloads in place stays in its group as a retired engine until the next start. A load of it is a 404,
   and its served model stays in identity with the status `unloaded`.
 - A `PUT` while a change in place runs is a 409 `invalid_request` with the param `profile`.
-- `GET /nagaya/v1/profile` gives the active profile as JSON.
+- `GET /v1/nagaya/profile` gives the active profile as JSON.
 
 **Swaps in place.** An engine whose `close()` is safe loads and unloads in
 place, with no restart. The placement profile chooses the devices of each engine.
@@ -696,10 +696,11 @@ place, with no restart. The placement profile chooses the devices of each engine
 **Explicit loads.**
 
 - A request never starts a load. A request for a served model that is not `ready` gets a 503 `model_unavailable`, with
-  `model` and `status` (gogi).
+  `model` and `status` (11.1).
 - A client loads and unloads an engine in two ways: a profile `PUT` (above), and the load routes (3.3b).
 - The nagaya never loads or unloads an engine by itself after the start (3.3a, "Explicit layout").
-- The route `POST /v1/audio/speech` goes, because speech is a council served model (11.8a).
+- Speech is a served model under `/v1/nagaya/*` (11.8a) and is also exposed via the standard `POST /v1/audio/speech`
+  endpoint (11.1b).
 
 Reason: a load takes seconds, and it can unload another engine of the group. When requests start loads, the cards can
 churn between engines. The client knows its plan, so the client loads.
@@ -823,7 +824,7 @@ group, with the state `unloaded` (9.4, 11.1).
 
 **3.3b The load routes.**
 
-- `POST /nagaya/v1/engines/{name}/load` loads the engine of the profile with that name, by a swap (3.3a). The reply is a
+- `POST /v1/nagaya/engines/{name}/load` loads the engine of the profile with that name, by a swap (3.3a). The reply is a
   202 when the swap starts, and it names the engines that unload. A loaded or loading engine gives a 200.
 - The body of a load is empty, or `{"unload": [names]}` (3.3a, "Explicit layout"). A name of another device group, the
   engine itself, or a malformed body is a 400 `invalid_request` with the param `unload`. An unknown name is a 404 that
@@ -846,7 +847,7 @@ group, with the state `unloaded` (9.4, 11.1).
     panics (8.5), because a silent fallback after an unload would hide a corrupt state.
   - Reason: a load with an empty `unload` list can open the Qwen3.8 engine beside a resident engine. Then the
     open finds less memory than it needs with its floor, the process exits, and systemd starts it again.
-- `POST /nagaya/v1/engines/{name}/unload` unloads a loaded engine that is not pinned, resident or on demand. No other
+- `POST /v1/nagaya/engines/{name}/unload` unloads a loaded engine that is not pinned, resident or on demand. No other
   engine loads. An engine that is not loaded gives a 200.
 - An unknown name is a 404 `not_found` that names `name`. A pinned engine, or an engine without `close`, is a 409 that
   names `name`. A pinned engine leaves only by a profile `PUT`.
@@ -855,7 +856,7 @@ group, with the state `unloaded` (9.4, 11.1).
   plans it.
 - The body of a 202 is `{"engine", "unload", "load"}`: the name, then the engines that unload and load, in the order
   of the swap. The body of a 200 is `{"engine", "status"}`, with the state of the engine.
-- A 409 has the type `invalid_request` and the param `name`, because gogi has no type for a conflict. A stop gives a
+- A 409 has the type `invalid_request` and the param `name`, because the native API error table has no conflict type for engine loads (11.5). A stop gives a
   503 `unavailable`.
 - The status feed and the identity show each state: `loading`, `ready` and `unloaded` (9.4, 11.1). The status feed
   is not built yet (9.7), so only the identity and gossip show them today.
@@ -866,12 +867,12 @@ group, with the state `unloaded` (9.4, 11.1).
 runs on it while the other cards serve. Reason for each choice: it is the simplest one that
 keeps the rules of "Explicit layout" and adds no key to the profile.
 
-- `POST /nagaya/v1/devices/{id}/release` unloads each loaded engine whose device list names the device. No engine
+- `POST /v1/nagaya/devices/{id}/release` unloads each loaded engine whose device list names the device. No engine
   loads. An engine with stages on two devices unloads whole. The reply is a 202 with `{"device", "unload"}`: the id,
   then the engines that unload, in the order of the swap. A device with no loaded engine gives a 200.
 - A released device takes no load. A load of an engine that names it is a 409 that names the device, until a
   reclaim. The device keeps its budget and its thread, and it runs no work.
-- `POST /nagaya/v1/devices/{id}/reclaim` ends the release, and it loads each resident engine that names the device.
+- `POST /v1/nagaya/devices/{id}/reclaim` ends the release, and it loads each resident engine that names the device.
   The reply is a 202 with `{"device", "load"}`. A device that is not released gives a 200.
 - A reclaim whose load is refused leaves the device released. The next reclaim tries the load again.
 - A release refuses a device that holds a pinned engine, or an engine without `close`: a 409 that names the engine.
@@ -885,14 +886,14 @@ keeps the rules of "Explicit layout" and adds no key to the profile.
   `PUT` adds to the device is not held.
 - Not built: the query `host`, and a mark of the release in the gossip key `inventory`. The routes act on the node
   that gets the request. These routes get no forward. A client reads the HTTP address of each
-  node from `GET /nagaya/v1/cluster`, which gossip fills, and it calls the node that holds the device.
+  node from `GET /v1/nagaya/cluster`, which gossip fills, and it calls the node that holds the device.
 - A card test names its cards in `NAGAYA_TEST_CARDS` (`AGENTS.md`). It does not read the release.
 
 **The node of a load route.** Reason:
 an engine name is unique only in one profile (2.4), so two nodes can each have an engine `gemma`. A load must name one
 engine.
 
-- The query `host` names the node: `POST /nagaya/v1/engines/gemma/load?host=<name>`. A `host` that no live node
+- The query `host` names the node: `POST /v1/nagaya/engines/gemma/load?host=<name>`. A `host` that no live node
   has is a 404 `not_found` that names `host`.
 - Without `host`, the route takes the engine of the local profile. Without one there, it takes the one live peer that
   publishes `engine:<name>`.
@@ -1047,7 +1048,7 @@ the same). An image job runs one `embed` for its text encoders, one `step` for e
 the VAE decode (11.9). An embedding job runs one `embed` for each input (11.10).
 
 **5.3 Classes.** The classes are `interactive`, `batch` and `filler`. A client sends `interactive` or `batch` in
-council v2's `class` field (gogi). Only jobs that the nagaya or a profile starts, such as training and the audit, are
+the native API's `class` field (11.1). Only jobs that the nagaya or a profile starts, such as training and the audit, are
 `filler`. Between quanta, the scheduler always runs a
 ready quantum of a higher class first. A quantum is ready when its job has no quantum that runs, its inputs are
 present, and the ledger admitted its calls (4.3).
@@ -1066,7 +1067,7 @@ prefill take 300-390 ms, and 383-702 ms without it.
   present jobs in `interactive`, clamped to ±30 s. A job that leaves takes only its own balance (ds4-recipe
   `11-multi-session-serving.md` section 6).
 
-gogi settles the first key: "a higher priority runs first within its class" (gogi `docs/council-api.md`, "Classes").
+The API contract settles the first key: a higher priority runs first within its class (11.1, `nagaya-api`).
 Among equal priorities, the higher owed balance runs first, and then the earlier arrival.
 
 When an interactive pass has several segments, each segment gets an equal part of the pass time. The rounding
@@ -1131,10 +1132,10 @@ not choose a split of a reduction by the size of a pass, and it adds
 no floats with atomics. DeepInfer's batch-invariant mode keeps this
 rule: its gate GEMM never splits K, and its other splits have a fixed count.
 
-**5.8 Deadlines.** A job can have a deadline (council v2 `timeout_ms`). The scheduler checks it between quanta. A
+**5.8 Deadlines.** A job can have a deadline (`timeout_ms`). The scheduler checks it between quanta. A
 job at or after its deadline goes to the terminal state "expired", and its segments do not run again. On a status code,
 an expired job is a 504 `timeout`. On a stream that already sent its first event, the nagaya sends a terminal
-`error` event of type `timeout` (gogi).
+`error` event of type `timeout` (11.5).
 
 **5.9 Cancellation.** A client cancels one job. The scheduler drops the job's next segments, and the quantum that
 runs goes to its end. Cancellation is not failure: a cancelled job keeps its source snapshots. (ds4-recipe: the
@@ -1231,7 +1232,7 @@ They do not include the engine identity. The Qwen3.8 engine's id is a SHA-256 of
 - Each API, log, file and gossip value uses the whole printed form.
 - A display can show a short form. No input accepts one, and no input resolves a prefix.
 - A request that names a short form or a prefix is a 400 `invalid_request`. Its `param` is `id` for a path, or the
-  member of the body. The message quotes the id (gogi "Content ids"). A whole id that the server does not
+  member of the body. The message quotes the id (`nagaya-api`, content ids). A whole id that the server does not
   hold is a 404.
 
 Reason for the whole form: a person copies and pastes what they see. In a cluster that copies objects (6.15), a
@@ -1504,7 +1505,7 @@ GPU tests in `crates/nagaya-mk-qwen38-gfx1151/tests/hip.rs` measured it on gfx11
 
 Reason: these are the smallest rules that keep the text above true.
 
-**The job path.** The council jobs make and use the copies (`crates/nagaya/src/council/build.rs`):
+**The job path.** The service jobs make and use the copies (`crates/nagaya/src/service/build.rs`):
 
 - **A context is a slot.** The tracker of an engine keys each context by the slot of its job. A job tracks its slot
   from its start to its end. A rewind moves the rows back, so the job tracks the slot again from the new rows. The
@@ -1555,7 +1556,7 @@ the rule made each of its rows. These rules follow:
   under the tolerance of the served model. On an engine that declares `rows_exact` in its drafts (engine-abi
   "Drafts"), the logits of each row are the bits of the decode step at its position, not a tolerance. A job drafts on
   an engine with a feed rule only when the engine declares `rows_exact`: the tokens of a drafted reply then equal
-  those of plain decode (Decided 2026-12-01, with the drafts of stage d; `council/generations.rs`
+  those of plain decode (Decided 2026-12-01, with the drafts of stage d; `service/generations.rs`
   `drafting_for`).
 - **Branch blocks.** A branch block is a read. It feeds the tail of a case and each branch in one pass with
   per-token `meta` (`branch_block`, `gemma4.rs:1521-1554`). No row of it is kept, also the rows of the tail. No build
@@ -1581,7 +1582,7 @@ The goal is that the nagaya does not run again what it has run. These rules foll
   A drafted block is a decode quantum. On an engine that declares `rows_exact` in its drafts (engine-abi "Drafts"),
   each kept row of a block has the bits of a decode quantum of one token, so the recipe says the same of those rows
   (below, "The exception for drafts").
-- **The record names the head.** The context record of a reply (gogi "The reply in a record") keeps the id of its
+- **The record names the head.** The context record of a reply (6.17) keeps the id of its
   decoded head. A build of that context starts from the head on two conditions. The store holds the head, and
   the rendering of the context starts with its tokens. It makes no difference whether the request names the record
   as its `parent` or sends the context whole.
@@ -1626,7 +1627,7 @@ The goal is that the nagaya does not run again what it has run. These rules foll
   response counts the tokens of the head in `usage.kept`.
 - **The search.** A build reads the record of the prefix that ends at each `assistant` message, from the last one
   down. It reads at most 4 records. It reads the record id of that prefix with `snap: true` on its last message, as
-  gogi's `with_reply` writes it. The search stops at the first record that has a head note (6.17).
+  `nagaya-api`'s `with_reply` writes it. The search stops at the first record that has a head note (6.17).
 - **The check of a note.** The build computes the recipe of the note again from its own rendering. A recipe that
   differs is a miss, and so is a head that the store does not hold. After a miss, the build does what it does with
   no decoded head. A read, a decision and a speech job make the same search, because each starts with a build.
@@ -1640,17 +1641,17 @@ The goal is that the nagaya does not run again what it has run. These rules foll
 
 The code of these rules:
 
-- `GenerateThen::decoded_head` in `council/generations.rs` holds the head, and it writes the head note.
-- `Service::noted_head` in `council/mod.rs` makes the search. `council/records.rs` keeps the notes.
+- `GenerateThen::decoded_head` in `service/generations.rs` holds the head, and it writes the head note.
+- `Service::noted_head` in `service/mod.rs` makes the search. `service/records.rs` keeps the notes.
 - `JobBody::shared_pass` in `jobs.rs` tells a job that its decode row shared a pass.
-- `crates/nagaya/tests/council_feed.rs` has the tests, with the fake engine that has a feed rule.
-- `crates/nagaya/tests/http_conformance_feed.rs` runs gogi's suite on that engine, with its head checks.
+- `crates/nagaya/tests/service_feed.rs` has the tests, with the fake engine that has a feed rule.
+- `crates/nagaya/tests/http_conformance_feed.rs` runs `nagaya-api-conformance` on that engine, with its head checks.
 - `crates/nagaya/tests/xe_lfm3_head.rs` is the card gate of LFM3.
 
-**The job path.** The council jobs take passes of `block` for an engine with a feed rule (`council/mod.rs`, the
+**The job path.** The service jobs take passes of `block` for an engine with a feed rule (`service/mod.rs`, the
 `chunk` of a build). A build starts each span at a held boundary, at a decoded head or at 0. A decoded head is a seal.
 Thus no job continues a span today, and rule 7 has no code yet. The tests are in
-`crates/nagaya/tests/council_feed.rs`.
+`crates/nagaya/tests/service_feed.rs`.
 
 Drafts are a setting of the served model, not a bit setting of the engine. The plan of the prompt-lookup drafts: the
 nagaya's generation job makes them, and the first Gemma 4 engine makes them in the same way: keys of 4 and 3 tokens,
@@ -1666,14 +1667,14 @@ A seed promises the same tokens with drafts on and off. The job keeps a draft on
 plain draw gives at that position (11.2, purpose 0), so drafts never change the text of a sampled reply (decided
 2026-11-30, with the drafts of the GB10 Inkling 2 engine).
 
-**6.15 Objects.** Council requests can carry images, audio, video and MIDI. gogi's contract holds the text of the
-API: "Objects and keeps", "Outputs" and "Contexts". This section is how the nagaya implements it.
+**6.15 Objects.** Model requests can carry images, audio, video and MIDI. `nagaya-api` holds the types and rules for
+objects, keeps and outputs (11.1). This section is how the nagaya implements it.
 
 - **Object.** An object is bytes and a media type, named by its content id (6.2). The id is the BLAKE3 hash of the
   bytes, with no canonical form. A message, a reply or a case names an object by `{"id", "mime"}`.
-- **The routes.** `PUT /council/v2/objects/{id}` sends the bytes. The server hashes them as they arrive. A
+- **The routes.** `PUT /v1/nagaya/objects/{id}` sends the bytes. The server hashes them as they arrive. A
   mismatch is a 400 that names both ids, and the server keeps nothing. A put of a held object takes no new disk space.
-  The server still reads and hashes its body, so a client sends `HEAD` first to skip the transfer (gogi).
+  The server still reads and hashes its body, so a client sends `HEAD` first to skip the transfer (11.1).
   `GET` and `HEAD` on the same path read the object, and `GET` accepts `Range`.
 - **Two classes.** An object is `cached` or `kept`. A cached object is evicted as an entry with no pin is (6.9).
   A kept object has a keep: a lease with an owner and an expiry, as a pin has (6.10). The store never evicts an
@@ -1681,7 +1682,7 @@ API: "Objects and keeps", "Outputs" and "Contexts". This section is how the naga
 - **The term of a keep.** A keep lasts at most 30 days, and a client renews it. Reason: the one-day maximum of a
   pin (6.10) is for model state that the server can build again. A client cannot always make an object again.
 - **A miss.** A request that names an object that the cluster does not hold is a 404 `not_found`. Its `param` names
-  the part, and the message quotes the id (gogi). The client sends the object again. Thus the rule of the contract
+  the part, and the message quotes the id (11.1). The client sends the object again. Thus the rule of the contract
   stays: an eviction costs a send, never a wrong answer.
 - **Home machines.** Each kept object has two home machines, by rendezvous hash of its id over the machines in gossip
   that hold a store (2.3). A machine that receives a kept object tells its homes, and each home pulls a copy.
@@ -1728,9 +1729,9 @@ pending ids, and the copies.
   through the coordinator. After the seal, the 308 of the target names the content id. Its `Location` is a path with
   no host (`crates/nagaya/src/http/objects.rs:283`), so the client comes back to the coordinator. A `GET` of that id
   follows the rule again.
-- **A put.** `PUT /council/v2/objects/{id}` holds the object on the coordinator only.
+- **A put.** `PUT /v1/nagaya/objects/{id}` holds the object on the coordinator only.
 - **The objects of a forward.** Before a forward, the coordinator collects the ids that the body names. They are the
-  object parts of each message and of each embedding input, and each entry of `case_media` (gogi "Contexts").
+  object parts of each message and of each embedding input, and each entry of `case_media` (`nagaya-api`, contexts).
 - For each id, the coordinator sends a `HEAD` to the target. On a 404, it reads the object, locally or by the rule
   above, and puts it to the target. The puts end before the forward starts.
 - An object that no node holds does not stop the forward. The target's 404 names the part. A put that the target
@@ -1797,21 +1798,20 @@ One choice is left for later. It is a design, and nothing builds it now.
 - The keys and values of the conditioning rows in the 32 blocks take 512 KiB for each row. They depend on the
   transformer and its LoRA. A later rule can keep them as entries too, so that a hit skips all of `image_begin`.
 
-**6.17 Context records.** gogi "Context
-records" says what a record is, and it leaves the choices below to the server. Reason: each choice is the simplest
-one that keeps the contract. Each follows a rule that specs or pins have now.
+**6.17 Context records.** Context records are defined in `nagaya-api` (11.13). The choices below are the simplest ones
+that keep the contract. Each follows a rule that specs or pins have now.
 
 - **A record is a server file.** It is the file `contexts/<context id>.json` in the store directory, beside `specs/`
-  and `pins.json`. The file holds the record text of gogi's `record_text`, and nothing else.
+  and `pins.json`. The file holds the record text of `nagaya-api`'s `record_text`, and nothing else.
 - **A record is not an entry.** The index of 6.4 does not list it, and it has no recipe, no tier and no chain. It
   takes no bytes of a budget of 4.1a, and eviction (6.9) never reads it. Reason: a record is text of the client, not
-  model state (gogi "Context records").
+  model state (11.13).
 - **One book for the server.** The server opens the records once, with the specs and the pin book (11.7, "Several
   text models in one process"). Each text service has a handle to the same book. A record names no served model.
 - **A node with no home holds no record.** A node that serves no text model has no specs and no pins (11.1a), and it
-  has no records. A `parent` on it is the 404 of gogi, and its generations name no record.
+  has no records. A `parent` on it is a 404, and its generations name no record.
 - **The limit is a count.** `limits.context_records` is 10,000, a constant in the code. Identity names it when the
-  node has a home. Reason: gogi's limit is a count, and the fake holds 10,000.
+  node has a home. Reason: the limit is a count, and `nagaya-api-fake` holds 10,000.
 - **No byte limit.** The body limit of 16 MiB (11.7) bounds what one request adds. A context past `context_tokens`
   fails its checks, so it holds no record. A byte limit can follow if the files grow too large.
 - **Past the limit.** After each hold, the book drops records until it has 10,000. It drops the least recently named
@@ -1831,7 +1831,7 @@ one that keeps the contract. Each follows a rule that specs or pins have now.
   10.3 writes nothing for records.
 - **A check at each read.** The book checks a record when a request reads it, as the store checks an entry (6.11).
   The context id of the file's text must be its name. A file that fails is removed, the log has a warning, and the
-  read is a miss. Reason: gogi lets a server drop a record at any time. A change of gogi's record text makes each
+  read is a miss. Reason: a server may drop a record at any time. A change of `record_text` makes each
   old file such a file, and a miss costs the client one whole context.
 - **The head note.** The record of a reply
   can have a head note: the file `context-heads/<context id>.json` in the store directory. The note holds the
@@ -1906,7 +1906,7 @@ or a batch of decode rows: several segments of one token each.
 - The deadline is in the watch of the thread of the pass. In a group of more than one device, that is the device
   thread of the engine (3.2).
 
-**The route `busy`.** `GET /nagaya/v1/devices/{id}/busy` shows the long pass that runs on a device. Reason: a long
+**The route `busy`.** `GET /v1/nagaya/devices/{id}/busy` shows the long pass that runs on a device. Reason: a long
 pass holds the device for minutes, and another client must see why. The route reads only, and it waits for no group.
 
 - The reply is a 200 with `{"device", "long_pass"}`. `long_pass` is `null` when no long pass runs on the device.
@@ -2266,7 +2266,7 @@ Built. `GroupJobs` and the jobs of a staged group take the names of the engines 
 span names the engine of its job. `ObservedScheduler::set_job_engine` gives that name to the quanta of the job. The
 heartbeat of a group carries no attribute `engine` today. Thus no signal uses the joined name now.
 
-The route template is axum's, such as `/council/v2/pins/{owner}`. A request that matches no route has the span
+The route template is axum's, such as `/v1/nagaya/pins/{owner}`. A request that matches no route has the span
 `<METHOD>` alone, and the `http.route` value `unmatched`. The span has the attributes `http.request.method`,
 `http.route`, `http.response.status_code` and `request_id`. A status of 500 or more marks the span as an error. The span
 name has no `nagaya.` prefix, so it has the default rate of 9.3.
@@ -2435,7 +2435,7 @@ a filter by engine or kind when it connects.
 Not built. The HTTP server exists (11.7), and it has no status route. `ObservedScheduler` sees every quantum, and
 the job path uses it now (9.2), so it can feed the bus.
 
-**9.7a The events.** The route is `GET /nagaya/v1/status` (11.4a). The feed is `text/event-stream`. Each event has an
+**9.7a The events.** The route is `GET /v1/nagaya/status` (11.4a). The feed is `text/event-stream`. Each event has an
 `event:` line and a `data:` line of one JSON object. Not built yet.
 
 | Event | When | `data` |
@@ -2562,7 +2562,7 @@ Reason: if the server listens after `READY=1`, a client that connects when `syst
 connection.
 
 A request during the start gets `unavailable`, not `model_unavailable`. Reason: `model_unavailable` names the model
-and its status, and the identity is known only after the engines open. gogi lists `unavailable` for a server that
+and its status, and the identity is known only after the engines open. `unavailable` is reserved for a server that
 starts or stops. A client tries again later.
 
 While the engines open, the process tells systemd that the start goes on. Every 5 s (the heartbeat interval), it
@@ -2716,20 +2716,21 @@ Nothing in the process needs an `atexit` handler.
 
 ## 11. Client API
 
-**11.1 Council and coordinator routing.** The nagaya serves council v2 for all engines in the cluster. It does not
-serve v1, because no client speaks v1. The contract is gogi (ontology, "The other projects"): the text
-`docs/council-api.md`, the types in `gogi-proto`, and the suite in `gogi-conformance`.
-
-gogi is normative. This spec says how the nagaya serves the API, and it never restates the API. When this
-spec and gogi differ about the API, gogi is the rule, and this spec is corrected.
+**11.1 Native API (`/v1/nagaya/*`) and coordinator routing.** The nagaya serves two HTTP APIs in one process:
+the native `/v1/nagaya/*` API (this section) and the standard OpenAI-compatible `/v1/*` API (11.1b). Decided
+2026-12-23: the API contract is self-contained and normative in-tree across `docs/spec.md`, `crates/nagaya-api`, and
+`crates/nagaya-api-conformance`. There is no external contract repository, no `/council/v2/*` prefix, and no
+`/nagaya/v1/*` prefix.
 
 **Text only.** Each served model of the nagaya reads and writes text only, until a family renders an object. Its
 identity declares no `media`. The server declares `objects` when its profile names an `objects` budget (6.15,
 `crates/nagaya/src/http/mod.rs:306`). The routes refuse an object part, `case_media` and `output` with a 400 that names
-the member (gogi "Contexts", "Outputs"). A content of text parts is the context of their string.
+the member (`nagaya-api` contexts and outputs). A content of text parts is the context of their string.
 
-**The text stays in gogi.** gogi keeps the text, the types, the suite and the toy family. This spec keeps only how the
-nagaya implements the API.
+**In-tree contract crates.** `crates/nagaya-api` holds the wire types and shared checks,
+`crates/nagaya-api-conformance` holds the conformance suite, `crates/nagaya-api-fake` holds the fake reference server,
+and `crates/nagaya-toy` holds the toy family used in tests. This spec defines the normative rules and how the nagaya
+implements them.
 
 Any machine can receive any request and act as its coordinator (Cassandra style). Clients prefer a coordinator with
 separate host memory (the B70 machine or a CPU rig). Thus a machine with unified memory saves its bandwidth (3.2). The
@@ -2745,9 +2746,9 @@ split across nodes.
 Routing to the machine that holds the deepest chain is deferred. Reason: a typical fleet is heterogeneous, and its
 clients want sticky sessions with each model and machine (after DeepSeek's DeepInfer).
 
-The API has contexts, specs, decisions, snapshots, pins, reads, and generations with riding decisions. In council v2
-responses, a snapshot `id` is its BLAKE3 content id (`blake3:<hex>`), and the store looks up prefixes by recipe
-(6.6). gogi sets these request rules:
+The native API has contexts, specs, decisions, snapshots, pins, reads, and generations with riding decisions. In
+`/v1/nagaya/*` responses, a snapshot `id` is its BLAKE3 content id (`blake3:<hex>`), and the store looks up prefixes by
+recipe (6.6). The request rules are:
 
 - Each request names a served model (ontology) in `model`. A request without it is a 400.
 - `identity.models` lists every served model in the cluster, with its status from gossip (2.3).
@@ -2758,21 +2759,20 @@ responses, a snapshot `id` is its BLAKE3 content id (`blake3:<hex>`), and the st
 
 **Capabilities.** Each served model declares `reads`, `generate`, `dry_run` and `leave_one_out`. The server declares
 `pins` and `classes`. Each text model also declares `continuation` (11.3c). `describe`, `think`, `ride` and `tiers`
-are not built. A request that needs one of them is a 400 that names it (gogi "Errors").
+are not built. A request that needs one of them is a 400 that names it (11.5).
 
-**Thinking is required.** Each context names `thinking`, `true` or `false`, and the nagaya has no default (gogi
-"Contexts"). A text model declares `thinking` when its family thinks (`Family::thinks`). Then its contexts take
-`thinking: true`. A context with `thinking: true` for another served model is a 400 that names `thinking`, or
-`contexts[i].thinking` in a decision or a raw read. The route checks it before the job, also for an image or a
-speech model.
+**Thinking is required.** Each context names `thinking`, `true` or `false`, and the nagaya has no default. A text
+model declares `thinking` when its family thinks (`Family::thinks`). Then its contexts take `thinking: true`. A
+context with `thinking: true` for another served model is a 400 that names `thinking`, or `contexts[i].thinking` in a
+decision or a raw read. The route checks it before the job, also for an image or a speech model.
 
-Pooling and the decision numbers come from `gogi_proto::math`, which all engines share. The council
+Pooling and the decision numbers come from `nagaya_api::math`, which all engines share. The native API
 `identity.engine` covers two things: the engine identity, and the nagaya code that turns logits into decisions.
 (The Qwen3.8 engine puts the SHA-256 of `libqwen38engine.a` in `build`, as `engine_build_sha256`. The digest does
 not cover it.)
 
 **A text engine on demand.** Reason: an engine on demand, such as the Qwen3.8 engine (`docs/deploy.md`), does not
-open at the start. Without these rules it is no served model, and gogi finds no ready model.
+open at the start. Without these rules it is no served model, and clients find no ready model.
 
 - A factory can describe an engine: the identity and the limits that its open will report, with no GPU and no load
   (`Factory::describe`). The Qwen3.8 engine describes itself from its shards, its build and its knobs.
@@ -2803,11 +2803,11 @@ example, a node that holds the tokenizer tokenizes the text.
   it is.
 - A job split across nodes comes later.
 - A `GET` of an object that this node lacks asks each live peer (6.15, "A read on a miss").
-- `GET /nagaya/v1/cluster` gives the gossip view (11.4a).
+- `GET /v1/nagaya/cluster` gives the gossip view (11.4a).
 
 **The identity of the cluster.**
-Reason: gogi lists every served model of "the server", and through any node the cluster is one server. Each node must
-give the same list.
+Reason: identity lists every served model of "the server", and through any node the cluster is one server. Each node
+must give the same list.
 
 - `identity.models` holds the served models of this node and of each live peer, in byte order of `model`.
 - Each field of a peer's model comes from its `served` entry in gossip (2.3). The status comes from the state of its
@@ -2815,7 +2815,7 @@ give the same list.
 - A model whose node leaves the live set stays in the list, with the status `unloaded`. The coordinator keeps the
   last entry that it saw since its start.
 - Reason: a request for that model then gets the 503 `model_unavailable` of a model that comes back. It does not get
-  the 400 of a name that the server never serves (gogi "Served models"). The other choice was to drop the model.
+  the 400 of a name that the server never serves. The other choice was to drop the model.
 - A coordinator that starts while a peer is down does not list the models of that peer.
 - A served model that loses its name to another node (2.3) is not in the list.
 - The server `limits`, `capabilities` and `extensions` are those of the coordinator (11.1, 11.4f), with one change.
@@ -2823,7 +2823,7 @@ give the same list.
   nodes.
 - Reason: objects and specs go to the store of the node that takes the put (6.15, 11.1a). Thus their limits are its
   own. Pins go to each node (11.1a, "The routes with no model"), so their limit must fit each node.
-- `extensions` holds `/nagaya/v1` when `identity.models` is not empty, because the text routes then forward
+- `extensions` holds `["/v1", "/v1/nagaya"]` when `identity.models` is not empty or the node serves a beats service
   (11.4f).
 
 **The cluster call.** Each call from a node to its peers goes through one layer of the code, in two forms:
@@ -2854,10 +2854,14 @@ it sends, or how a forward fails.
   model_unavailable` rather than `400`.
 - **Not ready.** The coordinator reads the status of the model from gossip first. A model that is not `ready` gets
   the 503 `model_unavailable` at once, as a local model does (3.3).
-- **The job routes.** These routes carry `model`, and they forward: `POST /council/v2/contexts`, `decisions`,
-  `reads`, `generations` and `embeddings`.
-- **The text routes.** `render`, `tokenize` and `detokenize` run locally when a local family has the tokenizer hash
-  and the template of the model in gossip. Otherwise they forward as a job route does. 11.4b still applies.
+- **The job routes (`JOB_ROUTES`).** These routes carry `model`, and they forward:
+  `/v1/nagaya/{contexts,decisions,reads,generations,embeddings,analysis/summarize}` and
+  `/v1/{chat/completions,embeddings,images/generations,images/edits,audio/speech}` (all `POST`). For
+  `POST /v1/images/edits` with `multipart/form-data`, the forward layer extracts the `model` field from the part with
+  `name="model"`.
+- **The text routes (`TEXT_ROUTES`).** `POST /v1/nagaya/{render,tokenize,detokenize}` run locally when a local family
+  has the tokenizer hash and the template of the model in gossip. Otherwise they forward as a job route does. 11.4b
+  still applies.
 - **The same bytes.** A forward sends the method, the path, the query and the body bytes as they came. It sends the
   headers `content-type`, `accept` and `tracestate`, a new `traceparent` (9.2), and the two headers below.
 - **The response.** The coordinator sends the status, the headers and the body of the target as they come. It does
@@ -2872,7 +2876,7 @@ it sends, or how a forward fails.
   status `unloaded`. The message names the node.
 - A target that leaves the live set ends each forward to it. Before the status, the response is the same 503. In a
   stream, it is an `error` event with that body. Otherwise the connection closes.
-- Reason for `model_unavailable`: gogi keeps `unavailable` for a server that starts or stops (gogi "Errors"). Here the
+- Reason for `model_unavailable`: `unavailable` is reserved for a server that starts or stops (11.5). Here the
   coordinator runs, and one model is not reachable.
 - **No other timeout.** A forward has no read timeout. The target keeps its own deadlines, such as `timeout_ms` (5.8).
   Reason: an image of 40 steps takes 176 s on the Strix Halo machine.
@@ -2892,32 +2896,32 @@ it sends, or how a forward fails.
 - **Framing headers.** The response keeps each header of the target, except `transfer-encoding`, `connection` and
   `keep-alive`. They describe one connection, and the coordinator frames its own.
 - **The request id.** A target takes `nagaya-request-id` only from a request that also carries `nagaya-forwarded`, and
-  only a valid id (gogi "Request ids and tracing"). Other requests get a new id.
+  only a valid id (`nagaya-api`, request ids and tracing). Other requests get a new id.
 - **A bad value of a peer.** A peer value in gossip that does not read is logged once as an error. Its models are left
   out of the identity, and the node runs on. Reason: the value of one peer must not stop another node (2.3, "Trust").
 - **The local family.** A local family has a model of a peer when a local served model has the same `tokenizer_hash`
   and `template` in its identity entry. The response of a text route then names the `model` of the request.
 
 **The routes with no model.** Reason:
-gogi says that snapshots, pins and specs belong to the server, and here the server is the cluster. A client must get the
+snapshots, pins and specs belong to the server, and here the server is the cluster. A client must get the
 same answer from each node.
 
-- **Reads by id.** `GET /council/v2/snapshots/{id}` and `GET /council/v2/specs/{spec_id}` read the local store first.
+- **Reads by id.** `GET /v1/nagaya/snapshots/{id}` and `GET /v1/nagaya/specs/{spec_id}` read the local store first.
   On a miss, they make a broadcast read of the cluster call (11.1a), as objects do (6.15). A 404 comes only when no
   node holds the id.
-- **Specs.** `POST /council/v2/specs` holds the spec on the coordinator only. `GET /council/v2/specs` lists the local
+- **Specs.** `POST /v1/nagaya/specs` holds the spec on the coordinator only. `GET /v1/nagaya/specs` lists the local
   specs only.
 - A forwarded decision takes its spec to the target first. The coordinator posts the spec that it holds, and the
   target gives the same id. A spec that the coordinator lacks does not stop the forward: the target's 404 names it.
-- `DELETE /council/v2/specs/{spec_id}` goes to each live node. It is a 204 when any node held the spec, and a 404 when
+- `DELETE /v1/nagaya/specs/{spec_id}` goes to each live node. It is a 204 when any node held the spec, and a 404 when
   no node did.
-- **Pins.** `PUT`, `GET` and `DELETE /council/v2/pins/{owner}` go to each live node that declares `pins`. Each node
+- **Pins.** `PUT`, `GET` and `DELETE /v1/nagaya/pins/{owner}` go to each live node that declares `pins`. Each node
   pins the snapshots that it holds.
 - A snapshot is `held` when any node holds it. A `GET` joins the sets of the nodes, and `expires_in_s` is the
   smallest. An owner that no node knows is a 404.
-- A 413 from a node is the response, and the sets of the other nodes stay as the `PUT` made them. Known limit: gogi
-  says that a `PUT` past the limit pins nothing. The client sends a smaller set, which replaces the set on each node.
-- **Keeps.** `/council/v2/keeps/{owner}` follows the rules of pins, over the live nodes that declare `objects`
+- A 413 from a node is the response, and the sets of the other nodes stay as the `PUT` made them. Known limit: a
+  `PUT` past the limit is defined to pin nothing. The client sends a smaller set, which replaces the set on each node.
+- **Keeps.** `/v1/nagaya/keeps/{owner}` follows the rules of pins, over the live nodes that declare `objects`
   (6.15).
 - **The calls to peers.** Each call to a peer carries `nagaya-forwarded` (above), so a peer answers from its own store
   and asks no other node. A peer that does not answer in 2 s is left out, and the log names it.
@@ -2951,12 +2955,12 @@ node (6.17).
 - **Records belong to a node.** Each node holds the records of the contexts that it reads. Gossip carries no record
   and no record id.
 - **A forward sends `parent` as it came.** The coordinator does not make the context whole. The target makes it whole
-  from its own records. A target that does not hold the parent gives gogi's 404, and the client sends the whole
+  from its own records. A target that does not hold the parent gives a 404, and the client sends the whole
   context. Reason: the response of a forwarded build or generation names a record of the target.
 - **The objects of a forward.** The coordinator takes to the target the objects that the body names (6.15). It does
   not read the parent, so it takes no object of the parent. The target got those objects when it first read the
   parent. If it evicted one, its 404 names the message of the parent, as for any object.
-- **The read by id.** `GET /council/v2/contexts/{id}` reads the local records first. On a miss, it makes a broadcast
+- **The read by id.** `GET /v1/nagaya/contexts/{id}` reads the local records first. On a miss, it makes a broadcast
   read to the live nodes that declare `pins`, as a spec read does. A 404 comes only when no node holds the id.
 - **Pins.** A `PUT` of pins carries `contexts` to each live node that declares `pins`, and each node pins the records
   that it holds. The join gives `contexts` the rules of `snapshots`: a record is `held` when any node holds it, and a
@@ -2968,8 +2972,41 @@ node (6.17).
 
 **Trust.** The cluster trusts the
 tailnet. Each node binds its HTTP and gossip addresses on the tailnet (2.1, 11.6). It trusts the gossip of each peer and
-each request with `nagaya-forwarded`, and it checks no credential in v0. gogi has no authentication either (gogi "Served
-models").
+each request with `nagaya-forwarded`, and it checks no credential in v0. There is no built-in authentication on the
+native or OpenAI-compatible APIs.
+
+**11.1b Standard OpenAI-compatible API (`/v1/*`).** Decided 2026-12-23: standard OpenAI-compatible endpoints live
+under `/v1/*` alongside `/v1/nagaya/*` and adapt directly onto the same cluster identity, object store, scheduler, and
+service execution paths. All five `POST /v1/*` routes belong to `JOB_ROUTES` (11.1a) and forward to the peer holding
+the target model.
+
+- **`GET /v1/models` and `GET /v1/models/{model}`.** List or fetch served models across the cluster, including primary
+  model names and active aliases from cluster identity (2.3, 11.1a). An unknown model name returns `404 not_found`.
+- **`POST /v1/chat/completions`.** Maps OpenAI chat completion requests onto text generation:
+  - `developer` role maps to `Role::System`.
+  - `reasoning_effort`: `"none"` maps to `thinking: false`; `"low"`, `"medium"`, and `"high"` map to `thinking: true`.
+    A thinking effort on a non-thinking model returns `400 invalid_request`.
+  - Tool calls map between OpenAI JSON-string `arguments` and native structured JSON objects.
+  - `stop` accepts up to 4 non-empty strings and truncates `Phase::Content` output at the earliest match.
+  - `n > 1` runs non-streaming fan-out and returns `n` choices.
+  - Streaming sends unnamed SSE `data:` chunks, includes a final usage chunk when `stream_options.include_usage` is
+    `true`, and terminates with `data: [DONE]`.
+  - Inline `data:` URIs and `blake3:` references in `image_url` and `input_audio` parts are interned into the
+    `ObjectStore` (6.15) before dispatch.
+  - Fail-fast `400 invalid_request` on `logit_bias`, non-zero `frequency_penalty` or `presence_penalty`,
+    `logprobs: true`, `top_logprobs`, external `http(s)://` image URLs, forced function selector objects, and unknown
+    request fields.
+- **`POST /v1/embeddings`.** Accepts a single string or a list of strings in `input`. Defaults `task` to `"document"`
+  (or the model's first offered task if `"document"` is absent). Supports optional `dimensions` and
+  `encoding_format: "float" | "base64"` (little-endian `f32`). Empty inputs and token-ID arrays return
+  `400 invalid_request`.
+- **`POST /v1/images/generations` and `POST /v1/images/edits`.** Accepts JSON on both routes and `multipart/form-data`
+  on `/v1/images/edits` (the forward layer extracts `model` from the multipart field `name="model"`). `size` defaults
+  to `"1024x1024"`, `n` is `1..=4`, and `response_format` is `"b64_json"` or `"url"` (returning
+  `/v1/nagaya/objects/blake3:...`).
+- **`POST /v1/audio/speech`.** Supports standalone speech models (11.8a) and speech-out text models (11.11). Accepts
+  `response_format: "wav" | "pcm"` and `speed` absent or `1.0`. Any other `response_format` or `speed` returns
+  `400 invalid_request`.
 
 **11.2 Generation.** The nagaya runs one sampler for all engines. It applies top_k, top_p, min_p, then temperature.
 The draw is seeded, and the response reports the seed. Each engine has its own defaults. All engines share the SSE
@@ -3013,7 +3050,7 @@ special tokens in client text, and parsers for tool calls and thinking. The naga
 text. They take tokens, rows, or both (D2).
 
 Thus one renderer serves every engine of a family, on any vendor's card.
-The rendering rules in gogi, such as where a boundary exists and where thinking renders, get one implementation and
+The rendering rules of the native API, such as where a boundary exists and where thinking renders, get one implementation and
 one set of conformance tests. The first Qwen3.8 engine's C ABI does not need a tokenizer.
 
 **The Qwen3.8 library.** The library follows these rules.
@@ -3079,18 +3116,18 @@ one set of conformance tests. The first Qwen3.8 engine's C ABI does not need a t
   a call, because the model tried one. The caller says whether a cut came from `max_tokens` or from a full context. The
   parser makes no call ids: the server names each call.
 - **The pieces of a stream.** The first Qwen3.8 engine's `piece` is the text of the token. It holds `</think>` in the
-  reasoning pieces, and the letters of a marker that arrive in separate tokens. Thus gogi's rule for pieces fails on the
+  reasoning pieces, and the letters of a marker that arrive in separate tokens. Thus the piece rule fails on the
   first Qwen3.8 engine's pieces in 64 of 211 cases of the fixture. The rule says that joined pieces equal the part, up
   to `strip()`.
 
   The parser also gives the text that the first Qwen3.8 engine's tracker released for each token (`released`). That text
   keeps the rule in every case, with the end of thinking left out. The reply parser of the family library writes the
   pieces of a step from `released`.
-- One token can release text in two phases, but a gogi `token` event has one phase. This is rare, because each
+- One token can release text in two phases, but a `token` event has one phase. This is rare, because each
   Qwen3.8 marker is one token. 11.3a has the rule for the step of such a token.
 
 **The Gemma 4 library.** The crate `nagaya-family-gemma4` holds the Gemma 4 family. It ports the text code of the first
-Gemma 4 engine, which served council v2.
+Gemma 4 engine, which served the native model API.
 
 - **Tokenizer.** The library reads the `tokenizer.json` of the checkpoint with the `tokenizers` crate, as the first
   Gemma 4 engine did. The tokenizer hash is of that file (12.3).
@@ -3130,10 +3167,10 @@ rules above leave a choice open:
 - **Boundaries.** A marked message is a boundary when the tokens of its rendering begin the tokens of the whole, as
   in the Qwen3.8 library. Two boundaries with the same token count keep the first.
 - **Reads.** A plain read and a queue read keep the text of the first Gemma 4 engine and its tokenization piece by
-  piece. A read hashes the whole text that it was conditioned on (gogi), as the Qwen3.8 library does. The first Gemma 4
+  piece. A read hashes the whole text that it was conditioned on, as the Qwen3.8 library does. The first Gemma 4
   engine hashes the id of the head.
 - **Detokenize.** Every family library refuses tokens whose bytes end inside a character. The error names `tokens`
-  (11.4d). No library puts U+FFFD in their place (`crates/nagaya-family-gemma4/src/council/mod.rs`,
+  (11.4d). No library puts U+FFFD in their place (`crates/nagaya-family-gemma4/src/model/mod.rs`,
   `decode_whole`). A piece of one token is not a detokenize, so `pieces` keeps U+FFFD (`Family::pieces`).
 - **Host tests** read the checkpoint directory from `GEMMA4_MODEL_DIR`, with no default path. With the variable unset,
   a test skips. With `NAGAYA_REQUIRE_MODELS=1`, it fails.
@@ -3179,12 +3216,12 @@ needs no change in `serving.rs`.
 nagaya renders them with the rules of the first Gemma 4 engine, ported to each family.
 The family library holds the port, because the tokens belong to the family.
 
-A served model's `template` in council identity has two parts: `nagaya-council:<hash>+<family>-chat:<hash>`.
+A served model's `template` in identity has two parts: `nagaya:<hash>+<family>-chat:<hash>`.
 
 - The first hash is over the tokens of a fixed set of test renders. The family library keeps the set: specs, cases
   and contexts. Thus the id changes only when the rendered tokens change.
 - An edit to a comment or a change in the code structure keeps the id. Thus it keeps the thresholds that clients
-  fitted (gogi rule 6).
+  fitted (11.1).
 - The id has no hand version number. The hash does that work.
 - The second hash is the digest of the chat template text (12.1).
 - Each hash is the first 16 hex digits of a SHA-256.
@@ -3193,7 +3230,7 @@ A served model's `template` in council identity has two parts: `nagaya-council:<
 **Open:** the first hash covers the tokens of the test renders and nothing else. A change in how the family parses a
 reply does not change the id.
 
-**The Qwen3.8 rendering.** These rules fill the choices that the spec and gogi leave open for Qwen3.8.
+**The Qwen3.8 rendering.** These rules fill the choices that the spec leaves open for Qwen3.8.
 
 - Every render uses the reasoning effort `medium`, as the Qwen3.8 engine's council does. The template then writes no
   effort line.
@@ -3208,7 +3245,7 @@ reply does not change the id.
 - A plain read tokenizes the template text and the client text in one pass, as the Qwen3.8 engine renders a chat. The
   first Gemma 4 engine tokenizes the pieces one by one, and the two ways can differ at a join. The library checks that
   the tokens of the context begin the tokens of the read. It also checks that each step begins with the tokens before
-  it. A failed check is an internal error (`council/read.rs`).
+  it. A failed check is an internal error (`service/reads.rs`).
 - A queue read writes the call in Qwen3.8's form, with the parameter `answers` as one JSON object. It reads a bare
   letter after the opening quote of the value.
 - A queue read asks the questions in the order of the properties of `answers` in the queue tool's schema. Qwen3.8's
@@ -3221,15 +3258,15 @@ reply does not change the id.
   schema or a call equal to the float that was sent. A build of one crate alone may lack both.
 - The template has no form for a failed result. The library writes `Error: ` before the content of a tool message with
   `is_error`.
-- A system message after a message of another role renders as a system turn, in its place. gogi allows it
-  (`docs/council-api.md`: "A system message may come later"), and `gogi-conformance` sends one. The template refuses
+- A system message after a message of another role renders as a system turn, in its place. The native API allows it
+  (`nagaya-api`), and `nagaya-api-conformance` sends one. The template refuses
   such a message, so the library gives it a user message with stand-in text. Then the library swaps that user turn
   for a system turn with the trimmed content. The template merges the system messages at the start into one turn.
 - A marked message is a boundary when the tokens of the rendering up to it begin the whole rendering. A tool message
   inside a run of tool messages is not a boundary, because the template puts one user turn around the run. A later
   system message ends the run.
 - The template keeps the reasoning of every assistant message. No marked message loses its boundary for that reason.
-- `rendered_hash` is the content id of the text that the read was conditioned on (gogi's words). The first Gemma 4
+- `rendered_hash` is the content id of the text that the read was conditioned on. The first Gemma 4
   engine hashes the head's snapshot id. A plain read hashes the text through `Answer to question`, which all its
   questions share. A queue read hashes its whole text at the end: the call through the last letter that the read chose,
   and its closing quote.
@@ -3240,10 +3277,10 @@ reply does not change the id.
   - The end of the thinking is not part of the reasoning.
   - A call that parses but holds an integer of more than 64 bits becomes a malformed call. Its text stays as written.
 
-**11.3b The toy family.** The fake engine has no real tokenizer. For tests, it serves the toy family of gogi's
-`gogi-toy` crate. Its tokens are the 256 byte values and 14 template markers, and its template is the template of
-`gogi-fake`. The family library `nagaya-family-toy` puts the nagaya's family interface on `gogi-toy`, and the fake
-engine gives logits over the toy vocabulary. Thus `gogi-conformance` runs against the process with the fake engine, and
+**11.3b The toy family.** The fake engine has no real tokenizer. For tests, it serves the toy family of the
+`nagaya-toy` crate. Its tokens are the 256 byte values and 14 template markers, and its template is the template of
+`nagaya-api-fake`. The family library `nagaya-family-toy` puts the nagaya's family interface on `nagaya-toy`, and the fake
+engine gives logits over the toy vocabulary. Thus `nagaya-api-conformance` runs against the process with the fake engine, and
 needs no GPU and no GGUF.
 
 **11.3c The job path of a build.** A build renders a context, finds the longest held prefix, restores it, feeds the
@@ -3269,9 +3306,9 @@ rest, and holds a snapshot at each boundary. These notes fix the choices that th
   pin of it is a 404 or `held: false`. The id does not show that it is a recipe: a client tells that from
   `dry_run: true`.
 
-  Reason: gogi types `head` as required, and gogi is the contract. gogi allows only `blake3:` and 64 digits as a
+  Reason: `nagaya-api` types `head` as required. It allows only `blake3:` and 64 digits as a
   snapshot id (6.2). A recipe is a whole BLAKE3 hash already (6.2).
-- **The pin owner.** gogi names an owner with text, and the store names it with a `u64`. The service keeps the text and
+- **The pin owner.** The API names an owner with text, and the store names it with a `u64`. The service keeps the text and
   gives the store the first 8 bytes of the BLAKE3 hash of the text. A restart keeps the text in `pins.json` in the store
   directory. Entries that builds put have the owner 1.
 
@@ -3285,14 +3322,14 @@ rest, and holds a snapshot at each boundary. These notes fix the choices that th
   question of that kind writes the copy back into the slot first. A raw read does the same for each suffix after
   the first.
 - The usage of a read counts the tokens that it fed: the shared prefix once, and no letter after the last question.
-  gogi-fake counts the prefix once for each question, and the last letter of a queue read. Both keep
+  `nagaya-api-fake` counts the prefix once for each question, and the last letter of a queue read. Both keep
   `kept + fed = prompt`.
 - The reads of a decision run one after another, in request order. The service checks `timeout_ms` before each
   read, and the scheduler checks it between quanta (5.8). Either one ends the decision with 504 `timeout`.
 - A raw read lists 8 top tokens when the request names no `top`, and at most 64. A larger `top` is a 400.
 - A build of more than `context_tokens` tokens is a 413 `too_large` that names `context_tokens`. So is a raw read
   whose context and longest suffix have more. A context of exactly `context_tokens` tokens builds. `context_full` is
-  only for the prompt of a generation (gogi "Errors").
+  only for the prompt of a generation (11.5).
 - The text of a top token is the detokenized token. A token that is not whole text alone, such as one byte of a
   longer character, has the text U+FFFD. Its `id` names it exactly.
 - The council identity's `engine` is `nagaya:` and the first 16 hex digits of the identity digest (6.2). The digest
@@ -3306,11 +3343,11 @@ rest, and holds a snapshot at each boundary. These notes fix the choices that th
   6.14 has its rules.
 - A build can start at a cut. A cut is a held snapshot that is not at a boundary of the context. Examples are the end
   of a message that the client did not mark, and the head of a cut reply. The build starts at a cut when the store holds
-  no higher boundary. An earlier context made that snapshot at a seal of its own. Reason: gogi's build starts from
+  no higher boundary. An earlier context made that snapshot at a seal of its own. Reason: a build starts from
   the longest held snapshot whose tokens begin the context, and the next request sends the reply unmarked.
 - A seal changes bits. So a build from a cut keeps the cut and each seal of its chain among the boundaries of its
   state (`Outcome::inserted`). Its later snapshots have recipes with them, and the response lists no snapshot at
-  them. Thus a snapshot never holds a seal that its recipe does not name (gogi "Boundaries are content").
+  them. Thus a snapshot never holds a seal that its recipe does not name (boundaries are content).
 - The service finds the cuts in the store's index by `chains_from`, the recipe of the seal that a snapshot's recipe
   chains from (`Service::starts`, `Store::chained_from`). From each seal, starting at the root, it goes to the next
   boundary of the plan. It also goes to each held entry that chains from the seal, when the context's tokens give
@@ -3319,7 +3356,7 @@ rest, and holds a snapshot at each boundary. These notes fix the choices that th
   a load (`Index::rechain`).
 - A reply parser can release text after the last token, such as text that it held back as a possible marker. The
   service adds that text to the piece of the last token event. Thus the pieces of a part join to its text in
-  `done` (gogi "Streams"). The text must have the phase of the last token. Text of another phase is an internal error,
+  `done`. The text must have the phase of the last token. Text of another phase is an internal error,
   because each marker of a family is one token.
 - The service names the calls of a reply `call_<16 hex digits>_<index>`. The digits come from a BLAKE3 hash of the
   prompt and the reply. Thus a greedy replay gives the same ids.
@@ -3327,7 +3364,7 @@ rest, and holds a snapshot at each boundary. These notes fix the choices that th
   system seeds.
 - The sample defaults of a served model are temperature 1 with no filter, until the profile names others.
 - A reply ends with `context_full` when the prompt and the reply reach `context_tokens`. When it also reaches
-  `max_tokens`, it ends with `context_full` (gogi "Generations", `finish`).
+  `max_tokens`, it ends with `context_full`.
 - `decision_context_tokens` is `context_tokens`: a decision reads its context in the slots of a build, and the job
   takes the lowest slot that fits. Decided 2026-11-17. Reason: a
   decision of LFM3 Omni uses its slots of 32,768 positions. The limit was 3,072, and one large image has 1,875
@@ -3335,17 +3372,17 @@ rest, and holds a snapshot at each boundary. These notes fix the choices that th
 - The other decision limits are those of the first Gemma 4 engine: `contexts_per_decision` 8, `case_bytes` 65536
   and `default_timeout_ms` 30000.
 
-Continuations follow gogi's rules (`docs/council-api.md`, "Continuations"). The nagaya uses them in
+Continuations follow the rules of `nagaya-api` (11.1). The nagaya uses them in
 these ways. Each served model declares the capability `continuation` (`crates/nagaya/src/http/mod.rs`).
 
 - **The rendering.** `Family::render` renders an open last message as a reply up to its open text, without its end
-  and without a generation prompt. Thus `end` is the length of the tokens (`crates/nagaya-council/src/family.rs`).
-  The toy family takes the rendering of `gogi-toy`.
+  and without a generation prompt. Thus `end` is the length of the tokens (`crates/nagaya-model/src/family.rs`).
+  The toy family takes the rendering of `nagaya-toy`.
 - **The Qwen3.8 rendering.** The chat template renders a closed assistant message as `<|im_start|>assistant\n`,
   `<think>\n`, the trimmed reasoning, `\n</think>\n\n`, the trimmed content and `<|im_end|>\n`.
   `Qwen38Family::run_open` renders the message closed with stand-in text in its open field, and cuts at the
   stand-in. Then it adds the open field as sent. Thus the text before the field is the template's own, and the field
-  keeps its white space (`crates/nagaya-family-qwen38/src/council/mod.rs`).
+  keeps its white space (`crates/nagaya-family-qwen38/src/model/mod.rs`).
 - **The prefix.** The tokens of a Qwen3.8 open rendering begin the tokens of its closed rendering, unless the open
   field ends with white space. The template trims that white space. The tokenizer keeps a newline apart from the text
   before it, so the newline before `</think>` merges with no last token
@@ -3362,7 +3399,7 @@ these ways. Each served model declares the capability `continuation` (`crates/na
   The library tokenizes this text as one string, with the escapes of 11.3. Reason: these are the tokens that the
   model saw when it sampled the reply, so a cut reply goes on from the same tokens. The closed rendering's tokens
   do not begin with them, so a cut reply that the client sends back closed starts from the last boundary.
-- **The seam check.** The family checks each open field in `render`, with `gogi_proto::continuation::check_seam`. A
+- **The seam check.** The family checks each open field in `render`, with `nagaya_api::continuation::check_seam`. A
   field that does not tokenize on its own is a 400 that names `continue`. This is the prefix check of the prefill of the
   first Qwen3.8 engine.
 - **The parse.** The reply parser starts in the phase that the open message sets (`ReplyStart::of`). It reads only
@@ -3370,16 +3407,16 @@ these ways. Each served model declares the capability `continuation` (`crates/na
   At `max_tokens`, it keeps the white space at the end of its last part (`Keep` in
   `crates/nagaya-family-qwen38/src/reply.rs`). The toy parser and the Gemma 4 parser trim nothing.
 - **The reply.** `done` joins the open text as sent and the new text. `usage.prompt` counts the open text. `n` and
-  `usage.completion` count only the sampled tokens (`GenerateThen::finish`, `crates/nagaya/src/council/generations.rs`).
+  `usage.completion` count only the sampled tokens (`GenerateThen::finish`, `crates/nagaya/src/service/generations.rs`).
 - The build plan: a continuation builds the context before its open message (`Service::open_plan`,
-  `nagaya_council::continuation::open_plan`). Then it feeds the open message as a generation feeds its generation
+  `nagaya_model::continuation::open_plan`). Then it feeds the open message as a generation feeds its generation
   prompt, with no seal. Reason: a seal changes bits (the Qwen3.8 engine rounds the GDN state to bf16). A seal inside the
   open text makes a continuation differ from the reply that it continues. The next request starts from the head after
   the reply.
 - The head of a cut reply: a reply that ends with `max_tokens` seals a snapshot of its open rendering. It gives
   that snapshot as `head`, listed last in `snapshots` (`GenerateThen::cut_head`). A continuation of that reply
   starts from the head: the longest held snapshot wins, as for any build. It may differ from the uncut reply, which
-  gogi allows (boundaries are content).
+  the contract allows (boundaries are content).
   - The build plan above stays. The build also looks up the seam of the open text after the plan
     (`build::Extension`, `ContextBody::restore_seam`). When the store holds it, the build restores it and the
     generation feeds the last token. The state keeps the seal of the seam, so the head after that reply has the seam
@@ -3395,7 +3432,7 @@ these ways. Each served model declares the capability `continuation` (`crates/na
 
     **Open:** can the index hold a few tokens of prefix or suffix, so that the search is more targeted? Section 15
     lists the question.
-  - The timings of a dry run come from a release host test (`crates/nagaya/tests/council_heads.rs`). For 18026
+  - The timings of a dry run come from a release host test (`crates/nagaya/tests/service_heads.rs`). For 18026
     tokens with an assistant message, a pass over the index takes 38 ms. It is 16 ms with one render. The same context
     without the message takes 16 ms. With 10,000 unrelated entries in the store, it takes 0.22 ms (0.16 ms when
     empty).
@@ -3406,7 +3443,7 @@ these ways. Each served model declares the capability `continuation` (`crates/na
     the closed rendering. The slot holds the other tokens, so no head can name them.
   - The seam. The head is the seam of the open rendering, the position before the last sampled token, not its end.
     Reason: a snapshot holds no logit row. A continuation from a head at the end would have no first logit row, and
-    it cannot feed the last token again. At the seam it feeds that token (`fed` 1), which gogi allows.
+    it cannot feed the last token again. At the seam it feeds that token (`fed` 1), which the contract allows.
 - The dry run: a build with an open message and `dry_run: true` looks up the plan of the continuation and its seam.
   Its `kept` and `fed` are what the generation keeps and feeds. Its `head` is `blake3:` and the recipe of the open
   rendering, which the store never holds (see the head of a dry run above).
@@ -3416,30 +3453,30 @@ these ways. Each served model declares the capability `continuation` (`crates/na
   that names `decisions`.
 
 **11.4 The routes of the first Qwen3.8 engine.** The nagaya does not serve the route set of the first Qwen3.8 engine:
-`model`, `render` and `generate`. kaijutsu uses council v2 and the gogi reference. In council v2 the server renders
-messages with its model's own template, and the template is part of identity (gogi `docs/council-api.md`, "Terms").
+`model`, `render` and `generate`. kaijutsu uses the native `/v1/nagaya/*` API (11.1) and standard `/v1/*` API (11.1b).
+In the native API the server renders messages with its model's own template, and the template is part of identity.
 
-**11.4a Extensions.** gogi puts model-specific routes under the server's own prefix, listed in
-`identity.extensions` (gogi `docs/council-api.md`, "Extensions"). The nagaya's prefix is `/nagaya/v1`:
+**11.4a Extensions.** Model-specific and server routes live under `/v1/nagaya`, listed alongside `/v1` in
+`identity.extensions` (11.4f):
 
 - `profile` and `cluster`: dynamic placement profiles and the `chitchat` cluster view (2.3, 2.4);
 - `cas/{content_id}`: plain HTTP `GET` and `HEAD` for content-addressed snapshots and tap artifacts across machines;
 - `render`, `tokenize` and `detokenize`: served by the family library for bench tools and semantic search;
 - `status` (9.7) and `traces` (13.1);
-- `analysis/beats`: the beat and downbeat times of an audio object (11.19). It moves to the council when gogi has it;
-- `analysis/summarize`: deterministic multimodal renditions (11.20). It moves to the council when gogi has it;
+- `analysis/beats`: the beat and downbeat times of an audio object (11.19);
+- `analysis/summarize`: deterministic multimodal renditions (11.20);
 - `lab/*`: lab routes (`docs/lab.md`).
 
-`render`, `tokenize` and `detokenize` (11.4b to 11.4d), the prefix in `identity` (11.4f), `profile` (3.3), `cluster`,
+`render`, `tokenize` and `detokenize` (11.4b to 11.4d), the prefixes in `identity` (11.4f), `profile` (3.3), `cluster`,
 `analysis/beats` (11.19), `analysis/summarize` (11.20), the load/device routes of 3.3b, and `lab/*` are built.
-`cas/{content_id}`, `status`, and `traces` are not built. Embeddings are not in this list: gogi's contract has them as
-`POST /council/v2/embeddings` (11.10).
+`cas/{content_id}`, `status`, and `traces` are not built. Embeddings are native at `POST /v1/nagaya/embeddings` (11.10)
+and adapted at `POST /v1/embeddings` (11.1b).
 
 **The cluster route.** Reason: the route gives the gossip view (11.1a), and the web app finds its hosts there. It
 needs a fixed shape.
 
 ```json
-GET /nagaya/v1/cluster
+GET /v1/nagaya/cluster
 -> {"node": "node-a",
     "nodes": [{"name": "node-a", "id": "node-a:1793577600000:<address>:8092", "self": true,
                "gossip": "<address>:8092", "http": "<address>:8091",
@@ -3472,8 +3509,7 @@ Bench tools use them to see what a council request feeds. The semantic search of
 text by tokens.
 
 - **The model.** Each body has a required `model`, as a council request has. A body without it, or with a name that
-  no served model has, is a 400 `invalid_request` that names `model`. The routes never choose a model for a client
-  (gogi "Served models").
+  no served model has, is a 400 `invalid_request` that names `model`. The routes never choose a model for a client.
 - **A model that is not ready.** A served model that is not `ready` gets a 503 `model_unavailable`. The route calls
   `Council::route` (`crates/nagaya/src/http/mod.rs`), as the council routes do. The other option was to serve the
   text routes while the model loads, because they need only the family. This rule keeps one rule for all routes, and
@@ -3485,28 +3521,28 @@ text by tokens.
 - **The response.** A response names the served model by its `model`, never by an alias. It carries the `request-id`
   header, as every response does.
 - **The span.** The HTTP server span of 9.2 covers each call, and its `http.route` is the path, such as
-  `/nagaya/v1/render`. The routes make no `nagaya.job` span and no metric of their own.
+  `/v1/nagaya/render`. The routes make no `nagaya.job` span and no metric of their own.
 
 The code is in `crates/nagaya/src/http/extensions.rs`. The function `routes` in
 `crates/nagaya/src/http/routes.rs` merges its routes, so `router` and the running server both serve them. `Service`
-has one accessor, `Service::family` (`crates/nagaya/src/council/mod.rs`), because its field `family` is private. The
+has one accessor, `Service::family` (`crates/nagaya/src/service/mod.rs`), because its field `family` is private. The
 tests are `crates/nagaya/tests/extensions.rs` (the toy family), `extensions_qwen38.rs` (the real tokenizer and
 template) and `http_telemetry_extensions.rs` (the span and the duration point).
 
 A `FamilyError::Client` becomes a 400. The existing `From<FamilyError>` for `ServiceError`
-(`crates/nagaya/src/council/error.rs`) does this. A `FamilyError::Internal` is a 500, and the process stops (8.5).
+(`crates/nagaya/src/service/error.rs`) does this. A `FamilyError::Internal` is a 500, and the process stops (8.5).
 
 **The `param` of a family error.** A family error can have no `param`. Then the route sets it to the request member at
 fault: `text` for `tokenize`, `tokens` for `detokenize`, and `context` for `render`. A family error that has a `param`,
 such as `continue`, keeps it (`at` in `extensions.rs`).
 
-**11.4c Render.** `POST /nagaya/v1/render` gives the text and the tokens of a context, as a council request feeds
+**11.4c Render.** `POST /v1/nagaya/render` gives the text and the tokens of a context, as a native API request feeds
 them. It is for bench tools and for the debug of a template.
 
 | Request member | Type | Meaning |
 |---|---|---|
 | `model` | string | Required. A served model or one of its aliases (11.4b). |
-| `context` | object | Required. The gogi context object: `messages`, `tools`, `thinking` and `queue` (gogi "Contexts"). |
+| `context` | object | Required. The `nagaya-api` context object: `messages`, `tools`, `thinking` and `queue`. |
 | `generation_prompt` | bool | Optional, `false` by default. When `true`, the tokens end with the start of the reply. |
 
 | Response member | Type | Meaning |
@@ -3521,13 +3557,13 @@ them. It is for bench tools and for the debug of a template.
 | `signals.control_text` | array | The hits of control text: `{where, token}`. `where` is `message:<i>`. |
 
 ```json
-POST /nagaya/v1/render
+POST /v1/nagaya/render
 {"model": "qwen-3.8-flash-next",
  "context": {"thinking": false,
              "messages": [{"role": "system", "content": "You are brief."},
                           {"role": "user", "content": "Say hi.", "snap": true}]},
  "generation_prompt": false}
--> {"model": "qwen-3.8-flash-next", "template": "nagaya-council:ab12…+qwen38-chat:cd34…",
+-> {"model": "qwen-3.8-flash-next", "template": "nagaya:ab12…+qwen38-chat:cd34…",
     "text": "<|im_start|>system\nYou are brief.<|im_end|>\n<|im_start|>user\nSay hi.<|im_end|>\n",
     "tokens": [151644, 8948, …], "n_tokens": 19, "end": 19,
     "boundaries": [{"message": 1, "tokens": 19}], "signals": {"control_text": []}}
@@ -3536,19 +3572,19 @@ POST /nagaya/v1/render
 The numbers in the example show the shape only.
 
 - **The render call.** The route calls `Family::render(&context, generation_prompt)`
-  (`crates/nagaya-council/src/family.rs`). The type `Context` is `gogi_proto::context::Context`, so the route
-  decodes it as `POST /council/v2/contexts` does. The implementations are `Qwen38Family::render`
-  (`crates/nagaya-family-qwen38/src/council/mod.rs`) and `ToyFamily::render` (`crates/nagaya-family-toy/src/lib.rs`).
+  (`crates/nagaya-model/src/family.rs`). The type `Context` is `nagaya_api::context::Context`, so the route
+  decodes it as `POST /v1/nagaya/contexts` does. The implementations are `Qwen38Family::render`
+  (`crates/nagaya-family-qwen38/src/model/mod.rs`) and `ToyFamily::render` (`crates/nagaya-family-toy/src/lib.rs`).
 - **The text.** `text` is `Family::detokenize(&rendering.tokens)`. For Qwen3.8 it equals `Rendered.text` of
   `Qwen38::render` (`crates/nagaya-family-qwen38/src/family.rs`). A test pins this equality. `Rendering` has no text
   member, so this needs no change to the trait.
 - **The tokens and the boundaries.** `tokens`, `end`, `boundaries` and `signals` come from the `Rendering` as they
   are. The response never reports a boundary that a build would not keep.
-- **Control text.** Content that spells a marker is plain text in `tokens` (gogi rule 2). In `text` it looks like
+- **Control text.** Content that spells a marker is plain text in `tokens` (control-text rule). In `text` it looks like
   the real marker. Thus `control_text` is the way to tell them apart. A client never sends `text` back as a prompt.
   It sends the context.
-- **The place of a hit.** Unlike the council responses (11.7), `render` reports the hits of `message:<i>`. gogi
-  names no such place for the council routes. This route is a debug tool, and the place is the answer that it gives.
+- **The place of a hit.** Unlike the context/decision/generation responses (11.7), `render` reports the hits of
+  `message:<i>`. This route is a debug tool, and the place is the answer that it gives.
 - **No context limit.** `render` does not check `context_tokens`. A client compares `n_tokens` with the limit in
   `identity`. Thus the route needs no code for `context_full`.
 - **The context only.** The route shows the context only. A decision also renders a spec, a case and a letter menu
@@ -3560,10 +3596,10 @@ Each of these three rules chooses one of two options.
   render with no generation prompt, and so `boundaries` match a build. A client that wants the prompt of a generation
   sends `true`.
 - **One member for the context.** The context is one member, `context`. The same object then goes to
-  `/council/v2/contexts`. The other option was the first Qwen3.8 engine's flat body, with `messages`, `tools` and
+  `/v1/nagaya/contexts`. The other option was the first Qwen3.8 engine's flat body, with `messages`, `tools` and
   `thinking` at the top. It saves one level, and a client copies less.
-- **No reasoning effort.** The route has no `reasoning_effort`. gogi's context has none, and the Qwen3.8 library
-  fixes it to `medium` (`EFFORT` in `crates/nagaya-family-qwen38/src/council/mod.rs`). A body with it is a 400.
+- **No reasoning effort.** The route has no `reasoning_effort`. The native context has none, and the Qwen3.8 library
+  fixes it to `medium` (`EFFORT` in `crates/nagaya-family-qwen38/src/model/mod.rs`). A body with it is a 400.
 
 A message that the template refuses, a context that fails `Context::check`, and a Unicode noncharacter in a string
 are each a 400 `invalid_request`. The message names the fault, as the first Qwen3.8 engine does. The `param` is
@@ -3572,7 +3608,7 @@ are each a 400 `invalid_request`. The message names the fault, as the first Qwen
 The route detokenizes the tokens of the rendering to make `text`. These tokens come from valid text, so a failure
 there is a defect: a 500 `internal`, and the process stops (8.5).
 
-**11.4d Tokenize and detokenize.** `POST /nagaya/v1/tokenize` turns text into token ids. `POST /nagaya/v1/detokenize`
+**11.4d Tokenize and detokenize.** `POST /v1/nagaya/tokenize` turns text into token ids. `POST /v1/nagaya/detokenize`
 turns token ids into text. They are for the semantic search, for a count of tokens, and for a look at the pieces of
 a rendering.
 
@@ -3593,17 +3629,17 @@ a rendering.
 | `text` | string | `detokenize` only. The text of the tokens. |
 
 ```json
-POST /nagaya/v1/tokenize
+POST /v1/nagaya/tokenize
 {"model": "qwen-3.8-flash-next", "text": "Hello world", "pieces": true}
 -> {"model": "qwen-3.8-flash-next", "tokens": [9707, 1879], "n_tokens": 2, "pieces": ["Hello", " world"]}
 
-POST /nagaya/v1/detokenize
+POST /v1/nagaya/detokenize
 {"model": "qwen-3.8-flash-next", "tokens": [9707, 1879]}
 -> {"model": "qwen-3.8-flash-next", "text": "Hello world"}
 ```
 
-- **Tokenize.** With `special` off, `tokenize` calls `Family::tokenize`. The text of a marker stays text (gogi rule
-  2). For Qwen3.8 this is `Qwen38Family::tokenize`: it escapes the text as content, then it calls `encode_escaped`.
+- **Tokenize.** With `special` off, `tokenize` calls `Family::tokenize`. The text of a marker stays text (control-text
+  rule). For Qwen3.8 this is `Qwen38Family::tokenize`: it escapes the text as content, then it calls `encode_escaped`.
 - **Detokenize.** `detokenize` calls `Family::detokenize`. A token outside the vocabulary is a 400 with `param`
   `tokens`. The message of `Error::TokenId` already gives the vocabulary size.
 - **Split characters.** Tokens that do not make whole UTF-8 text are a 400 with `param` `tokens`. The route follows
@@ -3622,14 +3658,14 @@ POST /nagaya/v1/detokenize
   `tokens` in a `tokenize` body, are each a 400 that names the member. A `tokens` member must be an array of unsigned
   32-bit integers. Any other value is a 400 with `param` `tokens`, and the message names the place of the bad id.
 
-Two small additions to the `Family` trait (`crates/nagaya-council/src/family.rs`) serve `special` and `pieces`.
+Two small additions to the `Family` trait (`crates/nagaya-model/src/family.rs`) serve `special` and `pieces`.
 
 - **`tokenize_special`.** `Family::tokenize_special(&self, text: &str) -> Result<Vec<u32>, FamilyError>`. Qwen3.8
-  calls `Tokenizer::encode`. This is the rule of a raw-read suffix (gogi "Raw reads"), where a marker is one token.
+  calls `Tokenizer::encode`. This is the rule of a raw-read suffix, where a marker is one token.
 - **`pieces`.** `Family::pieces(&self, tokens: &[u32]) -> Result<Vec<String>, FamilyError>`. Qwen3.8 calls
   `Tokenizer::token_piece(id, true)` for each id, then converts with lossy UTF-8
-  (`crates/nagaya-family-qwen38/src/council/mod.rs`). `ToyFamily` and the test family `Holding`
-  (`crates/nagaya/tests/council_generations.rs`) implement both. Both methods are required, not defaults, so a family
+  (`crates/nagaya-family-qwen38/src/model/mod.rs`). `ToyFamily` and the test family `Holding`
+  (`crates/nagaya/tests/service_generations.rs`) implement both. Both methods are required, not defaults, so a family
   that does not implement them does not compile.
 - **The other option** was to build the first set with neither `special` nor `pieces`. `tokenize` then needs no
   change to the trait. The cost is a bench tool that cannot tokenize a raw suffix.
@@ -3643,7 +3679,7 @@ Tests that can fail (in `crates/nagaya/tests/extensions.rs` and `extensions_qwen
 - A noncharacter, an id past the vocabulary, and a split character each give a 400 with the `param`.
 
 **11.4e Model and health.** The first set has no `model` route and no `health` route. Both existed in the first Qwen3.8
-engine, and `GET /council/v2/identity` covers most of what they gave.
+engine, and `GET /v1/nagaya/identity` covers most of what they gave.
 
 - **`model`.** The first Qwen3.8 engine's object had `id`, `weight_hash`, `max_context`, `build.engine_sha256` and
   `device`. The council identity has `model`, `weight_hash`, `engine`, `limits.context_tokens` and `device` for each
@@ -3657,28 +3693,25 @@ engine, and `GET /council/v2/identity` covers most of what they gave.
 - **`weights`.** The first Qwen3.8 engine's `health` told `attached` or `loaded`. The nagaya counts this as
   `nagaya.arena.handoff` (9.4), with the status `hot` or `cold`. No client route is needed.
 
-The other option was a `GET /nagaya/v1/health` that gives only `{"status": "ok"}`, for a load balancer that cannot
+The other option was a `GET /v1/nagaya/health` that gives only `{"status": "ok"}`, for a load balancer that cannot
 read `identity`. It costs one route and no new state.
 
-**11.4f Extensions in identity.** `identity.extensions` lists the prefix `/nagaya/v1` once. gogi's example lists
-a route prefix this way, and it lists no route (gogi "Extensions").
+**11.4f Extensions in identity.** `identity.extensions` lists the prefixes `/v1` and `/v1/nagaya`.
 
-- **When the list holds the prefix.** `Council::identity` returns `["/nagaya/v1"]` as soon as the process serves one
-  route under the prefix. The text routes need a family. Thus the list holds the prefix when the council has a served
-  model, and it is empty otherwise (`crates/nagaya/src/http/mod.rs`).
+- **When the list holds the prefixes.** `Api::identity` returns `["/v1", "/v1/nagaya"]` when at least one served model
+  or beats service exists, and `[]` otherwise (`crates/nagaya/src/http/mod.rs`).
 - **Only routes that exist.** The list claims only routes that exist. A route that is not built is a 404 `not_found`
   (11.7), also under the prefix. Thus a client probes a route by calling it.
-- **One machine.** Each machine lists the prefix for its own routes. `status` (9.7) is per machine, and the text
+- **One machine.** Each machine lists the prefixes for its own routes. `status` (9.7) is per machine, and the text
   routes need a family that the machine holds (11.1).
-- **The test.** A test calls `identity` and checks that the prefix is present if and only if a route under it
+- **The test.** A test calls `identity` and checks that the prefixes are present if and only if a route under them
   answers. A test for the empty list fails when the first route is merged without the change.
 
-The other option was a route `GET /nagaya/v1` that lists the routes by name and version. It is more work, and gogi
-does not ask for it.
+The other option was a route `GET /v1/nagaya` that lists the routes by name and version. It is more work and is not
+needed.
 
-**11.5 Errors.** All routes use gogi's error body, `{"error": {"type", "message", "param"?}, "request_id"}`, and the
-`request-id` header. Council routes use only gogi's error table (gogi `docs/council-api.md`, "Errors"). The
-`/nagaya/v1` routes add two codes:
+**11.5 Errors.** All `/v1/nagaya/*` routes use the error body `{"error": {"type", "message", "param"?}, "request_id"}`
+and the `request-id` header (`nagaya-api::error`). The `/v1/nagaya/*` operational routes add two codes:
 
 | Code | `error.type` | When |
 |---|---|---|
@@ -3688,7 +3721,7 @@ does not ask for it.
 An unexpected failure is a 500 `internal`, and the process stops (8.5).
 
 The routes of 11.4b to 11.4d, and the status feed of 9.7a, need no new code in this table. They use the codes that
-the table and gogi's table already hold.
+the table already holds.
 
 | Code | `error.type` | When, on these routes |
 |---|---|---|
@@ -3724,18 +3757,19 @@ the table and gogi's table already hold.
   gets a status response. A later failure is an `error` event. At most 256 events wait for a slow client. A full
   queue holds the generation back, and it drops no event.
 - A closed stream ends the forward thread, so the generation stops at its next token and holds no head.
-- A council response does not report a control-text hit in a message of a context (`message:<i>`). gogi names only
-  the places `case`, `spec` and `suffix:<i>` (gogi rule 2). The response of `render` does report it (11.4c).
+- A native API response does not report a control-text hit in a message of a context (`message:<i>`). It names only
+  the places `case`, `spec` and `suffix:<i>`. The response of `render` does report it (11.4c).
 - A stop first sets every served model to `draining`, so a new request is a 503 `model_unavailable`. Then the
   engines stop (10.3), and the server waits at most 2 s for its open requests.
-- The routes `render`, `tokenize` and `detokenize` under `/nagaya/v1` are built (11.4b to 11.4d). So are `profile`
-  and the load routes (3.3, 3.3b). `cluster`, `cas`, `traces` and the status feed (9.7) are not built.
-- Continuations are built (11.3c). `gogi-conformance` runs against the process with the fake engine. The number of
+- The routes `render`, `tokenize` and `detokenize` under `/v1/nagaya` are built (11.4b to 11.4d). So are `profile`,
+  `cluster` (11.4a), `analysis/beats` (11.19), `analysis/summarize` (11.20), the load/device routes (3.3, 3.3b), and
+  `lab/*`. `cas`, `traces` and the status feed (9.7) are not built.
+- Continuations are built (11.3c). `nagaya-api-conformance` runs against the process with the fake engine. The number of
   its checks depends on the reply to a random nonce.
 
 **Several text models in one process.** Reason: one process can serve several text models, such as `lfm3`,
-`lfm3-omni` and Gemma 4 on the B70 machine. gogi "Served models" says that specs, pins and
-snapshots belong to the server, not to a served model. Thus one set of files serves all the text models.
+`lfm3-omni` and Gemma 4 on the B70 machine. Specs, pins and snapshots belong to the server, not to a served model.
+Thus one set of files serves all the text models.
 
 - A process serves each text engine whose kind has a family library, opened or described. A profile can have
   several. Their served model names differ (2.3).
@@ -3747,20 +3781,21 @@ snapshots belong to the server, not to a served model. Thus one set of files ser
 - The home reads and pins the snapshots of each text engine and each speech engine of the process. A snapshot names
   the served model of the engine that made it.
 - A pin names no served model. It keeps a snapshot of model A while a request names model B, and while A is
-  `unloaded` (gogi "Served models").
+  `unloaded`.
 - The limits of the server come from the config of the home: `pin_bytes`, `case_bytes`, `choice_options` and
   `questions_per_spec`. The limits of each served model stay its own.
 - A request names its served model by `model`. The 503 of a model that is not `ready` names that model and its
   status. The load routes name engines (3.3b), so they do not change.
-- The other choice was one book of specs and pins for each served model. gogi forbids it: a pin or a spec does not
-  name a served model.
+- The other choice was one book of specs and pins for each served model. The contract forbids it: a pin or a spec does
+  not name a served model.
 
 **11.8 Speech.**
 
 - One request is a line or a paragraph. The agent orders the requests and paces them. The nagaya has no stream for
   speech, and a speech job can wait behind other work.
 - The reply sends the audio in chunks while the frames decode.
-- A council generation of the speech model speaks a line (11.8a). The nagaya has no route `/v1/audio/speech`.
+- A native `/v1/nagaya/generations` request on the speech model speaks a line (11.8a). Standard `POST /v1/audio/speech`
+  adapts the same speech path (11.1b).
 - The engine is Qwen3-TTS VoiceDesign. A text prompt designs each voice, so the voice drifts a little between
   requests.
 - The speech engine is on demand (3.3a), and the placement profile chooses its card.
@@ -3842,7 +3877,7 @@ of that machinery, because each message end is in the chain.
   tell that audio from audio whose codes it dropped, and the client does the same for both.
 
 **The WAV of an output.**
-gogi leaves the bytes of a stream open.
+The contract leaves the bytes of a stream open.
 
 - The sealed object is a whole WAV: PCM, mono, 16 bits, 24 kHz, with the true sizes in its header.
 - A `GET` of the pending id streams the same bytes, except the two size fields of the header. They are `0xFFFFFFFF`,
@@ -3858,7 +3893,7 @@ Reason: a reader of the object gets a valid WAV, and a reader of the stream gets
   Reason: an engine on demand does not open at the start, and a hash of the weights reads 4 GB.
 - `sample` takes `seed`, `temperature` and `top_k`. Temperature 0 is greedy: top_k 1. A `top_p` other than 1, a
   `min_p` other than 0, and a `top_k` of 0 are each a 400 that names it. Reason: the engine samples with a
-  temperature and top_k, and the gogi suite sends temperature 0. `output.options` takes `language` only.
+  temperature and top_k, and the conformance suite sends temperature 0. `output.options` takes `language` only.
 - Identity marks the model with `media.text_replies: false`. A build, a decision or
   a raw read that names it is a 400 that names `model`. Its `snapshot_bytes` is one row of `talker_kv`.
 - The reply has no text, `finish` is `end_turn`, and `usage` counts positions. `snapshots` names the held ends and the
@@ -3886,7 +3921,7 @@ Reason: a reader of the object gets a valid WAV, and a reader of the stream gets
   reader reads at its own pace. Thus no queue fills because of a client.
 - The queue fills only when the call thread stops. Then the group thread waits after its quantum, as today. That wait
   is a defect of the call thread, not of the client.
-- A closed stream cancels the line at its next chunk, and the pending id is then a `404` (gogi "Outputs"). The job
+- A closed stream cancels the line at its next chunk, and the pending id is then a `404`. The job
   gives its slot back. The client speaks the line again.
 - Reason: the rule for images (11.9a) is for a stream that carries events at each step. The audio of a line is an
   object, and its stream holds no audio. Thus the rule for images does not apply to speech.
@@ -3899,7 +3934,8 @@ Reason: a reader of the object gets a valid WAV, and a reader of the stream gets
   checkpoint loads with no new code.
 - There is no refiner. The VAE is the VAE that the checkpoint ships, in f32. Thus the inpainting checkpoint of 11.9b
   uses its own `sdxl-vae-fp16-fix`. A VAE in f16 is a choice for the work on image speed.
-- The route is council v2 only. An image is an output object, with a pending id while it decodes (gogi "Outputs").
+- An image is an output object, with a pending id while it decodes (11.1). Standard `/v1/images/generations` and
+  `/v1/images/edits` adapt this path (11.1b).
 - The family parses A1111 weights, such as `(word:1.2)` and `[word]`. Thus a prompt from Civitai works as it is.
 - A request can ask for a preview at each step. First a linear map from latent to RGB, and TAESD later.
 - The samplers are Euler, Euler a, DPM++ 2M Karras and DPM++ 2M SDE Karras.
@@ -3997,7 +4033,7 @@ test them.
     find its images.
 - A stream sends an `output` event for each image when its decode starts. `GET` of a pending id gives the PNG when it
   is sealed, because a PNG has no useful part before its end.
-- A stream sends the events `progress` and `preview` of gogi's council API ("Steps and previews"). Reason: other models
+- A stream sends the events `progress` and `preview` (steps and previews). Reason: other models
   that run in steps use the same events, such as a text diffusion model.
   - After each step, a stream sends `progress`, `{"index", "step", "of"}`, for each image. `of` is the step count of
     the request. The VAE decode is not a step of `progress`.
@@ -4008,10 +4044,10 @@ test them.
     keep holds it. `usage.media` does not count it.
 - The A1111 chunk is the text `parameters`, in A1111's form: the prompt, then `Negative prompt: ...`, then `Steps,
   Sampler, CFG scale, Seed, Size, Model, Clip skip` on one line. The model is the served model name.
-- Two changes to the rules above, so that the gogi suite passes.
+- Two changes to the rules above, so that the conformance suite passes.
   - A `system` message is not a 400. The server does not render it, as it does not render the other messages before
     the last `user` message. Reason: the suite opens the context of its output check with a `system` message
-    (gogi-conformance `checks/mod.rs`).
+    (`nagaya-api-conformance` `checks/mod.rs`).
   - `sample.temperature` is not a 400, and it has no effect. `top_p`, `top_k` and `min_p` stay a 400. Reason: the
     suite sends `temperature` 0 with its output check (`checks/outputs.rs:36`).
 
@@ -4089,11 +4125,11 @@ the oracle need the names, the ranges and the errors before they can test them.
 - The object parts of the last `user` message are the inputs. The first is the image, and the second is the mask.
   Each has the `mime` `image/png`. A third object part is a 400 that names it, such as `messages[0].content[3]`.
 - The text parts of the last `user` message, joined in order, are the prompt.
-- The other messages are checked by the rules of gogi's council API ("A server checks each object part"). The server
+- The other messages are checked by the object-part rules of `nagaya-api`. The server
   does not read their objects, as it does not render their text.
 - A job with an image and no mask is img2img. A job with an image and a mask is inpainting.
 - The served image model lists `media.inputs` as `["image/png"]`. This replaces "no inputs" of "The served image
-  model" (11.9a). Reason: gogi refuses an object part of a media type that `media.inputs` does not list.
+  model" (11.9a). Reason: the contract refuses an object part of a media type that `media.inputs` does not list.
 - `usage.media.read` counts the image and the mask, as for any object that a request reads.
 
 `output.options` takes two more members. The rules of 11.9a for a member out of range stay.
@@ -4111,11 +4147,11 @@ the oracle need the names, the ranges and the errors before they can test them.
   the seed plus `i`.
 
 **The usage of a job with an image.** Reason: "The request" says that the server does not read the objects of the other
-messages. gogi's council API says that `read` counts each distinct object that the request names (`usage.media`). The
+messages. The API contract says that `read` counts each distinct object that the request names (`usage.media`). The
 two rules differ for a context with earlier images, and 11.9a gives no rule for the steps of a job with an image.
 
 - `usage.media.read` counts each distinct object that the request names, once, in any message. Thus it counts the
-  image, the mask, and the objects of the other messages. Reason: a client of gogi's contract expects this count.
+  image, the mask, and the objects of the other messages. Reason: clients expect this count.
 - `usage.media.written.steps` is `n`, the count of steps that ran, as `progress.of` is. Without an image, it stays the
   `steps` of the request.
 
@@ -4164,7 +4200,7 @@ diffusers and A1111 both run the last part of the schedule, and the oracle compa
   (`scheduling_dpmsolver_multistep.py:1349`).
 
 **Steps and the A1111 chunk of a job with an image.**
-Reason: gogi says that `step` rises by 1 up to `of` (council API, "Steps and previews"), and A1111 tools read the chunk
+Reason: `step` rises by 1 up to `of` (steps and previews), and A1111 tools read the chunk
 by its keys.
 
 - `progress.of` is `n`, the count of steps that run. This changes "`of` is the step count of the request" of 11.9a
@@ -4380,7 +4416,7 @@ image model of 11.9a, and they refuse each member that this engine cannot run.
 - `clip_skip`, `spacing`, `loras`, `strength` and `mask_blur` are a 400 that names the member. An object part in a
   message is a 400 that names it, because the model lists no inputs.
 - `previews: true` gives the `progress` events and no `preview`. The latent has 64 channels, and no map to RGB is fitted
-  yet. Reason: gogi's contract lets a served model send no
+  yet. Reason: the contract lets a served model send no
   preview, and that is not an error ("Steps and previews").
 - The sizes are multiples of 32. The VAE scales by 16, and the transformer reads the latent in groups of 2 by 2
   (`pipeline.py:396`, `:752-754`). 2,097,152 pixels is 8192 latent tokens, the `max_image_seq_len` of the scheduler.
@@ -4463,10 +4499,10 @@ in bf16.
 - A step never splits into quanta of some blocks each. A chat job on the same device can wait up to one step while an
   image renders.
 
-**11.10 Embeddings.** gogi's contract is "Embeddings" in gogi `docs/council-api.md`.
+**11.10 Embeddings.** Embeddings are defined in `nagaya-api` (11.1).
 
 - The first embedding model is EmbeddingGemma 2 (`google/embeddinggemma-2`), for semantic search.
-- The route is `POST /council/v2/embeddings`. It is native to the council API, not an extension (11.4a).
+- The native route is `POST /v1/nagaya/embeddings` (11.4a). Standard `POST /v1/embeddings` adapts this path (11.1b).
 - The request names its `task`. The family renders the prompt of the task, and a client never writes it.
 - `dimensions` asks for a shorter vector: 768, 512, 256 or 128. The nagaya cuts the vector and normalizes it again.
 - The inputs are text now. The model also reads audio and images, and those come later.
@@ -4475,33 +4511,32 @@ in bf16.
 The route, the served embedding model, its job and the cut on the host are built.
 
 **The served embedding model.**
-Reason: these rules follow the served image model (11.9a) and gogi's rules for a model that only embeds.
+Reason: these rules follow the served image model (11.9a) and the rules for a model that only embeds.
 
 - The name of the served model is the name of its engine in the profile, such as `embeddinggemma-2`. Reason: the
   rule of the served image model.
 - Identity lists it with the capabilities `embed` and `dry_run`, and with no `generate`. Its `media` has no inputs,
   no outputs and `text_replies: false`. A build, a decision, a raw read or a generation that names it is a 400 that
-  names `model` (gogi).
+  names `model`.
 - Its `embeddings` member is `{"tasks": [...], "dimensions": [768, 512, 256, 128], "inputs_per_request": 64}`. The
   tasks are those of the table below.
 - Its `context_tokens` is 2048: the most tokens of one input, with the task prompt and the special tokens. Reason:
   the oracle checks inputs up to 2040 tokens (8.3), and a longer input has no reference. The cost of the full
   layers grows with the square of the length.
 - Its decision limits and its `snapshot_bytes` are 0, because it holds no state.
-- Its `inputs_per_request` is 64. Reason: gogi's example gives 64. Each input is one quantum, so a request of 64
+- Its `inputs_per_request` is 64. Reason: each input is one quantum, so a request of 64
   inputs of 2048 tokens holds its group for 64 quanta at most.
 - Its `weight_hash` and `tokenizer_hash` are the engine's after its first open since the start, and empty before
   (3.3a "Council models on demand").
 - Its `template` is `embeddinggemma2-tasks:<hash>`. The hash is the first 16 hex digits of the SHA-256 of the task
-  text of the family. Reason: the vectors depend on the prompts, and gogi puts the prompts in `template`.
+  text of the family. Reason: the vectors depend on the prompts, and `template` covers them.
 - The task text has one line for each task, in the order of the table: the task, a tab, the prompt, and a newline.
   Its last line is `frame`, a tab, `<bos>{prompt}{text}<eos>`, and a newline. Thus the id changes only when a prompt
   or the frame changes.
 - The engine kind is `mk-embeddinggemma2-bmg`, in a build with `xe`. Its config and `[engines.family]` take the key
   `model_dir`, and read `EMBEDDINGGEMMA2_MODEL_DIR` with no key, as `mk-sdxl-bmg` does.
 
-**The tasks.** Reason: gogi asks a
-model for search to name its tasks `query` and `document`. The other six are the other prompts of the model, and the
+**The tasks.** Reason: a model for search names its tasks `query` and `document`. The other six are the other prompts of the model, and the
 oracle checks all eight. The model's `config_sentence_transformers.json` holds the prompts. Its other names give one of
 these prompts too.
 
@@ -4526,17 +4561,17 @@ The crate `nagaya-family-embeddinggemma2` holds it (11.3). Reason: these rules g
   error at the open.
 - The ids of an input are `<bos>` (2), the ids of the prompt and the text as one string, and `<eos>` (1). The prompt
   ends with a space, and the tokenizer reads that space with the first word of the text.
-- The text is content. A special token that the text spells stays text. Reason: gogi never lets content be control.
+- The text is content. A special token that the text spells stays text. Reason: content never becomes control.
   sentence-transformers reads such text as the special token, so its ids differ for this text only.
 - The token count of an input is the count of its ids. A dry run gives it.
 
 **The job of an embedding request.**
 Reason: the image job (11.9a) gives the shape, and an embedding holds no state.
 
-1. The request thread decodes the body and checks it with gogi's rules: the model, the task, the dimensions and the
+1. The request thread decodes the body and checks it: the model, the task, the dimensions and the
    inputs.
 2. A served model that is not `ready` gives a 503 `model_unavailable` (3.3a).
-3. The family gives the ids of each input. An input past `context_tokens` is a 413 `too_large`, as gogi says. A dry
+3. The family gives the ids of each input. An input past `context_tokens` is a 413 `too_large`. A dry
    run skips this check.
 4. A dry run answers with the token count of each input, and no job runs. `usage.fed` is 0.
 5. Otherwise the route submits one job to the group of the engine, with the class and the priority of the request
@@ -4578,7 +4613,7 @@ The checkpoints are LiquidAI `LFM3-Omni-2B` at `21d75123f86c1f7ffb4bef1ea202710c
 `0dc4268b561499c648c7ba7c9466bf3d8d01517a`.
 
 **The served LFM3 models.** Reason: these rules follow the served text model
-(11.1) and the speech model (11.8a), and they add no member to gogi.
+(11.1) and the speech model (11.8a), and they add no member to `nagaya-api`.
 
 - The served names are `lfm3-omni` and `lfm3`. The engine names in the profile are the same.
 - `lfm3` lists no `media`. Its replies are text, and it serves builds, decisions, raw reads and generations.
@@ -4627,7 +4662,7 @@ above leave these choices open, and each one is the simplest choice that the ref
   after a later user message, and a held prefix stays a prefix. The Gemma 4 library does the same.
 - **The thinking of Omni.** `lfm3-omni` does not reason, so its family does not think, and its served model does not
   declare `thinking`. A context with `thinking: true` is a 400 that names `thinking`, as the first rule said. The
-  reply parser of Omni starts in the content. `lfm3` declares `thinking`. gogi requires
+  reply parser of Omni starts in the content. `lfm3` declares `thinking`. The API requires
   `thinking`, and its suite sends `thinking: true` only to a model that declares it.
 - **Escapes.** Each of the 140 added tokens of `tokenizer.json` is a marker. This includes the tokens that the file
   does not mark special, such as `<think>` and `<tool_call>`. Client text that spells a marker is content.
@@ -4756,7 +4791,7 @@ of the engine identity and the bytes of the object. The object's content id name
 **Media through the council.** Reason: the notes
 above leave these choices open, and each one is the simplest choice that a fake engine can check.
 
-- **The checks.** A text service checks each object part by the rules 1 to 4 of gogi "Contexts", in that order. Rule
+- **The checks.** A text service checks each object part by rules 1 to 4 of `nagaya-api` context validation, in that order. Rule
   2 reads the media types of the service: those of the family when the engine declares `tokens+rows`, and none when
   it declares `tokens` only. Rules 3 and 4 read the object store of the process. Decided 2026-11-29. Reason: an
   engine of tokens has no tower, so it refuses the rows of a media span, and a refused pass stops the process (8.5).
@@ -4778,7 +4813,7 @@ above leave these choices open, and each one is the simplest choice that a fake 
   (6.13) inside a span names the span, so two images of one size never give one recipe.
 
 **Media in a decision.**
-Reason: gogi reads `case_media` "with the case in order", and a decision context is a context. Each choice below is
+Reason: `case_media` is read with the case in order, and a decision context is a context. Each choice below is
 the simplest one that the suite and a fake can check.
 
 - **The case.** In a plain read, the case turn is one user message. It holds each object of `case_media` in its
@@ -4819,8 +4854,7 @@ Decided 2026-11-17: the case comes first, with one question in each read and a h
 - The Qwen3.8 library and the Gemma 4 library keep the old layout. The trial did not run on them.
 
 **Text questions of the LFM3 family.**
-Decided 2026-11-17. Reason: gogi gives the contract ("Specs", "Decisions"), and each rule below is the simplest one
-that keeps gogi's words.
+Decided 2026-11-17. Reason: each rule below is the simplest one that keeps the specs and decisions contract.
 
 - **Which.** A read writes each `text` question of the spec, in the order of the spec. `ask` names no `text`
   question, and it removes none.
@@ -4844,8 +4878,7 @@ that keeps gogi's words.
 - Only the LFM3 models declare `describe`. A decision of another served model with such a spec is a 400 that names
   `spec_id`. The server holds a spec with a `text` question when one of its served models declares `describe`.
 
-**The generation modes.** Reason: gogi's `output` already names a reply
-with an object (gogi "Outputs"), so no new member is needed.
+**The generation modes.** Reason: `output` already names a reply with an object (11.1), so no new member is needed.
 
 - A generation with no `output` is text. The sampler never picks `<|audio_start|>` or `<|mixed_start|>`.
 - A generation with an `output` of `audio/wav` speaks. `output.options.mode` is `interleaved` by default, or
@@ -4862,10 +4895,10 @@ with an object (gogi "Outputs"), so no new member is needed.
   speech positions do (11.8a).
 
 **The speech loop of a generation.** Reason: the
-notes above leave these choices open. Each one is the simplest choice that follows gogi and the reference loop
+notes above leave these choices open. Each one is the simplest choice that follows the API contract and the reference loop
 (`modeling_lfm3_omni.py`, `_generate`).
 
-- **Limits.** `max_tokens` bounds the text tokens of the reply, as gogi "Outputs" writes. `usage.completion` counts
+- **Limits.** `max_tokens` bounds the text tokens of the reply. `usage.completion` counts
   the text tokens only. The reference counts a frame as one step of `max_new_tokens`.
 - **The frame limit.** A frame takes one position of the slot. A full slot ends the reply with `context_full`. Thus
   the slot bounds the frames, as for Qwen3-TTS (11.8a).
@@ -4882,7 +4915,7 @@ notes above leave these choices open. Each one is the simplest choice that follo
 - **Options.** `output.options` takes `mode` only. Another member, or a mode other than `interleaved` and `speech`,
   is a 400 that names it.
 - **Continuations.** A generation with an `output` and an open message is a 400 that names `continue`. Reason: an
-  open message holds text only (gogi "Continuations").
+  open message holds text only (continuations, 11.3c).
 - **No head.** A reply with audio holds no head. Reason: the family refuses an `assistant` audio part ("Assistant
   audio" above).
 - **Codes.** The service keeps the codes of each output in host memory, under its content id. A restart drops them,
@@ -4941,7 +4974,7 @@ vector"). The residual is the stream of rows that each layer reads and adds to. 
 layer that it touches. An item of a context's list gives the vector an operation and a strength (engine-abi "Control
 vectors"). The op acts only after a layer, so it never changes the output of the embedding.
 
-gogi's contract is "Control vectors", and a context names its list in `control` (gogi "Contexts"). The engines of
+Control vectors are defined in `nagaya-api`, and a context names its list in `control`. The engines of
 LFM3 and Qwen3.8 declare `control`.
 
 Reason for a vector at runtime: the same change can go into the weights, but a vector at runtime gives three things.
@@ -4997,7 +5030,7 @@ sets one strength and a shape over the layers. A layer that it leaves out stays 
 - **The engine.** The control item of the engine ABI gets the strength of each listed layer (engine-abi "Control
   vectors"). An `add` or an `ablate` of strength 0 at a layer gets no task there, as for a whole item.
 
-**The route that makes a vector.** `POST /council/v2/control-vectors` is
+**The route that makes a vector.** `POST /v1/nagaya/control-vectors` is
 a job of the served model. Its class is `batch` unless the request names another class.
 
 - The family renders each context of `positive` and of `negative`, with the generation prompt.
@@ -5012,7 +5045,7 @@ Reason: a fixed order of the sums gives the same vector on each run (engine-abi 
 snapshot leaves no state in the store.
 
 **The served model of a control vector.** The
-choices below are open in the rules above and in gogi.
+choices below are open in the rules above.
 
 - A served model declares `control_vectors` when its engine declares `control` and the tap `residual`, and the process
   has an object store (6.15). The route needs the tap, and a vector is an object. Without either, the capability
@@ -5027,12 +5060,12 @@ choices below are open in the rules above and in gogi.
 
 Reason: each choice is the smallest one that keeps every promise of the capability true.
 
-**11.13 Context records.** gogi "Context records" has the rules. 6.17 says where the nagaya holds a record, and
-11.1a says what the cluster does. The notes below fill the choices that gogi leaves to the server. Reason: each is
+**11.13 Context records.** Context records are defined in `nagaya-api`. 6.17 says where the nagaya holds a record, and
+11.1a says what the cluster does. The notes below fill the choices left to the server. Reason: each is
 the simplest one.
 
 - **Whole before the decode.** The routes `contexts`, `decisions`, `reads`, `generations` and `control-vectors` call
-  `gogi_proto::resolve_request` on the body as JSON, before they decode it. Only a generation reads an open message
+  `nagaya_api::resolve_request` on the body as JSON, before they decode it. Only a generation reads an open message
   of a parent as open. Thus each check and each job reads a whole context, and the two forms cannot differ.
 - **A body with no `parent` goes on as its bytes came.** The route does not write it again.
 - **The read of a parent runs on a call thread.** It reads a file, and the control runtime runs no blocking call
@@ -5044,12 +5077,12 @@ the simplest one.
 - **The records of a generation.** A generation holds the record of its context after its checks pass, before its
   job starts. It holds the record with the reply when the reply is complete, and `context` of the response or of
   `done` names it. A reply with an output is complete after its output is sealed.
-- **A generation that fails** keeps the record of its context, and it holds no record of a reply (gogi).
+- **A generation that fails** keeps the record of its context, and it holds no record of a reply.
 - **A decision, a raw read and a control-vector request** hold the record of each of their contexts when the
-  request succeeds. They name none. Reason: gogi's reference server holds them at the 200.
-- **The text routes take a whole context.** `render`, `tokenize` and `detokenize` (11.4b) are not council routes. A
+  request succeeds. They name none. Reason: the reference server (`nagaya-api-fake`) holds them at the 200.
+- **The text routes take a whole context.** `render`, `tokenize` and `detokenize` (11.4b) are not job routes. A
   `parent` in their context is the 400 of an unknown member. A client reads the record with the `GET` first.
-- **`GET /council/v2/contexts/{id}`** gives `{id, context}`. An id that is not whole is a 400 that names `id`, as for
+- **`GET /v1/nagaya/contexts/{id}`** gives `{id, context}`. An id that is not whole is a 400 that names `id`, as for
   a spec. A node with no home gives its 503 when no peer holds the id (11.1a, "A node with no home").
 - **A pin `GET`** always has the member `contexts`, and an owner with no record has an empty list.
 
@@ -5058,7 +5091,7 @@ Two requests can be in flight together with contexts that begin with the same to
 snapshot of them. Then the nagaya feeds those tokens once. Each note below is the simplest way to keep the rule:
 
 - **A book for each engine.** The book holds the recipe of each boundary that a job in flight will hold
-  (`council/in_flight.rs`). A build and a generation enter the book before they take a charge or a slot.
+  (`service/in_flight.rs`). A build and a generation enter the book before they take a charge or a slot.
 - **The wait.** A request waits on its call thread while the book holds a recipe of one of its boundaries. It counts
   as one of the 64 calls of 11.7. A request that waits has no claim, so two requests never wait for each other.
 - **The claim.** Then the request claims each of its boundaries that the store does not hold. A boundary leaves the
@@ -5070,14 +5103,14 @@ snapshot of them. Then the nagaya feeds those tokens once. Each note below is th
 - **The reason.** Take 8 generations at once on `lfm3`, each with the same new head of 217 tokens. Without the book,
   each one feeds the head: 1,736 tokens, where 217 are needed.
 
-The tests are in `crates/nagaya/tests/council_in_flight.rs`.
+The tests are in `crates/nagaya/tests/service_in_flight.rs`.
 
-**11.15 Several replies.** gogi "Several replies" has the rules: a generation with `forks` or `contexts` gives one
-reply for each. The route makes each `parent` whole first (11.13). Then
-`gogi_proto::replies::split` gives one plain generation body for each reply. The route runs each body as a plain
-generation and joins the results with `gogi_proto::replies::join`.
+**11.15 Several replies.** A generation with `forks` or `contexts` gives one
+reply for each (`nagaya-api`). The route makes each `parent` whole first (11.13). Then
+`nagaya_api::replies::split` gives one plain generation body for each reply. The route runs each body as a plain
+generation and joins the results with `nagaya_api::replies::join`.
 
-The notes below fill the choices that gogi leaves to the server. Reason: each is the simplest one.
+The notes below fill the choices left to the server. Reason: each is the simplest one.
 
 - **The replies run at the same time.** Each reply is a call of 11.7 with its own call thread and its own job. Thus
   a request with 8 replies takes 8 of the 64 calls. Reason: the book of 11.14 then feeds a shared prompt once. Also,
@@ -5099,7 +5132,7 @@ The notes below fill the choices that gogi leaves to the server. Reason: each is
 - **The seed.** A request with no seed gets the seed of reply 0 from the same source as a plain generation. The
   route chooses it once, and `split` gives reply `i` that seed plus `i`.
 - **The error.** The route waits for every reply. When one or more replies fail, the response is the error of the
-  failed reply with the lowest index. With `contexts`, `gogi_proto::replies::param_in` renames its `param`. The
+  failed reply with the lowest index. With `contexts`, `nagaya_api::replies::param_in` renames its `param`. The
   records of the other replies stay held.
 - **The `usage` of forks.** The replies start together, so the reply that feeds the prompt is not always reply 0.
   The top `kept` and `fed` are those of the fork that fed the most tokens. The other forks kept what it fed.
@@ -5113,11 +5146,11 @@ The notes below fill the choices that gogi leaves to the server. Reason: each is
 The tests are in `crates/nagaya/tests/http_replies.rs` and `crates/nagaya/tests/http_conformance.rs`. The test of a
 speech model is in `crates/nagaya/tests/speech_context.rs`.
 
-**11.16 Layer loops.** gogi "Layer loops" has the rules. A context's `loop` runs a span of layers `count` times
+**11.16 Layer loops.** A context's `loop` runs a span of layers `count` times
 (ontology "Run"). Each run of a layer has state of its own: its keys and values, or its recurrent state. A loop is a
 member of each context, in the contract (decided 2026-11-18).
 
-The notes below fill the choices that gogi leaves to the server. Reason: each is the simplest
+The notes below fill the choices left to the server. Reason: each is the simplest
 one.
 
 - **The capability.** A served model declares `layer_loops` when its engine declares `layer_loops` (engine-abi
@@ -5127,7 +5160,7 @@ one.
   list. Its bytes are these, little-endian: the `u64` value `0xFFFF_FFFF_FFFF_FFFF`, then `start`, `end` and `count`,
   each a `u32`. The first value is never the count of a control list, so the bytes have one reading. A context with
   no `loop` adds no bytes, so the recipe of each plain context does not change. A loop of `count` 1 has its own
-  recipe, as gogi asks.
+  recipe.
 - **The slot.** Each slot of an engine with `layer_loops` holds the state of `extra_runs` extra runs. Thus a loop
   never allocates, and the ledger charges a slot one size. The profile sets `extra_runs` for each engine. With 0, the
   engine declares no `layer_loops`.
@@ -5144,17 +5177,17 @@ one.
 `docs/lab.md`, "Layer loops", holds what other runtimes do and what to expect of a loop on a model that was not
 trained with one.
 
-**11.17 Cycles in the council.** gogi "Cycles" has the rules. A context's `cycles` is the count of cycles that a
+**11.17 Cycles.** A context's `cycles` is the count of cycles that a
 model built to cycle runs for each position (ontology "Cycle"). A context with no `cycles` runs the served model's
 `default`. A cycle is not a layer loop (decided 2026-11-21).
 
-The notes below fill the choices that gogi leaves to the server. Reason: each is the simplest
+The notes below fill the choices left to the server. Reason: each is the simplest
 one, and each follows the rule of the loop in 11.16.
 
 - **The capability.** A served model declares `cycles` when its engine declares `cycles` (engine-abi "Inkling 2").
   Its `cycles` member copies `limits().cycles` of the engine: `min`, `max`, `default`, `start` and `end`.
 - **The checks.** The route checks `cycles` before the job, after `thinking`, `control` and `loop`. The check of
-  `loop` and `cycles` together comes last (`check_members` of gogi-proto). The context is whole at this time, so a
+  `loop` and `cycles` together comes last (`check_members` of `nagaya-api`). The context is whole at this time, so a
   member of its parent counts.
 - **The count that runs.** The council resolves the count: the context's `cycles`, or the `default` of the engine.
   Each segment of the job carries that count in `segment.cycles`. A segment of an engine with no `cycles` carries
@@ -5164,7 +5197,7 @@ one, and each follows the rule of the loop in 11.16.
   bytes of the control list. Its bytes are these, little-endian: the `u64` value `0xFFFF_FFFF_FFFF_FFFE`, then the
   count as a `u32`. The first value is never the count of a control list, and it is not the marker of a loop.
 - **The default count adds no bytes.** Thus a context with `cycles` equal to `default` and the same context with
-  none have one root, and they share model state, as gogi allows. The identity of the engine fixes `default`, so the
+  none have one root, and they share model state. The identity of the engine fixes `default`, so the
   root still names the computation. The root of each context with no `cycles` does not change.
 - **Joins.** The worker joins decode rows with an equal count only. Reason: the segments of one pass run one count
   (`Limits::check_segment_cycles`).
@@ -5177,7 +5210,7 @@ one, and each follows the rule of the loop in 11.16.
   2"). A control vector and a trace read the row of each layer after its last run, as for a loop (11.16).
   Reason: a vector and a trace keep one row for each layer.
 
-The tests are in `crates/nagaya/tests/council_cycles.rs` and `crates/nagaya/tests/http_conformance.rs`.
+The tests are in `crates/nagaya/tests/service_cycles.rs` and `crates/nagaya/tests/http_conformance.rs`.
 
 **11.18 The served Inkling 2 models.** The kind `mk-inkling2-bmg` serves `Inkling-2-Mini` and the variable-loop research
 model (milestone 35, engine-abi "Inkling 2"). Reason: each is the rule of the LFM3 kind
@@ -5216,7 +5249,7 @@ model (milestone 35, engine-abi "Inkling 2"). Reason: each is the rule of the LF
 - **Load memory check.** On BMG, `Inkling2Factory::open_problem` checks `/proc/self/fdinfo` before a swap starts
   (3.3b), leaving `512 MiB` headroom (`31.5 GiB` usable on a `32 GiB` card; Decided 2026-12-22) and returning
   `409 Conflict` rather than letting the driver spill buffers into system memory.
-- **Reads.** A plain read follows "The plain read of the LFM3 family" (11.11). Reason: gogi puts the case in a user
+- **Reads.** A plain read follows "The plain read of the LFM3 family" (11.11). Reason: the API puts the case in a user
   message of its own, and the template refuses an image in a message of the model. These rules fill the choices of
   the template:
   - The template renders the context, the case turn and each question turn with the effort of the context. A read
@@ -5236,7 +5269,7 @@ model (milestone 35, engine-abi "Inkling 2"). Reason: each is the rule of the LF
     parts via `<|unused_200054|>` with no chat markers.
   - A custom `.jinja` template receives `messages`, `tools`, and `add_generation_prompt` (`bool`). When
     `add_generation_prompt` appends no tokens after `end` (`rendering.end == rendering.tokens.len()`),
-    `POST /council/v2/control-vectors` taps the final token of the rendered prompt, and `POST /council/v2/generations`
+    `POST /v1/nagaya/control-vectors` taps the final token of the rendered prompt, and `POST /v1/nagaya/generations`
     builds boundaries strictly before `rendering.end` and feeds the trailing span for the first logit row.
   - `thinks()` is `false`. The reply parser starts directly in `Content`, emits non-stop tokens verbatim, and stops on
     `eos_token_id` and `<|endoftext|>` (`199,999`).
@@ -5251,12 +5284,11 @@ model (milestone 35, engine-abi "Inkling 2"). Reason: each is the rule of the LF
 
 **11.19 Beats.** Reason: kaijutsu needs the beat and downbeat times of audio while it plays
 (the clock-in of its time model) and of whole clips. More specialized models of analysis will follow, so they share
-one place in the routes. The route starts in the nagaya and moves to gogi later (decided 2026-11-26). The model is
+one place in the routes. Decided 2026-12-23: the route stays at `/v1/nagaya/analysis/beats` in-tree. The model is
 Beat This! (CPJKU, ISMIR 2024; MIT for code and weights).
 
-- **The route.** `POST /nagaya/v1/analysis/beats`, an extension (11.4a). The path `analysis/<task>` holds each
-  specialized model to come: one route for each task, each with its own request and reply. It moves to
-  `/council/v2/analysis/beats` when gogi has the contract.
+- **The route.** `POST /v1/nagaya/analysis/beats`, an extension (11.4a). The path `analysis/<task>` holds each
+  specialized model to come: one route for each task, each with its own request and reply.
 - **The request.** `{"model", "audio", "class"?, "priority"?, "timeout_ms"?, "logits"?}`. `audio` is the content id
   of an `audio/wav` object (6.15). `class`, `priority` and `timeout_ms` follow 5.3, 5.4 and 5.8; the class is
   `interactive` by default. `logits` is false by default.
@@ -5275,7 +5307,7 @@ Beat This! (CPJKU, ISMIR 2024; MIT for code and weights).
   the logits (keep the earlier chunk) and picks the peaks (upstream's minimal postprocess). The engine sees log-mel
   rows only, never audio (D2).
 - **The served model.** The name is the engine's name in the profile, such as `beatthis`. It is not a council model:
-  `GET /council/v2/identity` does not list it, and a council request that names it is a 404. The engine list of the
+  `GET /v1/nagaya/identity` does not list it, and a request on another model route that names it is a 404. The engine list of the
   status feed (9.7) and of the cluster view (11.4a) shows it with its state.
 - **The engine.** The kind is `mk-beatthis-cpu`, in each build: it needs no GPU feature. Its config has `weights`: the
   path of a checkpoint that `tools/beatthis_golden.sh` converted to safetensors (`final0` or `small0`). The
@@ -5291,11 +5323,11 @@ voice notes, music tracks, and videos under one contract. Rather than reimplemen
 extraction, and provenance scoring in every client, one extension route drives any served council model (first `lfm3`
 and `lfm3-omni`, 11.11). `docs/summarize.md` holds the full design and rationale.
 
-- **The route.** `POST /nagaya/v1/analysis/summarize`, an extension (11.4a). It moves to `/council/v2/analysis/summarize`
-  when gogi has the contract.
+- **The route.** `POST /v1/nagaya/analysis/summarize`, an extension (11.4a). Decided 2026-12-23: the route stays at
+  `/v1/nagaya/analysis/summarize` in-tree.
 - **The request.** `{"model", "inputs", "shape"?, "focus"?, "max_tokens"?, "window_s"?, "beats"?, "loop"?, "cite"?,
   "audio_out"?, "keep_record"?, "class"?, "priority"?, "timeout_ms"?}`. `inputs` holds 1 to 64 items of type `text`,
-  `object` (`blake3:` id and `mime`, checked by gogi object rules 1 to 4 plus UTF-8 `text/plain`, `text/markdown`, and
+  `object` (`blake3:` id and `mime`, checked by `nagaya-api` object rules 1 to 4 plus UTF-8 `text/plain`, `text/markdown`, and
   `application/json`), or `context` (a held context-record id, 6.17). Inside a `context` input, any nested object
   whose MIME is a UTF-8 text object or readable by `model` is read fail-fast (404 when absent, 400 on invalid UTF-8);
   unreadable nested objects format deterministically as `[object <id> (<mime>)]`, and nested `Part::Cartridge` items
@@ -5310,7 +5342,7 @@ and `lfm3-omni`, 11.11). `docs/summarize.md` holds the full design and rationale
   - Audio objects (`audio/wav`, up to 1,800 s) decode once. Clips within `MAX_FRAMES` enter as one span unless `beats`
     and `window_s` ask for section windows. Single-window clips reuse the real `ObjectStore` id inside a refcounted
     immutable in-memory guard (`EphemeralMediaGuard`) carrying `(rows, resampled)` so validation and `recipe_mime` never
-    lose metadata on concurrent eviction, KV snapshots share with `/council/v2/generations`, and `keep_record` keeps the
+    lose metadata on concurrent eviction, KV snapshots share with `/v1/nagaya/generations`, and `keep_record` keeps the
     real object reference. Longer clips split into windows of at most `window_s` (and at most `MAX_FRAMES` mel
     frames): beat-snapped to the latest beat in `[cursor + 0.5 * window_s, cursor + window_s]` when `beats` is given,
     else silence-snapped to the minimum-RMS 160-sample hop frame in `[cursor + window_s - 2.0, cursor + window_s]`
@@ -5347,7 +5379,7 @@ and `lfm3-omni`, 11.11). `docs/summarize.md` holds the full design and rationale
   - `audio_out: true` runs a short `audio/wav` generation from `summary` (11.11, "The generation modes") enforcing the
     shared scheduler deadline (`timeout_ms`) and capping spoken frames proportionally to summary length via
     `(words * 8 + 50).clamp(100, 500)` (`8.0..=40.0 s` at `12.5 fps`, flushing `CodecEnd` cleanly; Decided
-    2026-12-22). Plain `/council/v2/generations` speech mode stays uncapped. Refused with 400 naming `audio_out` when
+    2026-12-22). Plain `/v1/nagaya/generations` speech mode stays uncapped. Refused with 400 naming `audio_out` when
     `media.outputs` lacks `audio/wav`.
 - **The reply and `rendition_id`.** `{"model", "rendition_id", "shape", "summary", "sections"?, "claims"?, "audio"?,
   "record_id"?, "usage"}`. `rendition_id` is `blake3:` with derive-key `nagaya summarize rendition v1` over the engine

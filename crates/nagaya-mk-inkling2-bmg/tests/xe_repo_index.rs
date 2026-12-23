@@ -33,7 +33,7 @@ struct Fragment {
 
 fn source_fragments() -> [Fragment; 4] {
     const PARK: &str = include_str!("../../nagaya/src/park.rs");
-    const BUILD: &str = include_str!("../../nagaya/src/council/build.rs");
+    const BUILD: &str = include_str!("../../nagaya/src/service/build.rs");
     const STORE: &str = include_str!("../../nagaya-store/src/lib.rs");
     [
         (
@@ -44,7 +44,7 @@ fn source_fragments() -> [Fragment; 4] {
             1,
         ),
         (
-            "crates/nagaya/src/council/build.rs",
+            "crates/nagaya/src/service/build.rs",
             BUILD,
             "fn rewind(",
             "\n    /// Seal the context",
@@ -141,7 +141,7 @@ fn repo_replay(whole: bool) {
     let fragments = source_fragments();
     let sources = [
         ("nagaya", include_str!("../../nagaya/src/park.rs")),
-        ("nagaya", include_str!("../../nagaya/src/council/build.rs")),
+        ("nagaya", include_str!("../../nagaya/src/service/build.rs")),
         ("nagaya_store", include_str!("../../nagaya-store/src/lib.rs")),
     ];
     let start = Instant::now();
@@ -154,7 +154,7 @@ fn repo_replay(whole: bool) {
     if whole {
         let paths = [
             "crates/nagaya/src/park.rs",
-            "crates/nagaya/src/council/build.rs",
+            "crates/nagaya/src/service/build.rs",
             "crates/nagaya-store/src/lib.rs",
         ];
         for (path, (_, source)) in paths.into_iter().zip(sources) {
@@ -463,7 +463,7 @@ impl<'a> WholeIndex<'a> {
 fn whole_file_index_resolves_nagaya_calls() {
     let files = [
         ("nagaya", include_str!("../../nagaya/src/park.rs")),
-        ("nagaya", include_str!("../../nagaya/src/council/build.rs")),
+        ("nagaya", include_str!("../../nagaya/src/service/build.rs")),
         ("nagaya_store", include_str!("../../nagaya-store/src/lib.rs")),
     ];
     let index = WholeIndex::new(&files);

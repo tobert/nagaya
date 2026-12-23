@@ -6,8 +6,8 @@
 # holds LFM3-1.7B. Each loads at the start. Gemma 4 is on demand on both cards, and Inkling 2 Mini on card 0. Device 2
 # is the ignored iGPU.
 #
-# A card test needs card 0 free. `POST /nagaya/v1/devices/0/release` unloads its engines, and
-# `POST /nagaya/v1/devices/0/reclaim` loads the resident ones again (spec 3.3b, "The release of a device"). A start
+# A card test needs card 0 free. `POST /v1/nagaya/devices/0/release` unloads its engines, and
+# `POST /v1/nagaya/devices/0/reclaim` loads the resident ones again (spec 3.3b, "The release of a device"). A start
 # of the unit ends a release.
 
 # AutismMix, a merge of SDXL, as a single file. The SDXL engine reads Stability's tensor names
@@ -109,7 +109,7 @@ extra_runs = 48
 # device 1.
 # It is on demand, and it loads only through the load routes (spec 3.3b). It does not fit beside the other engines
 # that are not pinned, so its load names them in `unload`:
-# `POST /nagaya/v1/engines/gemma/load` with `{"unload": ["autismmix-1", "lfm3-omni", "lfm3"]}`. The way back is a
+# `POST /v1/nagaya/engines/gemma/load` with `{"unload": ["autismmix-1", "lfm3-omni", "lfm3"]}`. The way back is a
 # load of `lfm3` with `{"unload": ["gemma"]}`, then a load of each of the other two. A load that does not fit is
 # refused, and the refusal names each engine in the way. A swap waits for the jobs that run on its engines. The
 # checkpoint folder comes from the unit's environment (`GEMMA4_MODEL_DIR`).

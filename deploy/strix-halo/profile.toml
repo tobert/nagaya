@@ -6,7 +6,7 @@
 # environment (`QWEN38_SHARDS`), and not from this table. The context pool is fixed in the binding (`spec.rs`:
 # `CONTEXT_COUNT`, `CONTEXT_CAPACITY`), so this profile names no context count and no context size. The engine is on
 # demand: Qwen-Image stays loaded, and the Qwen3.8 engine swaps in through the load route,
-# `POST /nagaya/v1/engines/qwen38/load` with `{"unload": ["qwen-image-fusal"]}` (spec 3.3b). Both can be loaded on
+# `POST /v1/nagaya/engines/qwen38/load` with `{"unload": ["qwen-image-fusal"]}` (spec 3.3b). Both can be loaded on
 # purpose, the Qwen3.8 engine first, but a build beside both can stop it (docs/deploy.md).
 [[engines]]
 name = "qwen38"

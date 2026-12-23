@@ -41,7 +41,7 @@ latent step is about this: take the last hidden state, and scale it to the mean 
 ## What the nagaya has now
 
 - **Decisions** run in parallel and merge at the output. A decision reads one case after each of up to 8 contexts,
-  each from its own held snapshot (gogi "Decisions"). The pool merges the answer distributions: `linear`, or
+  each from its own held snapshot (`nagaya-api` decisions). The pool merges the answer distributions: `linear`, or
   `loglinear`, where one context can veto. `leave_one_out` shows how much each context moves the result.
 - **Branch blocks** feed a shared tail and several branches in one pass on Gemma 4 (spec 6.14, "Branch blocks").
 - **The store** keeps each prefix once, by its recipe. Agents with one problem and one parent share that prefix.
@@ -59,7 +59,7 @@ the caches, so one read attends to every agent.
 A survey of the engine on 2026-11-09 found these facts:
 
 - The engine refuses more than one segment: `MAX_SEGMENTS` is 1 (`nagaya-mk-lfm3-bmg/src/spec.rs:50`).
-- The process sends one segment to each pass (`nagaya/src/council/build.rs:1131`).
+- The process sends one segment to each pass (`nagaya/src/service/build.rs:1131`).
 - The weight ops already take `n` rows, and the shared buffers hold 512 rows. A prompt pass is already a matrix
   multiply of many rows. Thus a decode step of B contexts reads the weights once for B tokens.
 - The state of a context is its slot: the convolution state, and the K and V planes. The rest is shared.
@@ -141,7 +141,7 @@ Rules for a design:
 
 A decision with a merge could read the case once, after the concatenation of its contexts. That is the decision of
 today with an early merge. The fields of a decision stay. A new pool method, such as `merged`, names the change.
-`leave_one_out` keeps its meaning: read the merge again without one block. gogi writes such a contract first.
+`leave_one_out` keeps its meaning: read the merge again without one block. `nagaya-api` writes such a contract first.
 
 ## A text swarm
 
@@ -309,7 +309,7 @@ The stages map to a chat with no evaluator: the user judges.
 - Do the 6 full attention layers of LFM3 carry enough between agents? A trial on the card can answer this.
 - Does the summary fail because the parent is outside the sliding window? The trial with the parent last answers it.
 - Which rule of joined forks helps: the sum of the log probabilities, the mean of the probabilities, or a contrast?
-- Is the merge a council v2 feature, or a lab route first (`/nagaya/v1/lab/`)?
+- Is the merge a `/v1/nagaya` feature, or a lab route first (`/v1/nagaya/lab/`)?
 - Does a swarm round run as one job, or does the client drive it with many requests?
 
 ## Code-loaded seats
@@ -352,7 +352,7 @@ the artifact and its logical span. Council expands it between live path and revi
 with usage and mount costs. A dry run checks positions and compatibility before a real build.
 
 Kaijutsu keeps the ordinary transcript. For a file tool result it looks up the exact returned bytes and emits a
-cartridge part only when the model and artifact match. Council v2 currently takes the full context on each
+cartridge part only when the model and artifact match. `/v1/nagaya` currently takes the full context on each
 generation request and finds the held prefix from the Recipe. Appending a question to the same context follows
 that path. An explicit missing or incompatible mount fails before slot writes. Kaijutsu can submit a separate
 text request for cache misses. In a specialist round it assigns excerpt manifests per seat, collects findings

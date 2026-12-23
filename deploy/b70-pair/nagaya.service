@@ -7,7 +7,7 @@
 # `target/release`. `cargo build --release -p nagaya --features xe,video`. A build without the feature has no engine and exits 3.
 # The nagaya is the only compute client of the B70 cards (spec 3.1).
 [Unit]
-Description=nagaya: the engines of this machine behind council v2 (port 8091)
+Description=nagaya: the engines of this machine behind the OpenAI-compatible /v1 and native /v1/nagaya HTTP API (port 8091)
 # A user unit cannot order itself after a system unit, such as one that sets the address. The wait in ExecStartPre
 # covers it.
 After=network-online.target

@@ -1021,3 +1021,20 @@ the load ends. mk serves its own route, `/mk/v1`, on port 8090. Its answer prove
 To go back to the nagaya later, link its unit again first, as in "Install".
 
 Nothing in the store directory needs a change for the rollback. The nagaya leaves its store and its profile there.
+
+## Standard `/v1` and native `/v1/nagaya` API
+
+Decided 2026-12-23: fold the external `gogi` contract repo and the `/council/v2` + `/nagaya/v1` route split in-tree
+so the wire contract, fake server, conformance suite, toy reference family, model logic, and client crate version
+together with no cross-repo pin bumps. Standard OpenAI-compatible endpoints live under `/v1/*` (`GET /v1/models`,
+`GET /v1/models/{model}`, `POST /v1/chat/completions`, `POST /v1/embeddings`, `POST /v1/images/generations`,
+`POST /v1/images/edits`, `POST /v1/audio/speech`) for off-the-shelf clients, while lossless and exokernel-native
+capabilities live under `/v1/nagaya/*` (`/identity`, `/specs`, `/decisions`, `/reads`, `/generations`, `/embeddings`,
+`/contexts`, `/snapshots`, `/pins`, `/objects`, `/keeps`, `/control-vectors`, `/render`, `/tokenize`, `/detokenize`,
+`/analysis/{beats,summarize}`, `/lab/*`, `/engines/*`, `/devices/*`, `/profile`, `/cluster`).
+
+The in-tree crates are `nagaya-api`, `nagaya-toy`, `nagaya-api-fake`, `nagaya-api-conformance`, `nagaya-model`, and
+`nagaya-client` (to follow). Per `docs/spec.md` 8.5, `template_id` hashes switched to the `nagaya:` prefix and
+`nagaya-toy` identity constants (such as `nagaya-toy-embed-1`) were updated to match, moving engine/template
+identities accordingly. Earlier milestone sections above retain their dated references to `gogi`, `/council/v2`, and
+`/nagaya/v1` as historical context.

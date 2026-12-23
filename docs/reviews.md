@@ -168,7 +168,7 @@ Not read by a review: the test cards, the change of the Gemma 4 engine to its tw
 ## 2026-12-22: kaibo consult on Milestone 39 and spec approval
 
 Cast `gpt-plan` (synth `gpt-6.2-sol`), 583k tokens in, 6.2k out, reading branch `m39-polish` (`docs/summarize.md`,
-`crates/nagaya-council/src/summarize.rs`, `crates/nagaya/src/summarize.rs`, `crates/nagaya/src/http/summarize.rs`,
+`crates/nagaya-model/src/summarize.rs`, `crates/nagaya/src/summarize.rs`, `crates/nagaya/src/http/summarize.rs`,
 `crates/nagaya-family-lfm3/src/media/window.rs`, and `docs/spec.md`). Static review; `git` was unavailable inside the
 sandbox.
 

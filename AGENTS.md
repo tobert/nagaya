@@ -1,11 +1,11 @@
 # AGENTS.md
 
-Coding-agent and contributor guide for **nagaya** — an exokernel for GPU megakernels, its Rust reference implementation, and the council v2 server. @tobert owns the project and makes final decisions.
+Coding-agent and contributor guide for **nagaya** — an exokernel for GPU megakernels, its Rust reference implementation, and its OpenAI-compatible `/v1` + native `/v1/nagaya` HTTP server. @tobert owns the project and makes final decisions.
 
 ## Where to look
 
 - [`README.md`](README.md) — Architecture overview, hardware targets, and code reading order.
-- [`Cargo.toml`](Cargo.toml) — All 32 workspace crates (`nagaya-<kind>-<model>-<target>` across `gfx1151`, `bmg`, `sm121`). Keep pure logic out of engine crates and `crates/nagaya`.
+- [`Cargo.toml`](Cargo.toml) — All 41 workspace crates (`nagaya-<kind>-<model>-<target>` across `gfx1151`, `bmg`, `sm121`). Keep pure logic out of engine crates and `crates/nagaya`.
 - [`docs/spec.md`](docs/spec.md) & [`docs/engine-abi.md`](docs/engine-abi.md) — Normative specification and `Engine` trait contract (D1–D11).
 - [`docs/ontology.md`](docs/ontology.md) — Canonical terms (`Quantum`, `Ledger`, `Recipe`, `ContentId`). Use them in prose and code.
 - [`docs/deploy.md`](docs/deploy.md) — Release builds, systemd user units (`nagaya.service`; `nagaya-web.service`, the web app behind `tailscale serve`), device release/reclaim, and rollback.
@@ -21,7 +21,7 @@ Coding-agent and contributor guide for **nagaya** — an exokernel for GPU megak
 - **Test-first & mutation testing:** Write the test first, watch it fail, implement, then mutate the code under test to verify the test catches it, restore, and record the tested mutation in the commit message. **Never mutate a pointer or size read by a GPU kernel.**
 - **GPU safety (`spec 3.1`):** Single compute client per GPU. Check `systemctl --user is-active nagaya.service` (`--user` is required) and `nvidia-smi` (on `sm121`) before GPU tests. Run GPU tests with `--test-threads=1`, `NAGAYA_TEST_CARDS` for free cards only, and a separate `CARGO_TARGET_DIR` (the service runs `target/release/nagaya`). Never touch an unrelated GPU process or the display iGPU, and leave `nagaya.service` active.
 - **Explicit reporting:** Report real counts (tests run, passed, skipped, and anything intentionally not run), verify `file:line` citations, and report sandbox/tool blockers clearly.
-- **Isolation & external repos:** Use git worktrees (`~/src/wt/nagaya-<topic>`) with separate `CARGO_TARGET_DIR` for parallel lanes. Do not edit other repos except `gogi` (edit on a branch, merge to `main`, push, and bump `rev` in `Cargo.toml`).
+- **Isolation & external repos:** Use git worktrees (`~/src/wt/nagaya-<topic>`) with separate `CARGO_TARGET_DIR` for parallel lanes. Do not edit other repos.
 
 ## Checks & git
 

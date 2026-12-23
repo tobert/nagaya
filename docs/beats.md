@@ -49,7 +49,7 @@ A pass is a function of fixed weights and five inputs. A nudge enters through on
 | The draw | the uniform value that picks a token from the logits | in the token |
 
 A seed is not an entry point for a small nudge. Each draw is a hash of the seed, the position and the purpose
-(`crates/nagaya-council/src/sampler.rs`). Thus a seed that differs by one bit gives a draw with no relation to the
+(`crates/nagaya-model/src/sampler.rs`). Thus a seed that differs by one bit gives a draw with no relation to the
 first. Nudge the uniform value after the hash: `pick_with` takes it as an argument.
 
 ## A position offset

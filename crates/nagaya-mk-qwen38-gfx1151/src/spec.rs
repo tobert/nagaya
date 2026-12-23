@@ -38,7 +38,7 @@ pub struct ContextClass {
 
 /// The pool that a handle creates at open. The small class comes first, so slot 0 is the cheapest to fill.
 ///
-/// 12 contexts of 4096 tokens and 4 of 32 768 tokens. A context of a council v2 client needs thousands of tokens. The
+/// 12 contexts of 4096 tokens and 4 of 32 768 tokens. A context of an API client needs thousands of tokens. The
 /// count of 16 equals `MAX_SEGMENTS`, so a pass can hold one segment for each context. The bytes are in
 /// `context_bytes`.
 pub const CONTEXT_CLASSES: [ContextClass; 2] = [

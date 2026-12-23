@@ -1,4 +1,4 @@
-//! Control vectors through council v2 with the fake engine and the toy family (spec 11.12, engine-abi "Control
+//! Control vectors through `/v1/nagaya` with the fake engine and the toy family (spec 11.12, engine-abi "Control
 //! vectors", gogi "Control vectors"): the capability, the route that makes a vector, the control list of a context, its
 //! root recipe, and the worker of the control table.
 
