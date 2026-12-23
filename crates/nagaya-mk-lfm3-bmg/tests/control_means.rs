@@ -4,7 +4,7 @@
 mod common;
 
 use common::Which;
-use nagaya_council::control::vector_of_means;
+use nagaya_model::control::vector_of_means;
 
 fn refs(set: &[Vec<f32>]) -> Vec<&[f32]> {
     set.iter().map(|r| r.as_slice()).collect()

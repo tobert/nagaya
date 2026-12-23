@@ -16,15 +16,15 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use gogi_conformance::{Opts, Status, run};
 use nagaya::admission::{Registry, group_devices};
 use nagaya::cpu_sets::for_machine_with_devices_ignoring;
-use nagaya::http::{Council, Server, router};
+use nagaya::http::{Api, Server, router};
 use nagaya::inventory::Probe;
 use nagaya::lifecycle::{self, Options};
 use nagaya::probe::FileProbe;
 use nagaya::profile::PlacementProfile;
-use nagaya::serving::{FamilyRegistry, council};
+use nagaya::serving::{FamilyRegistry, api};
+use nagaya_api_conformance::{Opts, Status, run};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -66,7 +66,7 @@ fn profile(name: &str, dir: &Path) -> PlacementProfile {
     .expect("the profile parses")
 }
 
-fn send(council: &Arc<Council>, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+fn send(council: &Arc<Api>, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -185,7 +185,7 @@ fn serve(name: &str, dir: &Path) {
     );
     let ports = ready.process.ports();
     let council = Arc::new(
-        council(
+        api(
             &FamilyRegistry::compiled_in(),
             &profile,
             &ready.opened,
@@ -198,7 +198,7 @@ fn serve(name: &str, dir: &Path) {
         .with_loads(ports.clone()),
     );
 
-    let (status, identity) = send(&council, "GET", "/council/v2/identity", None);
+    let (status, identity) = send(&council, "GET", "/v1/nagaya/identity", None);
     assert_eq!(status, StatusCode::OK, "{identity}");
     let model = &identity["models"][0];
     assert_eq!(identity["models"].as_array().unwrap().len(), 1, "{identity}");
@@ -216,7 +216,7 @@ fn serve(name: &str, dir: &Path) {
             context["cycles"] = json!(count);
         }
         let body = json!({"model": name, "context": context, "max_tokens": 48, "sample": {"temperature": 0}});
-        let (status, generation) = send(&council, "POST", "/council/v2/generations", Some(body));
+        let (status, generation) = send(&council, "POST", "/v1/nagaya/generations", Some(body));
         assert_eq!(status, StatusCode::OK, "{name}: {generation}");
         println!(
             "{name} at {cycles:?} cycles: generation in {} ms: {generation}",
@@ -237,6 +237,6 @@ fn serve(name: &str, dir: &Path) {
     .expect("the HTTP server binds a loopback port");
     let url = format!("http://{}", server.local_addr());
     let (ok, fail, skip, failed) = suite(&url, name);
-    println!("gogi-conformance on {name}: {ok} ok, {fail} FAIL, {skip} skip");
-    assert!(failed.is_empty(), "gogi checks failed: {failed:?}");
+    println!("conformance on {name}: {ok} ok, {fail} FAIL, {skip} skip");
+    assert!(failed.is_empty(), "conformance checks failed: {failed:?}");
 }

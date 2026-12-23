@@ -1,4 +1,4 @@
-//! The text rules of the Gemma 4 family (spec 11.3): tokenizer, chat template, escapes, council rendering and reply
+//! The text rules of the Gemma 4 family (spec 11.3): tokenizer, chat template, escapes, model rendering and reply
 //! parser.
 //!
 //! This is the port of the text code of the first Gemma 4 engine: the tokenizer, the chat, the template and
@@ -10,10 +10,10 @@ pub const CHAT_TEMPLATE: &str = include_str!("../assets/gemma4_chat_template.jin
 
 pub mod call;
 pub mod chat;
-pub mod council;
 mod error;
+pub mod model;
 pub mod tokenizer;
 
-pub use council::Gemma4Family;
 pub use error::Error;
+pub use model::Gemma4Family;
 pub use tokenizer::Tokenizer;

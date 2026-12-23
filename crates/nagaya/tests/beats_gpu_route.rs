@@ -15,7 +15,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use nagaya::admission::Registry;
-use nagaya::http::{Council, router};
+use nagaya::http::{Api, router};
 use nagaya::inventory::{Device, Inventory};
 use nagaya::process::Start;
 use nagaya::profile::{BudgetSpec, CpuSpec, EnginePlacement, PlacementProfile, Residency, StoreSpec, TierSpec};
@@ -57,7 +57,7 @@ fn wav(samples: &[f32]) -> Vec<u8> {
     out.into_inner()
 }
 
-fn send(council: &Arc<Council>, method: &str, path: &str, body: Body, mime: &str) -> (StatusCode, Value) {
+fn send(council: &Arc<Api>, method: &str, path: &str, body: Body, mime: &str) -> (StatusCode, Value) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -135,7 +135,7 @@ fn the_cpu_and_the_gpu_engine_both_give_upstreams_beats() {
     assert_eq!(services.len(), 2, "one service for each engine");
     let objects = ObjectStore::open(&dir.path().join("objects"), 1 << 26).unwrap();
     let council = Arc::new(
-        Council::new(Vec::new(), None)
+        Api::new(Vec::new(), None)
             .unwrap()
             .with_beats(services)
             .with_object_store(Arc::new(Mutex::new(objects)))
@@ -147,7 +147,7 @@ fn the_cpu_and_the_gpu_engine_both_give_upstreams_beats() {
     let (status, body) = send(
         &council,
         "PUT",
-        &format!("/council/v2/objects/{id}"),
+        &format!("/v1/nagaya/objects/{id}"),
         Body::from(bytes),
         "audio/wav",
     );
@@ -158,7 +158,7 @@ fn the_cpu_and_the_gpu_engine_both_give_upstreams_beats() {
         let (status, body) = send(
             &council,
             "POST",
-            "/nagaya/v1/analysis/beats",
+            "/v1/nagaya/analysis/beats",
             Body::from(request.to_string()),
             "application/json",
         );

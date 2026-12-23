@@ -11,11 +11,11 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
-use gogi_proto::generation::{GenerationDone, GenerationRequest, StreamEvent, TokenEvent};
+use nagaya_api::generation::{GenerationDone, GenerationRequest, StreamEvent, TokenEvent};
 use tokio::sync::mpsc;
 
-use super::{Council, Failure, RequestId, Served, guarded};
-use crate::council::error::ServiceError;
+use super::{Api, Failure, RequestId, Served, guarded};
+use crate::service::error::ServiceError;
 
 /// The token events that wait for a slow client. A full queue holds the generation back. It does not drop events.
 /// The forward thread and the response channel hold two more, which are in flight.
@@ -45,18 +45,13 @@ fn relay(out: mpsc::Sender<Item>) -> std::io::Result<(SyncSender<TokenEvent>, st
 }
 
 /// Stream a generation.
-pub async fn generation(
-    council: Arc<Council>,
-    served: Arc<Served>,
-    request: GenerationRequest,
-    id: RequestId,
-) -> Response {
-    let permit = match council.permit() {
+pub async fn generation(api: Arc<Api>, served: Arc<Served>, request: GenerationRequest, id: RequestId) -> Response {
+    let permit = match api.permit() {
         Ok(permit) => permit,
         Err(failure) => return failure.respond(&id),
     };
     let (out, mut items) = mpsc::channel::<Item>(1);
-    let started = council.spawn(move || {
+    let started = api.spawn(move || {
         let result = match relay(out.clone()) {
             Ok((tokens, forwarder)) => {
                 let result = guarded(|| served.service.generate(&request, Some(tokens)));
@@ -75,17 +70,17 @@ pub async fn generation(
     let first = match items.recv().await {
         Some(Item::End(result)) if result.is_err() => {
             let error = result.err().expect("the result is an error");
-            return council.failed(error).respond(&id);
+            return api.failed(error).respond(&id);
         }
         Some(first) => first,
         None => {
-            return council
+            return api
                 .failed(ServiceError::internal("a generation ended with no result"))
                 .respond(&id);
         }
     };
-    let state = (Some(first), items, council, id, false);
-    let stream = futures_util::stream::unfold(state, |(first, mut items, council, id, ended)| async move {
+    let state = (Some(first), items, api, id, false);
+    let stream = futures_util::stream::unfold(state, |(first, mut items, api, id, ended)| async move {
         if ended {
             return None;
         }
@@ -97,26 +92,22 @@ pub async fn generation(
             Some(Item::Token(token)) => (StreamEvent::Token(token), false),
             Some(Item::End(result)) => match *result {
                 Ok(done) => (StreamEvent::Done(Box::new(done)), true),
-                Err(error) => (error_event(&council, error, &id), true),
+                Err(error) => (error_event(&api, error, &id), true),
             },
             None => (
-                error_event(
-                    &council,
-                    ServiceError::internal("a generation ended with no result"),
-                    &id,
-                ),
+                error_event(&api, ServiceError::internal("a generation ended with no result"), &id),
                 true,
             ),
         };
         let sse = Event::default().event(event.name()).data(event.data());
-        Some((Ok::<Event, Infallible>(sse), (None, items, council, id, ended)))
+        Some((Ok::<Event, Infallible>(sse), (None, items, api, id, ended)))
     });
     Sse::new(stream).into_response()
 }
 
 /// The `error` event of a failure after the `200`: an error body with the request id (gogi "Streams").
-pub(super) fn error_event(council: &Council, error: ServiceError, id: &RequestId) -> StreamEvent {
-    let failure: Failure = council.failed(error);
+pub(super) fn error_event(api: &Api, error: ServiceError, id: &RequestId) -> StreamEvent {
+    let failure: Failure = api.failed(error);
     StreamEvent::Error((*failure.body).with_request_id(id.0.clone()))
 }
 
@@ -125,7 +116,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use gogi_proto::generation::Phase;
+    use nagaya_api::generation::Phase;
 
     use super::*;
 

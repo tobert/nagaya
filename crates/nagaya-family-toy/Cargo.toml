@@ -4,12 +4,12 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-gogi-proto.workspace = true
-gogi-toy.workspace = true
-nagaya-council = { version = "0.1.0", path = "../nagaya-council" }
+nagaya-api.workspace = true
+nagaya-toy.workspace = true
+nagaya-model = { version = "0.1.0", path = "../nagaya-model" }
 serde_json = "1.0.154"
 
 [dev-dependencies]
-gogi-fake.workspace = true
+nagaya-api-fake.workspace = true
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 nagaya-abi = { path = "../nagaya-abi", features = ["fake"] }

@@ -4,20 +4,20 @@
 //! stop finds the same content id in the store, under the build's recipe. On gfx1151 on 2026-10-21 at 00:44, that
 //! park failed with "the content id already has another recipe", and the process exited 1.
 
-mod council_support;
+mod service_support;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use council_support::{ENGINE, TICK_MS, TermFactory};
-use gogi_proto::context::Context;
-use nagaya::council::{Clock, Schedule, Service, ServiceConfig};
 use nagaya::exit::ExitCode;
+use nagaya::service::{Clock, Schedule, Service, ServiceConfig};
 use nagaya::signal::SignalFlag;
+use nagaya_api::context::Context;
 use nagaya_family_toy::ToyFamily;
 use nagaya_store::{ContentId, Store, Tier};
 use serde_json::{Value, json};
+use service_support::{ENGINE, TICK_MS, TermFactory};
 
 fn context() -> Context {
     let value: Value = json!({
@@ -44,7 +44,7 @@ fn attach(process: &nagaya::process::Process, directory: &std::path::Path) -> Se
     .unwrap()
 }
 
-fn head_id(built: &nagaya::council::Built) -> ContentId {
+fn head_id(built: &nagaya::service::Built) -> ContentId {
     let text = built.head.as_ref().expect("the build holds its head").as_str();
     ContentId::from_hex(text.strip_prefix("blake3:").expect("a snapshot id is blake3")).unwrap()
 }
@@ -52,7 +52,7 @@ fn head_id(built: &nagaya::council::Built) -> ContentId {
 #[test]
 fn a_park_of_a_state_that_the_store_holds_keeps_that_entry_and_a_restart_restores_it() {
     let directory = tempfile::tempdir().unwrap();
-    let (mut process, _) = council_support::start(directory.path(), TermFactory::toy(), 1 << 20, None);
+    let (mut process, _) = service_support::start(directory.path(), TermFactory::toy(), 1 << 20, None);
     let service = attach(&process, directory.path());
     let built = service.build(&context(), false, Schedule::default()).unwrap();
     let head = head_id(&built);
@@ -84,7 +84,7 @@ fn a_park_of_a_state_that_the_store_holds_keeps_that_entry_and_a_restart_restore
     }
 
     // A build of the same context after the restart restores the parked head and feeds nothing.
-    let (_process, _) = council_support::start(directory.path(), TermFactory::toy(), 1 << 20, None);
+    let (_process, _) = service_support::start(directory.path(), TermFactory::toy(), 1 << 20, None);
     let service = attach(&_process, directory.path());
     let again = service.build(&context(), false, Schedule::default()).unwrap();
     assert_eq!(head_id(&again), head, "the same context gives the same head");

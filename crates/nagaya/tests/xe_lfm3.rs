@@ -14,15 +14,15 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use gogi_conformance::{Opts, Status, run};
 use nagaya::admission::Registry;
 use nagaya::cpu_sets::for_machine_with_devices_ignoring;
-use nagaya::http::{Council, Server, router};
+use nagaya::http::{Api, Server, router};
 use nagaya::inventory::Probe;
 use nagaya::lifecycle::{self, Options};
 use nagaya::probe::FileProbe;
 use nagaya::profile::PlacementProfile;
-use nagaya::serving::{FamilyRegistry, council};
+use nagaya::serving::{FamilyRegistry, api};
+use nagaya_api_conformance::{Opts, Status, run};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -60,7 +60,7 @@ fn profile(name: &str, dir: &Path) -> PlacementProfile {
     .expect("the profile parses")
 }
 
-fn send(council: &Arc<Council>, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+fn send(council: &Arc<Api>, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -188,7 +188,7 @@ fn serve(name: &str, dir: &Path) {
     println!("opened in {} ms", start.elapsed().as_millis());
     let ports = ready.process.ports();
     let council = Arc::new(
-        council(
+        api(
             &FamilyRegistry::compiled_in(),
             &profile,
             &ready.opened,
@@ -201,7 +201,7 @@ fn serve(name: &str, dir: &Path) {
         .with_loads(ports.clone()),
     );
 
-    let (status, identity) = send(&council, "GET", "/council/v2/identity", None);
+    let (status, identity) = send(&council, "GET", "/v1/nagaya/identity", None);
     assert_eq!(status, StatusCode::OK, "{identity}");
     let models: Vec<(String, String)> = identity["models"]
         .as_array()
@@ -223,7 +223,7 @@ fn serve(name: &str, dir: &Path) {
         let started = Instant::now();
         let body = json!({"model": model, "context": {"thinking": false, "messages": [{"role": "user", "content": "Name three colors."}]},
             "max_tokens": 48, "sample": {"temperature": 0}});
-        let (status, generation) = send(&council, "POST", "/council/v2/generations", Some(body));
+        let (status, generation) = send(&council, "POST", "/v1/nagaya/generations", Some(body));
         assert_eq!(status, StatusCode::OK, "{model}: {generation}");
         println!(
             "{model}: generation in {} ms: {generation}",
@@ -254,10 +254,10 @@ fn serve(name: &str, dir: &Path) {
     let mut failed = Vec::new();
     for model in &names {
         let (ok, fail, skip, names) = suite(&url, model);
-        println!("gogi-conformance on {model}: {ok} ok, {fail} FAIL, {skip} skip");
+        println!("conformance on {model}: {ok} ok, {fail} FAIL, {skip} skip");
         failed.extend(names.into_iter().map(|name| format!("{model}: {name}")));
     }
-    assert!(failed.is_empty(), "gogi checks failed: {failed:?}");
+    assert!(failed.is_empty(), "conformance checks failed: {failed:?}");
 }
 
 /// The gate of a relative error: `STAGE_TOL` of `crates/nagaya-mk-lfm3-bmg/tests/common/mod.rs` (spec 11.11).
@@ -319,7 +319,7 @@ fn oracle_tensor(header: &serde_json::Map<String, Value>, data: &[u8], name: &st
 }
 
 /// Send one request through the router, and give the status and the raw body.
-fn send_raw(council: &Arc<Council>, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Vec<u8>) {
+fn send_raw(council: &Arc<Api>, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Vec<u8>) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -343,10 +343,10 @@ fn user(text: &str) -> Value {
 }
 
 /// The ids of the tokens of a streamed generation.
-fn streamed_ids(council: &Arc<Council>, model: &str, context: Value, max_tokens: u64) -> Vec<u64> {
+fn streamed_ids(council: &Arc<Api>, model: &str, context: Value, max_tokens: u64) -> Vec<u64> {
     let body = json!({"model": model, "context": context, "max_tokens": max_tokens, "sample": {"temperature": 0},
                       "stream": true});
-    let (status, bytes) = send_raw(council, "POST", "/council/v2/generations", Some(body));
+    let (status, bytes) = send_raw(council, "POST", "/v1/nagaya/generations", Some(body));
     let text = String::from_utf8(bytes).unwrap();
     assert_eq!(status, StatusCode::OK, "{text}");
     let mut ids = Vec::new();
@@ -371,7 +371,7 @@ fn streamed_ids(council: &Arc<Council>, model: &str, context: Value, max_tokens:
 
 /// The route makes the vector of the oracle's prompt sets on the card, and the vector matches the oracle's. A
 /// generation with an ablate of 1 of that vector gives the oracle's greedy ids (spec 11.12, milestone 25 step 7).
-fn control_gate(council: &Arc<Council>, model: &str) {
+fn control_gate(council: &Arc<Api>, model: &str) {
     let Some((header, data, meta)) = control_oracle(model) else {
         return;
     };
@@ -389,7 +389,7 @@ fn control_gate(council: &Arc<Council>, model: &str) {
     for (side, list) in [("positive", &positive), ("negative", &negative)] {
         for (i, text) in list.iter().enumerate() {
             let body = json!({"model": model, "context": user(text), "generation_prompt": true});
-            let (status, rendered) = send(council, "POST", "/nagaya/v1/render", Some(body));
+            let (status, rendered) = send(council, "POST", "/v1/nagaya/render", Some(body));
             assert_eq!(status, StatusCode::OK, "{rendered}");
             let want: Vec<u64> = oracle_tensor(&header, &data, &format!("{side}{i}.ids"))
                 .iter()
@@ -408,7 +408,7 @@ fn control_gate(council: &Arc<Council>, model: &str) {
     let body = json!({"model": model, "positive": positive.iter().map(|t| user(t)).collect::<Vec<_>>(),
                       "negative": negative.iter().map(|t| user(t)).collect::<Vec<_>>()});
     let started = Instant::now();
-    let (status, made) = send(council, "POST", "/council/v2/control-vectors", Some(body.clone()));
+    let (status, made) = send(council, "POST", "/v1/nagaya/control-vectors", Some(body.clone()));
     assert_eq!(status, StatusCode::OK, "{made}");
     println!("control vector in {} ms: {made}", started.elapsed().as_millis());
     assert_eq!(made["usage"]["prompt"].as_u64(), Some(prompt), "{made}");
@@ -417,16 +417,16 @@ fn control_gate(council: &Arc<Council>, model: &str) {
         (Some(24), Some(2048))
     );
     let id = made["vector"].as_str().unwrap().to_owned();
-    let (status, again) = send(council, "POST", "/council/v2/control-vectors", Some(body));
+    let (status, again) = send(council, "POST", "/v1/nagaya/control-vectors", Some(body));
     assert_eq!(status, StatusCode::OK, "{again}");
     assert_eq!(
         again["vector"].as_str(),
         Some(id.as_str()),
         "the same request gives the same bytes on the card"
     );
-    let (status, bytes) = send_raw(council, "GET", &format!("/council/v2/objects/{id}"), None);
+    let (status, bytes) = send_raw(council, "GET", &format!("/v1/nagaya/objects/{id}"), None);
     assert_eq!(status, StatusCode::OK);
-    let vector = gogi_proto::control::ControlVector::parse(&bytes).unwrap();
+    let vector = nagaya_api::control::ControlVector::parse(&bytes).unwrap();
     assert_eq!(vector.model, model);
     let want = oracle_tensor(&header, &data, "vector");
     let rows: Vec<Vec<f64>> = (0..4)

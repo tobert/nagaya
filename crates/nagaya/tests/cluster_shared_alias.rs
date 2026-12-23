@@ -2,7 +2,7 @@
 //!
 //! Spins up 3 in-process HTTP nodes (`host-a`, `host-b`, `host-c`) serving `eg2-a`, `eg2-b`, `eg2-c`
 //! that all declare `aliases = ["embeddinggemma2"]`, plus a profile admission check test and a
-//! `POST /council/v2/embeddings` failover test through an embedding alias.
+//! `POST /v1/nagaya/embeddings` failover test through an embedding alias.
 
 #![cfg(feature = "fake")]
 
@@ -15,7 +15,7 @@ use nagaya::admission::{Factory, GroupDevice, OpenError, PlanError, Registry, ad
 use nagaya::cluster::{Cluster, ClusterState};
 use nagaya::embedding::{EmbedFamily, EmbeddingConfig, EmbeddingService};
 use nagaya::gossip::{ClusterView, NodeView};
-use nagaya::http::{Council, Server};
+use nagaya::http::{Api, Server};
 use nagaya::inventory::{Device, Inventory};
 use nagaya::process::{Process, Start};
 use nagaya::profile::{BudgetSpec, EnginePlacement, PlacementProfile, Residency, StoreSpec, TierSpec};
@@ -82,7 +82,7 @@ impl Engine for CloseableEmbedder {
     }
 }
 
-/// Minimal fake embedder factory for testing `POST /council/v2/embeddings` through an alias.
+/// Minimal fake embedder factory for testing `POST /v1/nagaya/embeddings` through an alias.
 struct TestEmbedFactory;
 
 impl Factory for TestEmbedFactory {
@@ -262,7 +262,7 @@ fn single_profile(engines: Vec<EnginePlacement>) -> PlacementProfile {
 struct AliasNode {
     name: String,
     model: String,
-    council: Arc<Council>,
+    council: Arc<Api>,
     cluster: Arc<Cluster>,
     process: Process,
     http: SocketAddr,
@@ -291,7 +291,7 @@ impl AliasNode {
         let service = EmbeddingService::new(config, Arc::new(TestEmbedFamily), ports.clone()).unwrap();
         let cluster = Arc::new(Cluster::new(name));
         let council = Arc::new(
-            Council::new(Vec::new(), None)
+            Api::new(Vec::new(), None)
                 .unwrap()
                 .with_embeddings(vec![service])
                 .with_loads(ports)
@@ -330,7 +330,7 @@ impl AliasNode {
         let opened = process.wait_opens(Duration::from_secs(5)).unwrap();
         let ports = process.ports();
         let families = nagaya::serving::FamilyRegistry::compiled_in();
-        let council = nagaya::serving::council(&families, &profile, &opened, &ports, directory.path(), &[], None)
+        let council = nagaya::serving::api(&families, &profile, &opened, &ports, directory.path(), &[], None)
             .unwrap()
             .with_loads(ports);
         let cluster = Arc::new(Cluster::new(name));
@@ -368,9 +368,9 @@ impl AliasNode {
         );
         for (engine, models) in self.council.served_by_engine() {
             let state = match models.first().map(|m| m.status) {
-                Some(gogi_proto::identity::ModelStatus::Ready) => "ready",
-                Some(gogi_proto::identity::ModelStatus::Loading) => "loading",
-                Some(gogi_proto::identity::ModelStatus::Draining) => "draining",
+                Some(nagaya_api::identity::ModelStatus::Ready) => "ready",
+                Some(nagaya_api::identity::ModelStatus::Loading) => "loading",
+                Some(nagaya_api::identity::ModelStatus::Draining) => "draining",
                 _ => "unloaded",
             };
             let served: Vec<Value> = models
@@ -511,13 +511,13 @@ fn three_embedder_nodes_fail_over_in_order_and_return_503_when_all_unloaded() {
 
     // Every node sees all 3 primary models, and only eg2-a holds the shared alias.
     for node in [&a, &b, &c] {
-        let id = node.send("GET", "/council/v2/identity", None).json();
+        let id = node.send("GET", "/v1/nagaya/identity", None).json();
         assert_eq!(id["models"].as_array().unwrap().len(), 3, "{id}");
         assert_eq!(alias_holders(&id, ALIAS), vec!["eg2-a"], "on {}", node.name);
     }
 
     // Request to alias on host-c forwards to host-a and returns "model": "eg2-a".
-    let reply = c.send("POST", "/council/v2/embeddings", Some(&embed_body(ALIAS)));
+    let reply = c.send("POST", "/v1/nagaya/embeddings", Some(&embed_body(ALIAS)));
     assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
     assert_eq!(reply.json()["model"], "eg2-a");
 
@@ -525,11 +525,11 @@ fn three_embedder_nodes_fail_over_in_order_and_return_503_when_all_unloaded() {
     a.unload();
     link(&[&a, &b, &c]);
     for node in [&a, &b, &c] {
-        let id = node.send("GET", "/council/v2/identity", None).json();
+        let id = node.send("GET", "/v1/nagaya/identity", None).json();
         assert_eq!(alias_holders(&id, ALIAS), vec!["eg2-b"], "on {}", node.name);
     }
     // Even on host-a (which has unloaded eg2-a), request forwards to host-b.
-    let reply = a.send("POST", "/council/v2/embeddings", Some(&embed_body(ALIAS)));
+    let reply = a.send("POST", "/v1/nagaya/embeddings", Some(&embed_body(ALIAS)));
     assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
     assert_eq!(reply.json()["model"], "eg2-b");
 
@@ -537,10 +537,10 @@ fn three_embedder_nodes_fail_over_in_order_and_return_503_when_all_unloaded() {
     b.unload();
     link(&[&a, &b, &c]);
     for node in [&a, &b, &c] {
-        let id = node.send("GET", "/council/v2/identity", None).json();
+        let id = node.send("GET", "/v1/nagaya/identity", None).json();
         assert_eq!(alias_holders(&id, ALIAS), vec!["eg2-c"], "on {}", node.name);
     }
-    let reply = a.send("POST", "/council/v2/embeddings", Some(&embed_body(ALIAS)));
+    let reply = a.send("POST", "/v1/nagaya/embeddings", Some(&embed_body(ALIAS)));
     assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
     assert_eq!(reply.json()["model"], "eg2-c");
 
@@ -548,10 +548,10 @@ fn three_embedder_nodes_fail_over_in_order_and_return_503_when_all_unloaded() {
     c.unload();
     link(&[&a, &b, &c]);
     for node in [&a, &b, &c] {
-        let id = node.send("GET", "/council/v2/identity", None).json();
+        let id = node.send("GET", "/v1/nagaya/identity", None).json();
         assert_eq!(alias_holders(&id, ALIAS), vec!["eg2-a"], "on {}", node.name);
         assert_eq!(model_status(&id, "eg2-a"), "unloaded");
-        let reply = node.send("POST", "/council/v2/embeddings", Some(&embed_body(ALIAS)));
+        let reply = node.send("POST", "/v1/nagaya/embeddings", Some(&embed_body(ALIAS)));
         assert_eq!(
             reply.status,
             503,
@@ -581,24 +581,24 @@ fn node_departure_fails_over_shared_alias_for_text_models() {
         "max_tokens": 2,
         "sample": {"temperature": 0},
     });
-    let reply = c.send("POST", "/council/v2/generations", Some(&gen_body));
+    let reply = c.send("POST", "/v1/nagaya/generations", Some(&gen_body));
     assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
     assert_eq!(reply.json()["model"], "eg2-a");
 
     // host-a leaves the cluster view -> host-b takes over the alias.
     link(&[&b, &c]);
     for node in [&b, &c] {
-        let id = node.send("GET", "/council/v2/identity", None).json();
+        let id = node.send("GET", "/v1/nagaya/identity", None).json();
         assert_eq!(alias_holders(&id, ALIAS), vec!["eg2-b"], "on {}", node.name);
     }
-    let reply = c.send("POST", "/council/v2/generations", Some(&gen_body));
+    let reply = c.send("POST", "/v1/nagaya/generations", Some(&gen_body));
     assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
     assert_eq!(reply.json()["model"], "eg2-b");
 
     // host-b unloads -> host-c serves locally with model eg2-c.
     b.unload();
     link(&[&b, &c]);
-    let reply = c.send("POST", "/council/v2/generations", Some(&gen_body));
+    let reply = c.send("POST", "/v1/nagaya/generations", Some(&gen_body));
     assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
     assert_eq!(reply.json()["model"], "eg2-c");
 }

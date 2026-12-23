@@ -1,4 +1,4 @@
-//! Deterministic multimodal summarize service (`POST /nagaya/v1/analysis/summarize`, spec 11.20).
+//! Deterministic multimodal summarize service (`POST /v1/nagaya/analysis/summarize`, spec 11.20).
 //!
 //! Resolves text, context records, and content-addressed media objects in memory (windowing long audio and video
 //! soundtracks without writing temporary objects to `ObjectStore`), derives `rendition_id`, and executes either a
@@ -9,26 +9,26 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use gogi_proto::Invalid;
-use gogi_proto::context::Context;
-use gogi_proto::decision::{DecisionRequest, ReadAnswer};
-use gogi_proto::generation::GenerationRequest;
-use gogi_proto::identity::{Capability, Class, ServedModel};
-use gogi_proto::layer_loop::Loop as LayerLoop;
-use nagaya_council::summarize::{
+use nagaya_api::Invalid;
+use nagaya_api::context::Context;
+use nagaya_api::decision::{DecisionRequest, ReadAnswer};
+use nagaya_api::generation::GenerationRequest;
+use nagaya_api::identity::{Capability, Class, ServedModel};
+use nagaya_api::layer_loop::Loop as LayerLoop;
+use nagaya_family_lfm3::Lfm3Family;
+use nagaya_family_lfm3::media::window::{format_span_prefix, window_wav};
+use nagaya_model::summarize::{
     AudioOutput, ChunkItem, Claim, FlatPart, PROMPT_SCHEMA_VERSION, RenditionInput, RenditionSpec, SourceSpan,
     SummarizeInput, SummarizeReply, SummarizeRequest, SummarizeSections, SummarizeShape, SummarizeUsage,
     ValidatedSummarize, binary_yes_logprob, build_attributed_claim, chunk_budget, clean_section_body,
     derive_rendition_id, extract_claims, fits_single_pass, flatten_context, is_text_object_mime,
     parse_sections_markdown, plan_chunks, read_text_object, render_sections, split_text_paragraphs,
 };
-use nagaya_family_lfm3::Lfm3Family;
-use nagaya_family_lfm3::media::window::{format_span_prefix, window_wav};
 use nagaya_store::ContentId;
 use serde_json::{Value, json};
 
-use crate::council::error::ServiceError;
-use crate::http::{Council, Served};
+use crate::http::{Api, Served};
+use crate::service::error::ServiceError;
 
 /// Maximum recursive reduction passes when digests remain larger than `context_tokens`.
 const MAX_REDUCTION_PASSES: usize = 3;
@@ -105,13 +105,8 @@ fn record_version(versions: &mut Vec<String>, version: String) {
     }
 }
 
-fn read_store_object(
-    council: &Council,
-    id_str: &str,
-    expected_mime: &str,
-    param_base: &str,
-) -> Result<Vec<u8>, ServiceError> {
-    let store = council.objects().ok_or_else(|| ServiceError::NotHeld {
+fn read_store_object(api: &Api, id_str: &str, expected_mime: &str, param_base: &str) -> Result<Vec<u8>, ServiceError> {
+    let store = api.objects().ok_or_else(|| ServiceError::NotHeld {
         param: param_base.to_owned(),
         message: format!("nothing ran: this node holds no objects, so {param_base} ({id_str}) is unavailable"),
     })?;
@@ -551,8 +546,8 @@ fn run_describe_sections(
     let text_limit = served.service.config().spec_rules.text_tokens.max(1);
     let per_section = (validated.max_tokens as usize).div_ceil(4).clamp(1, text_limit);
     let spec_value = sections_spec(per_section);
-    let spec_id_str = gogi_proto::canon::content_id(spec_value.to_string().as_bytes());
-    let spec_id = gogi_proto::SpecId::parse(spec_id_str)
+    let spec_id_str = nagaya_api::canon::content_id(spec_value.to_string().as_bytes());
+    let spec_id = nagaya_api::SpecId::parse(spec_id_str)
         .map_err(|err| ServiceError::internal(format!("invalid in-memory describe spec id: {err}")))?;
     let inputs_ctx = build_context(items, None, validated.resolved_loop, true)?;
     let decision_req: DecisionRequest = serde_json::from_value(json!({
@@ -657,7 +652,7 @@ fn to_chunk_items(served: &Served, items: &[PreparedItem], item_budget: usize) -
 }
 
 fn chunk_to_prepared_items(
-    chunk: &nagaya_council::summarize::PlannedChunk,
+    chunk: &nagaya_model::summarize::PlannedChunk,
     originals: &[PreparedItem],
     media_cursor: &mut usize,
 ) -> Vec<PreparedItem> {
@@ -696,7 +691,7 @@ fn format_digest_header(chunk_index: usize, inputs: &[usize], start_s: Option<f6
 }
 
 fn run_spoken_briefing(
-    council: &Council,
+    api: &Api,
     served: &Served,
     served_model: &ServedModel,
     summary: &str,
@@ -725,11 +720,11 @@ fn run_spoken_briefing(
     let plan = served
         .service
         .prepare_speech(&speech_req)?
-        .with_max_frames(nagaya_council::summarize::audio_out_max_frames(summary));
+        .with_max_frames(nagaya_model::summarize::audio_out_max_frames(summary));
     let spoken = served.service.speak_with_deadline(plan, None, None, Some(deadline))?;
     let wav_bytes = crate::http::speech_out::wav(&spoken.pcm)?;
-    let sealed_id = crate::http::voice::seal(council, &wav_bytes, crate::http::speech_out::WAV)?;
-    let objects = council.objects();
+    let sealed_id = crate::http::voice::seal(api, &wav_bytes, crate::http::speech_out::WAV)?;
+    let objects = api.objects();
     let held = |id: &ContentId| {
         objects.as_ref().is_some_and(|store| {
             store
@@ -740,7 +735,7 @@ fn run_spoken_briefing(
         })
     };
     served.service.keep_output_codes(sealed_id, spoken.codes, &held);
-    let duration_s = spoken.pcm.len() as f64 / f64::from(crate::council::speech_out::RATE);
+    let duration_s = spoken.pcm.len() as f64 / f64::from(crate::service::speech_out::RATE);
     Ok((
         AudioOutput {
             id: format!("blake3:{}", sealed_id.hex()),
@@ -962,8 +957,8 @@ fn run_cite_claims(
 
     for claim_batch in claim_texts.chunks(max_q) {
         let spec_value = cite_spec(claim_batch);
-        let spec_id_str = gogi_proto::canon::content_id(spec_value.to_string().as_bytes());
-        let spec_id = gogi_proto::SpecId::parse(spec_id_str)
+        let spec_id_str = nagaya_api::canon::content_id(spec_value.to_string().as_bytes());
+        let spec_id = nagaya_api::SpecId::parse(spec_id_str)
             .map_err(|err| ServiceError::internal(format!("invalid in-memory cite spec id: {err}")))?;
         let mut yes_lps: Vec<Vec<f64>> = Vec::with_capacity(all_contexts.len());
         for ctx_chunk in all_contexts.chunks(max_ctx) {
@@ -1025,13 +1020,13 @@ fn run_cite_claims(
 
 /// Execute a validated summarize request against `served` on this node.
 pub fn run(
-    council: &Council,
+    api: &Api,
     served: &Served,
     served_model: &ServedModel,
     req: SummarizeRequest,
     validated: ValidatedSummarize,
 ) -> Result<SummarizeReply, ServiceError> {
-    if req.audio_out && council.objects().is_none() {
+    if req.audio_out && api.objects().is_none() {
         return Err(ServiceError::Invalid(Invalid::param(
             "audio_out",
             "nothing ran: this node has no object store to seal audio/wav outputs; send audio_out: false",
@@ -1072,7 +1067,7 @@ pub fn run(
             }
             SummarizeInput::Object { id, mime, label } => {
                 let param = format!("inputs[{i}]");
-                let bytes = read_store_object(council, id, mime, &param)?;
+                let bytes = read_store_object(api, id, mime, &param)?;
                 rendition_inputs.push(RenditionInput::object(id, mime, label.clone()));
                 if is_text_object_mime(mime) {
                     let text = read_text_object(&bytes, i).map_err(ServiceError::Invalid)?;
@@ -1101,7 +1096,7 @@ pub fn run(
                 }
             }
             SummarizeInput::Context { id, label } => {
-                let ctx_id = gogi_proto::ContextId::parse(id.clone()).map_err(|err| {
+                let ctx_id = nagaya_api::ContextId::parse(id.clone()).map_err(|err| {
                     ServiceError::Invalid(Invalid::param(
                         format!("inputs[{i}].id"),
                         format!("nothing ran: inputs[{i}].id {err}"),
@@ -1125,7 +1120,7 @@ pub fn run(
                         FlatPart::Object { id: oid, mime: omime } => {
                             let param = format!("inputs[{i}]");
                             if is_text_object_mime(&omime) {
-                                let bytes = read_store_object(council, &oid, &omime, &param)?;
+                                let bytes = read_store_object(api, &oid, &omime, &param)?;
                                 let text = read_text_object(&bytes, i).map_err(ServiceError::Invalid)?;
                                 prepared_items.push(PreparedItem::Text {
                                     input_index: i,
@@ -1133,7 +1128,7 @@ pub fn run(
                                     text: text.to_owned(),
                                 });
                             } else if served_model.reads(&omime) {
-                                let bytes = read_store_object(council, &oid, &omime, &param)?;
+                                let bytes = read_store_object(api, &oid, &omime, &param)?;
                                 prepare_media_bytes(
                                     i,
                                     label.clone(),
@@ -1335,8 +1330,7 @@ pub fn run(
     };
 
     let audio = if req.audio_out {
-        let (audio_out, sp_p, sp_c) =
-            run_spoken_briefing(council, served, served_model, &summary, &validated, deadline)?;
+        let (audio_out, sp_p, sp_c) = run_spoken_briefing(api, served, served_model, &summary, &validated, deadline)?;
         prompt_tokens += sp_p;
         completion_tokens += sp_c;
         Some(audio_out)

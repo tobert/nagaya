@@ -85,7 +85,7 @@ fn a_pending_id_of_a_peer_streams_and_its_seal_names_a_path_with_no_host() {
     let (a, _b, c, _, id) = three();
     let (pending, output) = c.council.pending().start("image/png");
     output.push(b"part one ");
-    let path = format!("/council/v2/objects/{pending}");
+    let path = format!("/v1/nagaya/objects/{pending}");
     // The output is sealed while the coordinator reads it, so the read ends.
     let sealer = std::thread::spawn({
         let council = std::sync::Arc::clone(&c.council);
@@ -108,7 +108,7 @@ fn a_pending_id_of_a_peer_streams_and_its_seal_names_a_path_with_no_host() {
     let sealed = a.send("GET", &path, &[], &[]);
     assert_eq!(sealed.status, 308, "{}", sealed.text());
     let location = sealed.header("location").unwrap().to_owned();
-    assert_eq!(location, format!("/council/v2/objects/{id}"));
+    assert_eq!(location, format!("/v1/nagaya/objects/{id}"));
     // The client follows the path on the coordinator, which reads the content id from its peer.
     let followed = a.send("GET", &location, &[], &[]);
     assert_eq!(followed.status, 200, "{}", followed.text());

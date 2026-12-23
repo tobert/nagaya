@@ -1,0 +1,11 @@
+[package]
+name = "nagaya-toy"
+description = "The toy model of nagaya-api-fake as a library: tokens, tokenizer, chat template, model state and logits, and a reply parser. No I/O."
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+nagaya-api = { path = "../nagaya-api" }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }

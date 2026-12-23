@@ -1,23 +1,23 @@
-//! The text routes under `/nagaya/v1` in the process, with the fake engine and the toy family (spec 11.4b to 11.4f).
+//! The text routes under `/v1/nagaya` in the process, with the fake engine and the toy family (spec 11.4b to 11.4f).
 
-mod council_support;
+mod service_support;
 
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use council_support::Fixture;
-use gogi_proto::identity::ServerIdentity;
-use nagaya::http::{Council, Served, router};
-use nagaya_council::family::Family;
+use nagaya::http::{Api, Served, router};
+use nagaya_api::identity::ServerIdentity;
 use nagaya_family_toy::ToyFamily;
+use nagaya_model::family::Family;
 use serde_json::{Value, json};
+use service_support::Fixture;
 use tower::ServiceExt;
 
 /// A council on a fixture's process, with the model `toy` and the alias `tiny`.
-fn council(f: &Fixture) -> Arc<Council> {
+fn council(f: &Fixture) -> Arc<Api> {
     Arc::new(
-        Council::new(
+        Api::new(
             vec![Served {
                 service: f.attach_again(),
                 aliases: vec!["tiny".to_owned()],
@@ -30,11 +30,11 @@ fn council(f: &Fixture) -> Arc<Council> {
 }
 
 /// Send one request through the router. Give the status, the request-id header and the JSON body.
-fn send(council: &Arc<Council>, method: &str, path: &str, body: Option<Value>) -> (StatusCode, String, Value) {
+fn send(council: &Arc<Api>, method: &str, path: &str, body: Option<Value>) -> (StatusCode, String, Value) {
     send_bytes(council, method, path, body.map(|b| b.to_string()))
 }
 
-fn send_bytes(council: &Arc<Council>, method: &str, path: &str, body: Option<String>) -> (StatusCode, String, Value) {
+fn send_bytes(council: &Arc<Api>, method: &str, path: &str, body: Option<String>) -> (StatusCode, String, Value) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -53,8 +53,8 @@ fn send_bytes(council: &Arc<Council>, method: &str, path: &str, body: Option<Str
     })
 }
 
-fn post(council: &Arc<Council>, route: &str, body: Value) -> (StatusCode, String, Value) {
-    send(council, "POST", &format!("/nagaya/v1/{route}"), Some(body))
+fn post(council: &Arc<Api>, route: &str, body: Value) -> (StatusCode, String, Value) {
+    send(council, "POST", &format!("/v1/nagaya/{route}"), Some(body))
 }
 
 /// A context with a marked first message, a reply and a question.
@@ -98,7 +98,7 @@ fn render_gives_the_rendering_of_the_family_for_a_context() {
         .unwrap();
     let (status, id, body) = post(&council, "render", json!({"model": "toy", "context": context()}));
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(gogi_proto::ids::is_request_id(&id), "{id}");
+    assert!(nagaya_api::ids::is_request_id(&id), "{id}");
     assert_eq!(body["model"], "toy");
     assert_eq!(body["template"], family.template_id());
     assert_eq!(tokens_of(&body["tokens"]), want.tokens);
@@ -170,7 +170,7 @@ fn render_counts_the_tokens_that_a_dry_run_of_a_build_counts() {
     let (status, _, built) = send(
         &council,
         "POST",
-        "/council/v2/contexts",
+        "/v1/nagaya/contexts",
         Some(json!({"model": "toy", "context": context(), "dry_run": true})),
     );
     assert_eq!(status, StatusCode::OK, "{built}");
@@ -259,12 +259,12 @@ fn a_text_route_takes_only_post_and_a_route_under_the_prefix_that_is_not_built_i
     let council = council(&f);
     for route in ["render", "tokenize", "detokenize"] {
         let (kind, _) = refused(
-            send(&council, "GET", &format!("/nagaya/v1/{route}"), None),
+            send(&council, "GET", &format!("/v1/nagaya/{route}"), None),
             StatusCode::NOT_FOUND,
         );
         assert_eq!(kind, "not_found", "{route}");
     }
-    let (kind, _) = refused(post(&council, "embeddings", json!({})), StatusCode::NOT_FOUND);
+    let (kind, _) = refused(post(&council, "nothing", json!({})), StatusCode::NOT_FOUND);
     assert_eq!(kind, "not_found");
 }
 
@@ -274,7 +274,7 @@ fn a_body_past_16_mib_is_a_413_too_large_that_names_the_body() {
     let council = council(&f);
     let text = "x".repeat(17 << 20);
     let body = json!({"model": "toy", "text": text}).to_string();
-    let result = send_bytes(&council, "POST", "/nagaya/v1/tokenize", Some(body));
+    let result = send_bytes(&council, "POST", "/v1/nagaya/tokenize", Some(body));
     assert_eq!(
         refused(result, StatusCode::PAYLOAD_TOO_LARGE),
         ("too_large".to_owned(), Some("body".to_owned()))
@@ -289,7 +289,7 @@ fn tokenize_gives_the_tokens_and_their_count_and_pieces_only_when_asked() {
     let council = council(&f);
     let (status, id, body) = post(&council, "tokenize", json!({"model": "tiny", "text": "Hi <end>"}));
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(gogi_proto::ids::is_request_id(&id));
+    assert!(nagaya_api::ids::is_request_id(&id));
     let want = ToyFamily::new().tokenize("Hi <end>").unwrap();
     assert_eq!(tokens_of(&body["tokens"]), want);
     assert_eq!(body["n_tokens"], want.len());
@@ -441,14 +441,14 @@ fn a_token_that_ends_inside_a_character_has_the_replacement_character_as_its_pie
 fn identity_lists_the_prefix_if_and_only_if_the_text_routes_answer() {
     let f = Fixture::new();
     let council = council(&f);
-    let (_, _, body) = send(&council, "GET", "/council/v2/identity", None);
+    let (_, _, body) = send(&council, "GET", "/v1/nagaya/identity", None);
     let identity: ServerIdentity = serde_json::from_value(body).unwrap();
-    assert_eq!(identity.extensions, ["/nagaya/v1"]);
+    assert_eq!(identity.extensions, ["/v1", "/v1/nagaya"]);
     let (status, _, _) = post(&council, "tokenize", json!({"model": "toy", "text": "x"}));
     assert_eq!(status, StatusCode::OK);
     // A process with no served model holds no family, so it lists nothing.
-    let empty = Arc::new(Council::new(Vec::new(), None).unwrap());
-    let (_, _, body) = send(&empty, "GET", "/council/v2/identity", None);
+    let empty = Arc::new(Api::new(Vec::new(), None).unwrap());
+    let (_, _, body) = send(&empty, "GET", "/v1/nagaya/identity", None);
     let identity: ServerIdentity = serde_json::from_value(body).unwrap();
     assert!(identity.extensions.is_empty(), "{:?}", identity.extensions);
 }

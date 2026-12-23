@@ -95,7 +95,7 @@ impl BeatsService {
     pub fn run(
         &self,
         chunks: Vec<(Vec<f32>, u32)>,
-        schedule: crate::council::Schedule,
+        schedule: crate::service::Schedule,
         timeout: Duration,
         cancelled: Arc<AtomicBool>,
     ) -> Result<Outputs, BeatsError> {

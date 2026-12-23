@@ -182,7 +182,7 @@ pub struct SpeechService {
     group: usize,
     engine: usize,
     pool: Arc<SlotPool>,
-    clock: crate::council::Clock,
+    clock: crate::service::Clock,
     /// The codes of the outputs that the service wrote, when it serves speech contexts (spec 11.8a).
     codes: Option<codes::CodeBook>,
     /// The code puts since the start.
@@ -208,7 +208,7 @@ impl SpeechService {
             ports,
             group,
             engine,
-            clock: crate::council::system_clock(),
+            clock: crate::service::system_clock(),
             codes: None,
             puts: std::sync::atomic::AtomicU64::new(0),
         })
@@ -273,7 +273,7 @@ impl SpeechService {
     }
 
     /// The service with a clock that the caller chooses, for the times of the store.
-    pub fn with_clock(mut self, clock: crate::council::Clock) -> Self {
+    pub fn with_clock(mut self, clock: crate::service::Clock) -> Self {
         self.clock = clock;
         self
     }
@@ -365,7 +365,7 @@ impl SpeechService {
         &self,
         slot: SlotId,
         deadline: Instant,
-        schedule: crate::council::Schedule,
+        schedule: crate::service::Schedule,
         body: Box<dyn JobBody>,
     ) -> Result<(), SpeechError> {
         let job = JobSpec {

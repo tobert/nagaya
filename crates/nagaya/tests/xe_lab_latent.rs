@@ -20,12 +20,12 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use nagaya::admission::Registry;
 use nagaya::cpu_sets::for_machine_with_devices_ignoring;
-use nagaya::http::{Council, router};
+use nagaya::http::{Api, router};
 use nagaya::inventory::Probe;
 use nagaya::lifecycle::{self, Options};
 use nagaya::probe::FileProbe;
 use nagaya::profile::PlacementProfile;
-use nagaya::serving::{FamilyRegistry, council};
+use nagaya::serving::{FamilyRegistry, api};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -116,7 +116,7 @@ fn profile(dir: &Path) -> PlacementProfile {
     .expect("the profile parses")
 }
 
-fn send(council: &Arc<Council>, path: &str, body: &Value) -> Value {
+fn send(council: &Arc<Api>, path: &str, body: &Value) -> Value {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -173,7 +173,7 @@ fn latent_steps_on_the_card_read_and_reply_as_the_oracle() {
     .expect("the process opens the engine");
     let ports = ready.process.ports();
     let council = Arc::new(
-        council(
+        api(
             &FamilyRegistry::compiled_in(),
             &profile,
             &ready.opened,
@@ -191,7 +191,7 @@ fn latent_steps_on_the_card_read_and_reply_as_the_oracle() {
                       "contexts": [{"thinking": false, "messages": [{"role": "user", "content": PROMPT}]}],
                       "latent": {"steps": STEPS, "read": true}});
     let started = Instant::now();
-    let got = send(&council, "/nagaya/v1/lab/ensemble", &body);
+    let got = send(&council, "/v1/nagaya/lab/ensemble", &body);
     eprintln!("latent: {STEPS} steps and {THEN} tokens in {:?}", started.elapsed());
     assert_eq!(
         got["usage"]["prompt"].as_u64().unwrap() as usize,
@@ -233,7 +233,7 @@ fn latent_steps_on_the_card_read_and_reply_as_the_oracle() {
     assert_eq!(got["usage"]["completion"].as_u64().unwrap() as usize, THEN, "{got}");
     let text = send(
         &council,
-        "/nagaya/v1/detokenize",
+        "/v1/nagaya/detokenize",
         &json!({"model": "lfm3", "tokens": then}),
     );
     let want = text["text"].as_str().unwrap();

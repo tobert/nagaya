@@ -1,6 +1,6 @@
 //! The council routes in the process, with the fake engine and the toy family (spec 9.2, 9.4, 11, 11.5).
 
-mod council_support;
+mod service_support;
 
 use std::io::{BufRead, BufReader, Write};
 use std::sync::Arc;
@@ -8,20 +8,20 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use council_support::{ENGINE, Fixture, TermFactory};
-use gogi_proto::decision::{ControlTextHit, Signals};
-use gogi_proto::identity::{Capability, ModelStatus, ServerIdentity};
-use nagaya::council::{Service, ServiceConfig};
-use nagaya::http::{Council, Served, Server, keep_gogi_places, router};
+use nagaya::http::{Api, Served, Server, keep_read_places, router};
+use nagaya::service::{Service, ServiceConfig};
+use nagaya_api::decision::{ControlTextHit, Signals};
+use nagaya_api::identity::{Capability, ModelStatus, ServerIdentity};
 use nagaya_family_toy::ToyFamily;
 use serde_json::{Value, json};
+use service_support::{ENGINE, Fixture, TermFactory};
 use tower::ServiceExt;
 
 /// A council on a fixture's process. The service is a second one on the process, with the same store directory.
-fn council(f: &Fixture) -> Arc<Council> {
+fn council(f: &Fixture) -> Arc<Api> {
     let service = f.attach_again();
     Arc::new(
-        Council::new(
+        Api::new(
             vec![Served {
                 service,
                 aliases: vec!["tiny".to_owned()],
@@ -34,12 +34,12 @@ fn council(f: &Fixture) -> Arc<Council> {
 }
 
 /// Send one request through the router on this thread. Give the status, the request-id header and the JSON body.
-fn send(council: &Arc<Council>, method: &str, path: &str, body: Option<Value>) -> (StatusCode, String, Value) {
+fn send(council: &Arc<Api>, method: &str, path: &str, body: Option<Value>) -> (StatusCode, String, Value) {
     send_with(council, method, path, body, &[])
 }
 
 fn send_with(
-    council: &Arc<Council>,
+    council: &Arc<Api>,
     method: &str,
     path: &str,
     body: Option<Value>,
@@ -75,9 +75,9 @@ fn context() -> Value {
 fn identity_lists_the_served_model_with_its_limits_capabilities_and_status() {
     let f = Fixture::new();
     let council = council(&f);
-    let (status, id, body) = send(&council, "GET", "/council/v2/identity", None);
+    let (status, id, body) = send(&council, "GET", "/v1/nagaya/identity", None);
     assert_eq!(status, StatusCode::OK);
-    assert!(gogi_proto::ids::is_request_id(&id), "{id}");
+    assert!(nagaya_api::ids::is_request_id(&id), "{id}");
     let identity: ServerIdentity = serde_json::from_value(body).unwrap();
     let model = &identity.models[0];
     assert_eq!((model.model.as_str(), model.status), ("toy", ModelStatus::Ready));
@@ -114,13 +114,13 @@ fn a_context_without_thinking_is_a_400_that_names_thinking() {
         json!({"thinking": "yes", "messages": messages}),
     ] {
         for (path, body) in [
-            ("/council/v2/contexts", json!({"model": "toy", "context": c})),
+            ("/v1/nagaya/contexts", json!({"model": "toy", "context": c})),
             (
-                "/council/v2/generations",
+                "/v1/nagaya/generations",
                 json!({"model": "toy", "context": c, "max_tokens": 4}),
             ),
             (
-                "/council/v2/reads",
+                "/v1/nagaya/reads",
                 json!({"model": "toy", "contexts": [c], "suffixes": ["x"], "letters": ["A", "B"]}),
             ),
         ] {
@@ -148,14 +148,14 @@ fn a_control_list_for_a_model_without_control_vectors_is_a_400() {
                    "control": [{"vector": id, "op": "ablate", "strength": 1.0}],
                    "messages": [{"role": "user", "content": "Delete the build directory.", "snap": true}]});
     for (path, body, param) in [
-        ("/council/v2/contexts", json!({"model": "toy", "context": c}), "control"),
+        ("/v1/nagaya/contexts", json!({"model": "toy", "context": c}), "control"),
         (
-            "/council/v2/generations",
+            "/v1/nagaya/generations",
             json!({"model": "toy", "context": c, "max_tokens": 4}),
             "control",
         ),
         (
-            "/council/v2/reads",
+            "/v1/nagaya/reads",
             json!({"model": "toy", "contexts": [c], "suffixes": ["x"], "letters": ["A", "B"]}),
             "contexts[0].control",
         ),
@@ -176,14 +176,14 @@ type Case<'a> = (&'a str, &'a str, Option<Value>, StatusCode, &'a str, Option<&'
 fn every_error_has_gogis_body_and_repeats_the_request_id() {
     let f = Fixture::new();
     let council = council(&f);
-    let unknown_snapshot = format!("/council/v2/snapshots/blake3:{}", "0".repeat(64));
-    let foreign_snapshot = format!("/council/v2/snapshots/snap:{}", "0".repeat(64));
-    let unknown_spec = format!("/council/v2/specs/blake3:{}", "0".repeat(64));
-    let foreign_spec = format!("/council/v2/specs/sha256:{}", "0".repeat(64));
+    let unknown_snapshot = format!("/v1/nagaya/snapshots/blake3:{}", "0".repeat(64));
+    let foreign_snapshot = format!("/v1/nagaya/snapshots/snap:{}", "0".repeat(64));
+    let unknown_spec = format!("/v1/nagaya/specs/blake3:{}", "0".repeat(64));
+    let foreign_spec = format!("/v1/nagaya/specs/sha256:{}", "0".repeat(64));
     let cases: Vec<Case> = vec![
         (
             "GET",
-            "/council/v2/nothing",
+            "/v1/nagaya/nothing",
             None,
             StatusCode::NOT_FOUND,
             "not_found",
@@ -191,7 +191,7 @@ fn every_error_has_gogis_body_and_repeats_the_request_id() {
         ),
         (
             "DELETE",
-            "/council/v2/identity",
+            "/v1/nagaya/identity",
             None,
             StatusCode::NOT_FOUND,
             "not_found",
@@ -199,7 +199,7 @@ fn every_error_has_gogis_body_and_repeats_the_request_id() {
         ),
         (
             "POST",
-            "/council/v2/contexts",
+            "/v1/nagaya/contexts",
             Some(json!({"context": context()})),
             StatusCode::BAD_REQUEST,
             "invalid_request",
@@ -207,7 +207,7 @@ fn every_error_has_gogis_body_and_repeats_the_request_id() {
         ),
         (
             "POST",
-            "/council/v2/contexts",
+            "/v1/nagaya/contexts",
             Some(json!({"model": "gpt-2", "context": context()})),
             StatusCode::BAD_REQUEST,
             "invalid_request",
@@ -215,7 +215,7 @@ fn every_error_has_gogis_body_and_repeats_the_request_id() {
         ),
         (
             "POST",
-            "/council/v2/contexts",
+            "/v1/nagaya/contexts",
             Some(json!({"model": "toy", "context": context(), "extra": 1})),
             StatusCode::BAD_REQUEST,
             "invalid_request",
@@ -223,7 +223,7 @@ fn every_error_has_gogis_body_and_repeats_the_request_id() {
         ),
         (
             "POST",
-            "/council/v2/contexts",
+            "/v1/nagaya/contexts",
             Some(json!("x")),
             StatusCode::BAD_REQUEST,
             "invalid_request",
@@ -233,7 +233,7 @@ fn every_error_has_gogis_body_and_repeats_the_request_id() {
         // An id that is not a whole content id is a 400 naming it, never a lookup (gogi "Content ids").
         (
             "GET",
-            "/council/v2/snapshots/nope",
+            "/v1/nagaya/snapshots/nope",
             None,
             StatusCode::BAD_REQUEST,
             "invalid_request",
@@ -258,7 +258,7 @@ fn every_error_has_gogis_body_and_repeats_the_request_id() {
         ),
         (
             "GET",
-            "/council/v2/pins/nobody",
+            "/v1/nagaya/pins/nobody",
             None,
             StatusCode::NOT_FOUND,
             "not_found",
@@ -266,7 +266,7 @@ fn every_error_has_gogis_body_and_repeats_the_request_id() {
         ),
         (
             "PUT",
-            "/council/v2/pins/someone",
+            "/v1/nagaya/pins/someone",
             Some(json!({"snapshots": [], "ttl_s": 0})),
             StatusCode::BAD_REQUEST,
             "invalid_request",
@@ -274,7 +274,7 @@ fn every_error_has_gogis_body_and_repeats_the_request_id() {
         ),
         (
             "POST",
-            "/council/v2/generations",
+            "/v1/nagaya/generations",
             Some(json!({"model": "toy", "context": context(), "max_tokens": 5000})),
             StatusCode::BAD_REQUEST,
             "invalid_request",
@@ -300,7 +300,7 @@ fn a_build_routes_by_alias_and_a_dry_run_with_no_held_head_names_its_recipe() {
     let (status, _, dry) = send(
         &council,
         "POST",
-        "/council/v2/contexts",
+        "/v1/nagaya/contexts",
         Some(json!({"model": "tiny", "context": context(), "dry_run": true})),
     );
     assert_eq!(status, StatusCode::OK, "{dry}");
@@ -308,24 +308,24 @@ fn a_build_routes_by_alias_and_a_dry_run_with_no_held_head_names_its_recipe() {
     // A head that the store does not hold is the recipe under the blake3 scheme (spec 11.3c, Proposed).
     let head = dry["head"].as_str().unwrap();
     assert!(
-        gogi_proto::content_id_problem(head).is_none() && dry["dry_run"] == true,
+        nagaya_api::content_id_problem(head).is_none() && dry["dry_run"] == true,
         "{dry}"
     );
     let (_, _, built) = send(
         &council,
         "POST",
-        "/council/v2/contexts",
+        "/v1/nagaya/contexts",
         Some(json!({"model": "toy", "context": context()})),
     );
     assert!(built["head"].as_str().unwrap().starts_with("blake3:"), "{built}");
     let (_, _, again) = send(
         &council,
         "POST",
-        "/council/v2/contexts",
+        "/v1/nagaya/contexts",
         Some(json!({"model": "toy", "context": context(), "dry_run": true})),
     );
     assert_eq!(again["head"], built["head"], "a dry run reports a held head");
-    let path = format!("/council/v2/snapshots/{}", built["head"].as_str().unwrap());
+    let path = format!("/v1/nagaya/snapshots/{}", built["head"].as_str().unwrap());
     let (status, _, snapshot) = send(&council, "GET", &path, None);
     assert_eq!(status, StatusCode::OK);
     assert_eq!(snapshot["model"], "toy");
@@ -339,7 +339,7 @@ fn a_draining_council_refuses_a_request_for_its_model_with_a_503() {
     let (status, _, value) = send(
         &council,
         "POST",
-        "/council/v2/contexts",
+        "/v1/nagaya/contexts",
         Some(json!({"model": "toy", "context": context()})),
     );
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -348,7 +348,7 @@ fn a_draining_council_refuses_a_request_for_its_model_with_a_503() {
         (value["error"]["model"].as_str(), value["error"]["status"].as_str()),
         (Some("toy"), Some("draining"))
     );
-    let (_, _, identity) = send(&council, "GET", "/council/v2/identity", None);
+    let (_, _, identity) = send(&council, "GET", "/v1/nagaya/identity", None);
     assert_eq!(identity["models"][0]["status"], "draining");
 }
 
@@ -363,7 +363,7 @@ fn a_council_refuses_two_served_models_with_one_name() {
         device: None,
     };
     let two = vec![served(f.attach_again()), served(f.attach_again())];
-    let error = Council::new(two, None)
+    let error = Api::new(two, None)
         .err()
         .expect("two served models named toy refuse the council");
     assert!(error.contains("serve the model `toy`"), "{error}");
@@ -371,12 +371,12 @@ fn a_council_refuses_two_served_models_with_one_name() {
 
 #[test]
 fn a_council_with_no_model_has_an_identity_and_refuses_specs_with_a_503() {
-    let council = Arc::new(Council::new(Vec::new(), None).unwrap());
-    let (status, _, identity) = send(&council, "GET", "/council/v2/identity", None);
+    let council = Arc::new(Api::new(Vec::new(), None).unwrap());
+    let (status, _, identity) = send(&council, "GET", "/v1/nagaya/identity", None);
     assert_eq!(status, StatusCode::OK);
     assert_eq!(identity["models"], json!([]));
     assert!(identity["limits"]["pin_bytes"].is_null());
-    let (status, _, value) = send(&council, "GET", "/council/v2/specs", None);
+    let (status, _, value) = send(&council, "GET", "/v1/nagaya/specs", None);
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(value["error"]["type"], "unavailable");
 }
@@ -401,7 +401,7 @@ fn only_gogis_places_of_control_text_stay_in_a_response() {
         .map(|place| hit(place))
         .collect(),
     };
-    keep_gogi_places(&mut signals);
+    keep_read_places(&mut signals);
     let kept: Vec<&str> = signals.control_text.iter().map(|hit| hit.r#where.as_str()).collect();
     assert_eq!(kept, ["case", "spec", "suffix:0", "suffix:12"]);
 }
@@ -423,7 +423,7 @@ fn a_closed_stream_cancels_the_generation() {
     .unwrap();
     let slots = service.free_slots();
     let council = Arc::new(
-        Council::new(
+        Api::new(
             vec![Served {
                 service,
                 aliases: Vec::new(),
@@ -445,7 +445,7 @@ fn a_closed_stream_cancels_the_generation() {
     let mut connection = std::net::TcpStream::connect(server.local_addr()).unwrap();
     write!(
         connection,
-        "POST /council/v2/generations HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        "POST /v1/nagaya/generations HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
         body.len()
     )
     .unwrap();
@@ -498,7 +498,7 @@ fn a_stop_cuts_a_stream_that_is_open_after_its_wait() {
     )
     .unwrap();
     let council = Arc::new(
-        Council::new(
+        Api::new(
             vec![Served {
                 service,
                 aliases: Vec::new(),
@@ -521,7 +521,7 @@ fn a_stop_cuts_a_stream_that_is_open_after_its_wait() {
     connection.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     write!(
         connection,
-        "POST /council/v2/generations HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        "POST /v1/nagaya/generations HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
         body.len()
     )
     .unwrap();
@@ -562,7 +562,7 @@ fn a_stop_cuts_a_stream_that_is_open_after_its_wait() {
 }
 
 /// The free slots of the served model of a council, read through identity's served model.
-fn council_free(council: &Arc<Council>) -> usize {
+fn council_free(council: &Arc<Api>) -> usize {
     council.free_slots()
 }
 
@@ -573,7 +573,7 @@ fn a_call_thread_that_cannot_pin_is_a_500_that_the_council_records() {
     let f = Fixture::new();
     // CPU 1023 is the last bit of a mask. No machine has it online, so `sched_setaffinity` refuses the mask.
     let council = Arc::new(
-        Council::new(
+        Api::new(
             vec![Served {
                 service: f.attach_again(),
                 aliases: Vec::new(),
@@ -587,14 +587,14 @@ fn a_call_thread_that_cannot_pin_is_a_500_that_the_council_records() {
     let (status, _, value) = send(
         &council,
         "POST",
-        "/council/v2/contexts",
+        "/v1/nagaya/contexts",
         Some(json!({"model": "toy", "context": context()})),
     );
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{value}");
     assert_eq!(value["error"]["type"], "internal", "{value}");
     assert!(council.failure().is_some(), "the council did not record the failure");
     let streamed = json!({"model": "toy", "context": context(), "max_tokens": 5, "stream": true});
-    let (status, _, value) = send(&council, "POST", "/council/v2/generations", Some(streamed));
+    let (status, _, value) = send(&council, "POST", "/v1/nagaya/generations", Some(streamed));
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{value}");
 }
 
@@ -605,14 +605,14 @@ fn the_council_reports_a_failed_release_of_a_service() {
     let council = council(&f);
     assert_eq!(council.failure(), None);
     let ports = f.process.ports();
-    let staging = nagaya::council::staging::Staging::take(&ports, ENGINE, 10).unwrap();
+    let staging = nagaya::service::staging::Staging::take(&ports, ENGINE, 10).unwrap();
     ports.release_staging(nagaya_abi::Tier::Host, 10).unwrap();
     drop(staging);
     assert!(council.failure().is_some(), "the main loop would not see the failure");
 }
 
 /// Send one request with a body that the test builds, and give the status and the error body.
-fn send_body(council: &Arc<Council>, body: Body) -> (StatusCode, Value) {
+fn send_body(council: &Arc<Api>, body: Body) -> (StatusCode, Value) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -620,7 +620,7 @@ fn send_body(council: &Arc<Council>, body: Body) -> (StatusCode, Value) {
     runtime.block_on(async {
         let request = Request::builder()
             .method("POST")
-            .uri("/council/v2/contexts")
+            .uri("/v1/nagaya/contexts")
             .body(body)
             .unwrap();
         let response = router(Arc::clone(council)).oneshot(request).await.unwrap();
@@ -666,7 +666,7 @@ fn a_read_with_no_suffix_is_a_400_before_any_family_code_runs() {
     let council = council(&f);
     for (suffixes, param) in [(json!([]), "suffixes"), (json!([""]), "suffixes")] {
         let body = json!({"model": "toy", "contexts": [context()], "suffixes": suffixes, "letters": ["A", "B"]});
-        let (status, _, value) = send(&council, "POST", "/council/v2/reads", Some(body));
+        let (status, _, value) = send(&council, "POST", "/v1/nagaya/reads", Some(body));
         assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
         assert_eq!(value["error"]["param"], param, "{value}");
     }
@@ -686,19 +686,19 @@ fn a_continue_that_is_not_a_boolean_is_a_400_that_names_continue() {
     let spec = format!("blake3:{}", "0".repeat(64));
     for (path, body) in [
         (
-            "/council/v2/generations",
+            "/v1/nagaya/generations",
             json!({"model": "toy", "context": open, "max_tokens": 4}),
         ),
         (
-            "/council/v2/contexts",
+            "/v1/nagaya/contexts",
             json!({"model": "toy", "context": open, "dry_run": true}),
         ),
         (
-            "/council/v2/decisions",
+            "/v1/nagaya/decisions",
             json!({"model": "toy", "spec_id": spec, "case": "x", "contexts": [open]}),
         ),
         (
-            "/council/v2/reads",
+            "/v1/nagaya/reads",
             json!({"model": "toy", "contexts": [open], "suffixes": ["x"], "letters": ["A", "B"]}),
         ),
     ] {
@@ -716,7 +716,7 @@ fn a_decision_context_whose_queue_names_no_tool_is_a_400() {
     queued["queue"] = json!("next_command");
     let body = json!({"model": "toy", "spec_id": format!("blake3:{}", "0".repeat(64)), "case": "x",
         "contexts": [queued]});
-    let (status, _, value) = send(&council, "POST", "/council/v2/decisions", Some(body));
+    let (status, _, value) = send(&council, "POST", "/v1/nagaya/decisions", Some(body));
     assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
     assert_eq!(value["error"]["param"], "contexts", "{value}");
 }
@@ -736,7 +736,7 @@ fn a_build_whose_snapshot_copy_the_ledger_refuses_is_a_429_busy_that_names_the_s
         .unwrap();
     ports.admit_staging("toy", Tier::Host, free - 100).unwrap();
     let body = json!({"model": "toy", "context": context()});
-    let (status, _, value) = send(&council, "POST", "/council/v2/contexts", Some(body));
+    let (status, _, value) = send(&council, "POST", "/v1/nagaya/contexts", Some(body));
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{value}");
     assert_eq!(value["error"]["type"], "busy", "{value}");
     assert!(
@@ -775,7 +775,7 @@ fn a_server_answers_unavailable_until_the_council_attaches() {
         .build()
         .unwrap();
     let server = Server::bind(runtime.handle(), "127.0.0.1:0".parse().unwrap()).unwrap();
-    let (status, id, body) = get_raw(server.local_addr(), "/council/v2/identity");
+    let (status, id, body) = get_raw(server.local_addr(), "/v1/nagaya/identity");
     assert!(status.starts_with("HTTP/1.1 503"), "{status}");
     let body: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(body["error"]["type"], "unavailable", "{body}");
@@ -787,7 +787,7 @@ fn a_server_answers_unavailable_until_the_council_attaches() {
     assert_eq!(body["request_id"], id.as_str(), "the body repeats the request id");
 
     server.attach(council(&f));
-    let (status, _, body) = get_raw(server.local_addr(), "/council/v2/identity");
+    let (status, _, body) = get_raw(server.local_addr(), "/v1/nagaya/identity");
     assert!(status.starts_with("HTTP/1.1 200"), "{status}: {body}");
     server.stop(Duration::from_secs(1));
 }
@@ -803,14 +803,14 @@ fn text_parts_build_the_context_of_their_string() {
     let (status, _, by_parts) = send(
         &council,
         "POST",
-        "/council/v2/contexts",
+        "/v1/nagaya/contexts",
         Some(json!({"model": "toy", "context": parts})),
     );
     assert_eq!(status, StatusCode::OK, "{by_parts}");
     let (_, _, by_text) = send(
         &council,
         "POST",
-        "/council/v2/contexts",
+        "/v1/nagaya/contexts",
         Some(json!({"model": "toy", "context": context()})),
     );
     assert_eq!(by_parts["head"], by_text["head"]);
@@ -828,41 +828,41 @@ fn every_route_that_reads_a_context_refuses_media_by_name() {
     let spec = json!({"name": "media", "instructions": "Judge it.", "input_label": "Case", "questions": [
         {"id": "verdict", "type": "choice", "instructions": "What happens.",
          "criteria": [{"option": "allow", "means": "fine"}, {"option": "ask", "means": "not fine"}]}]});
-    let (_, _, held) = send(&council, "POST", "/council/v2/specs", Some(spec));
+    let (_, _, held) = send(&council, "POST", "/v1/nagaya/specs", Some(spec));
     let spec_id = held["spec_id"].clone();
     let cases = [
         (
-            "/council/v2/contexts",
+            "/v1/nagaya/contexts",
             json!({"model": "toy", "context": with_object}),
             "messages[0].content[1]",
         ),
         (
-            "/council/v2/generations",
+            "/v1/nagaya/generations",
             json!({"model": "toy", "context": with_object, "max_tokens": 4}),
             "messages[0].content[1]",
         ),
         (
-            "/council/v2/reads",
+            "/v1/nagaya/reads",
             json!({"model": "toy", "contexts": [with_object], "suffixes": ["A"], "letters": ["A", "B"]}),
             "contexts[0].messages[0].content[1]",
         ),
         (
-            "/council/v2/decisions",
+            "/v1/nagaya/decisions",
             json!({"model": "toy", "spec_id": spec_id, "case": "x", "contexts": [with_object]}),
             "contexts[0].messages[0].content[1]",
         ),
         (
-            "/council/v2/decisions",
+            "/v1/nagaya/decisions",
             json!({"model": "toy", "spec_id": spec_id, "case": "x", "case_media": [{"id": id, "mime": "audio/wav"}]}),
             "case_media[0]",
         ),
         (
-            "/council/v2/generations",
+            "/v1/nagaya/generations",
             json!({"model": "toy", "context": context(), "max_tokens": 4, "output": {"mime": "image/png"}}),
             "output.mime",
         ),
         (
-            "/nagaya/v1/render",
+            "/v1/nagaya/render",
             json!({"model": "toy", "context": with_object}),
             "messages[0].content[1]",
         ),
@@ -879,7 +879,7 @@ fn every_route_that_reads_a_context_refuses_media_by_name() {
     let (status, _, _) = send(
         &council,
         "POST",
-        "/council/v2/contexts",
+        "/v1/nagaya/contexts",
         Some(json!({"model": "toy", "context": context()})),
     );
     assert_eq!(status, StatusCode::OK);
@@ -887,8 +887,8 @@ fn every_route_that_reads_a_context_refuses_media_by_name() {
 
 /// The id of a context's record, as gogi's `context_id` gives it.
 fn record_id(context: &Value) -> String {
-    let context: gogi_proto::Context = serde_json::from_value(context.clone()).unwrap();
-    gogi_proto::context_id(&context).to_string()
+    let context: nagaya_api::Context = serde_json::from_value(context.clone()).unwrap();
+    nagaya_api::context_id(&context).to_string()
 }
 
 /// A parent that ends with an open message (gogi "Context records", spec 11.13). A generation that names it alone
@@ -905,7 +905,7 @@ fn an_open_parent_continues_in_a_generation_and_reads_closed_in_a_build() {
         {"role": "assistant", "content": "so far", "continue": true}]});
     let generation = |context: Value| {
         let body = json!({"model": "toy", "context": context, "max_tokens": 4, "sample": {"temperature": 0.0}});
-        send(&council, "POST", "/council/v2/generations", Some(body))
+        send(&council, "POST", "/v1/nagaya/generations", Some(body))
     };
     // A generation holds the record of its context, so the open context has a record.
     let (status, _, whole) = generation(open.clone());
@@ -916,7 +916,7 @@ fn an_open_parent_continues_in_a_generation_and_reads_closed_in_a_build() {
     assert!(done["content"].as_str().unwrap().starts_with("so far"), "{done}");
     assert_eq!(done["content"], whole["content"]);
     assert_eq!(done["context"], whole["context"], "the two forms are one context");
-    let path = format!("/council/v2/contexts/{}", done["context"].as_str().unwrap());
+    let path = format!("/v1/nagaya/contexts/{}", done["context"].as_str().unwrap());
     let (status, _, record) = send(&council, "GET", &path, None);
     assert_eq!(status, StatusCode::OK, "{record}");
     let messages = record["context"]["messages"].as_array().unwrap();
@@ -928,7 +928,7 @@ fn an_open_parent_continues_in_a_generation_and_reads_closed_in_a_build() {
     assert_eq!(messages[1]["content"], done["content"]);
     // A build reads the open message closed, so it is another context with another record.
     let body = json!({"model": "toy", "context": {"parent": parent}});
-    let (status, _, built) = send(&council, "POST", "/council/v2/contexts", Some(body));
+    let (status, _, built) = send(&council, "POST", "/v1/nagaya/contexts", Some(body));
     assert_eq!(status, StatusCode::OK, "{built}");
     let mut closed = open.clone();
     closed["messages"][1].as_object_mut().unwrap().remove("continue");
@@ -949,27 +949,27 @@ fn each_route_names_the_parent_that_the_server_does_not_hold_and_a_raw_read_hold
     let lost = json!({"parent": gone});
     let cases = [
         (
-            "/council/v2/contexts",
+            "/v1/nagaya/contexts",
             json!({"model": "toy", "context": lost}),
             "context.parent",
         ),
         (
-            "/council/v2/generations",
+            "/v1/nagaya/generations",
             json!({"model": "toy", "context": lost, "max_tokens": 4}),
             "context.parent",
         ),
         (
-            "/council/v2/reads",
+            "/v1/nagaya/reads",
             json!({"model": "toy", "contexts": [context(), lost], "suffixes": ["x"], "letters": ["A", "B"]}),
             "contexts[1].parent",
         ),
         (
-            "/council/v2/decisions",
+            "/v1/nagaya/decisions",
             json!({"model": "toy", "spec_id": gone, "case": "x", "contexts": [lost]}),
             "contexts[0].parent",
         ),
         (
-            "/council/v2/control-vectors",
+            "/v1/nagaya/control-vectors",
             json!({"model": "toy", "positive": [context()], "negative": [context(), lost]}),
             "negative[1].parent",
         ),
@@ -984,12 +984,12 @@ fn each_route_names_the_parent_that_the_server_does_not_hold_and_a_raw_read_hold
         assert!(e["error"]["message"].as_str().unwrap().contains(&gone), "{e}");
     }
     // No refused request held the record of the whole context beside the lost parent.
-    let path = format!("/council/v2/contexts/{}", record_id(&context()));
+    let path = format!("/v1/nagaya/contexts/{}", record_id(&context()));
     assert_eq!(send(&council, "GET", &path, None).0, StatusCode::NOT_FOUND);
     // A raw read holds the record, and a later read names it as a parent.
     let read = |context: Value| {
         let body = json!({"model": "toy", "contexts": [context], "suffixes": ["x"], "letters": ["A", "B"]});
-        send(&council, "POST", "/council/v2/reads", Some(body))
+        send(&council, "POST", "/v1/nagaya/reads", Some(body))
     };
     let (status, _, first) = read(context());
     assert_eq!(status, StatusCode::OK, "{first}");
@@ -1008,18 +1008,18 @@ fn each_route_names_the_parent_that_the_server_does_not_hold_and_a_raw_read_hold
 /// Falsified by a `whole` that sends the body on when the node has no home: the 400 of the unknown member `parent`.
 #[test]
 fn a_council_with_no_model_holds_no_record() {
-    let council = Arc::new(Council::new(Vec::new(), None).unwrap());
-    let (_, _, identity) = send(&council, "GET", "/council/v2/identity", None);
+    let council = Arc::new(Api::new(Vec::new(), None).unwrap());
+    let (_, _, identity) = send(&council, "GET", "/v1/nagaya/identity", None);
     assert!(identity["limits"].get("context_records").is_none(), "{identity}");
     let gone = format!("blake3:{}", "0".repeat(64));
     let body = json!({"model": "toy", "context": {"parent": gone}});
-    let (status, _, e) = send(&council, "POST", "/council/v2/contexts", Some(body));
+    let (status, _, e) = send(&council, "POST", "/v1/nagaya/contexts", Some(body));
     assert_eq!(
         (status, e["error"]["param"].as_str()),
         (StatusCode::NOT_FOUND, Some("context.parent")),
         "{e}"
     );
-    let (status, _, e) = send(&council, "GET", &format!("/council/v2/contexts/{gone}"), None);
+    let (status, _, e) = send(&council, "GET", &format!("/v1/nagaya/contexts/{gone}"), None);
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{e}");
 }
 
@@ -1034,23 +1034,23 @@ fn render_refuses_a_parent_and_a_pin_list_always_has_contexts() {
     let (_, _, built) = send(
         &council,
         "POST",
-        "/council/v2/contexts",
+        "/v1/nagaya/contexts",
         Some(json!({"model": "toy", "context": context()})),
     );
     let record = built["context"].as_str().unwrap();
     assert_eq!(record, record_id(&context()));
     let body = json!({"model": "toy", "context": {"parent": record}});
-    let (status, _, e) = send(&council, "POST", "/nagaya/v1/render", Some(body));
+    let (status, _, e) = send(&council, "POST", "/v1/nagaya/render", Some(body));
     assert_eq!(status, StatusCode::BAD_REQUEST, "{e}");
     assert!(e["error"]["message"].as_str().unwrap().contains("parent"), "{e}");
     // The clock of the fixture reads a minute later at each call, so the pin needs a long term.
     let pins = json!({"snapshots": [built["head"]], "ttl_s": 3600});
-    let (status, _, put) = send(&council, "PUT", "/council/v2/pins/kernel-9", Some(pins));
+    let (status, _, put) = send(&council, "PUT", "/v1/nagaya/pins/kernel-9", Some(pins));
     assert_eq!(status, StatusCode::OK, "{put}");
     assert!(put.get("contexts").is_none(), "a PUT with no record names none: {put}");
-    let (status, _, listed) = send(&council, "GET", "/council/v2/pins/kernel-9", None);
+    let (status, _, listed) = send(&council, "GET", "/v1/nagaya/pins/kernel-9", None);
     assert_eq!(status, StatusCode::OK, "{listed}");
     assert_eq!(listed["contexts"], json!([]));
-    let (_, _, identity) = send(&council, "GET", "/council/v2/identity", None);
+    let (_, _, identity) = send(&council, "GET", "/v1/nagaya/identity", None);
     assert_eq!(identity["limits"]["context_records"], json!(10_000));
 }

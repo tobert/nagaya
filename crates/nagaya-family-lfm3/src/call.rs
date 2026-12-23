@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use gogi_proto::context::Tool;
+use nagaya_api::context::Tool;
 use nagaya_jinja::Json;
 use nagaya_jinja::chars::is_space;
 use nagaya_jinja::pystr::{lower, strip};
@@ -237,7 +237,7 @@ fn integer(i: i128) -> Result<Value, String> {
         (Ok(i), _) => Ok(Value::Number(i.into())),
         (_, Ok(u)) => Ok(Value::Number(u.into())),
         _ => Err(format!(
-            "the integer {i} does not fit in 64 bits. The council API carries no larger integer."
+            "the integer {i} does not fit in 64 bits. The API carries no larger integer."
         )),
     }
 }
@@ -246,7 +246,7 @@ fn integer(i: i128) -> Result<Value, String> {
 fn whole(f: f64) -> Result<Value, String> {
     if f.abs() >= 1.8446744073709552e19 {
         return Err(format!(
-            "the integer {f:e} does not fit in 64 bits. The council API carries no larger integer."
+            "the integer {f:e} does not fit in 64 bits. The API carries no larger integer."
         ));
     }
     integer(f as i128)

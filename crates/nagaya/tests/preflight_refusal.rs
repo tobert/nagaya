@@ -19,10 +19,10 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use nagaya::admission::{Factory, GroupDevice, OpenError, PlanError, Registry};
 use nagaya::beats::BeatsService;
-use nagaya::council::{Service, ServiceConfig};
 use nagaya::embedding::{EmbeddingConfig, EmbeddingService};
-use nagaya::http::{Council, Served, router};
+use nagaya::http::{Api, Served, router};
 use nagaya::process::Start;
+use nagaya::service::{Service, ServiceConfig};
 use nagaya_abi::fake::{FakeAlways, FakeEmbedder};
 use nagaya_abi::{
     Beats, Coverage, Embedding, Engine, Identity, Limits, Parts, PassError, PassErrorKind, PassOut, PassStatus, Seal,
@@ -64,7 +64,7 @@ impl FaultTextEngine {
             tokens: 4096,
         }];
         Self {
-            inner: FakeAlways::with_slots(slots).with_vocab(gogi_toy::VOCAB),
+            inner: FakeAlways::with_slots(slots).with_vocab(nagaya_toy::VOCAB),
             state,
             calls: 0,
         }
@@ -305,7 +305,7 @@ impl Factory for FakeRefusingBeatsFactory {
 
 struct TextRig {
     app: axum::Router,
-    council: Arc<Council>,
+    council: Arc<Api>,
     fault: Arc<Mutex<FaultState>>,
     _process: nagaya::process::Process,
     _dir: tempfile::TempDir,
@@ -336,7 +336,7 @@ fn start_text_rig() -> TextRig {
     )
     .unwrap();
     let council = Arc::new(
-        Council::new(
+        Api::new(
             vec![Served {
                 service,
                 aliases: Vec::new(),
@@ -391,7 +391,7 @@ async fn text_preflight_refusal_returns_400_logs_no_failure_and_keeps_service_he
     let lines = nagaya_telemetry::testing::log_lines(|| {
         let rt = tokio::runtime::Handle::current();
         result = Some(tokio::task::block_in_place(|| {
-            rt.block_on(post_json(&rig.app, "/council/v2/generations", gen_body()))
+            rt.block_on(post_json(&rig.app, "/v1/nagaya/generations", gen_body()))
         }));
     });
     let (status, body) = result.unwrap();
@@ -411,7 +411,7 @@ async fn text_preflight_refusal_returns_400_logs_no_failure_and_keeps_service_he
     );
 
     // Subsequent valid request succeeds (slots released, service healthy).
-    let (st_ok, b_ok) = post_json(&rig.app, "/council/v2/generations", gen_body()).await;
+    let (st_ok, b_ok) = post_json(&rig.app, "/v1/nagaya/generations", gen_body()).await;
     assert_eq!(st_ok, StatusCode::OK, "{b_ok}");
 }
 
@@ -419,7 +419,7 @@ async fn text_preflight_refusal_returns_400_logs_no_failure_and_keeps_service_he
 async fn post_prefill_refusal_and_preflight_poison_still_return_500_and_stop_process() {
     let poison_rig = start_text_rig();
     poison_rig.fault.lock().unwrap().mode = FaultMode::PreflightPoison;
-    let (st_p, b_p) = post_json(&poison_rig.app, "/council/v2/generations", gen_body()).await;
+    let (st_p, b_p) = post_json(&poison_rig.app, "/v1/nagaya/generations", gen_body()).await;
     assert_eq!(st_p, StatusCode::INTERNAL_SERVER_ERROR, "{b_p}");
     assert!(
         poison_rig.council.failure().is_some(),
@@ -428,7 +428,7 @@ async fn post_prefill_refusal_and_preflight_poison_still_return_500_and_stop_pro
 
     let decode_rig = start_text_rig();
     decode_rig.fault.lock().unwrap().mode = FaultMode::PostPrefillRefused;
-    let (st_d, b_d) = post_json(&decode_rig.app, "/council/v2/generations", gen_body()).await;
+    let (st_d, b_d) = post_json(&decode_rig.app, "/v1/nagaya/generations", gen_body()).await;
     assert_eq!(st_d, StatusCode::INTERNAL_SERVER_ERROR, "{b_d}");
     assert!(
         decode_rig.council.failure().is_some(),
@@ -474,11 +474,11 @@ async fn embeddings_and_beats_preflight_refusals_return_400_and_keep_service_hea
     proc_e.wait_opens(Duration::from_secs(10)).unwrap();
     let emb_cfg = EmbeddingConfig::new("eg2-test", ENGINE);
     let emb_svc = EmbeddingService::new(emb_cfg, Arc::new(ToyEmbedFamily), proc_e.ports()).unwrap();
-    let council_e = Arc::new(Council::new(Vec::new(), None).unwrap().with_embeddings(vec![emb_svc]));
+    let council_e = Arc::new(Api::new(Vec::new(), None).unwrap().with_embeddings(vec![emb_svc]));
     let app_e = router(Arc::clone(&council_e));
     let (st_e, b_e) = post_json(
         &app_e,
-        "/council/v2/embeddings",
+        "/v1/nagaya/embeddings",
         json!({"model": "eg2-test", "task": "query", "inputs": ["hello"]}),
     )
     .await;
@@ -487,7 +487,7 @@ async fn embeddings_and_beats_preflight_refusals_return_400_and_keep_service_hea
     assert!(council_e.failure().is_none(), "{b_e}");
     let (st_e2, b_e2) = post_json(
         &app_e,
-        "/council/v2/embeddings",
+        "/v1/nagaya/embeddings",
         json!({"model": "eg2-test", "task": "query", "inputs": ["hello"]}),
     )
     .await;
@@ -520,7 +520,7 @@ async fn embeddings_and_beats_preflight_refusals_return_400_and_keep_service_hea
     }
     let beats_svc = BeatsService::new(ENGINE, proc_b.ports()).unwrap();
     let council_b = Arc::new(
-        Council::new(Vec::new(), None)
+        Api::new(Vec::new(), None)
             .unwrap()
             .with_object_store(store)
             .with_beats(vec![beats_svc]),
@@ -528,7 +528,7 @@ async fn embeddings_and_beats_preflight_refusals_return_400_and_keep_service_hea
     let app_b = router(Arc::clone(&council_b));
     let (st_b, b_b) = post_json(
         &app_b,
-        "/nagaya/v1/analysis/beats",
+        "/v1/nagaya/analysis/beats",
         json!({"model": ENGINE, "audio": wav_id}),
     )
     .await;
@@ -537,7 +537,7 @@ async fn embeddings_and_beats_preflight_refusals_return_400_and_keep_service_hea
     assert!(council_b.failure().is_none(), "{b_b}");
     let (st_b2, b_b2) = post_json(
         &app_b,
-        "/nagaya/v1/analysis/beats",
+        "/v1/nagaya/analysis/beats",
         json!({"model": ENGINE, "audio": wav_id}),
     )
     .await;

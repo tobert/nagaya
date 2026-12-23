@@ -1,30 +1,30 @@
 //! The server span and the request duration of a text route (spec 11.4b, 9.2, 9.4). The test has its own binary, because a
 //! tracing call site caches its interest across the threads of one process.
 
-mod council_support;
+mod service_support;
 
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use council_support::Fixture;
-use nagaya::http::{Council, Served, router};
+use nagaya::http::{Api, Served, router};
 use nagaya_telemetry::testing::Capture;
 use serde_json::Value;
+use service_support::Fixture;
 use tower::ServiceExt;
 
-fn council(f: &Fixture) -> Arc<Council> {
+fn council(f: &Fixture) -> Arc<Api> {
     let served = Served {
         service: f.attach_again(),
         aliases: Vec::new(),
         device: None,
     };
-    Arc::new(Council::new(vec![served], None).unwrap())
+    Arc::new(Api::new(vec![served], None).unwrap())
 }
 
 /// Send one request through the router on this thread, so that the capture of this thread sees it.
 fn send_with(
-    council: &Arc<Council>,
+    council: &Arc<Api>,
     method: &str,
     path: &str,
     body: Option<Value>,
@@ -60,14 +60,14 @@ fn a_text_route_has_a_server_span_and_a_duration_point_and_makes_no_job_span() {
     let (status, _, _) = send_with(
         &council,
         "POST",
-        "/nagaya/v1/tokenize",
+        "/v1/nagaya/tokenize",
         Some(body),
         &[("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")],
     );
     assert_eq!(status, StatusCode::OK);
     let spans = capture.spans();
     let names: Vec<String> = spans.iter().map(|span| span.name.to_string()).collect();
-    assert!(names.contains(&"POST /nagaya/v1/tokenize".to_owned()), "{names:?}");
+    assert!(names.contains(&"POST /v1/nagaya/tokenize".to_owned()), "{names:?}");
     assert!(
         names.iter().all(|name| name != "nagaya.job"),
         "a text route runs no job: {names:?}"
@@ -82,5 +82,5 @@ fn a_text_route_has_a_server_span_and_a_duration_point_and_makes_no_job_span() {
             )
         })
         .collect();
-    assert_eq!(routes, [("/nagaya/v1/tokenize".to_owned(), "200".to_owned())]);
+    assert_eq!(routes, [("/v1/nagaya/tokenize".to_owned(), "200".to_owned())]);
 }

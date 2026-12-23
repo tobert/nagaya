@@ -2,7 +2,7 @@
 //! of the processor, the placeholders, the `meta` record, the size rule and the refusals.
 //!
 //! The decode tests read the small files of `tests/fixtures` (`tools/inkling2_media_fixture.py`) and need no model.
-//! The oracle tests read `target/inkling2-golden` (`tools/inkling2_golden.sh --stages vision`), and the council tests
+//! The oracle tests read `target/inkling2-golden` (`tools/inkling2_golden.sh --stages vision`), and the model tests
 //! need the Mini folder. Each skips when its file is absent.
 
 mod common;
@@ -11,10 +11,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use common::model::{absent, golden_path, mini_dir};
-use gogi_proto::context::Context;
-use nagaya_council::family::{DecisionInput, Family, FamilyError};
+use nagaya_api::context::Context;
 use nagaya_family_inkling2::media::{self, IMAGE_TOKEN, MediaError, PATCH_VALUES, vision};
 use nagaya_family_inkling2::{Inkling2Family, Objects};
+use nagaya_model::family::{DecisionInput, Family, FamilyError};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -412,16 +412,16 @@ fn an_image_that_the_family_cannot_read_is_a_400_that_names_its_part() {
             .position(|m| {
                 m.content
                     .as_ref()
-                    .is_some_and(|c| matches!(c, gogi_proto::message::Content::Parts(_)))
+                    .is_some_and(|c| matches!(c, nagaya_api::message::Content::Parts(_)))
             })
             .unwrap();
         let parts = match ctx.messages[i].content.as_ref().unwrap() {
-            gogi_proto::message::Content::Parts(p) => p,
+            nagaya_api::message::Content::Parts(p) => p,
             _ => unreachable!(),
         };
         let j = parts
             .iter()
-            .position(|p| matches!(p, gogi_proto::message::Part::Object { .. }))
+            .position(|p| matches!(p, nagaya_api::message::Part::Object { .. }))
             .unwrap();
         assert_eq!(
             param.as_deref(),
@@ -439,8 +439,8 @@ fn an_image_that_the_family_cannot_read_is_a_400_that_names_its_part() {
 }
 
 /// The spec of the decision tests: one choice question about a photo.
-fn photo_spec() -> gogi_proto::spec::Spec {
-    gogi_proto::spec::parse_spec(
+fn photo_spec() -> nagaya_api::spec::Spec {
+    nagaya_api::spec::parse_spec(
         &json!({
             "name": "g",
             "instructions": "Pick one.",
@@ -452,19 +452,19 @@ fn photo_spec() -> gogi_proto::spec::Spec {
                 "criteria": [{"option": "a", "means": "yes"}, {"option": "b", "means": "no"}]
             }]
         }),
-        &gogi_proto::spec::SpecRules::default(),
+        &nagaya_api::spec::SpecRules::default(),
     )
     .unwrap()
 }
 
-fn asked() -> [nagaya_council::family::Asked; 1] {
-    [nagaya_council::family::Asked {
+fn asked() -> [nagaya_model::family::Asked; 1] {
+    [nagaya_model::family::Asked {
         question: 0,
         options: vec![0, 1],
     }]
 }
 
-fn objects(list: &[(&str, &str)]) -> Vec<gogi_proto::objects::ObjectRef> {
+fn objects(list: &[(&str, &str)]) -> Vec<nagaya_api::objects::ObjectRef> {
     list.iter()
         .map(|(id, mime)| serde_json::from_value(json!({"id": id, "mime": mime})).unwrap())
         .collect()
@@ -474,17 +474,17 @@ fn objects(list: &[(&str, &str)]) -> Vec<gogi_proto::objects::ObjectRef> {
 struct Read {
     prefix: Vec<u32>,
     head: bool,
-    media: Vec<nagaya_council::family::MediaInput>,
+    media: Vec<nagaya_model::family::MediaInput>,
     feed: Vec<u32>,
     hash: String,
 }
 
 fn read(fam: &Inkling2Family, input: &DecisionInput<'_>, case_media: &[(&str, &str)]) -> Read {
     let mut plan = fam.decision_read_with_media(input, &objects(case_media)).unwrap();
-    let nagaya_council::family::Advance::Step(step) = plan.advance(None).unwrap() else {
+    let nagaya_model::family::Advance::Step(step) = plan.advance(None).unwrap() else {
         panic!("expected a step");
     };
-    let nagaya_council::family::Advance::Done(done) = plan.advance(Some(&[-0.1, -2.0])).unwrap() else {
+    let nagaya_model::family::Advance::Done(done) = plan.advance(Some(&[-0.1, -2.0])).unwrap() else {
         panic!("expected the end");
     };
     Read {
@@ -583,7 +583,7 @@ fn fam_read_hash(fam: &Inkling2Family, input: &DecisionInput<'_>) -> String {
     let mut plan = fam.decision_read(input).unwrap();
     plan.advance(None).unwrap();
     match plan.advance(Some(&[-0.1, -2.0])).unwrap() {
-        nagaya_council::family::Advance::Done(done) => done.rendered_hash,
+        nagaya_model::family::Advance::Done(done) => done.rendered_hash,
         other => panic!("expected the end, got {other:?}"),
     }
 }

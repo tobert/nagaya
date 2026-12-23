@@ -1,7 +1,7 @@
 //! Latent steps in a request of `ensemble` (`docs/lab.md`, "Latent steps in a request") with the fake engine and the
 //! toy family. The fake has the tap `residual`, and a temporary model folder gives the final norm and the table.
 
-mod council_support;
+mod service_support;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -9,23 +9,23 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use council_support::{ControlLog, ENGINE, Fixture, Script, Seen, TermFactory};
-use nagaya::council::{Service, ServiceConfig};
-use nagaya::http::{Council, Served, router};
+use nagaya::http::{Api, Served, router};
+use nagaya::service::{Service, ServiceConfig};
 use nagaya_abi::SegmentInputs;
 use nagaya_family_toy::{LATENT_TOKEN, ToyFamily};
 use serde_json::{Value, json};
+use service_support::{ControlLog, ENGINE, Fixture, Script, Seen, TermFactory};
 use tower::ServiceExt;
 
-const PATH: &str = "/nagaya/v1/lab/ensemble";
+const PATH: &str = "/v1/nagaya/lab/ensemble";
 /// The layers and the width of the fake's residual.
 const LAYERS: usize = 2;
 const WIDTH: usize = 4;
-const VOCAB: usize = gogi_toy::VOCAB;
+const VOCAB: usize = nagaya_toy::VOCAB;
 
 struct Lab {
     fixture: Fixture,
-    council: Arc<Council>,
+    council: Arc<Api>,
     log: ControlLog,
     seen: Seen,
     folder: tempfile::TempDir,
@@ -55,7 +55,7 @@ fn folder(dir: &Path) {
     .unwrap();
     std::fs::write(
         dir.join("generation_config.json"),
-        json!({"eos_token_id": [gogi_toy::END]}).to_string(),
+        json!({"eos_token_id": [nagaya_toy::END]}).to_string(),
     )
     .unwrap();
     let bf16 = |values: &[f32]| -> Vec<u8> {
@@ -114,7 +114,7 @@ fn lab_scripted(taps: bool, script: Script) -> Lab {
     };
     let dir = tempfile::tempdir().unwrap();
     folder(dir.path());
-    let council = Council::new(vec![served], None)
+    let council = Api::new(vec![served], None)
         .unwrap()
         .with_lab(BTreeMap::from([(ENGINE.to_owned(), dir.path().to_path_buf())]));
     Lab {
@@ -126,7 +126,7 @@ fn lab_scripted(taps: bool, script: Script) -> Lab {
     }
 }
 
-fn send(council: &Arc<Council>, body: &Value) -> (StatusCode, Value) {
+fn send(council: &Arc<Api>, body: &Value) -> (StatusCode, Value) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -497,14 +497,14 @@ fn a_stop_ends_the_steps_at_a_step_whose_top_token_ends_the_turn() {
     let script = Script::default();
     // Steps 1 and 2 favor a letter, so that no step before step 3 ends by chance.
     let a = u32::from(b'a');
-    script.set(first + 1, vec![a, a, gogi_toy::END]);
+    script.set(first + 1, vec![a, a, nagaya_toy::END]);
     let lab = lab_scripted(true, script.clone());
     let (status, got) = send(&lab.council, &body);
     assert_eq!(status, StatusCode::OK, "{got}");
     assert_eq!(got["latent"]["steps"], 8, "{got}");
     assert_eq!(got["latent"]["ran"], 3, "{got}");
     assert_eq!(got["latent"]["read"].as_array().unwrap().len(), 3, "{got}");
-    assert_eq!(got["latent"]["read"][2]["id"], gogi_toy::END, "{got}");
+    assert_eq!(got["latent"]["read"][2]["id"], nagaya_toy::END, "{got}");
     assert_eq!(latent_passes(&lab), 3, "three latent rows");
     // The reply starts from the row of step 3, whose top token ends the turn.
     assert_eq!(got["finish"], "end_turn", "{got}");
@@ -522,7 +522,7 @@ fn a_stop_ends_the_steps_at_a_step_whose_top_token_ends_the_turn() {
 /// The top tokens of 6 steps: a letter, the end of the reasoning, then letters.
 fn steps_then_endthink() -> Vec<u32> {
     let a = u32::from(b'a');
-    vec![a, gogi_toy::ENDTHINK, a, a, a, a]
+    vec![a, nagaya_toy::ENDTHINK, a, a, a, a]
 }
 
 /// With thinking on, the token that ends the reasoning stops the steps. With thinking off, it does not.

@@ -49,7 +49,7 @@ impl Grid {
 }
 
 /// The grid of an image of `width x height` px (`image_processing_inkling2.py:87`). A side past `MAX_SIDE` px is
-/// refused. The council never resizes an image.
+/// refused. The family never resizes an image.
 pub fn grid(width: usize, height: usize) -> Result<Grid, String> {
     if !(MIN_SIDE..=MAX_SIDE).contains(&width) || !(MIN_SIDE..=MAX_SIDE).contains(&height) {
         return Err(format!(

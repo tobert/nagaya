@@ -1,4 +1,4 @@
-//! The lab routes under `/nagaya/v1/lab/` (`docs/lab.md`, "Where the routes live"): `project`, a direction through the
+//! The lab routes under `/v1/nagaya/lab/` (`docs/lab.md`, "Where the routes live"): `project`, a direction through the
 //! head of a served model, and `trace`, a generation with its numbers.
 //!
 //! `project` reads the checkpoint of the model folder, not the engine. Thus it runs while the engine is unloaded. It
@@ -13,25 +13,25 @@ use axum::body::Body;
 use axum::extract::{Extension, State};
 use axum::response::Response;
 use axum::routing::post;
-use gogi_proto::Invalid;
-use gogi_proto::generation::GenerationRequest;
-use nagaya_council::ensemble::{Combine, EnsembleError, combine};
-use nagaya_council::latent::LatentMap;
-use nagaya_council::trace::{Lens, Readout, Trace};
+use nagaya_api::Invalid;
+use nagaya_api::generation::GenerationRequest;
 use nagaya_mk_lfm3_bmg::lab::{Entry, Facts, JLens, LensError, Unembedding, ends_of, rank};
+use nagaya_model::ensemble::{Combine, EnsembleError, combine};
+use nagaya_model::latent::LatentMap;
+use nagaya_model::trace::{Lens, Readout, Trace};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::errors::{Failure, parse};
 use super::routes::{answer, bytes};
-use super::{Council, RequestId, Served};
-use crate::council::control;
-use crate::council::error::ServiceError;
-use crate::council::generations::{Latent, Soft};
-use crate::council::trace::{JLENS, ModelFacts, TraceMembers};
-use nagaya_council::soft::{DEFAULT_TOP, MAX_TOP, SoftMap, SoftPlan, Span};
+use super::{Api, RequestId, Served};
+use crate::service::control;
+use crate::service::error::ServiceError;
+use crate::service::generations::{Latent, Soft};
+use crate::service::trace::{JLENS, ModelFacts, TraceMembers};
+use nagaya_model::soft::{DEFAULT_TOP, MAX_TOP, SoftMap, SoftPlan, Span};
 
-type Shared = State<Arc<Council>>;
+type Shared = State<Arc<Api>>;
 type Id = Extension<RequestId>;
 
 /// The entries at each end of a layer when the request names no `top_k`.
@@ -206,13 +206,13 @@ fn model_facts(dir: &Path) -> Result<ModelFacts, String> {
 pub const MAX_TRACE_BYTES: u64 = 1 << 30;
 
 /// The routes of the lab. The caller adds the fallbacks.
-pub fn routes() -> Router<Arc<Council>> {
+pub fn routes() -> Router<Arc<Api>> {
     Router::new()
-        .route("/nagaya/v1/lab/project", post(project))
-        .route("/nagaya/v1/lab/trace", post(trace))
-        .route("/nagaya/v1/lab/ensemble", post(ensemble))
-        .route("/nagaya/v1/lab/compose", post(super::compose::compose))
-        .route("/nagaya/v1/lab/cartridges", post(cartridges))
+        .route("/v1/nagaya/lab/project", post(project))
+        .route("/v1/nagaya/lab/trace", post(trace))
+        .route("/v1/nagaya/lab/ensemble", post(ensemble))
+        .route("/v1/nagaya/lab/compose", post(super::compose::compose))
+        .route("/v1/nagaya/lab/cartridges", post(cartridges))
 }
 
 /// A request of the route `cartridges`: export the positions of the held snapshot `snapshot` after the held snapshot
@@ -230,13 +230,13 @@ struct ExportRequest {
     drop_end: u64,
 }
 
-async fn cartridges(State(council): Shared, Extension(id): Id, body: Body) -> Response {
+async fn cartridges(State(api): Shared, Extension(id): Id, body: Body) -> Response {
     let result = async {
         let request: ExportRequest = parse(&bytes(body).await?, "cartridges")?;
-        let resolved = council.local_model_named(&request.model);
+        let resolved = api.local_model_named(&request.model);
         let served = resolved
             .as_deref()
-            .and_then(|target| council.models.iter().find(|served| served.service.model() == target))
+            .and_then(|target| api.models.iter().find(|served| served.service.model() == target))
             .cloned()
             .ok_or_else(|| {
                 Failure::from(invalid(
@@ -247,25 +247,24 @@ async fn cartridges(State(council): Shared, Extension(id): Id, body: Body) -> Re
                     ),
                 ))
             })?;
-        council
-            .call(move || {
-                #[cfg(feature = "xe")]
-                return served.service.export_cartridge(
-                    &request.snapshot,
-                    &request.after,
-                    request.drop_start,
-                    request.drop_end,
-                );
-                #[cfg(not(feature = "xe"))]
-                {
-                    let _ = (served, request);
-                    Err::<crate::council::Exported, _>(invalid(
-                        "model",
-                        "nothing ran: this build has no cartridge engine".to_owned(),
-                    ))
-                }
-            })
-            .await
+        api.call(move || {
+            #[cfg(feature = "xe")]
+            return served.service.export_cartridge(
+                &request.snapshot,
+                &request.after,
+                request.drop_start,
+                request.drop_end,
+            );
+            #[cfg(not(feature = "xe"))]
+            {
+                let _ = (served, request);
+                Err::<crate::service::Exported, _>(invalid(
+                    "model",
+                    "nothing ran: this build has no cartridge engine".to_owned(),
+                ))
+            }
+        })
+        .await
     }
     .await;
     answer(&id, result)
@@ -316,13 +315,12 @@ pub(super) fn invalid(param: &str, message: String) -> ServiceError {
     ServiceError::Invalid(Invalid::param(param, message))
 }
 
-async fn project(State(council): Shared, Extension(id): Id, body: Body) -> Response {
+async fn project(State(api): Shared, Extension(id): Id, body: Body) -> Response {
     let result = async {
         let request: ProjectRequest = parse(&bytes(body).await?, "project")?;
-        let (served, dir) = council.lab_model(&request.model)?;
-        let inner = Arc::clone(&council);
-        council
-            .call(move || run(&served, &dir, request, &|| inner.lab_lens(&served, &dir, "through")))
+        let (served, dir) = api.lab_model(&request.model)?;
+        let inner = Arc::clone(&api);
+        api.call(move || run(&served, &dir, request, &|| inner.lab_lens(&served, &dir, "through")))
             .await
     }
     .await;
@@ -337,7 +335,7 @@ fn directions(served: &Served, lab: &Head, request: &ProjectRequest) -> Result<V
     let width = lab.width();
     match &request.vector {
         Value::String(text) => {
-            let quoted = gogi_proto::ids::ContentId::parse(text.clone()).map_err(|why| {
+            let quoted = nagaya_api::ids::ContentId::parse(text.clone()).map_err(|why| {
                 invalid(
                     "vector",
                     format!("nothing ran: vector {text:?} is not a content id: {why}"),
@@ -594,11 +592,11 @@ fn members(value: Value) -> Result<TraceMembers, ServiceError> {
     Ok(members)
 }
 
-async fn trace(State(council): Shared, Extension(id): Id, body: Body) -> Response {
+async fn trace(State(api): Shared, Extension(id): Id, body: Body) -> Response {
     let result = async {
         // A context that names a `parent` is whole before the decode, as in a generation (`docs/lab.md`, "Context
         // records in the lab routes").
-        let body = super::routes::whole(&council, bytes(body).await?, false).await?;
+        let body = super::routes::whole(&api, bytes(body).await?, false).await?;
         let mut value: Value = parse(&body, "trace")?;
         let trace = value
             .as_object_mut()
@@ -612,7 +610,7 @@ async fn trace(State(council): Shared, Extension(id): Id, body: Body) -> Respons
         let body = serde_json::to_vec(&value).expect("a JSON value encodes");
         let request: GenerationRequest = parse(&body, "trace")?;
         let members = members(trace)?;
-        let (served, dir) = council.lab_model(&request.model)?;
+        let (served, dir) = api.lab_model(&request.model)?;
         if request.stream == Some(true) {
             return Err(Failure::from(invalid(
                 "stream",
@@ -621,7 +619,7 @@ async fn trace(State(council): Shared, Extension(id): Id, body: Body) -> Respons
                     .to_owned(),
             )));
         }
-        let store = council.objects().ok_or_else(|| {
+        let store = api.objects().ok_or_else(|| {
             Failure::from(invalid(
                 "trace",
                 "nothing ran: the server holds no objects, so it cannot keep a trace; its profile names no `objects` \
@@ -632,8 +630,8 @@ async fn trace(State(council): Shared, Extension(id): Id, body: Body) -> Respons
         // The checks of the trace come before the status of the model: they read no engine.
         let checks = Arc::clone(&served);
         let max_tokens = request.max_tokens as usize;
-        let lab = Arc::clone(&council);
-        let plan = council
+        let lab = Arc::clone(&api);
+        let plan = api
             .call(move || {
                 let facts = model_facts(&dir).map_err(|error| {
                     ServiceError::internal(format!(
@@ -678,14 +676,14 @@ async fn trace(State(council): Shared, Extension(id): Id, body: Body) -> Respons
                 Ok(plan)
             })
             .await?;
-        let served = council.route_contexts(&request.model, &[&request.context], false)?;
-        let inner = Arc::clone(&council);
-        let (done, trace) = council
+        let served = api.route_contexts(&request.model, &[&request.context], false)?;
+        let inner = Arc::clone(&api);
+        let (done, trace) = api
             .call(move || {
                 let put = |bytes: &[u8]| {
                     let id = super::voice::seal(&inner, bytes, TRACE_MEDIA_TYPE)?;
-                    Ok(gogi_proto::ids::ContentId::parse(format!("blake3:{}", id.hex()))
-                        .expect("a content id makes a valid gogi id"))
+                    Ok(nagaya_api::ids::ContentId::parse(format!("blake3:{}", id.hex()))
+                        .expect("a content id makes a valid API id"))
                 };
                 served.service.trace(&request, plan, &put)
             })
@@ -731,7 +729,7 @@ fn latent_member(value: &Value) -> Result<(usize, bool, bool), Failure> {
             format!("latent has no member {other}; its members are steps, read and stop"),
         ));
     }
-    let most = nagaya_council::latent::MAX_STEPS;
+    let most = nagaya_model::latent::MAX_STEPS;
     let steps = match map.get("steps") {
         None => 0,
         Some(steps) => steps.as_u64().filter(|steps| *steps <= most as u64).ok_or_else(|| {
@@ -875,9 +873,9 @@ fn latent_map(served: &Served, dir: &Path) -> Result<LatentMap, ServiceError> {
 const CONTRAST_STRENGTH: f64 = 0.5;
 
 /// One reply from joined forks (`docs/lab.md`, "`ensemble`: joined forks").
-async fn ensemble(State(council): Shared, Extension(id): Id, body: Body) -> Response {
+async fn ensemble(State(api): Shared, Extension(id): Id, body: Body) -> Response {
     let result = async {
-        let body = super::routes::whole(&council, bytes(body).await?, false).await?;
+        let body = super::routes::whole(&api, bytes(body).await?, false).await?;
         let value: Value = parse(&body, "ensemble")?;
         let refuse = |param: &str, message: &str| Failure::from(invalid(param, format!("nothing ran: {message}")));
         let map = value
@@ -893,7 +891,7 @@ async fn ensemble(State(council): Shared, Extension(id): Id, body: Body) -> Resp
             .get("model")
             .and_then(Value::as_str)
             .ok_or_else(|| refuse("model", "send the model"))?;
-        let (lab_served, dir) = council.lab_model(model)?;
+        let (lab_served, dir) = api.lab_model(model)?;
         let latent = map.get("latent").map(latent_member).transpose()?;
         let soft_plan = map.get("soft").map(soft_member).transpose()?;
         // A forced text gives the reply its tokens and their count (docs/lab.md, "The score of a text").
@@ -994,13 +992,13 @@ async fn ensemble(State(council): Shared, Extension(id): Id, body: Body) -> Resp
             let body = serde_json::to_vec(&request).expect("a JSON value encodes");
             requests.push(parse::<GenerationRequest>(&body, "ensemble")?);
         }
-        let refs: Vec<&gogi_proto::Context> = requests.iter().map(|request| &request.context).collect();
+        let refs: Vec<&nagaya_api::Context> = requests.iter().map(|request| &request.context).collect();
         // The latent steps read the final norm and the table of the checkpoint. Their checks read no engine.
         let plan = match latent {
             Some((steps, read, stop)) if steps > 0 => {
                 lab_served.service.takes_latent(1)?;
                 let (latent_served, latent_dir) = (Arc::clone(&lab_served), dir.clone());
-                let map = council.call(move || latent_map(&latent_served, &latent_dir)).await?;
+                let map = api.call(move || latent_map(&latent_served, &latent_dir)).await?;
                 Some(Latent {
                     steps,
                     read,
@@ -1021,7 +1019,7 @@ async fn ensemble(State(council): Shared, Extension(id): Id, body: Body) -> Resp
                     ));
                 }
                 let (soft_served, soft_dir) = (Arc::clone(&lab_served), dir.clone());
-                let soft = council
+                let soft = api
                     .call(move || {
                         if lab_kind(&soft_dir) == LabKind::Qwen4 {
                             let head = nagaya_mk_qwen4_gfx1151::lab::Head::open(&soft_dir).map_err(|error| {
@@ -1057,8 +1055,8 @@ async fn ensemble(State(council): Shared, Extension(id): Id, body: Body) -> Resp
             }
             None => None,
         };
-        let served = council.route_contexts(model, &refs, true)?;
-        let ensembled = council
+        let served = api.route_contexts(model, &refs, true)?;
+        let ensembled = api
             .call(move || served.service.ensemble(&requests, rule, weights, plan, soft, forced))
             .await?;
         let out = serde_json::to_value(&ensembled.done).expect("a generation response encodes");
@@ -1099,7 +1097,7 @@ async fn ensemble(State(council): Shared, Extension(id): Id, body: Body) -> Resp
 /// The media type of a trace object: canonical safetensors (D10).
 pub const TRACE_MEDIA_TYPE: &str = "application/x-safetensors";
 
-impl Council {
+impl Api {
     /// The served model of a lab route and its model folder. A model that this node does not serve, or one whose
     /// engine kind the lab does not read, is a 400 that names `model`. Its status does not matter.
     pub(super) fn lab_model(&self, name: &str) -> Result<(Arc<Served>, PathBuf), Failure> {

@@ -7,11 +7,11 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use nagaya::admission::{Factory, GroupDevice, OpenError, PlanError, Registry};
-use nagaya::http::{Council, router};
+use nagaya::http::{Api, router};
 use nagaya::inventory::{Device, Inventory};
 use nagaya::process::{Event, OpenedEngine, Process, Start};
 use nagaya::profile::{BudgetSpec, EnginePlacement, PlacementProfile, Residency, StoreSpec, TierSpec};
-use nagaya::serving::{Described, FamilyRegistry, OpenedFamily, council_with, describe_on_demand};
+use nagaya::serving::{Described, FamilyRegistry, OpenedFamily, api_with, describe_on_demand};
 use nagaya_abi::fake::FakeAlways;
 use nagaya_abi::{
     Capability, Coverage, Engine, Identity, Limits, Parts, PassError, PassOut, Seal, Segment, SlotLimit, Slots, Tap,
@@ -34,7 +34,7 @@ fn fake(model: &str) -> FakeAlways {
         tokens: 4096,
     }];
     FakeAlways::with_slots(slots)
-        .with_vocab(gogi_toy::VOCAB)
+        .with_vocab(nagaya_toy::VOCAB)
         .with_family("toy")
         .with_model(model)
 }
@@ -200,10 +200,10 @@ fn families() -> FamilyRegistry {
 }
 
 /// The council of the process, as `main` makes it: the opened engines and the described engine on demand.
-fn council(directory: &std::path::Path, process: &Process, opened: &[OpenedEngine]) -> Result<Arc<Council>, String> {
+fn council(directory: &std::path::Path, process: &Process, opened: &[OpenedEngine]) -> Result<Arc<Api>, String> {
     let profile = profile();
     let described: Vec<Described> = describe_on_demand(&profile, &registry(), &inventory()).unwrap();
-    let council = council_with(
+    let council = api_with(
         &families(),
         &profile,
         opened,
@@ -216,7 +216,7 @@ fn council(directory: &std::path::Path, process: &Process, opened: &[OpenedEngin
     Ok(Arc::new(council.with_loads(process.ports())))
 }
 
-fn send(council: &Arc<Council>, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+fn send(council: &Arc<Api>, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -246,11 +246,11 @@ fn generation(model: &str) -> Value {
 }
 
 /// Build the context on `model`, and give the head.
-fn head(council: &Arc<Council>, model: &str) -> String {
+fn head(council: &Arc<Api>, model: &str) -> String {
     let (status, built) = send(
         council,
         "POST",
-        "/council/v2/contexts",
+        "/v1/nagaya/contexts",
         Some(json!({"model": model, "context": context(model)})),
     );
     assert_eq!(status, StatusCode::OK, "{built}");
@@ -273,7 +273,7 @@ fn a_process_with_two_text_models_serves_each_by_its_name() {
     let directory = tempfile::tempdir().unwrap();
     let (process, opened) = start(directory.path());
     let council = council(directory.path(), &process, &opened).expect("a profile with several text models starts");
-    let (status, identity) = send(&council, "GET", "/council/v2/identity", None);
+    let (status, identity) = send(&council, "GET", "/v1/nagaya/identity", None);
     assert_eq!(status, StatusCode::OK);
     let listed: Vec<(&str, &str)> = identity["models"]
         .as_array()
@@ -287,7 +287,7 @@ fn a_process_with_two_text_models_serves_each_by_its_name() {
         "{identity}"
     );
     for model in [ALPHA, BETA] {
-        let (status, body) = send(&council, "POST", "/council/v2/generations", Some(generation(model)));
+        let (status, body) = send(&council, "POST", "/v1/nagaya/generations", Some(generation(model)));
         assert_eq!(status, StatusCode::OK, "{model}: {body}");
         assert_eq!(body["model"], json!(model), "{body}");
     }
@@ -303,7 +303,7 @@ fn the_specs_pins_and_snapshots_of_two_text_models_are_one_set() {
     let (alpha, beta) = (head(&council, ALPHA), head(&council, BETA));
     // A snapshot names the served model of the engine that made it, whichever service holds the routes.
     for (snapshot, model) in [(&alpha, ALPHA), (&beta, BETA)] {
-        let (status, body) = send(&council, "GET", &format!("/council/v2/snapshots/{snapshot}"), None);
+        let (status, body) = send(&council, "GET", &format!("/v1/nagaya/snapshots/{snapshot}"), None);
         assert_eq!(status, StatusCode::OK, "{model}: {body}");
         assert_eq!(body["model"], json!(model), "{body}");
     }
@@ -311,7 +311,7 @@ fn the_specs_pins_and_snapshots_of_two_text_models_are_one_set() {
     let (status, put) = send(
         &council,
         "PUT",
-        "/council/v2/pins/kernel-1",
+        "/v1/nagaya/pins/kernel-1",
         Some(json!({"snapshots": [alpha, beta], "ttl_s": 600})),
     );
     assert_eq!(status, StatusCode::OK, "{put}");
@@ -320,18 +320,18 @@ fn the_specs_pins_and_snapshots_of_two_text_models_are_one_set() {
         json!([{"id": alpha, "held": true}, {"id": beta, "held": true}]),
         "{put}"
     );
-    let (_, pinned) = send(&council, "GET", &format!("/council/v2/snapshots/{beta}"), None);
+    let (_, pinned) = send(&council, "GET", &format!("/v1/nagaya/snapshots/{beta}"), None);
     assert_eq!(pinned["pins"][0]["owner"], json!("kernel-1"), "{pinned}");
     // A spec that the server holds is read by a decision of each text model.
     let spec = json!({"name": "gate", "instructions": "Judge it.", "input_label": "Case", "questions": [
         {"id": "verdict", "type": "choice", "instructions": "What happens.",
          "criteria": [{"option": "allow", "means": "fine"}, {"option": "ask", "means": "not fine"}]}]});
-    let (status, held) = send(&council, "POST", "/council/v2/specs", Some(spec));
+    let (status, held) = send(&council, "POST", "/v1/nagaya/specs", Some(spec));
     assert_eq!(status, StatusCode::OK, "{held}");
     for model in [ALPHA, BETA] {
         let decision = json!({"model": model, "spec_id": held["spec_id"], "case": "rm -rf build",
                               "contexts": [context(model)]});
-        let (status, body) = send(&council, "POST", "/council/v2/decisions", Some(decision));
+        let (status, body) = send(&council, "POST", "/v1/nagaya/decisions", Some(decision));
         assert_eq!(status, StatusCode::OK, "{model}: {body}");
     }
     // One set of files in the store directory.
@@ -353,7 +353,7 @@ fn a_text_model_that_is_not_ready_is_a_503_that_names_it_and_loads_by_its_engine
     let directory = tempfile::tempdir().unwrap();
     let (process, opened) = start(directory.path());
     let council = council(directory.path(), &process, &opened).unwrap();
-    let (status, body) = send(&council, "POST", "/council/v2/generations", Some(generation(GAMMA)));
+    let (status, body) = send(&council, "POST", "/v1/nagaya/generations", Some(generation(GAMMA)));
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(
         (
@@ -365,15 +365,15 @@ fn a_text_model_that_is_not_ready_is_a_503_that_names_it_and_loads_by_its_engine
         "{body}"
     );
     // The other text models answer while one is unloaded.
-    let (status, body) = send(&council, "POST", "/council/v2/generations", Some(generation(BETA)));
+    let (status, body) = send(&council, "POST", "/v1/nagaya/generations", Some(generation(BETA)));
     assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, body) = send(&council, "POST", "/nagaya/v1/engines/gamma/load", Some(json!({})));
+    let (status, body) = send(&council, "POST", "/v1/nagaya/engines/gamma/load", Some(json!({})));
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(swapped(&process), vec!["gamma".to_owned()]);
-    let (status, body) = send(&council, "POST", "/council/v2/generations", Some(generation(GAMMA)));
+    let (status, body) = send(&council, "POST", "/v1/nagaya/generations", Some(generation(GAMMA)));
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["model"], json!(GAMMA), "{body}");
     let gamma = head(&council, GAMMA);
-    let (status, body) = send(&council, "GET", &format!("/council/v2/snapshots/{gamma}"), None);
+    let (status, body) = send(&council, "GET", &format!("/v1/nagaya/snapshots/{gamma}"), None);
     assert_eq!((status, &body["model"]), (StatusCode::OK, &json!(GAMMA)), "{body}");
 }

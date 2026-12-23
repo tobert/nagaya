@@ -1,6 +1,6 @@
-//! The council v2 routes over HTTP (spec 11, gogi `docs/council-api.md`), with `axum` on the control runtime.
+//! The nagaya HTTP API routes (spec 11), with `axum` on the control runtime.
 //!
-//! A [`Council`] holds the served models of the process. Each route parses its body, finds its served model by
+//! An [`Api`] holds the served models of the process. Each route parses its body, finds its served model by
 //! `model`, and runs the blocking call of the [`Service`] on a call thread. The control runtime never runs a service
 //! call (spec 3.2). Every response carries a `request-id` header, and every error body carries the same id (11.5).
 
@@ -36,16 +36,16 @@ use axum::extract::{MatchedPath, Request};
 use axum::http::HeaderValue;
 use axum::middleware::Next;
 use axum::response::Response;
-use gogi_proto::identity::{Capability, ModelLimits, ModelStatus, ServedModel, ServerIdentity, ServerLimits};
-use gogi_proto::ids::{REQUEST_ID_HEADER, TRACEPARENT_HEADER};
+use nagaya_api::identity::{Capability, ModelLimits, ModelStatus, ServedModel, ServerIdentity, ServerLimits};
+use nagaya_api::ids::{REQUEST_ID_HEADER, TRACEPARENT_HEADER};
 use tokio::sync::Semaphore;
 use tracing::Instrument;
 
-use crate::council::Service;
-use crate::council::error::ServiceError;
+use crate::service::Service;
+use crate::service::error::ServiceError;
 
 pub use errors::Failure;
-pub use routes::keep_gogi_places;
+pub use routes::keep_read_places;
 
 /// The most service calls that run at once. A request past this is a 429 `busy`.
 pub const MAX_CALLS: usize = 64;
@@ -107,7 +107,7 @@ const READY: u8 = 0;
 const DRAINING: u8 = 1;
 
 /// The served models of a process, and the state that the routes share.
-pub struct Council {
+pub struct Api {
     models: Vec<Arc<Served>>,
     status: AtomicU8,
     calls: Arc<Semaphore>,
@@ -129,11 +129,11 @@ pub struct Council {
     object_limits: Option<(u64, u64)>,
     /// The pending ids of the outputs that replies make now (gogi "Outputs").
     pending: pending::PendingIds,
-    /// The ways into the process for the load routes (spec 3.3b). A council with none has no load routes.
+    /// The ways into the process for the load routes (spec 3.3b). An `Api` with none has no load routes.
     loads: Option<crate::process::Ports>,
-    /// The calls to the main loop for the profile routes (spec 3.3). A council with none has no profile routes.
+    /// The calls to the main loop for the profile routes (spec 3.3). An `Api` with none has no profile routes.
     profile: Option<std::sync::mpsc::Sender<crate::reprofile::ProfileCall>>,
-    /// The cluster from gossip (spec 11.1a). A council with none serves its own models only.
+    /// The cluster from gossip (spec 11.1a). An `Api` with none serves its own models only.
     cluster: Option<Arc<crate::cluster::Cluster>>,
     /// The model folder of each engine whose weights the lab routes read, by engine name (`docs/lab.md`).
     lab: std::collections::BTreeMap<String, std::path::PathBuf>,
@@ -142,8 +142,8 @@ pub struct Council {
     lenses: std::collections::BTreeMap<String, lab::LensSlot>,
 }
 
-impl Council {
-    /// Make the council of a process. It can serve several text models. Their services share one handle to the specs
+impl Api {
+    /// Make the [`Api`] of a process. It can serve several text models. Their services share one handle to the specs
     /// and the pin book, so two services never write one file (spec 11.7, "Several text models in one process").
     pub fn new(models: Vec<Served>, call_cpus: Option<Vec<u32>>) -> Result<Self, String> {
         let mut names: Vec<&str> = models.iter().map(|served| served.service.model()).collect();
@@ -197,13 +197,13 @@ impl Council {
         self
     }
 
-    /// Serve these speech services as council served models (spec 11.8a).
+    /// Serve these speech services as served models (spec 11.8a).
     pub fn with_speech(mut self, services: Vec<crate::speech::SpeechService>) -> Self {
         self.speech = services.into_iter().map(Arc::new).collect();
         self
     }
 
-    /// Serve these image services as council served models (spec 11.9a).
+    /// Serve these image services as served models (spec 11.9a).
     pub fn with_images(mut self, services: Vec<crate::image::ImageService>) -> Self {
         self.images = services.into_iter().map(Arc::new).collect();
         self
@@ -215,7 +215,7 @@ impl Council {
         self
     }
 
-    /// Serve these beats services under `/nagaya/v1/analysis/beats` (spec 11.19).
+    /// Serve these beats services under `/v1/nagaya/analysis/beats` (spec 11.19).
     pub fn with_beats(mut self, services: Vec<crate::beats::BeatsService>) -> Self {
         self.beats = services.into_iter().map(Arc::new).collect();
         self
@@ -252,7 +252,7 @@ impl Council {
         self
     }
 
-    /// The cluster, when the council has one.
+    /// The cluster, when the [`Api`] has one.
     pub(crate) fn cluster(&self) -> Option<&Arc<crate::cluster::Cluster>> {
         self.cluster.as_ref()
     }
@@ -321,9 +321,9 @@ impl Council {
     /// The records are files of the home, so a node with no home holds none and names none (spec 6.17).
     pub(crate) fn recorded(
         &self,
-        context: &gogi_proto::Context,
-        job: impl FnOnce() -> Result<gogi_proto::generation::GenerationDone, ServiceError>,
-    ) -> Result<gogi_proto::generation::GenerationDone, ServiceError> {
+        context: &nagaya_api::Context,
+        job: impl FnOnce() -> Result<nagaya_api::generation::GenerationDone, ServiceError>,
+    ) -> Result<nagaya_api::generation::GenerationDone, ServiceError> {
         let Some(home) = self.models.first() else {
             return job();
         };
@@ -333,12 +333,12 @@ impl Council {
         Ok(done)
     }
 
-    /// The calls of the profile routes, when the council has them.
+    /// The calls of the profile routes, when the [`Api`] has them.
     fn profile_calls(&self) -> Option<std::sync::mpsc::Sender<crate::reprofile::ProfileCall>> {
         self.profile.clone()
     }
 
-    /// The ports of the load routes, when the council has them.
+    /// The ports of the load routes, when the [`Api`] has them.
     fn loads(&self) -> Option<crate::process::Ports> {
         self.loads.clone()
     }
@@ -478,7 +478,7 @@ impl Council {
             identity.extensions = if identity.models.is_empty() && self.beats.is_empty() {
                 Vec::new()
             } else {
-                vec![extensions::PREFIX.to_owned()]
+                vec!["/v1".to_owned(), extensions::PREFIX.to_owned()]
             };
         }
         identity.models.sort_by(|left, right| left.model.cmp(&right.model));
@@ -487,7 +487,7 @@ impl Council {
 
     /// The served models of this node after resolving primary clashes and shared aliases (spec 2.3).
     ///
-    /// When the council has a cluster whose state has been observed, models that lost a primary clash are removed and
+    /// When the [`Api`] has a cluster whose state has been observed, models that lost a primary clash are removed and
     /// each local model keeps only the aliases it won in the cluster view. Otherwise (standalone, or before the first
     /// gossip observation), shared aliases across local engines are resolved by minimum `(status != Ready, model)`.
     pub fn resolved_local_models(&self) -> Vec<ServedModel> {
@@ -547,7 +547,7 @@ impl Council {
                     .map(|service| embeddings::served_model(service, self.model_status(service.engine_state()))),
             )
             .collect();
-        let defaults = crate::council::ServiceConfig::new("", "");
+        let defaults = crate::service::ServiceConfig::new("", "");
         let config = self.models.first().map_or(&defaults, |served| served.service.config());
         let pins = !self.models.is_empty();
         let objects = self.object_limits;
@@ -573,7 +573,7 @@ impl Council {
             // The text routes need a family, so a process that serves no model lists no prefix, but a beats service
             // serves its own route under it (spec 11.4f, 11.19).
             extensions: if pins || !self.beats.is_empty() {
-                vec![extensions::PREFIX.to_owned()]
+                vec!["/v1".to_owned(), extensions::PREFIX.to_owned()]
             } else {
                 Vec::new()
             },
@@ -624,7 +624,7 @@ impl Council {
             media: {
                 let inputs = service.media_inputs();
                 let outputs: Vec<String> = config.speech.iter().map(|_| speech_out::WAV.to_owned()).collect();
-                (!inputs.is_empty() || !outputs.is_empty()).then_some(gogi_proto::identity::Media {
+                (!inputs.is_empty() || !outputs.is_empty()).then_some(nagaya_api::identity::Media {
                     inputs,
                     outputs,
                     text_replies: true,
@@ -647,14 +647,14 @@ impl Council {
             // reply (gogi "Continuations"). Riding decisions are not built, so no model declares `ride`.
             embeddings: None,
             // A served model runs the loops of its engine (spec 11.16).
-            layer_loops: service.layer_loops().map(|limit| gogi_proto::layer_loop::LayerLoops {
+            layer_loops: service.layer_loops().map(|limit| nagaya_api::layer_loop::LayerLoops {
                 layers: limit.layers,
                 bounds: limit.bounds.clone(),
                 count: limit.count,
                 extra_runs: u64::from(limit.extra_runs),
             }),
             // A served model runs the counts of cycles of its engine (spec 11.17).
-            cycles: service.cycles().map(|limit| gogi_proto::cycles::Cycles {
+            cycles: service.cycles().map(|limit| nagaya_api::cycles::Cycles {
                 min: u32::from(limit.min),
                 max: u32::from(limit.max),
                 default: u32::from(limit.default),
@@ -685,7 +685,7 @@ impl Council {
     /// `layer_loops` does not allow (gogi "Layer loops"), and a count of cycles that its `cycles` does not allow (gogi
     /// "Cycles", spec 11.17). The check of a loop and cycles together comes after the check of each member. The 400
     /// names the member, such as `thinking` or `loop.count`, under `contexts[i].` in a request with several contexts.
-    fn check_thinking(model: &ServedModel, contexts: &[&gogi_proto::Context], several: bool) -> Result<(), Failure> {
+    fn check_thinking(model: &ServedModel, contexts: &[&nagaya_api::Context], several: bool) -> Result<(), Failure> {
         for (i, context) in contexts.iter().enumerate() {
             for (member, check) in [
                 ("thinking", context.check_thinking(model)),
@@ -698,11 +698,11 @@ impl Council {
                     let invalid = match several {
                         true => {
                             let param = e.param.as_deref().unwrap_or(member);
-                            gogi_proto::Invalid::param(format!("contexts[{i}].{param}"), e.message)
+                            nagaya_api::Invalid::param(format!("contexts[{i}].{param}"), e.message)
                         }
                         false => e,
                     };
-                    Failure::from(crate::council::error::ServiceError::Invalid(invalid))
+                    Failure::from(crate::service::error::ServiceError::Invalid(invalid))
                 })?;
             }
         }
@@ -713,7 +713,7 @@ impl Council {
     fn route_contexts(
         &self,
         name: &str,
-        contexts: &[&gogi_proto::Context],
+        contexts: &[&nagaya_api::Context],
         several: bool,
     ) -> Result<Arc<Served>, Failure> {
         let served = self.route(name)?;
@@ -748,7 +748,7 @@ impl Council {
             .as_deref()
             .and_then(|target| self.models.iter().find(|served| served.service.model() == target))
             .ok_or_else(|| {
-                Failure::from(ServiceError::Invalid(gogi_proto::Invalid::param(
+                Failure::from(ServiceError::Invalid(nagaya_api::Invalid::param(
                     "model",
                     format!("nothing ran: model {name} is not served here; identity lists the served models"),
                 )))
@@ -872,27 +872,21 @@ fn guarded<T>(work: impl FnOnce() -> Result<T, ServiceError>) -> Result<T, Servi
     }
 }
 
-/// The router of the council routes.
-pub fn router(council: Arc<Council>) -> Router {
+/// The router of the API routes.
+pub fn router(api: Arc<Api>) -> Router {
     routes::routes()
-        .layer(axum::middleware::from_fn_with_state(
-            Arc::clone(&council),
-            forward::forward,
-        ))
+        .layer(axum::middleware::from_fn_with_state(Arc::clone(&api), forward::forward))
         .layer(axum::middleware::from_fn(observe))
-        .with_state(council)
+        .with_state(api)
 }
 
-/// The router of a server: the council routes, and a layer that cuts every open request when `cut` turns true.
-fn served_router(council: Arc<Council>, cut: tokio::sync::watch::Receiver<bool>) -> Router {
+/// The router of a server: the API routes, and a layer that cuts every open request when `cut` turns true.
+fn served_router(api: Arc<Api>, cut: tokio::sync::watch::Receiver<bool>) -> Router {
     routes::routes()
-        .layer(axum::middleware::from_fn_with_state(
-            Arc::clone(&council),
-            forward::forward,
-        ))
+        .layer(axum::middleware::from_fn_with_state(Arc::clone(&api), forward::forward))
         .layer(axum::middleware::from_fn_with_state(cut, cut_open_requests))
         .layer(axum::middleware::from_fn(observe))
-        .with_state(council)
+        .with_state(api)
 }
 
 /// Wait until the server cuts its open requests. A sender that is gone also cuts: nothing holds the requests open.
@@ -992,10 +986,10 @@ fn header_text(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
     Some(value.to_str().unwrap_or("").to_owned())
 }
 
-/// The routes of a server: empty while the process starts, and the council routes after the attach (spec 10.1).
+/// The routes of a server: empty while the process starts, and the API routes after the attach (spec 10.1).
 type Attached = Arc<OnceLock<Router>>;
 
-/// Serve a request with the council routes, or give a 503 `unavailable` while the process starts (spec 10.1).
+/// Serve a request with the API routes, or give a 503 `unavailable` while the process starts (spec 10.1).
 async fn dispatch(
     axum::extract::State((attached, starting)): axum::extract::State<(Attached, Router)>,
     request: Request,
@@ -1009,7 +1003,7 @@ async fn dispatch(
     }
 }
 
-/// The answer to each request before the council routes attach.
+/// The answer to each request before the API routes attach.
 async fn starting(request: Request) -> Response {
     let id = request
         .extensions()
@@ -1018,7 +1012,7 @@ async fn starting(request: Request) -> Response {
         .expect("the observe layer sets the request id");
     Failure::new(
         axum::http::StatusCode::SERVICE_UNAVAILABLE,
-        gogi_proto::error::ErrorType::Unavailable,
+        nagaya_api::error::ErrorType::Unavailable,
         "nothing ran: the process is starting; try again when it is ready",
     )
     .respond(&id)
@@ -1027,7 +1021,7 @@ async fn starting(request: Request) -> Response {
 /// A running HTTP server.
 pub struct Server {
     addr: SocketAddr,
-    /// The council routes, after [`Server::attach`].
+    /// The API routes, after [`Server::attach`].
     attached: Attached,
     /// The receiver of `cut`, for the routes that attach later.
     cut_rx: tokio::sync::watch::Receiver<bool>,
@@ -1039,14 +1033,14 @@ pub struct Server {
 }
 
 impl Server {
-    /// Bind `bind` and serve the council routes on `runtime`. A bind that fails is an error.
-    pub fn start(runtime: &tokio::runtime::Handle, bind: SocketAddr, council: Arc<Council>) -> std::io::Result<Self> {
+    /// Bind `bind` and serve the API routes on `runtime`. A bind that fails is an error.
+    pub fn start(runtime: &tokio::runtime::Handle, bind: SocketAddr, api: Arc<Api>) -> std::io::Result<Self> {
         let server = Self::bind(runtime, bind)?;
-        server.attach(council);
+        server.attach(api);
         Ok(server)
     }
 
-    /// Bind `bind` and serve on `runtime` before the council routes exist. Until [`Server::attach`], each request
+    /// Bind `bind` and serve on `runtime` before the API routes exist. Until [`Server::attach`], each request
     /// gets a 503 `unavailable` (spec 10.1). A bind that fails is an error.
     pub fn bind(runtime: &tokio::runtime::Handle, bind: SocketAddr) -> std::io::Result<Self> {
         let listener = std::net::TcpListener::bind(bind)?;
@@ -1080,11 +1074,11 @@ impl Server {
         })
     }
 
-    /// Serve the council routes from now on. A second attach is a defect, so it panics (spec 8.5).
-    pub fn attach(&self, council: Arc<Council>) {
-        let routes = served_router(council, self.cut_rx.clone());
+    /// Serve the API routes from now on. A second attach is a defect, so it panics (spec 8.5).
+    pub fn attach(&self, api: Arc<Api>) {
+        let routes = served_router(api, self.cut_rx.clone());
         if self.attached.set(routes).is_err() {
-            panic!("the council routes attached twice to one HTTP server");
+            panic!("the API routes attached twice to one HTTP server");
         }
     }
 

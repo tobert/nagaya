@@ -3,16 +3,15 @@
 //! The fake's previews hold the step and the image index in each byte. Its images hold the low byte of their seed, so
 //! a test sees which seed made which image.
 
-mod council_support;
+mod service_support;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use gogi_proto::generation::{StreamEvent, check_steps};
 use nagaya::admission::{Factory, GroupDevice, OpenError, PlanError, Registry};
-use nagaya::http::{Council, router};
+use nagaya::http::{Api, router};
 use nagaya::image::{ImageConfig, ImageFamily, ImageService};
 use nagaya::inventory::{Device, Inventory};
 use nagaya::process::{Process, Start};
@@ -23,6 +22,7 @@ use nagaya_abi::{
     ImageStepOut, Lifetime, Limits, MandatoryTerm, PassError, PassErrorKind, PassOut, Segment, SlotId, SlotLimit, Tap,
     Tier, steps_that_run,
 };
+use nagaya_api::generation::{StreamEvent, check_steps};
 use nagaya_store::objects::ObjectStore;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -328,11 +328,11 @@ impl Fixture {
 
     /// A council that serves the image model with an object store, and no text model. Its `clip_skip` default is 3,
     /// so a test sees the default of the config.
-    fn council(&self) -> Arc<Council> {
+    fn council(&self) -> Arc<Api> {
         let service = self.service();
         let objects = ObjectStore::open(&self.directory.path().join("objects"), 1 << 26).unwrap();
         Arc::new(
-            Council::new(Vec::new(), None)
+            Api::new(Vec::new(), None)
                 .unwrap()
                 .with_images(vec![service])
                 .with_objects(objects),
@@ -341,7 +341,7 @@ impl Fixture {
 
     /// A council as [`Fixture::council`] makes, with the toy text model of `home` too. The text model is the home,
     /// which holds the context records of the server (spec 6.17).
-    fn council_with_home(&self, home: &council_support::Fixture) -> Arc<Council> {
+    fn council_with_home(&self, home: &service_support::Fixture) -> Arc<Api> {
         let objects = ObjectStore::open(&self.directory.path().join("objects"), 1 << 26).unwrap();
         let served = nagaya::http::Served {
             service: home.attach_again(),
@@ -349,7 +349,7 @@ impl Fixture {
             device: None,
         };
         Arc::new(
-            Council::new(vec![served], None)
+            Api::new(vec![served], None)
                 .unwrap()
                 .with_images(vec![self.service()])
                 .with_objects(objects),
@@ -368,12 +368,7 @@ impl Fixture {
 }
 
 /// Send a request through the router. Give the status, the content type, the location and the whole body.
-fn send(
-    council: &Arc<Council>,
-    method: &str,
-    path: &str,
-    body: Option<Value>,
-) -> (StatusCode, String, String, Vec<u8>) {
+fn send(council: &Arc<Api>, method: &str, path: &str, body: Option<Value>) -> (StatusCode, String, String, Vec<u8>) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -415,13 +410,13 @@ fn request(prompt: &str, options: Value, sample: Value) -> Value {
            "sample": sample, "output": {"mime": "image/png", "options": options}})
 }
 
-fn generate(council: &Arc<Council>, body: Value) -> (StatusCode, Value) {
-    let (status, _, _, bytes) = send(council, "POST", "/council/v2/generations", Some(body));
+fn generate(council: &Arc<Api>, body: Value) -> (StatusCode, Value) {
+    let (status, _, _, bytes) = send(council, "POST", "/v1/nagaya/generations", Some(body));
     (status, json(&bytes))
 }
 
 /// The status and `error.param` of a refused generation.
-fn refused(council: &Arc<Council>, body: Value) -> (StatusCode, String) {
+fn refused(council: &Arc<Api>, body: Value) -> (StatusCode, String) {
     let (status, v) = generate(council, body);
     (status, v["error"]["param"].as_str().unwrap_or("").to_owned())
 }
@@ -451,8 +446,8 @@ fn read_png(bytes: &[u8]) -> (u32, u32, u8, Option<String>) {
 }
 
 /// The bytes of an object.
-fn object(council: &Arc<Council>, id: &str) -> Vec<u8> {
-    let (status, kind, _, bytes) = send(council, "GET", &format!("/council/v2/objects/{id}"), None);
+fn object(council: &Arc<Api>, id: &str) -> Vec<u8> {
+    let (status, kind, _, bytes) = send(council, "GET", &format!("/v1/nagaya/objects/{id}"), None);
     assert_eq!(status, StatusCode::OK, "{id}");
     assert_eq!(kind, "image/png", "{id}");
     bytes
@@ -462,7 +457,7 @@ fn object(council: &Arc<Council>, id: &str) -> Vec<u8> {
 fn identity_lists_the_image_model_as_a_writer_of_png() {
     let fixture = Fixture::new();
     let council = fixture.council();
-    let (status, _, _, bytes) = send(&council, "GET", "/council/v2/identity", None);
+    let (status, _, _, bytes) = send(&council, "GET", "/v1/nagaya/identity", None);
     assert_eq!(status, StatusCode::OK);
     let v = json(&bytes);
     let model = v["models"]
@@ -488,13 +483,13 @@ fn identity_lists_the_image_model_as_a_writer_of_png() {
     );
 }
 
-/// Put `bytes` in the object store of the council, as a client does: `PUT /council/v2/objects/{id}`.
-fn put_object(council: &Arc<Council>, bytes: &[u8]) -> String {
+/// Put `bytes` in the object store of the council, as a client does: `PUT /v1/nagaya/objects/{id}`.
+fn put_object(council: &Arc<Api>, bytes: &[u8]) -> String {
     put_object_as(council, bytes, "application/octet-stream")
 }
 
 /// Put `bytes` in the object store of the council with the media type `mime`.
-fn put_object_as(council: &Arc<Council>, bytes: &[u8], mime: &str) -> String {
+fn put_object_as(council: &Arc<Api>, bytes: &[u8], mime: &str) -> String {
     let id = format!("blake3:{}", blake3::hash(bytes).to_hex());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -503,7 +498,7 @@ fn put_object_as(council: &Arc<Council>, bytes: &[u8], mime: &str) -> String {
     runtime.block_on(async {
         let request = Request::builder()
             .method("PUT")
-            .uri(format!("/council/v2/objects/{id}"))
+            .uri(format!("/v1/nagaya/objects/{id}"))
             .header("content-type", mime)
             .body(Body::from(bytes.to_vec()))
             .unwrap();
@@ -889,19 +884,19 @@ fn checked_steps(events: &[(String, Value)], previews: bool) {
 /// Check the records of a generation with an output (gogi "The reply in a record", spec 11.13). `done.context` names
 /// the record of the request's context with the reply after it: an assistant message with a mark, whose content
 /// ends with one object part for each output. The record of the request's context is held too.
-fn assert_reply_record(council: &Arc<Council>, context: &Value, done: &Value) {
+fn assert_reply_record(council: &Arc<Api>, context: &Value, done: &Value) {
     let read = |id: &str| {
-        let (status, _, _, bytes) = send(council, "GET", &format!("/council/v2/contexts/{id}"), None);
+        let (status, _, _, bytes) = send(council, "GET", &format!("/v1/nagaya/contexts/{id}"), None);
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
         json(&bytes)
     };
-    let asked: gogi_proto::Context = serde_json::from_value(context.clone()).unwrap();
-    let asked_id = gogi_proto::context_id(&asked).to_string();
-    let reply: gogi_proto::generation::GenerationDone = serde_json::from_value(done.clone()).unwrap();
-    let with_reply = gogi_proto::with_reply(&asked, &reply);
+    let asked: nagaya_api::Context = serde_json::from_value(context.clone()).unwrap();
+    let asked_id = nagaya_api::context_id(&asked).to_string();
+    let reply: nagaya_api::generation::GenerationDone = serde_json::from_value(done.clone()).unwrap();
+    let with_reply = nagaya_api::with_reply(&asked, &reply);
     assert_eq!(
         done["context"],
-        json!(gogi_proto::context_id(&with_reply).as_str()),
+        json!(nagaya_api::context_id(&with_reply).as_str()),
         "{done}"
     );
     assert_eq!(read(&asked_id)["context"], *context);
@@ -931,12 +926,12 @@ fn assert_reply_record(council: &Arc<Council>, context: &Value, done: &Value) {
 fn an_image_generation_names_the_record_with_one_part_for_each_image() {
     for stream in [false, true] {
         let fixture = Fixture::new();
-        let home = council_support::Fixture::new();
+        let home = service_support::Fixture::new();
         let council = fixture.council_with_home(&home);
         let mut body = request("a red fox", json!({"count": 2, "steps": 2}), json!({"seed": 5}));
         let done = if stream {
             body["stream"] = json!(true);
-            let (status, _, _, bytes) = send(&council, "POST", "/council/v2/generations", Some(body.clone()));
+            let (status, _, _, bytes) = send(&council, "POST", "/v1/nagaya/generations", Some(body.clone()));
             assert_eq!(status, StatusCode::OK);
             let (name, done) = events(&bytes).pop().unwrap();
             assert_eq!(name, "done");
@@ -949,9 +944,9 @@ fn an_image_generation_names_the_record_with_one_part_for_each_image() {
         assert_eq!(done["outputs"].as_array().unwrap().len(), 2, "{done}");
         assert_reply_record(&council, &body["context"], &done);
         // A request that names the record of the first prompt as its parent is the same context.
-        let asked: gogi_proto::Context = serde_json::from_value(body["context"].clone()).unwrap();
+        let asked: nagaya_api::Context = serde_json::from_value(body["context"].clone()).unwrap();
         let mut by_parent = request("", json!({"count": 2, "steps": 2}), json!({"seed": 5}));
-        by_parent["context"] = json!({"parent": gogi_proto::context_id(&asked).as_str()});
+        by_parent["context"] = json!({"parent": nagaya_api::context_id(&asked).as_str()});
         let (status, again) = generate(&council, by_parent);
         assert_eq!(status, StatusCode::OK, "{again}");
         assert_eq!(again["context"], done["context"], "the same context, seed and images");
@@ -979,7 +974,7 @@ fn a_stream_sends_the_progress_and_a_preview_of_each_image_after_each_step_then_
     );
     body["stream"] = json!(true);
     body["previews"] = json!(true);
-    let (status, kind, _, bytes) = send(&council, "POST", "/council/v2/generations", Some(body));
+    let (status, kind, _, bytes) = send(&council, "POST", "/v1/nagaya/generations", Some(body));
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
     assert!(kind.starts_with("text/event-stream"), "{kind}");
     let events = events(&bytes);
@@ -1013,7 +1008,7 @@ fn a_stream_sends_the_progress_and_a_preview_of_each_image_after_each_step_then_
             (json!(i), json!("image/png"))
         );
         let pending = output["pending"].as_str().unwrap();
-        let (status, _, location, _) = send(&council, "GET", &format!("/council/v2/objects/{pending}"), None);
+        let (status, _, location, _) = send(&council, "GET", &format!("/v1/nagaya/objects/{pending}"), None);
         assert_eq!(
             status,
             StatusCode::PERMANENT_REDIRECT,
@@ -1021,7 +1016,7 @@ fn a_stream_sends_the_progress_and_a_preview_of_each_image_after_each_step_then_
         );
         assert_eq!(
             location,
-            format!("/council/v2/objects/{}", done["outputs"][i]["id"].as_str().unwrap())
+            format!("/v1/nagaya/objects/{}", done["outputs"][i]["id"].as_str().unwrap())
         );
     }
 }
@@ -1038,7 +1033,7 @@ fn an_unloaded_image_model_is_a_503_and_a_build_that_names_it_is_a_400() {
     // Any route that names the model gives the same 503 first.
     let build =
         json!({"model": MODEL, "context": {"thinking": false, "messages": [{"role": "user", "content": "hello"}]}});
-    let (code, _, _, bytes) = send(&council, "POST", "/council/v2/contexts", Some(build));
+    let (code, _, _, bytes) = send(&council, "POST", "/v1/nagaya/contexts", Some(build));
     let body = json(&bytes);
     assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["error"]["status"], json!("unloaded"), "{body}");
@@ -1053,7 +1048,7 @@ fn an_unloaded_image_model_is_a_503_and_a_build_that_names_it_is_a_400() {
         std::thread::sleep(Duration::from_millis(5));
     }
     // The served model shows the hashes of its engine from its open, before any job (spec "The served image model").
-    let (_, _, _, bytes) = send(&council, "GET", "/council/v2/identity", None);
+    let (_, _, _, bytes) = send(&council, "GET", "/v1/nagaya/identity", None);
     let models = json(&bytes)["models"].clone();
     let model = models
         .as_array()
@@ -1069,7 +1064,7 @@ fn an_unloaded_image_model_is_a_503_and_a_build_that_names_it_is_a_400() {
     assert_eq!(code, StatusCode::OK, "{body}");
     let build =
         json!({"model": MODEL, "context": {"thinking": false, "messages": [{"role": "user", "content": "hello"}]}});
-    let (code, _, _, bytes) = send(&council, "POST", "/council/v2/contexts", Some(build));
+    let (code, _, _, bytes) = send(&council, "POST", "/v1/nagaya/contexts", Some(build));
     let body = json(&bytes);
     assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"]["param"], json!("model"), "{body}");
@@ -1094,8 +1089,8 @@ fn the_gogi_suite_passes_for_the_image_model() {
     });
     let url = format!("http://{address}");
     let report = std::thread::spawn(move || {
-        gogi_conformance::run(
-            gogi_conformance::Opts {
+        nagaya_api_conformance::run(
+            nagaya_api_conformance::Opts {
                 url,
                 restart: None,
                 model: Some(MODEL.to_owned()),
@@ -1133,7 +1128,7 @@ fn a_job_with_no_previews_ends_soon_after_its_route_goes_away() {
         conditioning: None,
         init: None,
     };
-    let made = service.generate(job, nagaya::council::Schedule::default()).unwrap();
+    let made = service.generate(job, nagaya::service::Schedule::default()).unwrap();
     made.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
     drop(made);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -1164,7 +1159,7 @@ fn a_stream_with_no_previews_sends_the_progress_and_holds_no_preview() {
         json!({"seed": 4}),
     );
     body["stream"] = json!(true);
-    let (status, _, _, bytes) = send(&council, "POST", "/council/v2/generations", Some(body));
+    let (status, _, _, bytes) = send(&council, "POST", "/v1/nagaya/generations", Some(body));
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
     let events = events(&bytes);
     let names: Vec<&str> = events.iter().map(|(name, _)| name.as_str()).collect();
@@ -1199,14 +1194,14 @@ fn previews_with_no_stream_are_a_400_naming_previews() {
 }
 
 /// Start a stream of `body`, and give its response with the body not read: a client that reads nothing.
-fn unread_stream(council: &Arc<Council>, body: Value) -> (tokio::runtime::Runtime, axum::response::Response) {
+fn unread_stream(council: &Arc<Api>, body: Value) -> (tokio::runtime::Runtime, axum::response::Response) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap();
     let request = Request::builder()
         .method("POST")
-        .uri("/council/v2/generations")
+        .uri("/v1/nagaya/generations")
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
@@ -1232,7 +1227,7 @@ fn read_late(runtime: &tokio::runtime::Runtime, response: axum::response::Respon
 }
 
 /// Wait until the store holds bytes, and give them. The worker of the route seals each image after the decode.
-fn wait_sealed(council: &Arc<Council>) -> u64 {
+fn wait_sealed(council: &Arc<Api>) -> u64 {
     let objects = council.objects().unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while objects.lock().unwrap().used() == 0 {
@@ -1312,9 +1307,9 @@ fn a_full_stream_still_sends_the_pending_id_and_done() {
         .unwrap_or_else(|| panic!("no output event: {names:?}"));
     assert_eq!(names[output..], ["output", "done"], "{names:?}");
     let pending = events[output].1["pending"].as_str().unwrap();
-    let (status, _, location, _) = send(&council, "GET", &format!("/council/v2/objects/{pending}"), None);
+    let (status, _, location, _) = send(&council, "GET", &format!("/v1/nagaya/objects/{pending}"), None);
     assert_eq!(status, StatusCode::PERMANENT_REDIRECT, "the job sealed the pending id");
-    let id = location.strip_prefix("/council/v2/objects/").unwrap();
+    let id = location.strip_prefix("/v1/nagaya/objects/").unwrap();
     assert_eq!(
         events[output + 1].1["outputs"][0]["id"],
         json!(id),
@@ -1452,7 +1447,7 @@ fn gray_mask(width: u32, height: u32) -> (Vec<u8>, Vec<u8>) {
 }
 
 /// Put `bytes` in the object store of the council with the media type `image/png`.
-fn put_png(council: &Arc<Council>, bytes: &[u8]) -> String {
+fn put_png(council: &Arc<Api>, bytes: &[u8]) -> String {
     put_object_as(council, bytes, "image/png")
 }
 
@@ -1572,7 +1567,7 @@ fn a_stream_of_a_job_with_an_image_counts_the_steps_that_run() {
     );
     body["stream"] = json!(true);
     body["previews"] = json!(true);
-    let (status, _, _, bytes) = send(&council, "POST", "/council/v2/generations", Some(body));
+    let (status, _, _, bytes) = send(&council, "POST", "/v1/nagaya/generations", Some(body));
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
     let events = events(&bytes);
     checked_steps(&events, true);

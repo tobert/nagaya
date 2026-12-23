@@ -4,22 +4,22 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use gogi_proto::context::{MediaCount, MediaUsage, SnapshotInfo, Tier as SnapshotTier, Usage};
-use gogi_proto::generation::{Finish, GenerationDone, GenerationRequest, SealedOutput};
-use gogi_proto::identity::ServedModel;
-use gogi_proto::message::{Content, Part, Role};
-use gogi_proto::objects::{Named, ObjectRef, check_reads, objects_of};
-use gogi_proto::{Invalid, content_id};
+use nagaya_api::context::{MediaCount, MediaUsage, SnapshotInfo, Tier as SnapshotTier, Usage};
+use nagaya_api::generation::{Finish, GenerationDone, GenerationRequest, SealedOutput};
+use nagaya_api::identity::ServedModel;
+use nagaya_api::message::{Content, Part, Role};
+use nagaya_api::objects::{Named, ObjectRef, check_reads, objects_of};
+use nagaya_api::{Invalid, content_id};
 use nagaya_store::ContentId;
 
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
-use gogi_proto::generation::{OutputEvent, StreamEvent};
+use nagaya_api::generation::{OutputEvent, StreamEvent};
 use tokio::sync::mpsc;
 
 use super::pending::PendingOutput;
-use super::{Council, RequestId, guarded};
-use crate::council::error::ServiceError;
+use super::{Api, RequestId, guarded};
+use crate::service::error::ServiceError;
 use crate::speech::{ContextItem, SpeechContext, SpeechError, SpeechService, Spoken, Told};
 
 /// The media type of every output of a speech model.
@@ -75,7 +75,7 @@ fn text_of(content: &Option<Content>) -> String {
 /// Check a speech generation and read the codes of the audio that its context holds. It runs on a call thread: it
 /// reads the object index and the code files.
 pub fn check(
-    council: &Council,
+    api: &Api,
     service: &SpeechService,
     model: &ServedModel,
     request: &GenerationRequest,
@@ -159,7 +159,7 @@ pub fn check(
     }
     check_reads(model, &objects).map_err(ServiceError::Invalid)?;
 
-    let store = council.objects().ok_or_else(|| {
+    let store = api.objects().ok_or_else(|| {
         ServiceError::internal("a speech model is served with no object store; name an `objects` budget in `[store]`")
     })?;
     let mut voice = None;
@@ -199,7 +199,7 @@ pub fn check(
                             j,
                             ObjectRef {
                                 id,
-                                mime: gogi_proto::objects::CARTRIDGE_MIME.into(),
+                                mime: nagaya_api::objects::CARTRIDGE_MIME.into(),
                             },
                         )),
                         Part::Text { .. } => None,
@@ -279,7 +279,7 @@ pub fn check(
             seed,
             temperature,
             top_k,
-            schedule: crate::council::Schedule::of(request.class, request.priority),
+            schedule: crate::service::Schedule::of(request.class, request.priority),
         },
         read,
     })
@@ -325,7 +325,7 @@ fn now_ms() -> u64 {
 /// Speak a checked generation, seal its WAV, keep its codes, and give the reply. With `pending`, each quantum's audio
 /// goes to the pending id as it decodes. It runs on a call thread, and blocks until the end of the line.
 pub fn speak(
-    council: &Council,
+    api: &Api,
     service: &SpeechService,
     model: &str,
     checked: Checked,
@@ -362,8 +362,8 @@ pub fn speak(
     let data = u32::try_from(pcm.len()).map_err(|_| ServiceError::internal("the audio of a line is over 4 GiB"))?;
     let mut wav = wav_header(Some(data)).to_vec();
     wav.extend(&pcm);
-    let id = seal(council, &wav, WAV)?;
-    let objects = council.objects();
+    let id = seal(api, &wav, WAV)?;
+    let objects = api.objects();
     let held = |id: &ContentId| {
         objects.as_ref().is_some_and(|store| {
             store
@@ -386,7 +386,7 @@ pub fn speak(
         .map(|(message, positions, content)| (*message, *positions, content))
         .chain(spoken.head.as_ref().map(|head| (reply.0, reply.1, head)))
         .map(|(message, positions, content)| SnapshotInfo {
-            id: crate::council::snapshot_id(content),
+            id: crate::service::snapshot_id(content),
             message: message as u64,
             tokens: positions as u64,
             tier: Some(SnapshotTier::Host),
@@ -419,7 +419,7 @@ pub fn speak(
                 },
             }),
         },
-        head: spoken.head.as_ref().map(crate::council::snapshot_id),
+        head: spoken.head.as_ref().map(crate::service::snapshot_id),
         context: None,
         snapshots,
         stats: None,
@@ -428,7 +428,7 @@ pub fn speak(
         phase: None,
         outputs: vec![SealedOutput {
             index: 0,
-            id: gogi_proto::ids::ContentId::parse(text).expect("a content id parses"),
+            id: nagaya_api::ids::ContentId::parse(text).expect("a content id parses"),
             mime: WAV.to_owned(),
             bytes: wav.len() as u64,
         }],
@@ -436,8 +436,8 @@ pub fn speak(
 }
 
 /// Hold the bytes of an output of media type `mime` in the object store, and give their content id.
-pub(crate) fn seal(council: &Council, wav: &[u8], mime: &str) -> Result<ContentId, ServiceError> {
-    let store = council
+pub(crate) fn seal(api: &Api, wav: &[u8], mime: &str) -> Result<ContentId, ServiceError> {
+    let store = api
         .objects()
         .ok_or_else(|| ServiceError::internal("a model with outputs is served with no object store"))?;
     let text = content_id(wav);
@@ -465,7 +465,7 @@ pub(crate) fn seal(council: &Council, wav: &[u8], mime: &str) -> Result<ContentI
 
 /// The served model of a speech service (spec 11.8a). Its hashes are the engine's after its first open since the
 /// start, and empty before.
-pub fn served_model(service: &SpeechService, status: gogi_proto::identity::ModelStatus) -> ServedModel {
+pub fn served_model(service: &SpeechService, status: nagaya_api::identity::ModelStatus) -> ServedModel {
     let identity = service.identity();
     let config = service.config();
     ServedModel {
@@ -481,7 +481,7 @@ pub fn served_model(service: &SpeechService, status: gogi_proto::identity::Model
         engine: config.engine.clone(),
         device: None,
         text_stop: None,
-        limits: gogi_proto::identity::ModelLimits {
+        limits: nagaya_api::identity::ModelLimits {
             control_vector_contexts: None,
             context_tokens: config.context_positions,
             decision_context_tokens: 0,
@@ -494,8 +494,8 @@ pub fn served_model(service: &SpeechService, status: gogi_proto::identity::Model
         embeddings: None,
         layer_loops: None,
         cycles: None,
-        capabilities: vec![gogi_proto::identity::Capability::Generate],
-        media: Some(gogi_proto::identity::Media {
+        capabilities: vec![nagaya_api::identity::Capability::Generate],
+        media: Some(nagaya_api::identity::Media {
             inputs: Vec::new(),
             outputs: vec![WAV.to_owned()],
             // A reply holds audio and no text, so the model takes no build, decision or raw read (gogi c3acffe).
@@ -505,11 +505,9 @@ pub fn served_model(service: &SpeechService, status: gogi_proto::identity::Model
 }
 
 /// The served model and the service of a speech model that a request names.
-pub fn route(council: &Council, name: &str) -> Option<(Arc<SpeechService>, ServedModel)> {
-    let service = council
-        .speech_service(name)
-        .filter(|service| service.serves_contexts())?;
-    let model = served_model(&service, council.model_status(service.engine_state()));
+pub fn route(api: &Api, name: &str) -> Option<(Arc<SpeechService>, ServedModel)> {
+    let service = api.speech_service(name).filter(|service| service.serves_contexts())?;
+    let model = served_model(&service, api.model_status(service.engine_state()));
     Some((service, model))
 }
 
@@ -521,15 +519,15 @@ enum Item {
 
 /// Serve a generation of a speech model: a reply with no stream, or a stream with an `output` event and `done`.
 pub async fn generation(
-    council: Arc<Council>,
+    api: Arc<Api>,
     service: Arc<SpeechService>,
     model: ServedModel,
     request: GenerationRequest,
     id: RequestId,
 ) -> Response {
     if !request.stream.unwrap_or(false) {
-        let inner = Arc::clone(&council);
-        let result = council
+        let inner = Arc::clone(&api);
+        let result = api
             .call(move || {
                 let checked = check(&inner, &service, &model, &request)?;
                 inner.recorded(&request.context, || {
@@ -539,13 +537,13 @@ pub async fn generation(
             .await;
         return super::routes::answer(&id, result);
     }
-    let permit = match council.permit() {
+    let permit = match api.permit() {
         Ok(permit) => permit,
         Err(failure) => return failure.respond(&id),
     };
     let (out, mut items) = mpsc::channel::<Item>(1);
-    let inner = Arc::clone(&council);
-    let started = council.spawn(move || {
+    let inner = Arc::clone(&api);
+    let started = api.spawn(move || {
         let mut started: Option<String> = None;
         let result = guarded(|| {
             let checked = check(&inner, &service, &model, &request)?;
@@ -582,17 +580,17 @@ pub async fn generation(
     let first = match items.recv().await {
         Some(Item::End(result)) if result.is_err() => {
             let error = result.err().expect("the result is an error");
-            return council.failed(error).respond(&id);
+            return api.failed(error).respond(&id);
         }
         Some(first) => first,
         None => {
-            return council
+            return api
                 .failed(ServiceError::internal("a speech generation ended with no result"))
                 .respond(&id);
         }
     };
-    let state = (Some(first), items, council, id, false);
-    let stream = futures_util::stream::unfold(state, |(first, mut items, council, id, ended)| async move {
+    let state = (Some(first), items, api, id, false);
+    let stream = futures_util::stream::unfold(state, |(first, mut items, api, id, ended)| async move {
         if ended {
             return None;
         }
@@ -604,11 +602,11 @@ pub async fn generation(
             Some(Item::Output(output)) => (StreamEvent::Output(output), false),
             Some(Item::End(result)) => match *result {
                 Ok(done) => (StreamEvent::Done(Box::new(done)), true),
-                Err(error) => (super::stream::error_event(&council, error, &id), true),
+                Err(error) => (super::stream::error_event(&api, error, &id), true),
             },
             None => (
                 super::stream::error_event(
-                    &council,
+                    &api,
                     ServiceError::internal("a speech generation ended with no result"),
                     &id,
                 ),
@@ -618,7 +616,7 @@ pub async fn generation(
         let sse = Event::default().event(event.name()).data(event.data());
         Some((
             Ok::<Event, std::convert::Infallible>(sse),
-            (None, items, council, id, ended),
+            (None, items, api, id, ended),
         ))
     });
     Sse::new(stream).into_response()

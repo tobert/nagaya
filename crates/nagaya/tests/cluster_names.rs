@@ -28,7 +28,7 @@ fn a_put_that_adds_a_name_of_a_live_peer_is_a_400_that_names_the_model_and_the_p
     let reply = send(
         b.http,
         "PUT",
-        "/nagaya/v1/profile",
+        "/v1/nagaya/profile",
         Some(&profile_json(Some("toy-a"))),
         &[],
     );
@@ -41,7 +41,7 @@ fn a_put_that_adds_a_name_of_a_live_peer_is_a_400_that_names_the_model_and_the_p
         "the refusal names the model and the peer: {message}"
     );
     // Nothing changed.
-    let active = send(b.http, "GET", "/nagaya/v1/profile", None, &[]);
+    let active = send(b.http, "GET", "/v1/nagaya/profile", None, &[]);
     assert_eq!(active.json()["engines"][0]["config"]["model"], "toy-b");
 }
 
@@ -51,7 +51,7 @@ fn a_put_of_a_name_that_no_peer_serves_is_not_refused_for_its_name() {
     let reply = send(
         b.http,
         "PUT",
-        "/nagaya/v1/profile",
+        "/v1/nagaya/profile",
         Some(&profile_json(Some("toy-c"))),
         &[],
     );

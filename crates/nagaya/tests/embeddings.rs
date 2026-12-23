@@ -10,15 +10,15 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use gogi_proto::embeddings::{cut, norm};
 use nagaya::admission::{Factory, GroupDevice, OpenError, PlanError, Registry};
 use nagaya::embedding::{EmbedFamily, EmbeddingConfig, EmbeddingService};
-use nagaya::http::{Council, router};
+use nagaya::http::{Api, router};
 use nagaya::inventory::{Device, Inventory};
 use nagaya::process::{Process, Start};
 use nagaya::profile::{BudgetSpec, EnginePlacement, PlacementProfile, Residency, StoreSpec, TierSpec};
 use nagaya_abi::fake::FakeEmbedder;
 use nagaya_abi::{Embedding, Engine, Identity, Limits, PassError, PassOut, Segment, Tap, Tier};
+use nagaya_api::embeddings::{cut, norm};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -203,9 +203,9 @@ impl Fixture {
         EmbeddingService::new(config, Arc::new(Bytes), self.process.ports()).unwrap()
     }
 
-    fn council(&self) -> Arc<Council> {
+    fn council(&self) -> Arc<Api> {
         Arc::new(
-            Council::new(Vec::new(), None)
+            Api::new(Vec::new(), None)
                 .unwrap()
                 .with_embeddings(vec![self.service()])
                 .with_loads(self.process.ports()),
@@ -217,7 +217,7 @@ impl Fixture {
     }
 }
 
-fn send(council: &Arc<Council>, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+fn send(council: &Arc<Api>, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -241,8 +241,8 @@ fn send(council: &Arc<Council>, method: &str, path: &str, body: Option<Value>) -
     })
 }
 
-fn embed(council: &Arc<Council>, body: Value) -> (StatusCode, Value) {
-    send(council, "POST", "/council/v2/embeddings", Some(body))
+fn embed(council: &Arc<Api>, body: Value) -> (StatusCode, Value) {
+    send(council, "POST", "/v1/nagaya/embeddings", Some(body))
 }
 
 fn vector(value: &Value) -> Vec<f32> {
@@ -264,7 +264,7 @@ fn expected(task: &str, text: &str, d: usize) -> Vec<f32> {
 fn identity_lists_the_served_embedding_model() {
     let fixture = Fixture::new();
     let council = fixture.council();
-    let (status, identity) = send(&council, "GET", "/council/v2/identity", None);
+    let (status, identity) = send(&council, "GET", "/v1/nagaya/identity", None);
     assert_eq!(status, StatusCode::OK);
     let model = identity["models"]
         .as_array()
@@ -428,7 +428,7 @@ fn a_build_that_names_the_embedding_model_is_a_400_that_names_model() {
     let (status, body) = send(
         &council,
         "POST",
-        "/council/v2/contexts",
+        "/v1/nagaya/contexts",
         Some(
             json!({"model": MODEL, "context": {"thinking": false, "messages": [{"role": "user", "content": "hello"}]}}),
         ),
@@ -489,8 +489,8 @@ fn the_gogi_suite_passes_for_the_embedding_model() {
     });
     let url = format!("http://{address}");
     let report = std::thread::spawn(move || {
-        gogi_conformance::run(
-            gogi_conformance::Opts {
+        nagaya_api_conformance::run(
+            nagaya_api_conformance::Opts {
                 url,
                 restart: None,
                 model: Some(MODEL.to_owned()),

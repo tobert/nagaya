@@ -217,11 +217,11 @@ fn a_full_context_is_its_own_finish() {
     assert_eq!(parser.finish(Ending::ContextFull).finish, Finish::ContextFull);
 }
 
-/// gogi's rule: the reasoning pieces, joined, equal `reasoning`, and the content pieces equal `content`, each up to
+/// docs/spec.md's rule: the reasoning pieces, joined, equal `reasoning`, and the content pieces equal `content`, each up to
 /// the white space that `str.strip()` removes. The text that the tracker releases (with the end of thinking left out)
 /// keeps the rule in every case. The `piece` of a token does not: it holds the marker text (see the report).
 #[test]
-fn the_released_text_follows_the_piece_rule_of_gogi() {
+fn the_released_text_follows_the_piece_rule_of_spec() {
     if common::absent() {
         return;
     }

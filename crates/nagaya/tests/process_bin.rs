@@ -197,10 +197,10 @@ fn ready_comes_after_the_http_server_listens() {
         }
     }
     let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    let status = http_status(addr, "/council/v2/identity").expect("the HTTP server listens at READY=1");
+    let status = http_status(addr, "/v1/nagaya/identity").expect("the HTTP server listens at READY=1");
     assert_eq!(status, "HTTP/1.1 200 OK");
     // The process serves the load routes of its engines (spec 3.3b). The engine is ready, so a load changes nothing.
-    let status = http_request(addr, "POST", "/nagaya/v1/engines/fake-one/load").expect("a load route answers");
+    let status = http_request(addr, "POST", "/v1/nagaya/engines/fake-one/load").expect("a load route answers");
     assert_eq!(status, "HTTP/1.1 200 OK");
     // SAFETY: the child pid is live, and SIGTERM is the stop signal of spec 10.3.
     assert_eq!(unsafe { kill(child.id() as i32, SIGTERM) }, 0);
@@ -437,14 +437,14 @@ fn a_put_of_a_profile_that_needs_a_restart_exits_four() {
         }
     }
     let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    assert_eq!(http_status(addr, "/nagaya/v1/profile").unwrap(), "HTTP/1.1 200 OK");
+    assert_eq!(http_status(addr, "/v1/nagaya/profile").unwrap(), "HTTP/1.1 200 OK");
     let path = fixture.store.join("profile.toml");
     let mut profile = nagaya::profile::PlacementProfile::read(&path).unwrap();
     profile.engines[0]
         .family
         .insert("chat_template".to_owned(), toml::Value::String("x".to_owned()));
     let body = serde_json::to_string(&profile).unwrap();
-    let status = http_send(addr, "PUT", "/nagaya/v1/profile", &body).unwrap();
+    let status = http_send(addr, "PUT", "/v1/nagaya/profile", &body).unwrap();
     assert_eq!(status, "HTTP/1.1 202 Accepted");
     assert_eq!(wait_timeout(&mut child, Duration::from_secs(10)).code(), Some(4));
     assert_eq!(nagaya::profile::PlacementProfile::read(&path).unwrap(), profile);

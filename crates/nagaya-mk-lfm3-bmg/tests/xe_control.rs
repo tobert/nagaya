@@ -17,7 +17,7 @@ use std::collections::HashMap;
 
 use common::{Tensor, Which};
 use nagaya_abi::{ControlItem, ControlOp, Engine, PassErrorKind, Tap};
-use nagaya_council::control::vector_of_means;
+use nagaya_model::control::vector_of_means;
 
 /// The oracle file of a model.
 fn file(which: Which) -> &'static str {

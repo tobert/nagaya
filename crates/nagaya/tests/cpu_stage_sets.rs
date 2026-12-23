@@ -68,7 +68,7 @@ fn a_stage_on_machine_device_one_runs_on_the_set_of_card_one() {
     let mut factory = FeedFactory::new(2);
     factory.devices = Some(vec![1, 0]);
     let fixture = FeedFixture::with_sets(factory.clone(), Duration::from_secs(10), Some(sets.clone()));
-    let context: gogi_proto::context::Context = serde_json::from_value(serde_json::json!({
+    let context: nagaya_api::context::Context = serde_json::from_value(serde_json::json!({
         "thinking": false,
         "tools": [],
         "messages": [{"role": "user", "content": "List the crates.", "snap": true}],

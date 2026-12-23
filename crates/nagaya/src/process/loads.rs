@@ -168,7 +168,7 @@ impl std::fmt::Display for LoadError {
             LoadError::Released { engine, device } => write!(
                 formatter,
                 "engine `{engine}` names device {device}, which is released; reclaim the device first with \
-                 POST /nagaya/v1/devices/{device}/reclaim"
+                 POST /v1/nagaya/devices/{device}/reclaim"
             ),
             LoadError::NoDevice(device) => write!(
                 formatter,

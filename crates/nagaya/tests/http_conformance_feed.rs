@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use feed_support::{FeedFactory, FeedFixture};
-use gogi_conformance::{Opts, Status, run};
-use nagaya::council::{Service, ServiceConfig};
-use nagaya::http::{Council, Served, Server};
+use nagaya::http::{Api, Served, Server};
+use nagaya::service::{Service, ServiceConfig};
+use nagaya_api_conformance::{Opts, Status, run};
 use nagaya_family_toy::ToyFamily;
 
 /// The checks of the suite that read the decoded head of a reply. Each must run, not skip.
@@ -22,7 +22,7 @@ const HEAD_CHECKS: [&str; 4] = [
 ];
 
 #[test]
-fn gogi_conformance_passes_on_an_engine_with_a_feed_rule() {
+fn nagaya_api_conformance_passes_on_an_engine_with_a_feed_rule() {
     let FeedFixture {
         service,
         process,
@@ -53,7 +53,7 @@ fn gogi_conformance_passes_on_an_engine_with_a_feed_rule() {
         aliases: Vec::new(),
         device: None,
     };
-    let council = Arc::new(Council::new(vec![served], None).unwrap());
+    let council = Arc::new(Api::new(vec![served], None).unwrap());
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -71,7 +71,7 @@ fn gogi_conformance_passes_on_an_engine_with_a_feed_rule() {
     );
     let count = |status: Status| report.checks.iter().filter(|check| check.status == status).count();
     println!(
-        "gogi-conformance on the fake with a feed rule: {} ok, {} FAIL, {} skip",
+        "nagaya-api-conformance on the fake with a feed rule: {} ok, {} FAIL, {} skip",
         count(Status::Ok),
         count(Status::Fail),
         count(Status::Skip)

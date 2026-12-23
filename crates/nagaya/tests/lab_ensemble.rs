@@ -2,8 +2,8 @@
 //! context gives the response of the same generation, K contexts decode in passes of K segments, and each fault is a
 //! 400 that names its member.
 
-mod council_support;
 mod feed_support;
+mod service_support;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -11,20 +11,20 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use council_support::{ControlLog, ENGINE, Fixture, TermFactory};
 use feed_support::{FeedFactory, FeedFixture};
-use nagaya::council::{Service, ServiceConfig};
-use nagaya::http::{Council, Served, router};
+use nagaya::http::{Api, Served, router};
+use nagaya::service::{Service, ServiceConfig};
 use nagaya_family_toy::ToyFamily;
 use nagaya_store::objects::ObjectStore;
 use serde_json::{Value, json};
+use service_support::{ControlLog, ENGINE, Fixture, TermFactory};
 use tower::ServiceExt;
 
-const PATH: &str = "/nagaya/v1/lab/ensemble";
+const PATH: &str = "/v1/nagaya/lab/ensemble";
 
 struct Lab {
     _fixture: Fixture,
-    council: Arc<Council>,
+    council: Arc<Api>,
     log: ControlLog,
     _folder: tempfile::TempDir,
 }
@@ -68,7 +68,7 @@ fn lab_of(segments: u32) -> Lab {
     };
     let dir = tempfile::tempdir().unwrap();
     let store = ObjectStore::open(&fixture.directory.path().join("objects"), 1 << 24).unwrap();
-    let council = Council::new(vec![served], None)
+    let council = Api::new(vec![served], None)
         .unwrap()
         .with_objects(store)
         .with_lab(BTreeMap::from([(ENGINE.to_owned(), dir.path().to_path_buf())]));
@@ -82,7 +82,7 @@ fn lab_of(segments: u32) -> Lab {
 
 /// A council on the fake with a feed rule and 8 segments, whose decode rows share passes (milestone 27).
 struct FeedLab {
-    council: Arc<Council>,
+    council: Arc<Api>,
     sizes: Arc<Mutex<Vec<usize>>>,
     _process: nagaya::process::Process,
     _directory: tempfile::TempDir,
@@ -104,7 +104,7 @@ fn feed_lab(stages: usize) -> FeedLab {
         device: Some("fake-0".to_owned()),
     };
     let dir = tempfile::tempdir().unwrap();
-    let council = Council::new(vec![served], None).unwrap().with_lab(BTreeMap::from([(
+    let council = Api::new(vec![served], None).unwrap().with_lab(BTreeMap::from([(
         feed_support::ENGINE.to_owned(),
         dir.path().to_path_buf(),
     )]));
@@ -117,7 +117,7 @@ fn feed_lab(stages: usize) -> FeedLab {
     }
 }
 
-fn send(council: &Arc<Council>, path: &str, body: &Value) -> (StatusCode, Value) {
+fn send(council: &Arc<Api>, path: &str, body: &Value) -> (StatusCode, Value) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -155,7 +155,7 @@ fn one_context_gives_the_response_and_the_passes_of_the_same_generation() {
     let plain = lab();
     let generation = json!({"model": "toy", "context": context("Tell the tale of the dragon."), "max_tokens": 16,
                             "sample": sample()});
-    let (status, want) = send(&plain.council, "/council/v2/generations", &generation);
+    let (status, want) = send(&plain.council, "/v1/nagaya/generations", &generation);
     assert_eq!(status, StatusCode::OK, "{want}");
     let generated = plain.log.take();
 
@@ -183,8 +183,8 @@ fn an_ensemble_takes_a_parent_and_holds_the_record_of_each_context() {
     let (status, first) = send(&lab.council, PATH, &ensemble(vec![whole.clone()], "logprob_sum"));
     assert_eq!(status, StatusCode::OK, "{first}");
     assert!(first.get("context").is_none(), "an ensemble names no record: {first}");
-    let record: gogi_proto::Context = serde_json::from_value(whole).unwrap();
-    let parent = gogi_proto::context_id(&record).to_string();
+    let record: nagaya_api::Context = serde_json::from_value(whole).unwrap();
+    let parent = nagaya_api::context_id(&record).to_string();
     let (status, again) = send(
         &lab.council,
         PATH,

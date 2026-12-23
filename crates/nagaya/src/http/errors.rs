@@ -1,12 +1,12 @@
-//! gogi's error body for each failure (spec 11.5, gogi "Errors").
+//! The API error body for each failure (spec 11.5, `nagaya-api` "Errors").
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use gogi_proto::error::{ErrorBody, ErrorType};
-use gogi_proto::identity::ServedModel;
+use nagaya_api::error::{ErrorBody, ErrorType};
+use nagaya_api::identity::ServedModel;
 
 use super::RequestId;
-use crate::council::error::ServiceError;
+use crate::service::error::ServiceError;
 
 /// A request that failed: the status and the error body, without the request id.
 #[derive(Clone, Debug, PartialEq)]
@@ -48,7 +48,7 @@ impl Failure {
 }
 
 impl From<ServiceError> for Failure {
-    /// Each service error maps to one row of gogi's error table.
+    /// Each service error maps to one row of the `nagaya-api` error table.
     ///
     /// A refused ledger charge is a 429 `busy`, because the server has more requests than it runs. A job that a
     /// stop cancelled is a 503 `unavailable`, because the server is stopping. An internal error is a 500.
@@ -101,11 +101,11 @@ impl From<ServiceError> for Failure {
 pub fn parse<T: serde::de::DeserializeOwned>(body: &[u8], what: &str) -> Result<T, Failure> {
     serde_json::from_slice(body).map_err(|error| {
         let text = error.to_string();
-        let field = gogi_proto::error::decode_param(&text);
+        let field = nagaya_api::error::decode_param(&text);
         let message = format!("nothing ran: the {what} body does not decode: {text}");
         let invalid = match field {
-            Some(field) => gogi_proto::Invalid::param(field, message),
-            None => gogi_proto::Invalid::new(message),
+            Some(field) => nagaya_api::Invalid::param(field, message),
+            None => nagaya_api::Invalid::new(message),
         };
         Failure::from(ServiceError::Invalid(invalid))
     })

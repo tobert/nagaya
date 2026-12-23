@@ -2,24 +2,24 @@
 //! reads no cartridges, so each request is refused before it reads the store, and each refusal names its member. The
 //! export itself is gated on a B70 (`nagaya-mk-inkling2-bmg` tests `xe_span`, and the demos of `tools/demos`).
 
-mod council_support;
+mod service_support;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use council_support::{ENGINE, Fixture, TermFactory};
-use nagaya::council::{Service, ServiceConfig};
-use nagaya::http::{Council, Served, router};
+use nagaya::http::{Api, Served, router};
+use nagaya::service::{Service, ServiceConfig};
 use nagaya_family_toy::ToyFamily;
 use nagaya_store::objects::ObjectStore;
 use serde_json::{Value, json};
+use service_support::{ENGINE, Fixture, TermFactory};
 use tower::ServiceExt;
 
-const PATH: &str = "/nagaya/v1/lab/cartridges";
+const PATH: &str = "/v1/nagaya/lab/cartridges";
 
-fn send(council: &Arc<Council>, body: &Value) -> (StatusCode, Value) {
+fn send(council: &Arc<Api>, body: &Value) -> (StatusCode, Value) {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -56,7 +56,7 @@ fn an_export_names_the_member_that_refuses_it() {
     };
     let store = ObjectStore::open(&fixture.directory.path().join("objects"), 1 << 24).unwrap();
     let council = Arc::new(
-        Council::new(vec![served], None)
+        Api::new(vec![served], None)
             .unwrap()
             .with_objects(store)
             .with_lab(BTreeMap::new()),

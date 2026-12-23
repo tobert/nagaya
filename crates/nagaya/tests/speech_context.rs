@@ -4,7 +4,7 @@
 //! The fake's row is a hash of the row before it and of the position. The codes of a frame are a hash of the last row,
 //! the seed and the frame. Thus a line gives the same codes only from the same state, fed or restored.
 
-mod council_support;
+mod service_support;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,13 +12,12 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use gogi_proto::generation::GenerationDone;
 use nagaya::admission::{Factory, GroupDevice, OpenError, PlanError, Registry};
-use nagaya::council::Schedule;
-use nagaya::http::{Council, router};
+use nagaya::http::{Api, router};
 use nagaya::inventory::{Device, Inventory};
 use nagaya::process::{Process, Start};
 use nagaya::profile::{BudgetSpec, EnginePlacement, PlacementProfile, Residency, StoreSpec, TierSpec};
+use nagaya::service::Schedule;
 use nagaya::speech::codes::CodeBook;
 use nagaya::speech::{
     ContextItem, ContextRendering, SpeechConfig, SpeechContext, SpeechError, SpeechFamily, SpeechService, Spoken, Told,
@@ -29,6 +28,7 @@ use nagaya_abi::{
     Parts, PassError, PassErrorKind, PassOut, PromptPair, Segment, SlotId, SlotLimit, Slots, Speech, SpeechOut,
     SpeechPosition, SpeechSampler, State, Tap, Tier, WriteResult,
 };
+use nagaya_api::generation::GenerationDone;
 use nagaya_store::objects::ObjectStore;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -431,12 +431,12 @@ impl Fixture {
     }
 
     /// A council that serves the speech model with a code book and an object store, and no text model.
-    fn council(&self) -> Arc<Council> {
+    fn council(&self) -> Arc<Api> {
         let dir = self.directory.path();
         let service = self.service().with_codes(CodeBook::open(dir).unwrap());
         let objects = ObjectStore::open(&dir.join("objects"), 1 << 24).unwrap();
         Arc::new(
-            Council::new(Vec::new(), None)
+            Api::new(Vec::new(), None)
                 .unwrap()
                 .with_speech(vec![service])
                 .with_objects(objects),
@@ -445,7 +445,7 @@ impl Fixture {
 
     /// A council as [`Fixture::council`] makes, with the toy text model of `home` too. The text model is the home,
     /// which holds the context records of the server (spec 6.17).
-    fn council_with_home(&self, home: &council_support::Fixture) -> Arc<Council> {
+    fn council_with_home(&self, home: &service_support::Fixture) -> Arc<Api> {
         let dir = self.directory.path();
         let service = self.service().with_codes(CodeBook::open(dir).unwrap());
         let objects = ObjectStore::open(&dir.join("objects"), 1 << 24).unwrap();
@@ -455,7 +455,7 @@ impl Fixture {
             device: None,
         };
         Arc::new(
-            Council::new(vec![served], None)
+            Api::new(vec![served], None)
                 .unwrap()
                 .with_speech(vec![service])
                 .with_objects(objects),
@@ -603,12 +603,7 @@ fn an_unmarked_voice_feeds_with_the_line_and_holds_only_the_head() {
 // ---- the council routes of a speech model (spec 11.8a)
 
 /// Send a request through the router. Give the status, the content type, the location and the whole body.
-fn send(
-    council: &Arc<Council>,
-    method: &str,
-    path: &str,
-    body: Option<Value>,
-) -> (StatusCode, String, String, Vec<u8>) {
+fn send(council: &Arc<Api>, method: &str, path: &str, body: Option<Value>) -> (StatusCode, String, String, Vec<u8>) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -651,13 +646,13 @@ fn messages(lines: &[Value]) -> Value {
            "output": {"mime": "audio/wav"}})
 }
 
-fn generate(council: &Arc<Council>, body: Value) -> (StatusCode, Value) {
-    let (status, _, _, bytes) = send(council, "POST", "/council/v2/generations", Some(body));
+fn generate(council: &Arc<Api>, body: Value) -> (StatusCode, Value) {
+    let (status, _, _, bytes) = send(council, "POST", "/v1/nagaya/generations", Some(body));
     (status, json(&bytes))
 }
 
 /// The status and `error.param` of a refused generation.
-fn refused(council: &Arc<Council>, body: Value) -> (StatusCode, String) {
+fn refused(council: &Arc<Api>, body: Value) -> (StatusCode, String) {
     let (status, v) = generate(council, body);
     (status, v["error"]["param"].as_str().unwrap_or("").to_owned())
 }
@@ -666,7 +661,7 @@ fn refused(council: &Arc<Council>, body: Value) -> (StatusCode, String) {
 fn identity_lists_the_speech_model_as_a_writer_of_wav() {
     let fixture = Fixture::new();
     let council = fixture.council();
-    let (status, _, _, bytes) = send(&council, "GET", "/council/v2/identity", None);
+    let (status, _, _, bytes) = send(&council, "GET", "/v1/nagaya/identity", None);
     assert_eq!(status, StatusCode::OK);
     let v = json(&bytes);
     let model = v["models"]
@@ -687,7 +682,7 @@ fn a_generation_writes_a_wav_and_the_next_line_starts_from_its_head() {
     assert_eq!(status, StatusCode::OK, "{done}");
     let output = &done["outputs"][0];
     let id = output["id"].as_str().unwrap();
-    let (status, kind, _, wav) = send(&council, "GET", &format!("/council/v2/objects/{id}"), None);
+    let (status, kind, _, wav) = send(&council, "GET", &format!("/v1/nagaya/objects/{id}"), None);
     assert_eq!((status, kind.as_str()), (StatusCode::OK, "audio/wav"));
     assert_eq!(
         format!("blake3:{}", blake3::hash(&wav).to_hex()),
@@ -736,7 +731,7 @@ fn audio_that_the_model_did_not_write_and_unheld_audio_are_a_404() {
     runtime.block_on(async {
         let request = Request::builder()
             .method("PUT")
-            .uri(format!("/council/v2/objects/{id}"))
+            .uri(format!("/v1/nagaya/objects/{id}"))
             .header("content-type", "audio/wav")
             .body(Body::from(bytes))
             .unwrap();
@@ -801,10 +796,10 @@ fn a_generation_names_each_member_that_a_speech_model_does_not_take() {
 fn a_speech_model_does_not_declare_replies_and_refuses_forks_and_contexts() {
     let fixture = Fixture::new();
     let council = fixture.council();
-    let (_, _, _, bytes) = send(&council, "GET", "/council/v2/identity", None);
-    let identity: gogi_proto::identity::ServerIdentity = serde_json::from_slice(&bytes).unwrap();
+    let (_, _, _, bytes) = send(&council, "GET", "/v1/nagaya/identity", None);
+    let identity: nagaya_api::identity::ServerIdentity = serde_json::from_slice(&bytes).unwrap();
     let model = &identity.models[0];
-    assert!(!model.has(gogi_proto::identity::Capability::Replies));
+    assert!(!model.has(nagaya_api::identity::Capability::Replies));
     assert_eq!(model.limits.replies_per_generation, None);
 
     let line = json!({"role": "user", "content": "hello"});
@@ -845,19 +840,19 @@ fn events(body: &[u8]) -> Vec<(String, Value)> {
 /// Check the records of a generation with an output (gogi "The reply in a record", spec 11.13). `done.context` names
 /// the record of the request's context with the reply after it: an assistant message with a mark, whose content
 /// ends with one object part for each output. The record of the request's context is held too.
-fn assert_reply_record(council: &Arc<Council>, context: &Value, done: &Value) {
+fn assert_reply_record(council: &Arc<Api>, context: &Value, done: &Value) {
     let read = |id: &str| {
-        let (status, _, _, bytes) = send(council, "GET", &format!("/council/v2/contexts/{id}"), None);
+        let (status, _, _, bytes) = send(council, "GET", &format!("/v1/nagaya/contexts/{id}"), None);
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
         json(&bytes)
     };
-    let asked: gogi_proto::Context = serde_json::from_value(context.clone()).unwrap();
-    let asked_id = gogi_proto::context_id(&asked).to_string();
-    let reply: gogi_proto::generation::GenerationDone = serde_json::from_value(done.clone()).unwrap();
-    let with_reply = gogi_proto::with_reply(&asked, &reply);
+    let asked: nagaya_api::Context = serde_json::from_value(context.clone()).unwrap();
+    let asked_id = nagaya_api::context_id(&asked).to_string();
+    let reply: nagaya_api::generation::GenerationDone = serde_json::from_value(done.clone()).unwrap();
+    let with_reply = nagaya_api::with_reply(&asked, &reply);
     assert_eq!(
         done["context"],
-        json!(gogi_proto::context_id(&with_reply).as_str()),
+        json!(nagaya_api::context_id(&with_reply).as_str()),
         "{done}"
     );
     assert_eq!(read(&asked_id)["context"], *context);
@@ -887,12 +882,12 @@ fn assert_reply_record(council: &Arc<Council>, context: &Value, done: &Value) {
 fn a_speech_generation_names_the_record_with_its_output_and_the_next_line_takes_it_as_a_parent() {
     for stream in [false, true] {
         let fixture = Fixture::new();
-        let home = council_support::Fixture::new();
+        let home = service_support::Fixture::new();
         let council = fixture.council_with_home(&home);
         let mut body = messages(&[json!({"role": "user", "content": "hello"})]);
         let done = if stream {
             body["stream"] = json!(true);
-            let (status, _, _, bytes) = send(&council, "POST", "/council/v2/generations", Some(body.clone()));
+            let (status, _, _, bytes) = send(&council, "POST", "/v1/nagaya/generations", Some(body.clone()));
             assert_eq!(status, StatusCode::OK);
             let (name, done) = events(&bytes).pop().unwrap();
             assert_eq!(name, "done");
@@ -953,7 +948,7 @@ fn a_stream_names_a_pending_id_that_streams_the_audio_and_then_moves_to_the_obje
         use http_body_util::BodyExt;
         let request = Request::builder()
             .method("POST")
-            .uri("/council/v2/generations")
+            .uri("/v1/nagaya/generations")
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap();
@@ -970,7 +965,7 @@ fn a_stream_names_a_pending_id_that_streams_the_audio_and_then_moves_to_the_obje
         };
         // The line waits in the engine, so the pending id streams its header first.
         let request = Request::builder()
-            .uri(format!("/council/v2/objects/{pending}"))
+            .uri(format!("/v1/nagaya/objects/{pending}"))
             .body(Body::empty())
             .unwrap();
         let response = router(Arc::clone(&council)).oneshot(request).await.unwrap();
@@ -994,7 +989,7 @@ fn a_stream_names_a_pending_id_that_streams_the_audio_and_then_moves_to_the_obje
         .expect("a done event")
         .1;
     let id = done["outputs"][0]["id"].as_str().unwrap();
-    let (_, _, _, wav) = send(&council, "GET", &format!("/council/v2/objects/{id}"), None);
+    let (_, _, _, wav) = send(&council, "GET", &format!("/v1/nagaya/objects/{id}"), None);
     assert_eq!(&during[4..8], [0xff; 4], "the stream's header has the unknown sizes");
     assert_eq!(
         during[44..],
@@ -1002,9 +997,9 @@ fn a_stream_names_a_pending_id_that_streams_the_audio_and_then_moves_to_the_obje
         "the stream has the samples of the sealed object"
     );
     assert_eq!(during[8..40], wav[8..40]);
-    let (status, _, location, _) = send(&council, "GET", &format!("/council/v2/objects/{pending}"), None);
+    let (status, _, location, _) = send(&council, "GET", &format!("/v1/nagaya/objects/{pending}"), None);
     assert_eq!(status, StatusCode::PERMANENT_REDIRECT);
-    assert_eq!(location, format!("/council/v2/objects/{id}"));
+    assert_eq!(location, format!("/v1/nagaya/objects/{id}"));
 }
 
 // ---- the paths that the kaibo review of 9033ed3 found (job-6)
@@ -1019,7 +1014,7 @@ fn a_stop_during_a_line_cancels_it_frees_its_slot_and_is_no_internal_error() {
     let (status, failure) = std::thread::scope(|scope| {
         let request = scope.spawn(|| {
             let line = messages(&[json!({"role": "user", "content": "hello"})]);
-            send(&council, "POST", "/council/v2/generations", Some(line)).0
+            send(&council, "POST", "/v1/nagaya/generations", Some(line)).0
         });
         // The job is in its frames, which wait.
         while !log.lock().unwrap().iter().any(|line| line.ends_with(":true")) {
@@ -1123,8 +1118,8 @@ fn the_gogi_suite_passes_for_the_speech_model() {
     });
     let url = format!("http://{address}");
     let report = std::thread::spawn(move || {
-        gogi_conformance::run(
-            gogi_conformance::Opts {
+        nagaya_api_conformance::run(
+            nagaya_api_conformance::Opts {
                 url,
                 restart: None,
                 model: Some(MODEL.to_owned()),
@@ -1174,8 +1169,8 @@ fn temperature_0_samples_greedily_and_top_k_and_temperature_reach_the_engine() {
 fn an_unloaded_speech_model_is_unloaded_and_its_generation_is_a_503() {
     let fixture = Fixture::on_demand();
     let council = fixture.council();
-    let status = |council: &Arc<Council>| {
-        let (_, _, _, bytes) = send(council, "GET", "/council/v2/identity", None);
+    let status = |council: &Arc<Api>| {
+        let (_, _, _, bytes) = send(council, "GET", "/v1/nagaya/identity", None);
         let v = json(&bytes);
         let model = v["models"]
             .as_array()
@@ -1196,7 +1191,7 @@ fn an_unloaded_speech_model_is_unloaded_and_its_generation_is_a_503() {
     // ready).
     let build =
         json!({"model": MODEL, "context": {"thinking": false, "messages": [{"role": "user", "content": "hello"}]}});
-    let (code, _, _, bytes) = send(&council, "POST", "/council/v2/contexts", Some(build));
+    let (code, _, _, bytes) = send(&council, "POST", "/v1/nagaya/contexts", Some(build));
     let body = json(&bytes);
     assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["error"]["type"], json!("model_unavailable"), "{body}");
@@ -1214,7 +1209,7 @@ fn an_unloaded_speech_model_is_unloaded_and_its_generation_is_a_503() {
     }
     assert_eq!(status(&council), json!("ready"));
     // The served model shows the hashes of its engine from its open, before any line (spec 3.3a).
-    let (_, _, _, bytes) = send(&council, "GET", "/council/v2/identity", None);
+    let (_, _, _, bytes) = send(&council, "GET", "/v1/nagaya/identity", None);
     let models = json(&bytes)["models"].clone();
     let model = models
         .as_array()

@@ -1,4 +1,4 @@
-//! Continuations in the Qwen3.8 family (gogi "Continuations", spec 11.3a): the rendering of an open message, its seam
+//! Continuations in the Qwen3.8 family (docs/spec.md "Continuations", spec 11.3a): the rendering of an open message, its seam
 //! check, and the reply parser after it.
 //!
 //! The chat template of the GGUF renders a closed assistant message as
@@ -9,10 +9,10 @@
 mod common;
 
 use common::{absent, gguf_path, tokenizer};
-use gogi_proto::context::Context;
-use gogi_proto::generation::Phase;
-use nagaya_council::family::{Family, FamilyError, ReplyStart};
+use nagaya_api::context::Context;
+use nagaya_api::generation::Phase;
 use nagaya_family_qwen38::Qwen38Family;
+use nagaya_model::family::{Family, FamilyError, ReplyStart};
 use serde_json::{Value, json};
 use std::sync::OnceLock;
 
@@ -54,7 +54,7 @@ fn closed(c: &Context) -> Context {
     c
 }
 
-fn refusal(e: FamilyError) -> gogi_proto::Invalid {
+fn refusal(e: FamilyError) -> nagaya_api::Invalid {
     match e {
         FamilyError::Client(invalid) => invalid,
         other => panic!("want a client error, got {other:?}"),
@@ -123,7 +123,7 @@ fn the_open_text_keeps_its_white_space() {
 }
 
 /// The open rendering continues the generation prompt: a reply that the client starts is the same prompt with its
-/// text after it. The head rule of a cut reply needs this (gogi "Continuations").
+/// text after it. The head rule of a cut reply needs this (docs/spec.md "Continuations").
 #[test]
 fn the_open_rendering_begins_with_the_generation_prompt_of_the_context_before_it() {
     if absent() {
@@ -144,7 +144,7 @@ fn the_open_rendering_begins_with_the_generation_prompt_of_the_context_before_it
 }
 
 /// Where the open rendering's tokens begin the closed rendering's tokens, and where they do not. A cut reply that
-/// the client sends back closed starts from the head only in the first case (gogi "Continuations"). They differ only
+/// the client sends back closed starts from the head only in the first case (docs/spec.md "Continuations"). They differ only
 /// where the template trims white space at the end of the open field.
 #[test]
 fn the_open_rendering_begins_the_closed_rendering_unless_the_template_trims_or_merges() {
@@ -211,7 +211,7 @@ fn an_open_field_that_merges_with_the_text_before_it_is_refused_naming_continue(
         .unwrap();
 }
 
-/// gogi rule 2: the open text is content, never control. `</think>` in it is text.
+/// docs/spec.md rule 2: the open text is content, never control. `</think>` in it is text.
 #[test]
 fn template_text_in_an_open_field_stays_text() {
     if absent() {
@@ -252,7 +252,7 @@ fn parse(start: ReplyStart, reply: &str, max_tokens: bool) -> (String, String, P
     (parsed.reasoning, parsed.content, phase)
 }
 
-/// gogi "Continuations": `done` joins the open text and the new text, and the server trims nothing at the seam. The
+/// docs/spec.md "Continuations": `done` joins the open text and the new text, and the server trims nothing at the seam. The
 /// parser trims the ends only as for any reply.
 #[test]
 fn a_continuation_keeps_the_white_space_at_the_start_of_its_first_part() {
@@ -284,7 +284,7 @@ fn a_continuation_keeps_the_white_space_at_the_start_of_its_first_part() {
     );
 }
 
-/// gogi "Continuations": a reply that ends with `max_tokens` keeps its trailing white space, so the client can send
+/// docs/spec.md "Continuations": a reply that ends with `max_tokens` keeps its trailing white space, so the client can send
 /// it back exactly. The part before a later part is trimmed as for any reply.
 #[test]
 fn a_cut_reply_keeps_the_white_space_at_the_end_of_the_part_it_was_in() {

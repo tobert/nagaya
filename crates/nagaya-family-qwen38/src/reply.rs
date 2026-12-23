@@ -9,7 +9,7 @@
 //!   `</tool_call>`. A parameter value is the raw text between the tags. The declared type of the parameter says
 //!   whether the value is a string or JSON.
 //!
-//! The parser makes no call ids. The caller names each call (council API, "Generations").
+//! The parser makes no call ids. The caller names each call (docs/spec.md, "Generations").
 
 use crate::json::Json;
 use crate::pystr::{repr, strip};
@@ -43,7 +43,7 @@ pub enum Ending {
     ContextFull,
 }
 
-/// Why the reply ended, in the words of the council API (`finish`).
+/// Why the reply ended, in the words of the API (`finish`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Finish {
     /// The model ended its turn with no tool call.
@@ -55,7 +55,7 @@ pub enum Finish {
 }
 
 /// The ends of the reply that `ReplyParser::finish_keeping` keeps as they are. The reference trims both ends of each
-/// part. gogi keeps two ends (gogi "Continuations").
+/// part. the spec keeps two ends (docs/spec.md "Continuations").
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Keep {
     /// Keep the white space at the start of the first part. A continuation joins its open text and the new text,

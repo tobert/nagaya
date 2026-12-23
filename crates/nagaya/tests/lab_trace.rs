@@ -1,7 +1,7 @@
 //! The lab route `trace` (`docs/lab.md`, "The rules of `trace`") with the fake engine and the toy family. The fake has
 //! the taps `residual` and `lens`, and a temporary model folder gives the layers, the width and the end token.
 
-mod council_support;
+mod service_support;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -9,30 +9,30 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use council_support::{ControlLog, ENGINE, Fixture, TermFactory, lens_file};
-use gogi_proto::control::{ControlVector, MEDIA_TYPE};
-use nagaya::council::{Service, ServiceConfig};
-use nagaya::http::{Council, Served, router};
+use nagaya::http::{Api, Served, router};
+use nagaya::service::{Service, ServiceConfig};
 use nagaya_abi::fake::FakeAlways;
 use nagaya_abi::{ControlItem, ControlOp, Engine, OutputsWanted, Segment, SegmentInputs, State, Tap};
-use nagaya_council::family::Family;
-use nagaya_council::trace::{Plan, Trace};
+use nagaya_api::control::{ControlVector, MEDIA_TYPE};
 use nagaya_family_toy::ToyFamily;
+use nagaya_model::family::Family;
+use nagaya_model::trace::{Plan, Trace};
 use nagaya_store::objects::ObjectStore;
 use safetensors::SafeTensors;
 use serde_json::{Value, json};
+use service_support::{ControlLog, ENGINE, Fixture, TermFactory, lens_file};
 use tower::ServiceExt;
 
-const PATH: &str = "/nagaya/v1/lab/trace";
+const PATH: &str = "/v1/nagaya/lab/trace";
 /// The layers and the width of the fake's residual.
 const LAYERS: usize = 2;
 const WIDTH: usize = 4;
-const VOCAB: usize = gogi_toy::VOCAB;
-const END: u32 = gogi_toy::END;
+const VOCAB: usize = nagaya_toy::VOCAB;
+const END: u32 = nagaya_toy::END;
 
 struct Lab {
     fixture: Fixture,
-    council: Arc<Council>,
+    council: Arc<Api>,
     log: ControlLog,
     _folder: tempfile::TempDir,
 }
@@ -127,7 +127,7 @@ fn lab_full(taps: bool, lens: bool, objects: u64, jlens: Option<(&str, &[Vec<f32
     let dir = tempfile::tempdir().unwrap();
     folder(dir.path());
     let store = ObjectStore::open(&fixture.directory.path().join("objects"), objects).unwrap();
-    let mut council = Council::new(vec![served], None)
+    let mut council = Api::new(vec![served], None)
         .unwrap()
         .with_objects(store)
         .with_lab(BTreeMap::from([(ENGINE.to_owned(), dir.path().to_path_buf())]));
@@ -149,13 +149,7 @@ fn lab() -> Lab {
     lab_with(true, true, 1 << 24)
 }
 
-fn send_raw(
-    council: &Arc<Council>,
-    method: &str,
-    path: &str,
-    body: Vec<u8>,
-    mime: Option<&str>,
-) -> (StatusCode, Vec<u8>) {
+fn send_raw(council: &Arc<Api>, method: &str, path: &str, body: Vec<u8>, mime: Option<&str>) -> (StatusCode, Vec<u8>) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -175,24 +169,24 @@ fn send_raw(
     })
 }
 
-fn send(council: &Arc<Council>, path: &str, body: &Value) -> (StatusCode, Value) {
+fn send(council: &Arc<Api>, path: &str, body: &Value) -> (StatusCode, Value) {
     let (status, bytes) = send_raw(council, "POST", path, body.to_string().into_bytes(), None);
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
 }
 
 /// Put a control vector with `layers`, and give its id.
-fn put(council: &Arc<Council>, weight_hash: &str, layers: &[(u32, Vec<f32>)]) -> String {
+fn put(council: &Arc<Api>, weight_hash: &str, layers: &[(u32, Vec<f32>)]) -> String {
     let bytes = ControlVector {
         model: "toy".to_owned(),
         weight_hash: weight_hash.to_owned(),
         layers: layers.iter().cloned().collect(),
     }
     .to_bytes();
-    let id = gogi_proto::content_id(&bytes);
+    let id = nagaya_api::content_id(&bytes);
     let (status, body) = send_raw(
         council,
         "PUT",
-        &format!("/council/v2/objects/{id}"),
+        &format!("/v1/nagaya/objects/{id}"),
         bytes,
         Some(MEDIA_TYPE),
     );
@@ -203,7 +197,7 @@ fn put(council: &Arc<Council>, weight_hash: &str, layers: &[(u32, Vec<f32>)]) ->
 const V0: [f32; WIDTH] = [1.0, -2.0, 0.5, 3.0];
 const V1: [f32; WIDTH] = [0.0, 1.0, 1.0, 0.0];
 
-fn vector(council: &Arc<Council>) -> String {
+fn vector(council: &Arc<Api>) -> String {
     put(council, "fake:0", &[(0, V0.to_vec()), (1, V1.to_vec())])
 }
 
@@ -223,10 +217,10 @@ fn traced(control: Value, trace: Value) -> Value {
     body
 }
 
-fn object(council: &Arc<Council>, id: &str) -> Vec<u8> {
-    let (status, bytes) = send_raw(council, "GET", &format!("/council/v2/objects/{id}"), Vec::new(), None);
+fn object(council: &Arc<Api>, id: &str) -> Vec<u8> {
+    let (status, bytes) = send_raw(council, "GET", &format!("/v1/nagaya/objects/{id}"), Vec::new(), None);
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(gogi_proto::content_id(&bytes), id);
+    assert_eq!(nagaya_api::content_id(&bytes), id);
     bytes
 }
 
@@ -257,7 +251,7 @@ struct Replayed {
 }
 
 fn replay(prompt: &[u32], sampled: &[u32], items: &[(ControlOp, f32)]) -> Replayed {
-    let mut engine = FakeAlways::with_slots(council_support::roomy_slots(1))
+    let mut engine = FakeAlways::with_slots(service_support::roomy_slots(1))
         .with_vocab(VOCAB)
         .with_logit_bias(nagaya_family_toy::speaking_bias())
         .with_control(4)
@@ -310,7 +304,7 @@ fn replay(prompt: &[u32], sampled: &[u32], items: &[(ControlOp, f32)]) -> Replay
 }
 
 fn prompt_of(control: Value) -> Vec<u32> {
-    let context: gogi_proto::context::Context = serde_json::from_value(context(control)).unwrap();
+    let context: nagaya_api::context::Context = serde_json::from_value(context(control)).unwrap();
     ToyFamily::new().render(&context, true).unwrap().tokens
 }
 
@@ -392,7 +386,7 @@ fn a_trace_records_each_step_of_the_reply_as_the_fake_gives_it() {
             assert_eq!(&top[i * 5..(i + 1) * 5], &argsort(logits, 5)[..], "{what} step {i}");
             assert_eq!(top_lp[i * 5], logprob(logits, top[i * 5]), "{what} step {i}");
             assert_eq!(end_lp[i], logprob(logits, END), "{what} step {i}");
-            let (_, h) = nagaya_council::trace::distribution(logits);
+            let (_, h) = nagaya_model::trace::distribution(logits);
             assert_eq!(entropy[i], h as f32, "{what} step {i}");
             for (j, (layer, u)) in [(1usize, &u1), (0usize, &u0)].into_iter().enumerate() {
                 let h = &fake.residual[i][layer * WIDTH..(layer + 1) * WIDTH];
@@ -440,7 +434,7 @@ fn a_trace_gives_the_response_of_the_generation_with_no_trace() {
             true => json!([{"vector": vector(&lab.council), "op": "ablate", "strength": 1.0}]),
             false => json!([]),
         };
-        let (status, want) = send(&plain.council, "/council/v2/generations", &generation(control(&plain)));
+        let (status, want) = send(&plain.council, "/v1/nagaya/generations", &generation(control(&plain)));
         assert_eq!(status, StatusCode::OK, "{what}: {want}");
         let generated = plain.log.take().passes;
         assert!(
@@ -465,11 +459,11 @@ fn a_trace_gives_the_response_of_the_generation_with_no_trace() {
 #[test]
 fn a_trace_takes_a_parent_and_names_the_record_with_its_reply() {
     let lab = lab();
-    let (status, want) = send(&lab.council, "/council/v2/generations", &generation(json!([])));
+    let (status, want) = send(&lab.council, "/v1/nagaya/generations", &generation(json!([])));
     assert_eq!(status, StatusCode::OK, "{want}");
-    let record: gogi_proto::Context = serde_json::from_value(context(json!([]))).unwrap();
+    let record: nagaya_api::Context = serde_json::from_value(context(json!([]))).unwrap();
     let mut body = traced(json!([]), json!({"lens": "logit"}));
-    body["context"] = json!({"parent": gogi_proto::context_id(&record).as_str()});
+    body["context"] = json!({"parent": nagaya_api::context_id(&record).as_str()});
     let (status, got) = send(&lab.council, PATH, &body);
     assert_eq!(status, StatusCode::OK, "{got}");
     assert!(got["trace"].as_str().unwrap().starts_with("blake3:"));
@@ -665,7 +659,7 @@ fn plan(rows: bool) -> Plan {
         top_k: 8,
         ends: vec![END],
         vectors: Vec::new(),
-        lens: nagaya_council::trace::Lens::None,
+        lens: nagaya_model::trace::Lens::None,
         rows,
     }
 }

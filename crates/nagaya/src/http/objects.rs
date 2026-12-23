@@ -1,7 +1,7 @@
 //! The routes of objects and keeps (gogi "Objects and keeps", spec 6.15).
 //!
 //! A put streams the body to a staged file and hashes it as it arrives, so a large object never sits in memory. Each
-//! call on the store runs on a call thread through [`Council::call`], so it never blocks the control runtime, a panic
+//! call on the store runs on a call thread through [`Api::call`], so it never blocks the control runtime, a panic
 //! in it is an internal error, and an internal error stops the process (spec 8.5).
 
 use std::sync::{Arc, Mutex};
@@ -13,8 +13,8 @@ use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::put;
 use futures_util::StreamExt;
-use gogi_proto::error::ErrorType;
-use gogi_proto::objects::{ByteRange, KeepsPut, byte_range, mime_problem};
+use nagaya_api::error::ErrorType;
+use nagaya_api::objects::{ByteRange, KeepsPut, byte_range, mime_problem};
 use nagaya_store::ContentId;
 use nagaya_store::objects::{ObjectError, ObjectStore};
 use serde_json::json;
@@ -24,10 +24,10 @@ use super::errors::{Failure, parse};
 use super::peers;
 use super::pending::{Lookup, PendingOutput};
 use super::routes::{answer, bytes, path_id};
-use super::{Council, RequestId};
-use crate::council::error::ServiceError;
+use super::{Api, RequestId};
+use crate::service::error::ServiceError;
 
-type Shared = State<Arc<Council>>;
+type Shared = State<Arc<Api>>;
 type Id = Extension<RequestId>;
 
 /// The most puts that stream at once. Each stages up to `object_bytes`, so this bounds the staged bytes on disk.
@@ -39,11 +39,11 @@ const DRAIN_BYTES: u64 = 64 << 20;
 
 static PUTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(PUTS_AT_ONCE);
 
-pub(super) fn routes() -> Router<Arc<Council>> {
+pub(super) fn routes() -> Router<Arc<Api>> {
     Router::new()
-        .route("/council/v2/objects/{id}", put(put_object).get(get_object))
+        .route("/v1/nagaya/objects/{id}", put(put_object).get(get_object))
         .route(
-            "/council/v2/keeps/{owner}",
+            "/v1/nagaya/keeps/{owner}",
             put(put_keep).get(get_keep).delete(delete_keep),
         )
 }
@@ -69,7 +69,7 @@ pub(crate) fn now_ms() -> u64 {
 }
 
 fn invalid(param: &str, message: String) -> Failure {
-    Failure::from(ServiceError::Invalid(gogi_proto::Invalid::param(param, message)))
+    Failure::from(ServiceError::Invalid(nagaya_api::Invalid::param(param, message)))
 }
 
 fn too_large(param: &str, message: String) -> Failure {
@@ -94,8 +94,8 @@ fn from_store(error: ObjectError) -> ServiceError {
 }
 
 /// The store of the process, or the 404 of a profile with no objects budget.
-fn store(council: &Council) -> Result<Arc<Mutex<ObjectStore>>, Failure> {
-    council.objects().ok_or_else(|| {
+fn store(api: &Api) -> Result<Arc<Mutex<ObjectStore>>, Failure> {
+    api.objects().ok_or_else(|| {
         not_found(
             "the server holds no objects: its profile names no `objects` budget in `[store]` (spec 6.15)".to_owned(),
         )
@@ -110,7 +110,7 @@ fn content(id: &str) -> Result<ContentId, Failure> {
 }
 
 async fn put_object(
-    State(council): Shared,
+    State(api): Shared,
     Extension(id): Id,
     Path(text): Path<String>,
     headers: HeaderMap,
@@ -122,8 +122,8 @@ async fn put_object(
         .and_then(|v| v.parse::<u64>().ok());
     let mut stream = body.into_data_stream();
     let result = async {
-        let store = store(&council)?;
-        if council.draining() {
+        let store = store(&api)?;
+        if api.draining() {
             return Err(Failure::from(ServiceError::Stopping).with_message("nothing is held: the server is stopping"));
         }
         let content = content(&text)?;
@@ -145,7 +145,7 @@ async fn put_object(
         })?;
         let (limit, staged) = {
             let store = Arc::clone(&store);
-            council
+            api
                 .call(move || {
                     let mut store = store.lock().expect("the object store lock is poisoned");
                     Ok((store.object_bytes(), store.staging_path()))
@@ -163,7 +163,7 @@ async fn put_object(
         }
         // Stream the body to the staged file, and hash it as it arrives.
         let write_error = |e: std::io::Error| {
-            council.failed(ServiceError::internal(format!("cannot write `{}`: {e}", staged.display())))
+            api.failed(ServiceError::internal(format!("cannot write `{}`: {e}", staged.display())))
         };
         let mut file = tokio::fs::File::create(&staged).await.map_err(write_error)?;
         let mut hasher = blake3::Hasher::new();
@@ -206,7 +206,7 @@ async fn put_object(
             return Err(failure);
         }
         let mime = mime.to_owned();
-        let committed = council
+        let committed = api
             .call(move || {
                 let mut store = store.lock().expect("the object store lock is poisoned");
                 store.commit(&content, &mime, &staged, size, now_ms()).map_err(from_store)
@@ -266,52 +266,46 @@ fn pending_stream(output: Arc<PendingOutput>) -> Response {
 }
 
 async fn get_object(
-    State(council): Shared,
+    State(api): Shared,
     Extension(id): Id,
     Path(text): Path<String>,
     method: Method,
     headers: HeaderMap,
 ) -> Response {
-    read(&council, method, &text, &headers, &id).await
+    read(&api, method, &text, &headers, &id).await
 }
 
 /// A `GET` or a `HEAD` of an object or a pending id: from this node, or on a miss from the peer that holds it (spec
 /// 6.15, "Objects in the cluster"). The answer of the peer comes back as it is, and this node keeps no copy.
-pub(super) async fn read(
-    council: &Council,
-    method: Method,
-    text: &str,
-    headers: &HeaderMap,
-    id: &RequestId,
-) -> Response {
-    let local = read_here(council, text, headers, id).await;
+pub(super) async fn read(api: &Api, method: Method, text: &str, headers: &HeaderMap, id: &RequestId) -> Response {
+    let local = read_here(api, text, headers, id).await;
     let missed = peers::is_miss(local.status());
     let call = peers::call(
         method,
-        &format!("/council/v2/objects/{text}"),
+        &format!("/v1/nagaya/objects/{text}"),
         headers,
         &[header::RANGE],
         axum::body::Bytes::new(),
         id,
     );
-    peers::read_on_miss(council, local, missed, true, None, call, headers).await
+    peers::read_on_miss(api, local, missed, true, None, call, headers).await
 }
 
 /// A read of an object or a pending id from this node alone.
-async fn read_here(council: &Council, text: &str, headers: &HeaderMap, id: &RequestId) -> Response {
+async fn read_here(api: &Api, text: &str, headers: &HeaderMap, id: &RequestId) -> Response {
     let text = text.to_owned();
     let id = id.clone();
     let result = async {
-        let store = store(council)?;
+        let store = store(api)?;
         if text.starts_with("pending:") {
-            if let Some(problem) = gogi_proto::ids::pending_id_problem(&text) {
+            if let Some(problem) = nagaya_api::ids::pending_id_problem(&text) {
                 return Err(invalid("id", format!("nothing was looked up: {problem}")));
             }
-            return match council.pending().lookup(&text) {
+            return match api.pending().lookup(&text) {
                 Lookup::Making(output) => Ok(pending_stream(output)),
                 Lookup::Sealed(sealed) => {
                     let mut response = StatusCode::PERMANENT_REDIRECT.into_response();
-                    let location = format!("/council/v2/objects/{sealed}");
+                    let location = format!("/v1/nagaya/objects/{sealed}");
                     response.headers_mut().insert(
                         header::LOCATION,
                         location.parse().expect("an object path is a header value"),
@@ -325,7 +319,7 @@ async fn read_here(council: &Council, text: &str, headers: &HeaderMap, id: &Requ
             };
         }
         let content = content(&text)?;
-        let found = council
+        let found = api
             .call(move || {
                 let mut store = store.lock().expect("the object store lock is poisoned");
                 store.get(&content, now_ms()).map_err(from_store)
@@ -365,13 +359,13 @@ async fn read_here(council: &Council, text: &str, headers: &HeaderMap, id: &Requ
         // store does not hold, not an internal error.
         let mut file = tokio::fs::File::open(&found.path).await.map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => not_found(format!("no object {text} is held; PUT it again")),
-            _ => council.failed(ServiceError::internal(format!(
+            _ => api.failed(ServiceError::internal(format!(
                 "cannot read `{}`: {e}",
                 found.path.display()
             ))),
         })?;
         file.seek(std::io::SeekFrom::Start(start)).await.map_err(|e| {
-            council.failed(ServiceError::internal(format!(
+            api.failed(ServiceError::internal(format!(
                 "cannot read `{}`: {e}",
                 found.path.display()
             )))
@@ -402,7 +396,7 @@ async fn read_here(council: &Council, text: &str, headers: &HeaderMap, id: &Requ
 
 /// An owner from a path, or the 400 that names it.
 fn owner_of(owner: &str) -> Result<(), Failure> {
-    if gogi_proto::pins::is_owner(owner) {
+    if nagaya_api::pins::is_owner(owner) {
         Ok(())
     } else {
         Err(invalid(
@@ -415,8 +409,8 @@ fn owner_of(owner: &str) -> Result<(), Failure> {
 }
 
 /// The response of a keep route that no node took: the 404 of a node with no object store.
-fn no_store(council: &Council, id: &RequestId) -> Response {
-    match store(council) {
+fn no_store(api: &Api, id: &RequestId) -> Response {
+    match store(api) {
         Ok(_) => unreachable!("a node with an object store answers a keep route itself"),
         Err(failure) => failure.respond(id),
     }
@@ -425,7 +419,7 @@ fn no_store(council: &Council, id: &RequestId) -> Response {
 /// Each keep route goes to each live node that declares `objects`, and the answers join as for pins (spec 11.1a, "The
 /// routes with no model"). This node takes part when it has an object store.
 async fn keep_route(
-    council: &Council,
+    api: &Api,
     local: Option<Response>,
     method: Method,
     uri: &Uri,
@@ -443,16 +437,16 @@ async fn keep_route(
         body,
         id,
     );
-    let answers = peers::write_all(council, local, call, gogi_proto::identity::Capability::Objects, headers).await;
+    let answers = peers::write_all(api, local, call, nagaya_api::identity::Capability::Objects, headers).await;
     if delete {
-        peers::join_delete(answers, || no_store(council, id))
+        peers::join_delete(answers, || no_store(api, id))
     } else {
-        peers::join_sets(answers, &["objects"], put, || no_store(council, id))
+        peers::join_sets(answers, &["objects"], put, || no_store(api, id))
     }
 }
 
 async fn put_keep(
-    State(council): Shared,
+    State(api): Shared,
     Extension(id): Id,
     Path(owner): Path<String>,
     uri: Uri,
@@ -463,49 +457,40 @@ async fn put_keep(
         Ok(body) => body,
         Err(failure) => return failure.respond(&id),
     };
-    let local = match council.objects() {
-        Some(_) => Some(put_keep_here(&council, &id, owner, &body).await),
+    let local = match api.objects() {
+        Some(_) => Some(put_keep_here(&api, &id, owner, &body).await),
         None => None,
     };
-    keep_route(&council, local, Method::PUT, &uri, &headers, body, &id).await
+    keep_route(&api, local, Method::PUT, &uri, &headers, body, &id).await
 }
 
 async fn get_keep(
-    State(council): Shared,
+    State(api): Shared,
     Extension(id): Id,
     Path(owner): Path<String>,
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    let local = match council.objects() {
-        Some(_) => Some(get_keep_here(&council, &id, owner).await),
+    let local = match api.objects() {
+        Some(_) => Some(get_keep_here(&api, &id, owner).await),
         None => None,
     };
-    keep_route(
-        &council,
-        local,
-        Method::GET,
-        &uri,
-        &headers,
-        axum::body::Bytes::new(),
-        &id,
-    )
-    .await
+    keep_route(&api, local, Method::GET, &uri, &headers, axum::body::Bytes::new(), &id).await
 }
 
 async fn delete_keep(
-    State(council): Shared,
+    State(api): Shared,
     Extension(id): Id,
     Path(owner): Path<String>,
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    let local = match council.objects() {
-        Some(_) => Some(delete_keep_here(&council, &id, owner).await),
+    let local = match api.objects() {
+        Some(_) => Some(delete_keep_here(&api, &id, owner).await),
         None => None,
     };
     keep_route(
-        &council,
+        &api,
         local,
         Method::DELETE,
         &uri,
@@ -516,16 +501,16 @@ async fn delete_keep(
     .await
 }
 
-async fn put_keep_here(council: &Council, id: &RequestId, owner: String, body: &[u8]) -> Response {
+async fn put_keep_here(api: &Api, id: &RequestId, owner: String, body: &[u8]) -> Response {
     let result = async {
-        let store = store(council)?;
+        let store = store(api)?;
         owner_of(&owner)?;
         let put: KeepsPut = parse(body, "keeps")?;
         put.validate().map_err(|e| Failure::from(ServiceError::Invalid(e)))?;
         let ids: Vec<ContentId> = put.objects.iter().map(|text| content(text)).collect::<Result<_, _>>()?;
         let ttl_ms = put.ttl_s.saturating_mul(1000);
         let keeper = owner.clone();
-        let held = council
+        let held = api
             .call(move || {
                 let mut store = store.lock().expect("the object store lock is poisoned");
                 store.put_keep(&keeper, &ids, ttl_ms, now_ms()).map_err(from_store)
@@ -544,12 +529,12 @@ async fn put_keep_here(council: &Council, id: &RequestId, owner: String, body: &
     answer(id, result)
 }
 
-async fn get_keep_here(council: &Council, id: &RequestId, owner: String) -> Response {
+async fn get_keep_here(api: &Api, id: &RequestId, owner: String) -> Response {
     let result = async {
-        let store = store(council)?;
+        let store = store(api)?;
         owner_of(&owner)?;
         let keeper = owner.clone();
-        let (ids, left_ms) = council
+        let (ids, left_ms) = api
             .call(move || {
                 Ok(store
                     .lock()
@@ -565,12 +550,12 @@ async fn get_keep_here(council: &Council, id: &RequestId, owner: String) -> Resp
     answer(id, result)
 }
 
-async fn delete_keep_here(council: &Council, id: &RequestId, owner: String) -> Response {
+async fn delete_keep_here(api: &Api, id: &RequestId, owner: String) -> Response {
     let result = async {
-        let store = store(council)?;
+        let store = store(api)?;
         owner_of(&owner)?;
         let keeper = owner.clone();
-        let dropped = council
+        let dropped = api
             .call(move || {
                 let mut store = store.lock().expect("the object store lock is poisoned");
                 store.drop_keep(&keeper, now_ms()).map_err(from_store)

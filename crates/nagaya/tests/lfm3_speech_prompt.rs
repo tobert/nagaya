@@ -7,8 +7,8 @@
 
 use std::path::PathBuf;
 
-use gogi_proto::context::Context;
 use nagaya_abi::Engine;
+use nagaya_api::context::Context;
 use serde_json::{Value, json};
 
 fn required() -> bool {

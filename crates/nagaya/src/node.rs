@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::time::Instant;
 
-use gogi_proto::identity::{Capability, ServedModel, ServerLimits};
+use nagaya_api::identity::{Capability, ServedModel, ServerLimits};
 use serde_json::{Value, json};
 
 use crate::cluster::{Clash, Cluster, ClusterState};

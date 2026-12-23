@@ -9,24 +9,24 @@ use std::sync::Arc;
 
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
-use gogi_proto::Invalid;
-use gogi_proto::context::{MediaCount, MediaUsage, Usage};
-use gogi_proto::generation::{
-    Finish, GenerationDone, GenerationRequest, OutputEvent, PreviewEvent, ProgressEvent, SealedOutput, StreamEvent,
-};
-use gogi_proto::identity::ServedModel;
-use gogi_proto::message::{Content, Part, Role};
-use gogi_proto::objects::{Named, ObjectRef, check_reads, objects_of};
 use nagaya_abi::{
     DecodedImage, ImageInit, ImageJob, ImagePrompt, ImageSampler, ImageSpacing, LoraInput, steps_that_run,
 };
+use nagaya_api::Invalid;
+use nagaya_api::context::{MediaCount, MediaUsage, Usage};
+use nagaya_api::generation::{
+    Finish, GenerationDone, GenerationRequest, OutputEvent, PreviewEvent, ProgressEvent, SealedOutput, StreamEvent,
+};
+use nagaya_api::identity::ServedModel;
+use nagaya_api::message::{Content, Part, Role};
+use nagaya_api::objects::{Named, ObjectRef, check_reads, objects_of};
 use nagaya_family_sdxl::inputs::{self, Png};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use super::{Council, RequestId, guarded};
-use crate::council::error::ServiceError;
+use super::{Api, RequestId, guarded};
 use crate::image::{ImageError, ImageForm, ImageService, Made};
+use crate::service::error::ServiceError;
 use nagaya_store::ContentId;
 use nagaya_store::objects::ObjectStore;
 use std::sync::Mutex;
@@ -83,7 +83,7 @@ pub struct Checked {
     pub negative: String,
     /// The tokens of the prompt that the family took.
     pub tokens: u64,
-    pub schedule: crate::council::Schedule,
+    pub schedule: crate::service::Schedule,
     /// The bytes of each distinct object that the request names, by id, for `usage.media.read` (spec 11.9b).
     pub read: BTreeMap<String, u64>,
     /// The `mask_blur` of an inpainting job, for the A1111 chunk; none without a mask.
@@ -193,7 +193,7 @@ fn input_parts(request: &GenerationRequest) -> Result<Vec<(String, ObjectRef)>, 
                 format!("messages[{last}].content[{j}]"),
                 ObjectRef {
                     id,
-                    mime: gogi_proto::objects::CARTRIDGE_MIME.into(),
+                    mime: nagaya_api::objects::CARTRIDGE_MIME.into(),
                 },
             )),
             Part::Text { .. } => None,
@@ -582,7 +582,7 @@ pub fn check(
         prompt,
         negative,
         tokens,
-        schedule: crate::council::Schedule::of(request.class, request.priority),
+        schedule: crate::service::Schedule::of(request.class, request.priority),
         read,
         mask_blur,
         content,
@@ -719,7 +719,7 @@ fn check_tokens(
         prompt,
         negative: String::new(),
         tokens,
-        schedule: crate::council::Schedule::of(request.class, request.priority),
+        schedule: crate::service::Schedule::of(request.class, request.priority),
         read,
         mask_blur: None,
         content,
@@ -950,7 +950,7 @@ fn send_or_drop(out: &mpsc::Sender<Item>, dropped: &AtomicBool, item: Item) -> b
 /// Run a checked generation to its end. `tell` hears the previews and the pending outputs, and gives false when the
 /// client went away. The pending ids are sealed or cancelled before it returns.
 fn make(
-    council: &Council,
+    api: &Api,
     service: &ImageService,
     model: &str,
     checked: Checked,
@@ -976,13 +976,13 @@ fn make(
                     let mut events = Vec::with_capacity(previews.len());
                     for (index, preview) in previews.iter().enumerate() {
                         let bytes = png(preview, None)?;
-                        let id = format!("blake3:{}", super::voice::seal(council, &bytes, PNG)?.hex());
+                        let id = format!("blake3:{}", super::voice::seal(api, &bytes, PNG)?.hex());
                         let progress = progress(&checked, index as u32, step);
                         let preview = PreviewEvent {
                             index: progress.index,
                             step: progress.step,
                             of: progress.of,
-                            id: Some(gogi_proto::ids::ContentId::parse(id).expect("a content id parses")),
+                            id: Some(nagaya_api::ids::ContentId::parse(id).expect("a content id parses")),
                             mime: Some(PNG.to_owned()),
                             text: None,
                         };
@@ -994,7 +994,7 @@ fn make(
                 }
                 Made::Decoding => {
                     if stream {
-                        pending = (0..checked.job.count).map(|_| council.pending().start(PNG)).collect();
+                        pending = (0..checked.job.count).map(|_| api.pending().start(PNG)).collect();
                         let events = pending
                             .iter()
                             .enumerate()
@@ -1009,7 +1009,7 @@ fn make(
                         }
                     }
                 }
-                Made::Images(images) => return done(council, model, &checked, &images, &pending),
+                Made::Images(images) => return done(api, model, &checked, &images, &pending),
             }
         }
         // The job ended with no images and no error: a stop dropped it (spec 11.7).
@@ -1017,7 +1017,7 @@ fn make(
     })();
     if result.is_err() {
         for (id, _) in &pending {
-            council.pending().cancel(id);
+            api.pending().cancel(id);
         }
     }
     result
@@ -1060,7 +1060,7 @@ fn pasted(checked: &Checked, image: &DecodedImage) -> Result<Option<DecodedImage
 
 /// Seal the PNG of each image, and give the reply.
 fn done(
-    council: &Council,
+    api: &Api,
     model: &str,
     checked: &Checked,
     images: &[DecodedImage],
@@ -1072,15 +1072,15 @@ fn done(
         let pasted = pasted(checked, image)?;
         let image = pasted.as_ref().unwrap_or(image);
         let bytes = png(image, Some(&parameters(checked, model, index as u32)))?;
-        let id = format!("blake3:{}", super::voice::seal(council, &bytes, PNG)?.hex());
+        let id = format!("blake3:{}", super::voice::seal(api, &bytes, PNG)?.hex());
         if let Some((pending_id, output)) = pending.get(index) {
             output.push(&bytes);
-            council.pending().seal(pending_id, &id);
+            api.pending().seal(pending_id, &id);
         }
         bytes_written += bytes.len() as u64;
         outputs.push(SealedOutput {
             index: index as u64,
-            id: gogi_proto::ids::ContentId::parse(id).expect("a content id parses"),
+            id: nagaya_api::ids::ContentId::parse(id).expect("a content id parses"),
             mime: PNG.to_owned(),
             bytes: bytes.len() as u64,
         });
@@ -1126,7 +1126,7 @@ fn done(
 
 /// The served model of an image service ("The served image model"). Its hashes are the engine's after its first
 /// open since the start, and empty before.
-pub fn served_model(service: &ImageService, status: gogi_proto::identity::ModelStatus) -> ServedModel {
+pub fn served_model(service: &ImageService, status: nagaya_api::identity::ModelStatus) -> ServedModel {
     let identity = service.identity();
     let config = service.config();
     ServedModel {
@@ -1142,7 +1142,7 @@ pub fn served_model(service: &ImageService, status: gogi_proto::identity::ModelS
         engine: config.engine.clone(),
         device: None,
         text_stop: None,
-        limits: gogi_proto::identity::ModelLimits {
+        limits: nagaya_api::identity::ModelLimits {
             control_vector_contexts: None,
             context_tokens: config.context_tokens,
             decision_context_tokens: 0,
@@ -1155,8 +1155,8 @@ pub fn served_model(service: &ImageService, status: gogi_proto::identity::ModelS
         embeddings: None,
         layer_loops: None,
         cycles: None,
-        capabilities: vec![gogi_proto::identity::Capability::Generate],
-        media: Some(gogi_proto::identity::Media {
+        capabilities: vec![nagaya_api::identity::Capability::Generate],
+        media: Some(nagaya_api::identity::Media {
             // An SDXL model reads an image and a mask (spec 11.9b). Qwen-Image runs text to image only (spec 11.9c).
             inputs: match service.family().form() {
                 ImageForm::Chunks => vec![PNG.to_owned()],
@@ -1170,25 +1170,25 @@ pub fn served_model(service: &ImageService, status: gogi_proto::identity::ModelS
 }
 
 /// The served model and the service of an image model that a request names.
-pub fn route(council: &Council, name: &str) -> Option<(Arc<ImageService>, ServedModel)> {
-    let service = council.image_service(name)?;
-    let model = served_model(&service, council.model_status(service.engine_state()));
+pub fn route(api: &Api, name: &str) -> Option<(Arc<ImageService>, ServedModel)> {
+    let service = api.image_service(name)?;
+    let model = served_model(&service, api.model_status(service.engine_state()));
     Some((service, model))
 }
 
 /// Serve a generation of an image model: a reply with no stream, or a stream of `progress`, `preview`, `output` and
 /// `done`.
 pub async fn generation(
-    council: Arc<Council>,
+    api: Arc<Api>,
     service: Arc<ImageService>,
     model: ServedModel,
     request: GenerationRequest,
     id: RequestId,
 ) -> Response {
-    let objects = council.objects();
+    let objects = api.objects();
     if !request.stream.unwrap_or(false) {
-        let inner = Arc::clone(&council);
-        let result = council
+        let inner = Arc::clone(&api);
+        let result = api
             .call(move || {
                 let checked = check(&service, &model, &request, objects.as_deref())?;
                 inner.recorded(&request.context, || {
@@ -1198,13 +1198,13 @@ pub async fn generation(
             .await;
         return super::routes::answer(&id, result);
     }
-    let permit = match council.permit() {
+    let permit = match api.permit() {
         Ok(permit) => permit,
         Err(failure) => return failure.respond(&id),
     };
     let (out, mut items) = mpsc::channel::<Item>(QUEUE);
-    let inner = Arc::clone(&council);
-    let started = council.spawn(move || {
+    let inner = Arc::clone(&api);
+    let started = api.spawn(move || {
         let dropped = AtomicBool::new(false);
         let send = |item| send_or_drop(&out, &dropped, item);
         let result = guarded(|| {
@@ -1223,17 +1223,17 @@ pub async fn generation(
     let first = match items.recv().await {
         Some(Item::End(result)) if result.is_err() => {
             let error = result.err().expect("the result is an error");
-            return council.failed(error).respond(&id);
+            return api.failed(error).respond(&id);
         }
         Some(first) => first,
         None => {
-            return council
+            return api
                 .failed(ServiceError::internal("an image generation ended with no result"))
                 .respond(&id);
         }
     };
-    let state = (Some(first), items, council, id, false);
-    let stream = futures_util::stream::unfold(state, |(first, mut items, council, id, ended)| async move {
+    let state = (Some(first), items, api, id, false);
+    let stream = futures_util::stream::unfold(state, |(first, mut items, api, id, ended)| async move {
         if ended {
             return None;
         }
@@ -1265,18 +1265,18 @@ pub async fn generation(
             Some(Item::End(result)) => {
                 let event = match *result {
                     Ok(done) => StreamEvent::Done(Box::new(done)),
-                    Err(error) => super::stream::error_event(&council, error, &id),
+                    Err(error) => super::stream::error_event(&api, error, &id),
                 };
                 (vec![Event::default().event(event.name()).data(event.data())], true)
             }
             None => {
                 let error = ServiceError::internal("an image generation ended with no result");
-                let event = super::stream::error_event(&council, error, &id);
+                let event = super::stream::error_event(&api, error, &id);
                 (vec![Event::default().event(event.name()).data(event.data())], true)
             }
         };
         let events = futures_util::stream::iter(events.into_iter().map(Ok::<Event, std::convert::Infallible>));
-        Some((events, (None, items, council, id, ended)))
+        Some((events, (None, items, api, id, ended)))
     });
     Sse::new(futures_util::StreamExt::flatten(stream)).into_response()
 }

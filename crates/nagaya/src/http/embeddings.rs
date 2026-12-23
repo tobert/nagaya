@@ -1,4 +1,4 @@
-//! `POST /council/v2/embeddings` of a served embedding model (spec 11.10, gogi "Embeddings").
+//! `POST /v1/nagaya/embeddings` of a served embedding model (spec 11.10, gogi "Embeddings").
 //!
 //! The route checks the request with gogi's rules, and the family gives the ids of each input. A dry run answers with
 //! the token counts. Otherwise one job embeds each input, and the route cuts and normalizes each vector.
@@ -7,19 +7,19 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use axum::response::Response;
-use gogi_proto::context::Usage;
-use gogi_proto::decision::DecisionIdentity;
-use gogi_proto::embeddings::{Embedding, Embeddings, EmbeddingsRequest, EmbeddingsResponse, cut};
-use gogi_proto::error::ErrorType;
-use gogi_proto::identity::{Capability, Media, ModelLimits, ModelStatus, ServedModel};
-use gogi_proto::message::{Content, Part};
+use nagaya_api::context::Usage;
+use nagaya_api::decision::DecisionIdentity;
+use nagaya_api::embeddings::{Embedding, Embeddings, EmbeddingsRequest, EmbeddingsResponse, cut};
+use nagaya_api::error::ErrorType;
+use nagaya_api::identity::{Capability, Media, ModelLimits, ModelStatus, ServedModel};
+use nagaya_api::message::{Content, Part};
 
 use super::errors::Failure;
 use super::routes::answer;
-use super::{Council, RequestId};
-use crate::council::Schedule;
-use crate::council::error::ServiceError;
+use super::{Api, RequestId};
 use crate::embedding::{Cancel, EmbedError, EmbeddingService};
+use crate::service::Schedule;
+use crate::service::error::ServiceError;
 
 /// The served model of an embedding service (spec 11.10, "The served embedding model"). Its hashes are the engine's
 /// after its first open since the start, and empty before.
@@ -67,9 +67,9 @@ pub fn served_model(service: &EmbeddingService, status: ModelStatus) -> ServedMo
 }
 
 /// The served model and the service of an embedding model that a request names.
-pub fn route(council: &Council, name: &str) -> Option<(Arc<EmbeddingService>, ServedModel)> {
-    let service = council.embedding_service(name)?;
-    let model = served_model(&service, council.model_status(service.engine_state()));
+pub fn route(api: &Api, name: &str) -> Option<(Arc<EmbeddingService>, ServedModel)> {
+    let service = api.embedding_service(name)?;
+    let model = served_model(&service, api.model_status(service.engine_state()));
     Some((service, model))
 }
 
@@ -116,9 +116,9 @@ enum Outcome {
 }
 
 /// The failure of an embedding job.
-fn failure_of(council: &Council, error: EmbedError) -> Failure {
+fn failure_of(api: &Api, error: EmbedError) -> Failure {
     match error {
-        EmbedError::Unavailable { engine, state } => council.failed(ServiceError::Unavailable { engine, state }),
+        EmbedError::Unavailable { engine, state } => api.failed(ServiceError::Unavailable { engine, state }),
         EmbedError::Stopping(message) => Failure::from(ServiceError::Stopping).with_message(message),
         EmbedError::Timeout(message) => Failure::from(ServiceError::Timeout).with_message(message),
         EmbedError::Refused { index, message } => {
@@ -127,18 +127,18 @@ fn failure_of(council: &Council, error: EmbedError) -> Failure {
             } else {
                 format!("nothing was embedded: {message}")
             };
-            Failure::from(ServiceError::Invalid(gogi_proto::Invalid::param(
+            Failure::from(ServiceError::Invalid(nagaya_api::Invalid::param(
                 format!("inputs[{index}]"),
                 text,
             )))
         }
-        EmbedError::Failed(message) => council.failed(ServiceError::internal(message)),
+        EmbedError::Failed(message) => api.failed(ServiceError::internal(message)),
     }
 }
 
 /// Serve an embedding request of a served embedding model that is `ready`.
 pub async fn serve(
-    council: Arc<Council>,
+    api: Arc<Api>,
     service: Arc<EmbeddingService>,
     model: ServedModel,
     request: EmbeddingsRequest,
@@ -148,7 +148,7 @@ pub async fn serve(
         Ok(dimensions) => dimensions,
         Err(invalid) => return Failure::from(ServiceError::Invalid(invalid)).respond(&id),
     };
-    if let Err(invalid) = gogi_proto::objects::check_reads(&model, &request.objects()) {
+    if let Err(invalid) = nagaya_api::objects::check_reads(&model, &request.objects()) {
         return Failure::from(ServiceError::Invalid(invalid)).respond(&id);
     }
     let texts: Vec<String> = request.inputs.iter().map(text_of).collect();
@@ -160,7 +160,7 @@ pub async fn serve(
     let cancel = Cancel::new();
     let cancelled = cancel.flag();
     let worker = Arc::clone(&service);
-    let result = council
+    let result = api
         .call(move || {
             let mut ids = Vec::with_capacity(texts.len());
             for text in &texts {
@@ -194,7 +194,7 @@ pub async fn serve(
         Ok(Outcome::Counted(tokens)) => (tokens, None),
         Ok(Outcome::Embedded(tokens, vectors)) => (tokens, Some(vectors)),
         Ok(Outcome::TooLarge(failure)) => return failure.respond(&id),
-        Ok(Outcome::Failed(error)) => return failure_of(&council, error).respond(&id),
+        Ok(Outcome::Failed(error)) => return failure_of(&api, error).respond(&id),
         Err(failure) => return failure.respond(&id),
     };
     // A zero vector has no direction, so its cut cannot be normalized (spec 11.10). The request fails, and no NaN

@@ -1,16 +1,16 @@
-//! Helpers for the tests: a client of gogi-fake, and a driver that runs a read plan on the toy model.
+//! Helpers for the tests: a client of `nagaya-api-fake`, and a driver that runs a read plan on the toy model.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
-use gogi_fake::Server;
-use gogi_proto::context::Context;
-use gogi_proto::spec::{Spec, SpecRules, parse_spec};
-use gogi_toy::{State, log_softmax};
-use nagaya_council::family::{Advance, Continues, ReadPlan};
+use nagaya_api::context::Context;
+use nagaya_api::spec::{Spec, SpecRules, parse_spec};
+use nagaya_api_fake::Server;
+use nagaya_model::family::{Advance, Continues, ReadPlan};
+use nagaya_toy::{State, log_softmax};
 use serde_json::Value;
 
-/// The seed of the model that gogi-fake serves as `toy`.
+/// The seed of the model that `nagaya-api-fake` serves as `toy`.
 pub const SEED: u64 = 0;
 
 pub fn post(s: &Server, path: &str, body: Value) -> (u16, Value) {

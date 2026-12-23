@@ -529,7 +529,7 @@ fn the_latent_map_gives_the_input_rows_of_the_oracle() {
     let ours = lab.mean_row_norm();
     eprintln!("latent: the scale {ours} and the oracle's {scale}");
     assert!(((ours - scale) / scale).abs() < 1e-6, "{ours} and {scale}");
-    let map = nagaya_council::latent::LatentMap {
+    let map = nagaya_model::latent::LatentMap {
         layers: lab.layers() as usize,
         width: lab.width(),
         norm: lab.norm().to_vec(),

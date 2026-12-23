@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use nagaya::cluster::{Cluster, ClusterState};
 use nagaya::gossip::{ClusterView, NodeView};
-use nagaya::http::{Council, Served, Server};
+use nagaya::http::{Api, Served, Server};
 use nagaya_store::objects::ObjectStore;
 use serde_json::json;
 
@@ -17,14 +17,14 @@ use serde_json::json;
 mod cluster_support;
 pub use cluster_support::{Reply, send, send_bytes};
 
-#[path = "../council_support/mod.rs"]
-mod council_support;
-pub use council_support::{ENGINE, Fixture, inventory, profile_with_copies};
+#[path = "../service_support/mod.rs"]
+mod service_support;
+pub use service_support::{ENGINE, Fixture, inventory, profile_with_copies};
 
 /// One node: a council that serves HTTP on loopback, on its own runtime.
 pub struct Node {
     pub name: String,
-    pub council: Arc<Council>,
+    pub council: Arc<Api>,
     pub cluster: Arc<Cluster>,
     pub http: SocketAddr,
     pub fixture: Option<Fixture>,
@@ -58,7 +58,7 @@ impl Node {
             })
             .collect();
         let cluster = Arc::new(Cluster::new(name));
-        let mut council = Council::new(models, None).unwrap().with_cluster(Arc::clone(&cluster));
+        let mut council = Api::new(models, None).unwrap().with_cluster(Arc::clone(&cluster));
         if let Some(fixture) = &fixture {
             council = council.with_loads(fixture.process.ports());
         }
@@ -191,5 +191,5 @@ pub fn link(nodes: &[&Node]) {
 /// The path of the object of `bytes`, and its id.
 pub fn object(bytes: &[u8]) -> (String, String) {
     let id = format!("blake3:{}", blake3::hash(bytes).to_hex());
-    (format!("/council/v2/objects/{id}"), id)
+    (format!("/v1/nagaya/objects/{id}"), id)
 }

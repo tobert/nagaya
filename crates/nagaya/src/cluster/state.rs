@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 
-use gogi_proto::identity::{Capability, ModelStatus, ServedModel, ServerLimits};
+use nagaya_api::identity::{Capability, ModelStatus, ServedModel, ServerLimits};
 use serde_json::Value;
 
 use crate::gossip::{ClusterView, Key, NodeView};

@@ -1,4 +1,4 @@
-//! `POST /nagaya/v1/lab/compose`: a control vector from parts (`docs/lab.md`, "compose"). A part adds a vector or a
+//! `POST /v1/nagaya/lab/compose`: a control vector from parts (`docs/lab.md`, "compose"). A part adds a vector or a
 //! direction toward words at chosen layers, or takes a direction out. The result is a plain control vector object, so
 //! every client can use it.
 
@@ -9,7 +9,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::extract::{Extension, State};
 use axum::response::Response;
-use gogi_proto::control::{ControlVector, MEDIA_TYPE};
+use nagaya_api::control::{ControlVector, MEDIA_TYPE};
 use nagaya_mk_lfm3_bmg::lab::{JLens, Unembedding};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,12 +17,12 @@ use serde_json::Value;
 use super::errors::parse;
 use super::lab::{UNEMBED, invalid};
 use super::routes::{answer, bytes};
-use super::{Council, RequestId, Served};
-use crate::council::control;
-use crate::council::error::ServiceError;
-use crate::council::trace::JLENS as JLENS_THROUGH;
+use super::{Api, RequestId, Served};
+use crate::service::control;
+use crate::service::error::ServiceError;
+use crate::service::trace::JLENS as JLENS_THROUGH;
 
-type Shared = State<Arc<Council>>;
+type Shared = State<Arc<Api>>;
 type Id = Extension<RequestId>;
 
 #[derive(Deserialize)]
@@ -55,19 +55,18 @@ struct Part {
     weight: Option<f64>,
 }
 
-pub(super) async fn compose(State(council): Shared, Extension(id): Id, body: Body) -> Response {
+pub(super) async fn compose(State(api): Shared, Extension(id): Id, body: Body) -> Response {
     let result = async {
         let request: ComposeRequest = parse(&bytes(body).await?, "compose")?;
-        let (served, dir) = council.lab_model(&request.model)?;
-        let inner = Arc::clone(&council);
+        let (served, dir) = api.lab_model(&request.model)?;
+        let inner = Arc::clone(&api);
         let lens_of = move |served: &Served, dir: &Path, param: &str| inner.lab_lens(served, dir, param);
-        let put_council = Arc::clone(&council);
-        council
-            .call(move || {
-                let put = |bytes: &[u8]| super::voice::seal(&put_council, bytes, MEDIA_TYPE);
-                run(&served, &dir, request, &lens_of, &put)
-            })
-            .await
+        let put_api = Arc::clone(&api);
+        api.call(move || {
+            let put = |bytes: &[u8]| super::voice::seal(&put_api, bytes, MEDIA_TYPE);
+            run(&served, &dir, request, &lens_of, &put)
+        })
+        .await
     }
     .await;
     answer(&id, result)
@@ -127,7 +126,7 @@ fn run(
         parts.iter().filter_map(|p| p.weight.map(|w| (&p.layers, w))).collect();
     let removes: Vec<&BTreeMap<u32, Vec<f32>>> =
         parts.iter().filter(|p| p.weight.is_none()).map(|p| &p.layers).collect();
-    let layers = nagaya_council::control::compose(&adds, &removes);
+    let layers = nagaya_model::control::compose(&adds, &removes);
     if layers.is_empty() {
         return Err(invalid(
             "parts",
@@ -247,7 +246,7 @@ fn part(
                 ));
             }
             let param = format!("{at}.vector");
-            let quoted = gogi_proto::ids::ContentId::parse(text.clone()).map_err(|why| {
+            let quoted = nagaya_api::ids::ContentId::parse(text.clone()).map_err(|why| {
                 invalid(
                     &param,
                     format!("nothing ran: {param} {text:?} is not a content id: {why}"),

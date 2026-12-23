@@ -17,17 +17,17 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use nagaya::admission::Registry;
 use nagaya::cpu_sets::for_machine_with_devices_ignoring;
-use nagaya::http::{Council, router};
+use nagaya::http::{Api, router};
 use nagaya::inventory::Probe;
 use nagaya::lifecycle::{self, Options};
 use nagaya::probe::FileProbe;
 use nagaya::profile::PlacementProfile;
-use nagaya::serving::{FamilyRegistry, council};
+use nagaya::serving::{FamilyRegistry, api};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
 const IGNORE: &str = "0000:80:00.0";
-const PATH: &str = "/nagaya/v1/lab/ensemble";
+const PATH: &str = "/v1/nagaya/lab/ensemble";
 
 fn directory(variable: &str) -> Option<PathBuf> {
     match std::env::var_os(variable) {
@@ -58,7 +58,7 @@ fn profile(dir: &Path) -> PlacementProfile {
     .expect("the profile parses")
 }
 
-fn send(council: &Arc<Council>, path: &str, body: &Value) -> Value {
+fn send(council: &Arc<Api>, path: &str, body: &Value) -> Value {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -109,7 +109,7 @@ fn an_ensemble_on_the_card_gives_the_generation_of_one_context_and_joins_its_row
     .expect("the process opens the engine");
     let ports = ready.process.ports();
     let council = Arc::new(
-        council(
+        api(
             &FamilyRegistry::compiled_in(),
             &profile,
             &ready.opened,
@@ -127,7 +127,7 @@ fn an_ensemble_on_the_card_gives_the_generation_of_one_context_and_joins_its_row
 
     // 1. One context gives the response of the same generation, with sampling.
     let generation = json!({"model": "lfm3", "context": context(prompt), "max_tokens": 48, "sample": sampled});
-    let want = send(&council, "/council/v2/generations", &generation);
+    let want = send(&council, "/v1/nagaya/generations", &generation);
     let got = send(
         &council,
         PATH,
@@ -143,7 +143,7 @@ fn an_ensemble_on_the_card_gives_the_generation_of_one_context_and_joins_its_row
 
     // 2. Two equal contexts give the greedy reply of one, by each rule: their rows do not depend on the pass.
     let generation = json!({"model": "lfm3", "context": context(prompt), "max_tokens": 48, "sample": greedy});
-    let one = send(&council, "/council/v2/generations", &generation)["content"].clone();
+    let one = send(&council, "/v1/nagaya/generations", &generation)["content"].clone();
     for rule in ["logprob_sum", "prob_mean", "contrast"] {
         let got = send(
             &council,

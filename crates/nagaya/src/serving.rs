@@ -9,13 +9,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 use nagaya_abi::{Identity, Limits};
-use nagaya_council::family::Family;
+use nagaya_model::family::Family;
 
 use crate::admission::Registry;
-use crate::council::{ServerFiles, Service, ServiceConfig};
-use crate::http::{Council, Served};
+use crate::http::{Api, Served};
 use crate::process::{OpenedEngine, Ports};
 use crate::profile::{PlacementProfile, Residency};
+use crate::service::{ServerFiles, Service, ServiceConfig};
 
 /// A family library that an opener made.
 pub struct OpenedFamily {
@@ -25,7 +25,7 @@ pub struct OpenedFamily {
     /// equal the `tokenizer_hash` of the engine identity (spec 11.3).
     pub tokenizer_hash: Option<String>,
     /// The speech path of a family that speaks (spec 11.11). The served model then writes `audio/wav` too.
-    pub speech: Option<crate::council::speech_out::SpeechOut>,
+    pub speech: Option<crate::service::speech_out::SpeechOut>,
     /// The source of the served model name of an engine of this family.
     pub served: ServedName,
 }
@@ -395,7 +395,7 @@ pub fn lab_files(
 /// `peers` are the other engines whose snapshots the council reads and pins, with their served models, such as the
 /// speech engines (spec 11.8a). `call_cpus` are the CPUs of the call threads. A family that does not load, or a service that does not attach,
 /// is an error. The process refuses to start then (spec 10.4).
-pub fn council(
+pub fn api(
     families: &FamilyRegistry,
     profile: &PlacementProfile,
     opened: &[OpenedEngine],
@@ -403,13 +403,13 @@ pub fn council(
     store_dir: &Path,
     peers: &[(String, String)],
     call_cpus: Option<Vec<u32>>,
-) -> Result<Council, String> {
-    council_with(families, profile, opened, &[], ports, store_dir, peers, call_cpus)
+) -> Result<Api, String> {
+    api_with(families, profile, opened, &[], ports, store_dir, peers, call_cpus)
 }
 
 /// Like [`council`], and also a service for each described engine on demand, which is not loaded yet (spec 11.1).
 #[allow(clippy::too_many_arguments)]
-pub fn council_with(
+pub fn api_with(
     families: &FamilyRegistry,
     profile: &PlacementProfile,
     opened: &[OpenedEngine],
@@ -418,7 +418,7 @@ pub fn council_with(
     store_dir: &Path,
     peers: &[(String, String)],
     call_cpus: Option<Vec<u32>>,
-) -> Result<Council, String> {
+) -> Result<Api, String> {
     let mut models = Vec::new();
     // The object store opens first: a family and a text service read the object parts of a request from it.
     let objects: Option<ObjectReader> = match profile.store.and_then(|store| store.objects) {
@@ -514,10 +514,10 @@ pub fn council_with(
         });
     }
     let (folders, lenses) = lab_files(profile)?;
-    let council = Council::new(models, call_cpus)?.with_lab(folders).with_lenses(lenses);
+    let api = Api::new(models, call_cpus)?.with_lab(folders).with_lenses(lenses);
     Ok(match objects {
-        None => council,
-        Some(objects) => council.with_object_store(objects),
+        None => api,
+        Some(objects) => api.with_object_store(objects),
     })
 }
 

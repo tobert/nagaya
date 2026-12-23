@@ -51,7 +51,7 @@ sha2 = "0.10"
 
 [dev-dependencies]
 nagaya-conformance = { version = "0.1.0", path = "../nagaya-conformance" }
-nagaya-council = { version = "0.1.0", path = "../nagaya-council" }
+nagaya-model = { version = "0.1.0", path = "../nagaya-model" }
 nagaya-family-qwen4 = { version = "0.1.0", path = "../nagaya-family-qwen4" }
 nagaya-sched = { version = "0.1.0", path = "../nagaya-sched" }
 nagaya-store = { version = "0.1.0", path = "../nagaya-store" }

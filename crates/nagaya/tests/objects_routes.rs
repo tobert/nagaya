@@ -4,18 +4,12 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use nagaya::http::{Council, router};
+use nagaya::http::{Api, router};
 use nagaya_store::objects::ObjectStore;
 use tower::ServiceExt;
 
 /// Send raw bytes with headers. Give the status and the body bytes.
-fn send(
-    council: &Arc<Council>,
-    method: &str,
-    path: &str,
-    body: &[u8],
-    headers: &[(&str, &str)],
-) -> (StatusCode, Vec<u8>) {
+fn send(council: &Arc<Api>, method: &str, path: &str, body: &[u8], headers: &[(&str, &str)]) -> (StatusCode, Vec<u8>) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -46,10 +40,10 @@ fn send(
 fn a_read_of_an_object_whose_file_went_is_a_404_and_no_failure() {
     let directory = tempfile::tempdir().unwrap();
     let store = ObjectStore::open(&directory.path().join("objects"), 1 << 20).unwrap();
-    let council = Arc::new(Council::new(Vec::new(), None).unwrap().with_objects(store));
+    let council = Arc::new(Api::new(Vec::new(), None).unwrap().with_objects(store));
     let bytes = b"a short sound".to_vec();
     let hex = blake3::hash(&bytes).to_hex().to_string();
-    let path = format!("/council/v2/objects/blake3:{hex}");
+    let path = format!("/v1/nagaya/objects/blake3:{hex}");
     let (status, _) = send(&council, "PUT", &path, &bytes, &[("content-type", "audio/wav")]);
     assert_eq!(status, StatusCode::CREATED);
     std::fs::remove_file(directory.path().join("objects").join(&hex[..2]).join(&hex[2..])).unwrap();
@@ -58,9 +52,9 @@ fn a_read_of_an_object_whose_file_went_is_a_404_and_no_failure() {
     assert!(council.failure().is_none(), "{:?}", council.failure());
 }
 
-fn council_with_store(directory: &std::path::Path) -> Arc<Council> {
+fn council_with_store(directory: &std::path::Path) -> Arc<Api> {
     let store = ObjectStore::open(&directory.join("objects"), 1 << 20).unwrap();
-    Arc::new(Council::new(Vec::new(), None).unwrap().with_objects(store))
+    Arc::new(Api::new(Vec::new(), None).unwrap().with_objects(store))
 }
 
 #[test]
@@ -68,7 +62,7 @@ fn head_gives_the_headers_of_an_object_and_no_body() {
     let directory = tempfile::tempdir().unwrap();
     let council = council_with_store(directory.path());
     let bytes = b"seven b".to_vec();
-    let path = format!("/council/v2/objects/blake3:{}", blake3::hash(&bytes).to_hex());
+    let path = format!("/v1/nagaya/objects/blake3:{}", blake3::hash(&bytes).to_hex());
     assert_eq!(
         send(&council, "PUT", &path, &bytes, &[("content-type", "image/png")]).0,
         StatusCode::CREATED
@@ -103,7 +97,7 @@ fn bytes_that_hash_to_another_id_are_a_400_and_nothing_is_held() {
     let (status, body) = send(
         &council,
         "PUT",
-        &format!("/council/v2/objects/{other}"),
+        &format!("/v1/nagaya/objects/{other}"),
         b"these",
         &[("content-type", "image/png")],
     );
@@ -114,7 +108,7 @@ fn bytes_that_hash_to_another_id_are_a_400_and_nothing_is_held() {
         "{value}"
     );
     assert_eq!(
-        send(&council, "GET", &format!("/council/v2/objects/{other}"), &[], &[]).0,
+        send(&council, "GET", &format!("/v1/nagaya/objects/{other}"), &[], &[]).0,
         StatusCode::NOT_FOUND
     );
     assert_eq!(
@@ -132,7 +126,7 @@ fn a_put_while_the_process_stops_is_a_503() {
     let council = council_with_store(directory.path());
     council.drain();
     let bytes = b"late".to_vec();
-    let path = format!("/council/v2/objects/blake3:{}", blake3::hash(&bytes).to_hex());
+    let path = format!("/v1/nagaya/objects/blake3:{}", blake3::hash(&bytes).to_hex());
     assert_eq!(
         send(&council, "PUT", &path, &bytes, &[("content-type", "image/png")]).0,
         StatusCode::SERVICE_UNAVAILABLE
@@ -205,7 +199,7 @@ fn a_put_refused_before_its_body_leaves_a_connection_that_serves_or_says_close()
                 .set_read_timeout(Some(std::time::Duration::from_secs(10)))
                 .unwrap();
             let head = format!(
-                "PUT /council/v2/objects/{id} HTTP/1.1\r\nhost: test\r\n{content_type}content-length: {}\r\n\r\n",
+                "PUT /v1/nagaya/objects/{id} HTTP/1.1\r\nhost: test\r\n{content_type}content-length: {}\r\n\r\n",
                 body.len()
             );
             stream.write_all(head.as_bytes()).unwrap();
@@ -217,7 +211,7 @@ fn a_put_refused_before_its_body_leaves_a_connection_that_serves_or_says_close()
             if head.contains("connection: close") {
                 continue;
             }
-            let next = format!("GET /council/v2/objects/blake3:{hex} HTTP/1.1\r\nhost: test\r\n\r\n");
+            let next = format!("GET /v1/nagaya/objects/blake3:{hex} HTTP/1.1\r\nhost: test\r\n\r\n");
             let sent = stream.write_all(next.as_bytes());
             let answer = sent.ok().and_then(|()| read_response(&mut stream));
             assert!(

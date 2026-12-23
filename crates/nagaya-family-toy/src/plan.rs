@@ -1,15 +1,15 @@
 //! The decision read of the toy family: the plans for a plain read and for a queue read.
 //!
-//! The tokens come from `gogi_toy::read`, so they equal the tokens of `gogi-fake`.
+//! The tokens come from `nagaya_toy::read`, so they equal the tokens of `nagaya-api-fake`.
 
 use std::collections::HashSet;
 
-use gogi_proto::decision::{check_queue_schema, queue_call};
-use gogi_proto::spec::Spec;
-use gogi_toy::read;
-use nagaya_council::family::{
+use nagaya_api::decision::{check_queue_schema, queue_call};
+use nagaya_api::spec::Spec;
+use nagaya_model::family::{
     Advance, Asked, Continues, ControlHit, DecisionInput, FamilyError, ReadDone, ReadPlan, ReadStep,
 };
+use nagaya_toy::read;
 
 use crate::{Site, ToyFamily, hits};
 

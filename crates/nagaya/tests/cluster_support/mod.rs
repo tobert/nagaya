@@ -161,7 +161,7 @@ impl Member {
 
     /// The identity of the process.
     pub fn identity(&self) -> Value {
-        let reply = send(self.http, "GET", "/council/v2/identity", None, &[]);
+        let reply = send(self.http, "GET", "/v1/nagaya/identity", None, &[]);
         assert_eq!(reply.status, 200, "{}", reply.text());
         reply.json()
     }

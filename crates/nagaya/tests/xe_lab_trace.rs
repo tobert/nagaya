@@ -18,12 +18,12 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use nagaya::admission::Registry;
 use nagaya::cpu_sets::for_machine_with_devices_ignoring;
-use nagaya::http::{Council, router};
+use nagaya::http::{Api, router};
 use nagaya::inventory::Probe;
 use nagaya::lifecycle::{self, Options};
 use nagaya::probe::FileProbe;
 use nagaya::profile::PlacementProfile;
-use nagaya::serving::{FamilyRegistry, council};
+use nagaya::serving::{FamilyRegistry, api};
 use safetensors::SafeTensors;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -116,13 +116,7 @@ fn profile(dir: &Path) -> PlacementProfile {
     .expect("the profile parses")
 }
 
-fn send_raw(
-    council: &Arc<Council>,
-    method: &str,
-    path: &str,
-    body: Vec<u8>,
-    mime: Option<&str>,
-) -> (StatusCode, Vec<u8>) {
+fn send_raw(council: &Arc<Api>, method: &str, path: &str, body: Vec<u8>, mime: Option<&str>) -> (StatusCode, Vec<u8>) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -143,7 +137,7 @@ fn send_raw(
     })
 }
 
-fn send(council: &Arc<Council>, path: &str, body: &Value) -> Value {
+fn send(council: &Arc<Api>, path: &str, body: &Value) -> Value {
     let (status, bytes) = send_raw(council, "POST", path, body.to_string().into_bytes(), None);
     let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     assert_eq!(status, StatusCode::OK, "{path}: {value}");
@@ -159,13 +153,13 @@ fn generation(context: &Value, max_tokens: u64) -> Value {
 }
 
 /// The id and the entropy of each token of a streamed generation.
-fn streamed(council: &Arc<Council>, context: &Value, max_tokens: u64) -> Vec<(u32, f64)> {
+fn streamed(council: &Arc<Api>, context: &Value, max_tokens: u64) -> Vec<(u32, f64)> {
     let mut body = generation(context, max_tokens);
     body["stream"] = json!(true);
     let (status, bytes) = send_raw(
         council,
         "POST",
-        "/council/v2/generations",
+        "/v1/nagaya/generations",
         body.to_string().into_bytes(),
         None,
     );
@@ -191,8 +185,8 @@ fn streamed(council: &Arc<Council>, context: &Value, max_tokens: u64) -> Vec<(u3
 }
 
 /// The tensors of a trace object, by name: the shape and the bytes.
-fn object(council: &Arc<Council>, id: &str) -> BTreeMap<String, (Vec<usize>, Vec<u8>)> {
-    let (status, bytes) = send_raw(council, "GET", &format!("/council/v2/objects/{id}"), Vec::new(), None);
+fn object(council: &Arc<Api>, id: &str) -> BTreeMap<String, (Vec<usize>, Vec<u8>)> {
+    let (status, bytes) = send_raw(council, "GET", &format!("/v1/nagaya/objects/{id}"), Vec::new(), None);
     assert_eq!(status, StatusCode::OK);
     let st = SafeTensors::deserialize(&bytes).unwrap();
     st.tensors()
@@ -246,7 +240,7 @@ fn a_trace_on_the_card_gives_the_generation_and_its_numbers() {
     .expect("the process opens the engine");
     let ports = ready.process.ports();
     let council = Arc::new(
-        council(
+        api(
             &FamilyRegistry::compiled_in(),
             &profile,
             &ready.opened,
@@ -258,7 +252,7 @@ fn a_trace_on_the_card_gives_the_generation_and_its_numbers() {
         .expect("the process serves the model")
         .with_loads(ports.clone()),
     );
-    let (status, bytes) = send_raw(&council, "GET", "/council/v2/identity", Vec::new(), None);
+    let (status, bytes) = send_raw(&council, "GET", "/v1/nagaya/identity", Vec::new(), None);
     assert_eq!(status, StatusCode::OK);
     let identity: Value = serde_json::from_slice(&bytes).unwrap();
     let weight_hash = identity["models"][0]["weight_hash"].as_str().unwrap().to_owned();
@@ -275,19 +269,19 @@ fn a_trace_on_the_card_gives_the_generation_and_its_numbers() {
             )
         })
         .collect();
-    let bytes = gogi_proto::control::ControlVector {
+    let bytes = nagaya_api::control::ControlVector {
         model: "lfm3".to_owned(),
         weight_hash,
         layers: layers.clone(),
     }
     .to_bytes();
-    let v = gogi_proto::content_id(&bytes);
+    let v = nagaya_api::content_id(&bytes);
     let (status, _) = send_raw(
         &council,
         "PUT",
-        &format!("/council/v2/objects/{v}"),
+        &format!("/v1/nagaya/objects/{v}"),
         bytes,
-        Some(gogi_proto::control::MEDIA_TYPE),
+        Some(nagaya_api::control::MEDIA_TYPE),
     );
     assert!(status.is_success());
     let units: Vec<Vec<f64>> = layers
@@ -305,13 +299,13 @@ fn a_trace_on_the_card_gives_the_generation_and_its_numbers() {
     ] {
         let context = user(test, control);
         // The first generation fills the store. The trace and the second generation start from the same state.
-        send(&council, "/council/v2/generations", &generation(&context, 48));
+        send(&council, "/v1/nagaya/generations", &generation(&context, 48));
         let mut body = generation(&context, 48);
         body["trace"] = all.clone();
         let started = Instant::now();
-        let traced = send(&council, "/nagaya/v1/lab/trace", &body);
+        let traced = send(&council, "/v1/nagaya/lab/trace", &body);
         let ms = started.elapsed().as_millis();
-        let again = send(&council, "/council/v2/generations", &generation(&context, 48));
+        let again = send(&council, "/v1/nagaya/generations", &generation(&context, 48));
         assert_eq!(
             without_trace(traced.clone()),
             again,
@@ -379,9 +373,9 @@ fn a_trace_on_the_card_gives_the_generation_and_its_numbers() {
         "Write a long story about a dragon who lives under the sea. Use many details.",
         json!([]),
     );
-    send(&council, "/council/v2/generations", &generation(&story, 200));
+    send(&council, "/v1/nagaya/generations", &generation(&story, 200));
     let started = Instant::now();
-    let plain = send(&council, "/council/v2/generations", &generation(&story, 200));
+    let plain = send(&council, "/v1/nagaya/generations", &generation(&story, 200));
     let generated = started.elapsed().as_millis();
     let steps = plain["usage"]["completion"].as_u64().unwrap();
     for (what, trace) in [
@@ -395,7 +389,7 @@ fn a_trace_on_the_card_gives_the_generation_and_its_numbers() {
         let mut body = generation(&story, 200);
         body["trace"] = trace;
         let started = Instant::now();
-        let traced = send(&council, "/nagaya/v1/lab/trace", &body);
+        let traced = send(&council, "/v1/nagaya/lab/trace", &body);
         let ms = started.elapsed().as_millis();
         assert_eq!(traced["usage"]["completion"].as_u64(), Some(steps));
         println!("{steps} steps: generation {generated} ms, trace with {what} {ms} ms");

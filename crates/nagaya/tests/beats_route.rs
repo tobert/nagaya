@@ -1,4 +1,4 @@
-//! `POST /nagaya/v1/analysis/beats` end to end (spec 11.19): a process with the CPU group, the real Beat This! engine
+//! `POST /v1/nagaya/analysis/beats` end to end (spec 11.19): a process with the CPU group, the real Beat This! engine
 //! with `small0`, an `audio/wav` object, and the route. The beat times must equal upstream's for the oracle's clip.
 //!
 //! The weights come from `BEATTHIS_MODEL_DIR` and the clip from `BEATTHIS_GOLDEN_DIR` (`tools/beatthis_golden.sh`).
@@ -14,7 +14,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use nagaya::admission::Registry;
-use nagaya::http::{Council, router};
+use nagaya::http::{Api, router};
 use nagaya::inventory::Inventory;
 use nagaya::process::{Process, Start};
 use nagaya::profile::{BudgetSpec, CpuSpec, EnginePlacement, PlacementProfile, Residency, StoreSpec, TierSpec};
@@ -25,7 +25,7 @@ use tower::ServiceExt;
 
 struct Rig {
     _process: Process,
-    council: Arc<Council>,
+    council: Arc<Api>,
     _dir: tempfile::TempDir,
 }
 
@@ -77,7 +77,7 @@ fn rig() -> Option<Rig> {
     let services = nagaya::beats::services(&profile_of(&process), &process.ports()).unwrap();
     let objects = ObjectStore::open(&dir.path().join("objects"), 1 << 26).unwrap();
     let council = Arc::new(
-        Council::new(Vec::new(), None)
+        Api::new(Vec::new(), None)
             .unwrap()
             .with_beats(services)
             .with_object_store(Arc::new(Mutex::new(objects)))
@@ -129,7 +129,7 @@ fn wav(samples: &[f32], rate: u32, channels: u16) -> Vec<u8> {
     out.into_inner()
 }
 
-fn send(council: &Arc<Council>, method: &str, path: &str, body: Body, mime: &str) -> (StatusCode, Value) {
+fn send(council: &Arc<Api>, method: &str, path: &str, body: Body, mime: &str) -> (StatusCode, Value) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -154,7 +154,7 @@ fn put(rig: &Rig, bytes: Vec<u8>) -> String {
     let (status, body) = send(
         &rig.council,
         "PUT",
-        &format!("/council/v2/objects/{id}"),
+        &format!("/v1/nagaya/objects/{id}"),
         Body::from(bytes),
         "audio/wav",
     );
@@ -166,7 +166,7 @@ fn beats(rig: &Rig, body: Value) -> (StatusCode, Value) {
     send(
         &rig.council,
         "POST",
-        "/nagaya/v1/analysis/beats",
+        "/v1/nagaya/analysis/beats",
         Body::from(body.to_string()),
         "application/json",
     )
@@ -240,12 +240,12 @@ fn identity_lists_the_prefix_with_only_a_beats_service() {
     let (status, body) = send(
         &rig.council,
         "GET",
-        "/council/v2/identity",
+        "/v1/nagaya/identity",
         Body::empty(),
         "application/json",
     );
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["extensions"], json!(["/nagaya/v1"]), "{body}");
+    assert_eq!(body["extensions"], json!(["/v1", "/v1/nagaya"]), "{body}");
     assert!(
         body["models"]
             .as_array()
@@ -516,7 +516,7 @@ fn fake_rig(extra: usize) -> Rig {
     let services = nagaya::beats::services(&profile_of(&process), &process.ports()).unwrap();
     let objects = ObjectStore::open(&dir.path().join("objects"), 1 << 26).unwrap();
     let council = Arc::new(
-        Council::new(Vec::new(), None)
+        Api::new(Vec::new(), None)
             .unwrap()
             .with_beats(services)
             .with_object_store(Arc::new(Mutex::new(objects)))

@@ -753,7 +753,7 @@ fn the_dgx_spark_profile_names_one_resident_engine_of_four_slots_of_128k() {
     // weights (a drafter refuses `mxfp8`), and the threshold of sampled drafts that stage f measured.
     let (_, settings) = nagaya::serving::ServedSettings::split(&engine.family).unwrap();
     assert_eq!(settings.drafts_max_temperature, Some(1.0));
-    let mut served = nagaya::council::ServiceConfig::new("inkling2-mini-gb10", "inkling2-mini-gb10");
+    let mut served = nagaya::service::ServiceConfig::new("inkling2-mini-gb10", "inkling2-mini-gb10");
     settings.apply(&mut served);
     assert!(served.drafts, "the example profile drafts");
     assert_eq!(served.drafts_max_temperature, 1.0);

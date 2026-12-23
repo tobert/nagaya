@@ -8,17 +8,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nagaya::admission::{Factory, GroupDevice, OpenError, PlanError, Registry};
-use nagaya::council::{Clock, Service, ServiceConfig};
 use nagaya::inventory::{Device, Inventory};
 use nagaya::process::{Process, Start};
 use nagaya::profile::{BudgetSpec, EnginePlacement, PlacementProfile, StoreSpec, TierSpec};
+use nagaya::service::{Clock, Service, ServiceConfig};
 use nagaya_abi::fake::FakeFeed;
 use nagaya_abi::{
     Engine, Limits, OutputsWanted, PassError, PassOut, Residual, SegmentInputs, SlotLimit, StageHandle, StageOut,
     Stages, State, Tier,
 };
-use nagaya_council::family::{Boundary, Family};
 use nagaya_family_toy::ToyFamily;
+use nagaya_model::family::{Boundary, Family};
 use nagaya_store::{ContentId, Snapshot, snapshot_from_engine};
 
 /// The name of the engine in the profile.
@@ -255,7 +255,7 @@ pub fn engine(stages: usize) -> FakeFeed {
     };
     engine
         .with_family("toy")
-        .with_vocab(gogi_toy::VOCAB)
+        .with_vocab(nagaya_toy::VOCAB)
         .with_logit_bias(nagaya_family_toy::speaking_bias())
 }
 
@@ -527,7 +527,7 @@ impl Direct {
 }
 
 /// The tokens and the boundaries of a context, as the toy family renders it for a build.
-pub fn rendering(context: &gogi_proto::context::Context) -> (Vec<u32>, Vec<Boundary>) {
+pub fn rendering(context: &nagaya_api::context::Context) -> (Vec<u32>, Vec<Boundary>) {
     let rendering = ToyFamily::new().render(context, false).unwrap();
     (rendering.tokens[..rendering.end].to_vec(), rendering.boundaries)
 }

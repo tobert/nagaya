@@ -44,7 +44,7 @@ fn a_job_route_for_a_peer_model_sends_the_request_as_it_came_and_gives_the_answe
     let reply = send(
         &council,
         "POST",
-        "/council/v2/generations?trace=1",
+        "/v1/nagaya/generations?trace=1",
         &body,
         &[
             ("accept", "application/json"),
@@ -59,7 +59,7 @@ fn a_job_route_for_a_peer_model_sends_the_request_as_it_came_and_gives_the_answe
     assert_eq!(seen.len(), 1);
     let seen = &seen[0];
     assert_eq!(seen.method, "POST");
-    assert_eq!(seen.uri, "/council/v2/generations?trace=1");
+    assert_eq!(seen.uri, "/v1/nagaya/generations?trace=1");
     assert_eq!(seen.body.as_ref(), body.as_bytes());
     assert_eq!(seen.headers["content-type"], "application/json");
     assert_eq!(seen.headers["accept"], "application/json");
@@ -99,18 +99,18 @@ fn a_parent_forwards_as_it_came_also_when_the_coordinator_holds_its_record() {
     );
     // A build of the local model holds the record here, and the local model reads it as a parent.
     let whole = json!({"model": "toy", "context": {"thinking": true, "messages": [{"role": "user", "content": "hi"}]}});
-    let built = send(&council, "POST", "/council/v2/contexts", &whole.to_string(), &[]);
+    let built = send(&council, "POST", "/v1/nagaya/contexts", &whole.to_string(), &[]);
     assert_eq!(built.status, 200);
     let parent = built.json()["context"].as_str().unwrap().to_owned();
     let local = json!({"model": "toy", "context": {"parent": parent.as_str()}}).to_string();
-    assert_eq!(send(&council, "POST", "/council/v2/contexts", &local, &[]).status, 200);
+    assert_eq!(send(&council, "POST", "/v1/nagaya/contexts", &local, &[]).status, 200);
     for (path, body) in [
         (
-            "/council/v2/generations",
+            "/v1/nagaya/generations",
             json!({"model": "toy-b", "context": {"parent": parent.as_str(), "messages": [{"role": "user", "content": "more"}]}, "max_tokens": 4}),
         ),
         (
-            "/council/v2/reads",
+            "/v1/nagaya/reads",
             json!({"model": "toy-b", "contexts": [{"parent": parent.as_str()}], "suffixes": ["x"], "letters": ["A", "B"]}),
         ),
     ] {
@@ -150,14 +150,14 @@ fn each_job_route_forwards() {
         let reply = send(
             &council,
             "POST",
-            &format!("/council/v2/{route}"),
+            &format!("/v1/nagaya/{route}"),
             "{\"model\": \"toy-b\"}",
             &[],
         );
         assert_eq!(reply.status, 200, "{route}");
     }
     let uris: Vec<String> = stub.seen().into_iter().map(|seen| seen.uri).collect();
-    let want: Vec<String> = routes.iter().map(|route| format!("/council/v2/{route}")).collect();
+    let want: Vec<String> = routes.iter().map(|route| format!("/v1/nagaya/{route}")).collect();
     assert_eq!(uris, want);
 }
 
@@ -177,7 +177,7 @@ fn a_4xx_of_the_peer_is_the_answer() {
             &[entry_like_local(&council, "toy-b")],
         )],
     );
-    let reply = send(&council, "POST", "/council/v2/generations", &generation("toy-b"), &[]);
+    let reply = send(&council, "POST", "/v1/nagaya/generations", &generation("toy-b"), &[]);
     assert_eq!(
         (reply.status, reply.body.as_ref()),
         (413, b"{\"error\": {}}".as_slice())
@@ -201,7 +201,7 @@ fn a_model_of_this_node_never_forwards() {
             &[entry_like_local(&council, "toy-b")],
         )],
     );
-    let reply = send(&council, "POST", "/council/v2/generations", &generation("toy"), &[]);
+    let reply = send(&council, "POST", "/v1/nagaya/generations", &generation("toy"), &[]);
     assert_eq!(reply.status, 200, "{:?}", reply.body);
     assert!(stub.seen().is_empty());
 }
@@ -223,7 +223,7 @@ fn a_peer_model_that_is_not_ready_in_gossip_gets_its_503_at_once() {
                 &[entry_like_local(&council, "toy-b")],
             )],
         );
-        let reply = send(&council, "POST", "/council/v2/generations", &generation("toy-b"), &[]);
+        let reply = send(&council, "POST", "/v1/nagaya/generations", &generation("toy-b"), &[]);
         assert_eq!(reply.status, 503);
         let body = reply.json();
         assert_eq!(body["error"]["type"], "model_unavailable");
@@ -248,7 +248,7 @@ fn a_peer_that_does_not_connect_gives_a_503_unloaded_that_names_the_node() {
             &[entry_like_local(&council, "toy-b")],
         )],
     );
-    let reply = send(&council, "POST", "/council/v2/generations", &generation("toy-b"), &[]);
+    let reply = send(&council, "POST", "/v1/nagaya/generations", &generation("toy-b"), &[]);
     assert_eq!(reply.status, 503);
     let body = reply.json();
     assert_eq!(body["error"]["type"], "model_unavailable");
@@ -281,7 +281,7 @@ fn a_forwarded_request_is_never_forwarded_again() {
         let reply = send(
             &council,
             "POST",
-            "/council/v2/generations",
+            "/v1/nagaya/generations",
             &generation(model),
             &forwarded,
         );
@@ -296,14 +296,14 @@ fn a_forwarded_request_is_never_forwarded_again() {
     }
     assert!(stub.seen().is_empty());
     // A request that no node forwarded and that names no served model is the 400 of the route.
-    let reply = send(&council, "POST", "/council/v2/generations", &generation("nowhere"), &[]);
+    let reply = send(&council, "POST", "/v1/nagaya/generations", &generation("nowhere"), &[]);
     assert_eq!(reply.status, 400);
     assert_eq!(reply.json()["error"]["param"], "model");
     // A forwarded request for a model of this node runs here, with the coordinator's id.
     let reply = send(
         &council,
         "POST",
-        "/council/v2/generations",
+        "/v1/nagaya/generations",
         &generation("toy"),
         &forwarded,
     );
@@ -318,7 +318,7 @@ fn a_request_id_without_the_forward_header_is_not_taken() {
     let reply = send(
         &council,
         "GET",
-        "/council/v2/identity",
+        "/v1/nagaya/identity",
         "",
         &[("nagaya-request-id", "req_mine")],
     );
@@ -339,7 +339,7 @@ fn a_peer_with_a_duplicate_node_name_gets_no_forward() {
             peer_node(PEER, "host-b:2:127.0.0.1:10", stub.http, "ready", &[]),
         ],
     );
-    let reply = send(&council, "POST", "/council/v2/generations", &generation("toy-b"), &[]);
+    let reply = send(&council, "POST", "/v1/nagaya/generations", &generation("toy-b"), &[]);
     assert_eq!(reply.status, 503);
     let body = reply.json();
     assert_eq!(body["error"]["status"], "unloaded");
@@ -369,7 +369,7 @@ fn a_stopping_coordinator_answers_unavailable_for_a_peer_model() {
         )],
     );
     council.drain();
-    let reply = send(&council, "POST", "/council/v2/generations", &generation("toy-b"), &[]);
+    let reply = send(&council, "POST", "/v1/nagaya/generations", &generation("toy-b"), &[]);
     assert_eq!(reply.status, 503);
     assert_eq!(reply.json()["error"]["type"], "unavailable");
     assert!(stub.seen().is_empty());
@@ -394,14 +394,14 @@ fn a_text_route_runs_here_when_a_local_family_has_the_model() {
     let local = send(
         &council,
         "POST",
-        "/nagaya/v1/tokenize",
+        "/v1/nagaya/tokenize",
         "{\"model\": \"toy\", \"text\": \"hello\"}",
         &[],
     );
     let peer = send(
         &council,
         "POST",
-        "/nagaya/v1/tokenize",
+        "/v1/nagaya/tokenize",
         "{\"model\": \"toy-b\", \"text\": \"hello\"}",
         &[],
     );
@@ -412,7 +412,7 @@ fn a_text_route_runs_here_when_a_local_family_has_the_model() {
     let detokenized = send(
         &council,
         "POST",
-        "/nagaya/v1/detokenize",
+        "/v1/nagaya/detokenize",
         &json!({"model": "toy-b", "tokens": local["tokens"]}).to_string(),
         &[],
     );
@@ -420,7 +420,7 @@ fn a_text_route_runs_here_when_a_local_family_has_the_model() {
     let rendered = send(
         &council,
         "POST",
-        "/nagaya/v1/render",
+        "/v1/nagaya/render",
         &json!({"model": "toy-b", "context": {"thinking": true, "messages": [{"role": "user", "content": "hi"}]}})
             .to_string(),
         &[],
@@ -443,7 +443,7 @@ fn a_text_route_runs_here_when_a_local_family_has_the_model() {
     let reply = send(
         &council,
         "POST",
-        "/nagaya/v1/tokenize",
+        "/v1/nagaya/tokenize",
         "{\"model\": \"toy-b\", \"text\": \"x\"}",
         &[],
     );
@@ -473,7 +473,7 @@ fn a_text_route_forwards_when_no_local_family_has_the_model() {
         let reply = send(
             &council,
             "POST",
-            &format!("/nagaya/v1/{route}"),
+            &format!("/v1/nagaya/{route}"),
             "{\"model\": \"other\"}",
             &[],
         );
@@ -499,10 +499,10 @@ fn a_local_model_whose_name_a_peer_keeps_forwards_to_the_keeper() {
             &[entry_like_local(&council, "toy")],
         )],
     );
-    let reply = send(&council, "POST", "/council/v2/generations", &generation("toy"), &[]);
+    let reply = send(&council, "POST", "/v1/nagaya/generations", &generation("toy"), &[]);
     assert_eq!(reply.body.as_ref(), b"{\"kept\": true}");
     assert_eq!(stub.seen().len(), 1);
-    let identity = send(&council, "GET", "/council/v2/identity", "", &[]).json();
+    let identity = send(&council, "GET", "/v1/nagaya/identity", "", &[]).json();
     assert_eq!(identity["models"].as_array().unwrap().len(), 1, "{identity}");
 }
 
@@ -531,7 +531,7 @@ fn a_stream_whose_peer_leaves_ends_with_an_error_event() {
     let (head, rest) = runtime.block_on(async {
         let request = axum::http::Request::builder()
             .method("POST")
-            .uri("/council/v2/generations")
+            .uri("/v1/nagaya/generations")
             .header("content-type", "application/json")
             .body(Body::from(generation("toy-b")))
             .unwrap();
@@ -589,7 +589,7 @@ fn a_forward_whose_peer_leaves_before_the_status_gets_the_503() {
             set_peers(&council, &cluster, Vec::new());
         })
     };
-    let reply = send(&council, "POST", "/council/v2/generations", &generation("toy-b"), &[]);
+    let reply = send(&council, "POST", "/v1/nagaya/generations", &generation("toy-b"), &[]);
     leaver.join().unwrap();
     assert_eq!(reply.status, 503);
     assert_eq!(reply.json()["error"]["status"], "unloaded");

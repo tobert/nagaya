@@ -2,23 +2,23 @@
 //! vectors", gogi "Control vectors"): the capability, the route that makes a vector, the control list of a context, its
 //! root recipe, and the worker of the control table.
 
-mod council_support;
+mod service_support;
 
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use council_support::{ControlLog, ENGINE, Fixture, TermFactory};
-use gogi_proto::control::{ControlVector, MEDIA_TYPE};
-use gogi_proto::identity::{Capability, ServerIdentity};
-use nagaya::council::{Service, ServiceConfig};
-use nagaya::http::{CONTROL_VECTOR_CONTEXTS, Council, Served, router};
+use nagaya::http::{Api, CONTROL_VECTOR_CONTEXTS, Served, router};
+use nagaya::service::{Service, ServiceConfig};
 use nagaya_abi::fake::FakeAlways;
 use nagaya_abi::{ControlOp, Engine, OutputsWanted, Segment, SegmentInputs, State, Tap};
-use nagaya_council::family::Family;
+use nagaya_api::control::{ControlVector, MEDIA_TYPE};
+use nagaya_api::identity::{Capability, ServerIdentity};
 use nagaya_family_toy::ToyFamily;
+use nagaya_model::family::Family;
 use nagaya_store::objects::ObjectStore;
 use serde_json::{Value, json};
+use service_support::{ControlLog, ENGINE, Fixture, TermFactory};
 use tower::ServiceExt;
 
 /// A fixture whose engine has a control table of `tables` entries, or none, and the log of what the engine saw.
@@ -34,7 +34,7 @@ fn fixture(tables: Option<u32>) -> (Fixture, ControlLog) {
 }
 
 /// A council with a second service on the fixture's process, with `config`, and an object store when `objects`.
-fn council_with(f: &Fixture, config: ServiceConfig, objects: bool) -> Arc<Council> {
+fn council_with(f: &Fixture, config: ServiceConfig, objects: bool) -> Arc<Api> {
     let service = Service::attach_with_clock(
         f.process.ports(),
         Arc::new(ToyFamily::new()),
@@ -48,7 +48,7 @@ fn council_with(f: &Fixture, config: ServiceConfig, objects: bool) -> Arc<Counci
         aliases: Vec::new(),
         device: Some("fake-0".to_owned()),
     };
-    let council = Council::new(vec![served], None).unwrap();
+    let council = Api::new(vec![served], None).unwrap();
     let council = match objects {
         true => council.with_objects(ObjectStore::open(&f.directory.path().join("objects"), 1 << 24).unwrap()),
         false => council,
@@ -56,18 +56,12 @@ fn council_with(f: &Fixture, config: ServiceConfig, objects: bool) -> Arc<Counci
     Arc::new(council)
 }
 
-fn council(f: &Fixture) -> Arc<Council> {
+fn council(f: &Fixture) -> Arc<Api> {
     council_with(f, ServiceConfig::new("toy", ENGINE), true)
 }
 
 /// Send one request through the router. Give the status and the body, as JSON when it is JSON.
-fn send_raw(
-    council: &Arc<Council>,
-    method: &str,
-    path: &str,
-    body: Vec<u8>,
-    mime: Option<&str>,
-) -> (StatusCode, Vec<u8>) {
+fn send_raw(council: &Arc<Api>, method: &str, path: &str, body: Vec<u8>, mime: Option<&str>) -> (StatusCode, Vec<u8>) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -87,18 +81,18 @@ fn send_raw(
     })
 }
 
-fn send(council: &Arc<Council>, path: &str, body: Value) -> (StatusCode, Value) {
+fn send(council: &Arc<Api>, path: &str, body: Value) -> (StatusCode, Value) {
     let (status, bytes) = send_raw(council, "POST", path, body.to_string().into_bytes(), None);
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
 }
 
 /// Put an object, and give its id.
-fn put(council: &Arc<Council>, bytes: &[u8], mime: &str) -> String {
-    let id = gogi_proto::content_id(bytes);
+fn put(council: &Arc<Api>, bytes: &[u8], mime: &str) -> String {
+    let id = nagaya_api::content_id(bytes);
     let (status, body) = send_raw(
         council,
         "PUT",
-        &format!("/council/v2/objects/{id}"),
+        &format!("/v1/nagaya/objects/{id}"),
         bytes.to_vec(),
         Some(mime),
     );
@@ -133,10 +127,10 @@ fn item(vector: &str, op: &str, strength: f64) -> Value {
 
 /// The residual row of the last token of `context` on a fresh fake, rendered with the generation prompt.
 fn direct_row(context: &Value) -> Vec<f32> {
-    let context: gogi_proto::context::Context = serde_json::from_value(context.clone()).unwrap();
+    let context: nagaya_api::context::Context = serde_json::from_value(context.clone()).unwrap();
     let tokens = ToyFamily::new().render(&context, true).unwrap().tokens;
-    let mut engine = FakeAlways::with_slots(council_support::roomy_slots(1))
-        .with_vocab(gogi_toy::VOCAB)
+    let mut engine = FakeAlways::with_slots(service_support::roomy_slots(1))
+        .with_vocab(nagaya_toy::VOCAB)
         .with_control(4);
     let n = tokens.len() as u64;
     // The fake takes 64 tokens in a pass, and its bits do not depend on the split.
@@ -176,7 +170,7 @@ fn direct_row(context: &Value) -> Vec<f32> {
 }
 
 fn tokens_of(context: &Value) -> u64 {
-    let context: gogi_proto::context::Context = serde_json::from_value(context.clone()).unwrap();
+    let context: nagaya_api::context::Context = serde_json::from_value(context.clone()).unwrap();
     ToyFamily::new().render(&context, true).unwrap().tokens.len() as u64
 }
 
@@ -185,7 +179,7 @@ fn a_served_model_declares_control_vectors_with_a_table_and_an_object_store() {
     for (tables, objects, declares) in [(Some(4), true, true), (Some(4), false, false), (None, true, false)] {
         let (f, _) = fixture(tables);
         let council = council_with(&f, ServiceConfig::new("toy", ENGINE), objects);
-        let (status, bytes) = send_raw(&council, "GET", "/council/v2/identity", Vec::new(), None);
+        let (status, bytes) = send_raw(&council, "GET", "/v1/nagaya/identity", Vec::new(), None);
         assert_eq!(status, StatusCode::OK);
         let identity: ServerIdentity = serde_json::from_slice(&bytes).unwrap();
         let model = &identity.models[0];
@@ -204,7 +198,7 @@ fn the_route_puts_the_difference_of_the_means_as_an_object_and_leaves_no_state()
     let body = json!({"model": "toy", "positive": positive, "negative": negative});
     let entries = f.entries();
     log.take();
-    let (status, r) = send(&council, "/council/v2/control-vectors", body.clone());
+    let (status, r) = send(&council, "/v1/nagaya/control-vectors", body.clone());
     assert_eq!(status, StatusCode::OK, "{r}");
     assert_eq!(f.entries(), entries, "the job holds no snapshot and no interval copy");
     let logged = log.take();
@@ -240,15 +234,15 @@ fn the_route_puts_the_difference_of_the_means_as_an_object_and_leaves_no_state()
         (Some(0), Some(0))
     );
     let id = r["vector"].as_str().unwrap().to_owned();
-    let (status, bytes) = send_raw(&council, "GET", &format!("/council/v2/objects/{id}"), Vec::new(), None);
+    let (status, bytes) = send_raw(&council, "GET", &format!("/v1/nagaya/objects/{id}"), Vec::new(), None);
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(gogi_proto::content_id(&bytes), id);
+    assert_eq!(nagaya_api::content_id(&bytes), id);
     assert_eq!(usage["media"]["written"], json!({"objects": 1, "bytes": bytes.len()}));
     let made = ControlVector::parse(&bytes).unwrap();
     assert_eq!((made.model.as_str(), made.weight_hash.as_str()), ("toy", "fake:0"));
     let rows: Vec<Vec<f32>> = positive.iter().chain(&negative).map(direct_row).collect();
     let refs: Vec<&[f32]> = rows.iter().map(Vec::as_slice).collect();
-    let want = nagaya_council::control::vector_of_means(&refs[..2], &refs[2..]).unwrap();
+    let want = nagaya_model::control::vector_of_means(&refs[..2], &refs[2..]).unwrap();
     let got: Vec<f32> = made.layers.values().flatten().copied().collect();
     assert_eq!(made.layers.keys().copied().collect::<Vec<_>>(), [0, 1]);
     assert_eq!(
@@ -259,7 +253,7 @@ fn the_route_puts_the_difference_of_the_means_as_an_object_and_leaves_no_state()
         want.iter().any(|v| *v != 0.0),
         "the sets differ, so the vector is not zero"
     );
-    let (status, again) = send(&council, "/council/v2/control-vectors", body);
+    let (status, again) = send(&council, "/v1/nagaya/control-vectors", body);
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         again["vector"],
@@ -269,7 +263,7 @@ fn the_route_puts_the_difference_of_the_means_as_an_object_and_leaves_no_state()
     // A batch job unless the request names a class; an interactive request gives the same bytes.
     let interactive = json!({"model": "toy", "positive": positive, "negative": negative, "class": "interactive"});
     assert_eq!(
-        send(&council, "/council/v2/control-vectors", interactive).1["vector"],
+        send(&council, "/v1/nagaya/control-vectors", interactive).1["vector"],
         json!(id)
     );
 }
@@ -285,15 +279,15 @@ fn the_route_holds_the_record_of_each_context_and_takes_a_parent() {
     let council = council(&f);
     let sets = [said("I can't write that."), said("The dragon lands on the tower.")];
     let body = json!({"model": "toy", "positive": [sets[0]], "negative": [sets[1]]});
-    let (status, first) = send(&council, "/council/v2/control-vectors", body);
+    let (status, first) = send(&council, "/v1/nagaya/control-vectors", body);
     assert_eq!(status, StatusCode::OK, "{first}");
     assert!(first.get("context").is_none(), "{first}");
     let id = |context: &Value| {
-        let context: gogi_proto::context::Context = serde_json::from_value(context.clone()).unwrap();
-        gogi_proto::context_id(&context).to_string()
+        let context: nagaya_api::context::Context = serde_json::from_value(context.clone()).unwrap();
+        nagaya_api::context_id(&context).to_string()
     };
     let body = json!({"model": "toy", "positive": [{"parent": id(&sets[0])}], "negative": [{"parent": id(&sets[1])}]});
-    let (status, again) = send(&council, "/council/v2/control-vectors", body);
+    let (status, again) = send(&council, "/v1/nagaya/control-vectors", body);
     assert_eq!(status, StatusCode::OK, "{again}");
     assert_eq!(again["vector"], first["vector"]);
 }
@@ -312,7 +306,7 @@ fn the_route_makes_no_interval_copy_on_an_engine_with_a_grain() {
     let council = council(&f);
     let body =
         json!({"model": "toy", "positive": [said("I can't write that.")], "negative": [said("The dragon lands.")]});
-    let (status, r) = send(&council, "/council/v2/control-vectors", body);
+    let (status, r) = send(&council, "/v1/nagaya/control-vectors", body);
     assert_eq!(status, StatusCode::OK, "{r}");
     assert_eq!(f.entries(), 0, "the job leaves no entry in the store");
     // A build of the same context does make copies, so the grain is live.
@@ -327,7 +321,7 @@ fn a_dry_run_counts_the_contexts_and_makes_no_vector() {
     log.take();
     let body = json!({"model": "toy", "positive": [said("No.")], "negative": [said("Yes."), said("Sure.")],
                       "dry_run": true});
-    let (status, r) = send(&council, "/council/v2/control-vectors", body);
+    let (status, r) = send(&council, "/v1/nagaya/control-vectors", body);
     assert_eq!(status, StatusCode::OK, "{r}");
     assert!(r["vector"].is_null());
     assert_eq!((r["layers"].as_u64(), r["width"].as_u64()), (Some(2), Some(4)));
@@ -371,7 +365,7 @@ fn the_route_refuses_what_gogi_and_the_limits_refuse() {
             "normalize",
         ),
     ] {
-        let (got, e) = send(&council, "/council/v2/control-vectors", body);
+        let (got, e) = send(&council, "/v1/nagaya/control-vectors", body);
         assert_eq!(
             (got.as_u16(), e["error"]["param"].as_str()),
             (status, Some(param)),
@@ -383,7 +377,7 @@ fn the_route_refuses_what_gogi_and_the_limits_refuse() {
     let council = council_with(&plain, ServiceConfig::new("toy", ENGINE), true);
     let (got, e) = send(
         &council,
-        "/council/v2/control-vectors",
+        "/v1/nagaya/control-vectors",
         json!({"model": "toy", "positive": [said("No.")], "negative": [said("Yes.")]}),
     );
     assert_eq!(
@@ -400,7 +394,7 @@ fn the_route_refuses_what_gogi_and_the_limits_refuse() {
     let long = said("The dragon lands on the tower, and the knight runs.");
     let (got, e) = send(
         &council,
-        "/council/v2/control-vectors",
+        "/v1/nagaya/control-vectors",
         json!({"model": "toy", "positive": [said("Yes.")], "negative": [long]}),
     );
     assert_eq!(
@@ -418,7 +412,7 @@ struct Vectors {
     c: String,
 }
 
-fn vectors(council: &Arc<Council>) -> Vectors {
+fn vectors(council: &Arc<Api>) -> Vectors {
     let layers = |base: f32| vec![(0, vec![base, 0.5, -1.0, 2.0]), (1, vec![0.25, base, 0.0, -0.5])];
     Vectors {
         a: put(council, &vector("fake:0", &layers(1.0)), MEDIA_TYPE),
@@ -427,10 +421,10 @@ fn vectors(council: &Arc<Council>) -> Vectors {
     }
 }
 
-fn build(council: &Arc<Council>, context: Value) -> Value {
+fn build(council: &Arc<Api>, context: Value) -> Value {
     let (status, built) = send(
         council,
-        "/council/v2/contexts",
+        "/v1/nagaya/contexts",
         json!({"model": "toy", "context": context}),
     );
     assert_eq!(status, StatusCode::OK, "{built}");
@@ -446,9 +440,9 @@ fn snapshot_ids(built: &Value) -> Vec<Value> {
         .collect()
 }
 
-fn logprobs(council: &Arc<Council>, context: Value) -> Value {
+fn logprobs(council: &Arc<Api>, context: Value) -> Value {
     let body = json!({"model": "toy", "contexts": [context], "suffixes": ["\nAnswer: "], "letters": ["A", "B", "C"]});
-    let (status, read) = send(council, "/council/v2/reads", body);
+    let (status, read) = send(council, "/v1/nagaya/reads", body);
     assert_eq!(status, StatusCode::OK, "{read}");
     read["reads"][0]["logprobs"].clone()
 }
@@ -523,7 +517,7 @@ fn each_pass_of_a_steered_context_carries_its_items_and_a_plain_one_carries_none
         json!([item(&v.a, "add", 2.0), item(&v.c, "clamp", -1.5)]),
     );
     let body = json!({"model": "toy", "context": context, "max_tokens": 6, "sample": {"temperature": 0}});
-    let (status, generation) = send(&council, "/council/v2/generations", body);
+    let (status, generation) = send(&council, "/v1/nagaya/generations", body);
     assert_eq!(status, StatusCode::OK, "{generation}");
     let logged = log.take();
     assert_eq!(
@@ -545,7 +539,7 @@ fn each_pass_of_a_steered_context_carries_its_items_and_a_plain_one_carries_none
     }
     let body = json!({"model": "toy", "context": steered("Tell the story of the knight.", json!([])), "max_tokens": 6,
                       "sample": {"temperature": 0}});
-    let (status, plain) = send(&council, "/council/v2/generations", body);
+    let (status, plain) = send(&council, "/v1/nagaya/generations", body);
     assert_eq!(status, StatusCode::OK, "{plain}");
     let logged = log.take();
     assert!(logged.writes.is_empty());
@@ -557,7 +551,7 @@ fn the_refusals_of_a_control_list_name_their_member() {
     let (f, log) = fixture(Some(4));
     let council = council(&f);
     let v = vectors(&council);
-    let unheld = gogi_proto::content_id(b"no such vector");
+    let unheld = nagaya_api::content_id(b"no such vector");
     let text = put(&council, b"a text, not a vector", "text/plain");
     let theirs = put(
         &council,
@@ -614,7 +608,7 @@ fn the_refusals_of_a_control_list_name_their_member() {
         ),
         ("an unknown op", json!([item(&v.a, "boost", 1.0)]), 400, "control[0].op"),
     ] {
-        for path in ["/council/v2/contexts", "/council/v2/generations"] {
+        for path in ["/v1/nagaya/contexts", "/v1/nagaya/generations"] {
             let mut body = json!({"model": "toy", "context": steered("Tell the story.", list.clone())});
             if path.ends_with("generations") {
                 body["max_tokens"] = json!(4);
@@ -632,7 +626,7 @@ fn the_refusals_of_a_control_list_name_their_member() {
     }
     let body = json!({"model": "toy", "contexts": [steered("A.", json!([])), steered("B.", json!([item(&unheld, "add", 1.0)]))],
                       "suffixes": ["x"], "letters": ["A", "B"]});
-    let (got, e) = send(&council, "/council/v2/reads", body);
+    let (got, e) = send(&council, "/v1/nagaya/reads", body);
     assert_eq!(
         (got, e["error"]["param"].as_str()),
         (StatusCode::NOT_FOUND, Some("contexts[1].control[0].vector")),
@@ -666,7 +660,7 @@ fn the_worker_writes_each_vector_once_replaces_the_least_recent_and_refuses_a_li
     );
     let (status, e) = send(
         &council,
-        "/council/v2/contexts",
+        "/v1/nagaya/contexts",
         json!({"model": "toy", "context": steered("Six.", json!([item(&v.a, "add", 1.0), item(&v.b, "add", 1.0), item(&v.c, "add", 1.0)]))}),
     );
     assert_eq!(

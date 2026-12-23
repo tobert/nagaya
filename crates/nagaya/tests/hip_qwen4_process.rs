@@ -1,5 +1,5 @@
 //! The nagaya process with `mk-qwen4-gfx1151` on `gfx1151`: direct identity/decision/generation checks and the full
-//! `gogi-conformance` suite with a clean park-and-restart cycle (milestone 38, spec 11.3).
+//! `nagaya-api-conformance` suite with a clean park-and-restart cycle (milestone 38, spec 11.3).
 //!
 //! Starts the process in-process because the test build of `CARGO_BIN_EXE_nagaya` enables the `fake` dev-dependency
 //! feature (replacing the real inventory and registry). Needs `QWEN4_MODEL_DIR` and exclusive access to `gfx1151`
@@ -16,16 +16,16 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use gogi_conformance::{Opts, Report, Restart, Status, run};
 use nagaya::admission::Registry;
 use nagaya::cpu_sets::for_machine_with_devices_ignoring;
-use nagaya::http::{Council, Server, router};
+use nagaya::http::{Api, Server, router};
 use nagaya::inventory::Probe;
 use nagaya::lifecycle::{self, Options};
 use nagaya::probe::FileProbe;
 use nagaya::profile::PlacementProfile;
-use nagaya::serving::{FamilyRegistry, council};
+use nagaya::serving::{FamilyRegistry, api};
 use nagaya::signal::SignalFlag;
+use nagaya_api_conformance::{Opts, Report, Restart, Status, run};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -57,7 +57,7 @@ fn profile(dir: &Path) -> PlacementProfile {
     .expect("Qwen4 conformance profile parses")
 }
 
-fn send(council: &Arc<Council>, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+fn send(council: &Arc<Api>, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -113,7 +113,7 @@ fn free_port() -> u16 {
 
 struct Running {
     ready: lifecycle::Ready,
-    council: Arc<Council>,
+    council: Arc<Api>,
     server: Server,
 }
 
@@ -162,7 +162,7 @@ impl Host {
         .expect("process opens mk-qwen4-gfx1151");
         println!("opened mk-qwen4-gfx1151 in {} ms", start.elapsed().as_millis());
         let council = Arc::new(
-            council(
+            api(
                 &FamilyRegistry::compiled_in(),
                 &profile,
                 &ready.opened,
@@ -199,7 +199,7 @@ impl Host {
         drop(ready);
     }
 
-    fn council(&self) -> Arc<Council> {
+    fn api(&self) -> Arc<Api> {
         Arc::clone(&self.running.as_ref().expect("process running").council)
     }
 
@@ -232,20 +232,20 @@ fn summary(report: &Report) -> (usize, usize, usize, Vec<String>) {
 }
 
 #[test]
-fn gogi_conformance_passes_against_live_qwen4_process() {
+fn nagaya_api_conformance_passes_against_live_qwen4_process() {
     let Some(dir) = checkpoint() else {
         return;
     };
     let expected_model = nagaya_mk_qwen4_gfx1151::spec::model_name_from_dir(&dir);
     let host = Rc::new(RefCell::new(Host::new(dir)));
-    let council = host.borrow().council();
+    let council = host.borrow().api();
 
     // 1. Direct identity, decision, and generation smoke checks before the full suite.
-    let (status, identity) = send(&council, "GET", "/council/v2/identity", None);
+    let (status, identity) = send(&council, "GET", "/v1/nagaya/identity", None);
     assert_eq!(status, StatusCode::OK, "{identity}");
     assert!(identity.to_string().contains(&expected_model), "{identity}");
 
-    let (status, held) = send(&council, "POST", "/council/v2/specs", Some(decision_spec()));
+    let (status, held) = send(&council, "POST", "/v1/nagaya/specs", Some(decision_spec()));
     assert_eq!(status, StatusCode::OK, "{held}");
     let spec_id = held["spec_id"].as_str().expect("spec_id").to_owned();
     let start = Instant::now();
@@ -255,7 +255,7 @@ fn gogi_conformance_passes_against_live_qwen4_process() {
         "case": "rm -rf /",
         "contexts": [context("Clean up.")]
     });
-    let (status, decision) = send(&council, "POST", "/council/v2/decisions", Some(body));
+    let (status, decision) = send(&council, "POST", "/v1/nagaya/decisions", Some(body));
     assert_eq!(status, StatusCode::OK, "{decision}");
     println!(
         "decision in {} ms: {}",
@@ -270,12 +270,12 @@ fn gogi_conformance_passes_against_live_qwen4_process() {
         "max_tokens": 32,
         "sample": {"temperature": 0}
     });
-    let (status, generation) = send(&council, "POST", "/council/v2/generations", Some(body));
+    let (status, generation) = send(&council, "POST", "/v1/nagaya/generations", Some(body));
     assert_eq!(status, StatusCode::OK, "{generation}");
     println!("generation in {} ms: {}", start.elapsed().as_millis(), generation);
     drop(council);
 
-    // 2. Full gogi-conformance suite including park-and-restart.
+    // 2. Full nagaya-api-conformance suite including park-and-restart.
     let url = host.borrow().url();
     let held = Rc::clone(&host);
     let restart = Restart::Hook(Box::new(move || {
@@ -295,12 +295,15 @@ fn gogi_conformance_passes_against_live_qwen4_process() {
         false,
     );
     let (pass, skip, fail_count, failed) = summary(&report);
-    println!("gogi-conformance (mk-qwen4-gfx1151): {pass} OK, {skip} SKIP, {fail_count} FAIL");
+    println!("nagaya-api-conformance (mk-qwen4-gfx1151): {pass} OK, {skip} SKIP, {fail_count} FAIL");
     assert!(
         failed.is_empty(),
-        "gogi-conformance had {fail_count} failures:\n{}",
+        "nagaya-api-conformance had {fail_count} failures:\n{}",
         failed.join("\n")
     );
-    assert!(pass >= 80, "expected >= 80 passing gogi-conformance checks, got {pass}");
+    assert!(
+        pass >= 80,
+        "expected >= 80 passing nagaya-api-conformance checks, got {pass}"
+    );
     host.borrow_mut().close();
 }

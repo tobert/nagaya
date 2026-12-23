@@ -1,11 +1,11 @@
 //! The ledger charges the contexts of a service (spec 4.2, 4.3).
 
-mod council_support;
+mod service_support;
 
-use council_support::{ENGINE, TermFactory, roomy_slots, start};
 use nagaya::process::ContextChargeError;
 use nagaya_abi::Tier;
 use nagaya_ledger::LedgerError;
+use service_support::{ENGINE, TermFactory, roomy_slots, start};
 
 fn host_unassigned(ports: &nagaya::process::Ports) -> u64 {
     ports

@@ -8,16 +8,16 @@ use std::sync::mpsc::sync_channel;
 
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
-use gogi_proto::context::{MediaCount, MediaUsage};
-use gogi_proto::generation::{GenerationDone, GenerationRequest, OutputEvent, SealedOutput, StreamEvent, TokenEvent};
+use nagaya_api::context::{MediaCount, MediaUsage};
+use nagaya_api::generation::{GenerationDone, GenerationRequest, OutputEvent, SealedOutput, StreamEvent, TokenEvent};
 use tokio::sync::mpsc;
 
 use super::pending::PendingOutput;
 use super::voice::{seal, wav_header};
-use super::{Council, RequestId, Served, guarded};
-use crate::council::error::ServiceError;
-pub use crate::council::speech_out::WAV;
-use crate::council::speech_out::{AudioSink, RATE, Spoken, pcm_bytes};
+use super::{Api, RequestId, Served, guarded};
+use crate::service::error::ServiceError;
+pub use crate::service::speech_out::WAV;
+use crate::service::speech_out::{AudioSink, RATE, Spoken, pcm_bytes};
 
 /// The token events that wait for a slow client, as for a text stream.
 const QUEUE: usize = 256;
@@ -40,10 +40,10 @@ pub fn wav(pcm: &[i16]) -> Result<Vec<u8>, ServiceError> {
 }
 
 /// Seal the WAV of a reply, keep its codes, and give the reply with its output.
-fn sealed(council: &Council, served: &Served, spoken: Spoken) -> Result<GenerationDone, ServiceError> {
+fn sealed(api: &Api, served: &Served, spoken: Spoken) -> Result<GenerationDone, ServiceError> {
     let wav = wav(&spoken.pcm)?;
-    let id = seal(council, &wav, WAV)?;
-    let objects = council.objects();
+    let id = seal(api, &wav, WAV)?;
+    let objects = api.objects();
     let held = |id: &nagaya_store::ContentId| {
         objects.as_ref().is_some_and(|store| {
             store
@@ -68,7 +68,7 @@ fn sealed(council: &Council, served: &Served, spoken: Spoken) -> Result<Generati
     });
     done.outputs = vec![SealedOutput {
         index: 0,
-        id: gogi_proto::ids::ContentId::parse(format!("blake3:{}", id.hex())).expect("a content id parses"),
+        id: nagaya_api::ids::ContentId::parse(format!("blake3:{}", id.hex())).expect("a content id parses"),
         mime: WAV.to_owned(),
         bytes: wav.len() as u64,
     }];
@@ -91,15 +91,10 @@ fn sink(pending: Arc<PendingOutput>, out: mpsc::Sender<Item>) -> AudioSink {
 }
 
 /// Serve a generation with audio: a reply with no stream, or a stream of `output`, `token` events and `done`.
-pub async fn generation(
-    council: Arc<Council>,
-    served: Arc<Served>,
-    request: GenerationRequest,
-    id: RequestId,
-) -> Response {
+pub async fn generation(api: Arc<Api>, served: Arc<Served>, request: GenerationRequest, id: RequestId) -> Response {
     if !request.stream.unwrap_or(false) {
-        let inner = Arc::clone(&council);
-        let result = council
+        let inner = Arc::clone(&api);
+        let result = api
             .call(move || {
                 let plan = served.service.prepare_speech(&request)?;
                 // The checks passed, so the record of the context is held (spec 11.13).
@@ -112,13 +107,13 @@ pub async fn generation(
             .await;
         return super::routes::answer(&id, result);
     }
-    let permit = match council.permit() {
+    let permit = match api.permit() {
         Ok(permit) => permit,
         Err(failure) => return failure.respond(&id),
     };
     let (out, mut items) = mpsc::channel::<Item>(1);
-    let inner = Arc::clone(&council);
-    let started = council.spawn(move || {
+    let inner = Arc::clone(&api);
+    let started = api.spawn(move || {
         let mut started: Option<String> = None;
         let result = guarded(|| {
             // The checks run first, so a request that breaks a rule gets a status (spec 11.11, "The stream").
@@ -174,17 +169,17 @@ pub async fn generation(
     let first = match items.recv().await {
         Some(Item::End(result)) if result.is_err() => {
             let error = result.err().expect("the result is an error");
-            return council.failed(error).respond(&id);
+            return api.failed(error).respond(&id);
         }
         Some(first) => first,
         None => {
-            return council
+            return api
                 .failed(ServiceError::internal("a generation with audio ended with no result"))
                 .respond(&id);
         }
     };
-    let state = (Some(first), items, council, id, false);
-    let stream = futures_util::stream::unfold(state, |(first, mut items, council, id, ended)| async move {
+    let state = (Some(first), items, api, id, false);
+    let stream = futures_util::stream::unfold(state, |(first, mut items, api, id, ended)| async move {
         if ended {
             return None;
         }
@@ -197,11 +192,11 @@ pub async fn generation(
             Some(Item::Token(token)) => (StreamEvent::Token(token), false),
             Some(Item::End(result)) => match *result {
                 Ok(done) => (StreamEvent::Done(Box::new(done)), true),
-                Err(error) => (super::stream::error_event(&council, error, &id), true),
+                Err(error) => (super::stream::error_event(&api, error, &id), true),
             },
             None => (
                 super::stream::error_event(
-                    &council,
+                    &api,
                     ServiceError::internal("a generation with audio ended with no result"),
                     &id,
                 ),
@@ -209,7 +204,7 @@ pub async fn generation(
             ),
         };
         let sse = Event::default().event(event.name()).data(event.data());
-        Some((Ok::<Event, Infallible>(sse), (None, items, council, id, ended)))
+        Some((Ok::<Event, Infallible>(sse), (None, items, api, id, ended)))
     });
     Sse::new(stream).into_response()
 }

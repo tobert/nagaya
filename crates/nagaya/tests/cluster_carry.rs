@@ -79,7 +79,7 @@ fn an_object_of_the_coordinator_or_of_a_third_node_goes_to_the_target_first() {
         201
     );
     assert!(!holds(&b, &on_a) && !holds(&b, &on_c));
-    let reply = post(&a, "/council/v2/generations", &generation(&[&id_a, &id_c]));
+    let reply = post(&a, "/v1/nagaya/generations", &generation(&[&id_a, &id_c]));
     assert_forwarded(&reply);
     assert!(holds(&b, &on_a), "the object of the coordinator is on the target");
     assert!(holds(&b, &on_c), "the object of a third node is on the target");
@@ -92,7 +92,7 @@ fn an_object_of_the_coordinator_or_of_a_third_node_goes_to_the_target_first() {
 fn an_object_that_no_node_holds_does_not_stop_the_forward() {
     let (a, b, _c) = nodes(Has::Both);
     let (path, id) = object(b"bytes that nobody put");
-    let reply = post(&a, "/council/v2/generations", &generation(&[&id]));
+    let reply = post(&a, "/v1/nagaya/generations", &generation(&[&id]));
     assert_forwarded(&reply);
     assert!(!holds(&b, &path));
 }
@@ -106,7 +106,7 @@ fn a_put_that_the_target_refuses_is_the_response_and_nothing_forwards() {
         a.send("PUT", &path, IMAGE, &[("content-type", "image/png")]).status,
         201
     );
-    let reply = post(&a, "/council/v2/generations", &generation(&[&id]));
+    let reply = post(&a, "/v1/nagaya/generations", &generation(&[&id]));
     assert_eq!(reply.status, 404, "{}", reply.text());
     assert!(
         reply.text().contains("objects"),
@@ -121,14 +121,14 @@ fn a_forwarded_decision_takes_its_spec_to_the_target_first() {
     let spec = json!({"name": "gate", "instructions": "Judge it.", "input_label": "Statement", "questions": [
         {"id": "verdict", "type": "choice", "instructions": "What happens.",
          "criteria": [{"option": "allow", "means": "fine"}, {"option": "ask", "means": "not fine"}]}]});
-    let held = post(&a, "/council/v2/specs", &spec);
+    let held = post(&a, "/v1/nagaya/specs", &spec);
     assert_eq!(held.status, 200, "{}", held.text());
     let spec_id = held.json()["spec_id"].as_str().unwrap().to_owned();
-    let on_b = format!("/council/v2/specs/{spec_id}");
+    let on_b = format!("/v1/nagaya/specs/{spec_id}");
     assert_eq!(b.send("GET", &on_b, &[], &[("nagaya-forwarded", "test")]).status, 404);
     let decision = json!({"model": "toy-b", "case": "ls", "spec_id": spec_id,
                           "contexts": [{"thinking": true, "messages": [{"role": "user", "content": "hi"}]}]});
-    let reply = post(&a, "/council/v2/decisions", &decision);
+    let reply = post(&a, "/v1/nagaya/decisions", &decision);
     assert_forwarded(&reply);
     let read = b.send("GET", &on_b, &[], &[("nagaya-forwarded", "test")]);
     assert_eq!(read.status, 200, "{}", read.text());
@@ -141,5 +141,5 @@ fn a_spec_that_the_coordinator_lacks_does_not_stop_the_forward() {
     let missing = format!("blake3:{}", "0".repeat(64));
     let decision = json!({"model": "toy-b", "case": "ls", "spec_id": missing,
                           "contexts": [{"thinking": true, "messages": [{"role": "user", "content": "hi"}]}]});
-    assert_forwarded(&post(&a, "/council/v2/decisions", &decision));
+    assert_forwarded(&post(&a, "/v1/nagaya/decisions", &decision));
 }

@@ -7,7 +7,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use nagaya::admission::{Factory, GroupDevice, OpenError, PlanError, Registry};
-use nagaya::http::{Council, router};
+use nagaya::http::{Api, router};
 use nagaya::image::{ImageConfig, ImageFamily, ImageForm, ImageService};
 use nagaya::inventory::{Device, Inventory};
 use nagaya::process::{Process, Start};
@@ -259,7 +259,7 @@ impl Fixture {
         }
     }
 
-    fn council(&self) -> Arc<Council> {
+    fn council(&self) -> Arc<Api> {
         let service = ImageService::new(
             ImageConfig::new(MODEL, MODEL),
             Arc::new(Characters),
@@ -268,7 +268,7 @@ impl Fixture {
         .unwrap();
         let objects = ObjectStore::open(&self.directory.path().join("objects"), 1 << 26).unwrap();
         Arc::new(
-            Council::new(Vec::new(), None)
+            Api::new(Vec::new(), None)
                 .unwrap()
                 .with_images(vec![service])
                 .with_objects(objects),
@@ -280,7 +280,7 @@ impl Fixture {
     }
 }
 
-fn generate(council: &Arc<Council>, body: Value) -> (StatusCode, Value) {
+fn generate(council: &Arc<Api>, body: Value) -> (StatusCode, Value) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -288,7 +288,7 @@ fn generate(council: &Arc<Council>, body: Value) -> (StatusCode, Value) {
     runtime.block_on(async {
         let request = Request::builder()
             .method("POST")
-            .uri("/council/v2/generations")
+            .uri("/v1/nagaya/generations")
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap();
@@ -300,7 +300,7 @@ fn generate(council: &Arc<Council>, body: Value) -> (StatusCode, Value) {
 }
 
 /// Send a request and give its status and its body as text, for a stream.
-fn generate_text(council: &Arc<Council>, body: Value) -> (StatusCode, String) {
+fn generate_text(council: &Arc<Api>, body: Value) -> (StatusCode, String) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -308,7 +308,7 @@ fn generate_text(council: &Arc<Council>, body: Value) -> (StatusCode, String) {
     runtime.block_on(async {
         let request = Request::builder()
             .method("POST")
-            .uri("/council/v2/generations")
+            .uri("/v1/nagaya/generations")
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap();
@@ -440,7 +440,7 @@ fn qwen_image_reads_no_image() {
         .unwrap();
     let identity: Value = runtime.block_on(async {
         let request = Request::builder()
-            .uri("/council/v2/identity")
+            .uri("/v1/nagaya/identity")
             .body(Body::empty())
             .unwrap();
         let response = router(Arc::clone(&council)).oneshot(request).await.unwrap();

@@ -31,7 +31,11 @@ members = [
     "crates/nagaya-family-beatthis",
     "crates/nagaya-mk-beatthis-cpu",
     "crates/nagaya-mk-beatthis-gfx1151",
-    "crates/nagaya-council",
+    "crates/nagaya-api",
+    "crates/nagaya-toy",
+    "crates/nagaya-api-fake",
+    "crates/nagaya-api-conformance",
+    "crates/nagaya-model",
     "crates/nagaya-family-toy",
     "crates/nagaya-telemetry",
     "crates/nagaya-conformance",
@@ -39,13 +43,12 @@ members = [
 ]
 resolver = "3"
 
-# gogi is the contract of council v2 (github.com/tobert/gogi). The pin is a commit of its `main`, so a build gives the
-# same code at each fetch. Move the pin when gogi changes the contract.
+# Shared workspace dependency pins resolved from Cargo.lock.
 [workspace.dependencies]
-gogi-proto = { git = "https://github.com/tobert/gogi", rev = "2a9364078b0a293f6f859a60c1d873bfb07a54d6" }
-gogi-fake = { git = "https://github.com/tobert/gogi", rev = "2a9364078b0a293f6f859a60c1d873bfb07a54d6" }
-gogi-toy = { git = "https://github.com/tobert/gogi", rev = "2a9364078b0a293f6f859a60c1d873bfb07a54d6" }
-gogi-conformance = { git = "https://github.com/tobert/gogi", rev = "2a9364078b0a293f6f859a60c1d873bfb07a54d6" }
+nagaya-api = { version = "0.1.0", path = "crates/nagaya-api" }
+nagaya-toy = { version = "0.1.0", path = "crates/nagaya-toy" }
+nagaya-api-fake = { version = "0.1.0", path = "crates/nagaya-api-fake" }
+nagaya-api-conformance = { version = "0.1.0", path = "crates/nagaya-api-conformance" }
 
 [profile.dev]
 debug = "line-tables-only"

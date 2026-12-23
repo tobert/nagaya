@@ -19,15 +19,15 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use gogi_conformance::{Opts, Status, run};
 use nagaya::admission::Registry;
 use nagaya::cpu_sets::for_machine_with_devices_ignoring;
-use nagaya::http::{Council, Server, router};
+use nagaya::http::{Api, Server, router};
 use nagaya::inventory::Probe;
 use nagaya::lifecycle::{self, Options};
 use nagaya::probe::FileProbe;
 use nagaya::profile::PlacementProfile;
-use nagaya::serving::{FamilyRegistry, council};
+use nagaya::serving::{FamilyRegistry, api};
+use nagaya_api_conformance::{Opts, Status, run};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -76,7 +76,7 @@ fn profile(dir: &Path) -> PlacementProfile {
     .expect("the profile parses")
 }
 
-fn send(council: &Arc<Council>, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Vec<u8>) {
+fn send(council: &Arc<Api>, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Vec<u8>) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -135,7 +135,7 @@ fn request(record: &Value, mode: &str, stream: bool) -> Value {
 }
 
 /// Check one reply with audio, and give its object id and its count of frames.
-fn check_reply(council: &Arc<Council>, run: &str, done: &Value, prompt: usize) -> (String, u64) {
+fn check_reply(council: &Arc<Api>, run: &str, done: &Value, prompt: usize) -> (String, u64) {
     let outputs = done["outputs"].as_array().unwrap_or_else(|| panic!("{run}: {done}"));
     assert_eq!(outputs.len(), 1, "{run}: one output: {done}");
     let output = &outputs[0];
@@ -155,7 +155,7 @@ fn check_reply(council: &Arc<Council>, run: &str, done: &Value, prompt: usize) -
     );
     assert_eq!(done["usage"]["media"]["written"]["audio_ms"], frames * 80, "{run}");
     let id = output["id"].as_str().unwrap().to_owned();
-    let (status, wav) = send(council, "GET", &format!("/council/v2/objects/{id}"), None);
+    let (status, wav) = send(council, "GET", &format!("/v1/nagaya/objects/{id}"), None);
     assert_eq!(status, StatusCode::OK, "{run}: the object of the output");
     assert_eq!(wav.len() as u64, bytes, "{run}");
     assert_eq!(&wav[..4], b"RIFF");
@@ -203,7 +203,7 @@ fn omni_speaks_the_oracle_prompts_through_council_v2() {
     .expect("the process opens the engine");
     let ports = ready.process.ports();
     let council = Arc::new(
-        council(
+        api(
             &FamilyRegistry::compiled_in(),
             &profile,
             &ready.opened,
@@ -216,7 +216,7 @@ fn omni_speaks_the_oracle_prompts_through_council_v2() {
         .with_loads(ports.clone()),
     );
 
-    let (status, identity) = send(&council, "GET", "/council/v2/identity", None);
+    let (status, identity) = send(&council, "GET", "/v1/nagaya/identity", None);
     let identity = json_of(&identity);
     assert_eq!(status, StatusCode::OK, "{identity}");
     assert_eq!(
@@ -232,7 +232,7 @@ fn omni_speaks_the_oracle_prompts_through_council_v2() {
         let (status, bytes) = send(
             &council,
             "POST",
-            "/council/v2/generations",
+            "/v1/nagaya/generations",
             Some(request(record, mode, false)),
         );
         let done = json_of(&bytes);
@@ -259,7 +259,7 @@ fn omni_speaks_the_oracle_prompts_through_council_v2() {
             {"role": "assistant", "content": parts},
             {"role": "user", "content": "Say it again."}]},
             "max_tokens": 8, "sample": {"temperature": 0}});
-        let (status, bytes) = send(&council, "POST", "/council/v2/generations", Some(back));
+        let (status, bytes) = send(&council, "POST", "/v1/nagaya/generations", Some(back));
         let after = json_of(&bytes);
         assert_eq!(status, StatusCode::OK, "{run}: the reply read back: {after}");
         assert_eq!(after["usage"]["media"]["read"]["objects"], 1, "{run}: {after}");
@@ -278,7 +278,7 @@ fn omni_speaks_the_oracle_prompts_through_council_v2() {
         let (_, again) = send(
             &council,
             "POST",
-            "/council/v2/generations",
+            "/v1/nagaya/generations",
             Some(request(record, mode, false)),
         );
         let again = json_of(&again);
@@ -294,7 +294,7 @@ fn omni_speaks_the_oracle_prompts_through_council_v2() {
     let (status, bytes) = send(
         &council,
         "POST",
-        "/council/v2/generations",
+        "/v1/nagaya/generations",
         Some(request(record, "interleaved", true)),
     );
     assert_eq!(status, StatusCode::OK);
@@ -334,10 +334,10 @@ fn omni_speaks_the_oracle_prompts_through_council_v2() {
         println!("lfm3-omni: {:?} {}: {}", check.status, check.name, check.detail);
     }
     println!(
-        "gogi-conformance on lfm3-omni: {} ok, {} FAIL, {} skip",
+        "conformance on lfm3-omni: {} ok, {} FAIL, {} skip",
         count(Status::Ok),
         count(Status::Fail),
         count(Status::Skip)
     );
-    assert_eq!(count(Status::Fail), 0, "gogi checks failed");
+    assert_eq!(count(Status::Fail), 0, "conformance checks failed");
 }

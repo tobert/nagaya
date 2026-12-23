@@ -1,7 +1,7 @@
 //! The lab route `project` (`docs/lab.md`, "The rules of `project`") with the fake engine and the toy family. The
 //! council reads a small LFM3 checkpoint in a temporary folder as the weights of the fake's served model.
 
-mod council_support;
+mod service_support;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -9,25 +9,25 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use council_support::{ENGINE, Fixture, TermFactory, lens_file};
-use gogi_proto::control::{ControlVector, MEDIA_TYPE};
-use nagaya::council::{Service, ServiceConfig};
-use nagaya::http::{Council, Served, router};
-use nagaya_council::family::Family;
+use nagaya::http::{Api, Served, router};
+use nagaya::service::{Service, ServiceConfig};
+use nagaya_api::control::{ControlVector, MEDIA_TYPE};
 use nagaya_family_toy::ToyFamily;
+use nagaya_model::family::Family;
 use nagaya_store::objects::ObjectStore;
 use serde_json::{Value, json};
+use service_support::{ENGINE, Fixture, TermFactory, lens_file};
 use tower::ServiceExt;
 
 /// The rows of the small head: the toy vocabulary and 3 rows past it.
-const ROWS: usize = gogi_toy::VOCAB + 3;
+const ROWS: usize = nagaya_toy::VOCAB + 3;
 /// The width and the layers of the fake's control table.
 const WIDTH: usize = 4;
 /// The end token of the small checkpoint.
 const END: u32 = 7;
 /// The weight of the final norm.
 const NORM: [f32; WIDTH] = [2.0, 0.5, -1.0, 1.0];
-const PATH: &str = "/nagaya/v1/lab/project";
+const PATH: &str = "/v1/nagaya/lab/project";
 
 /// The value of the row `r` at the column `c`: small integers, which BF16 holds exactly.
 fn table(r: usize, c: usize) -> f32 {
@@ -70,7 +70,7 @@ fn checkpoint(dir: &Path) {
 
 struct Lab {
     _fixture: Fixture,
-    council: Arc<Council>,
+    council: Arc<Api>,
     _weights: tempfile::TempDir,
 }
 
@@ -103,7 +103,7 @@ fn council_lab_with(weights: bool, lens: Option<(&str, &[Vec<f32>])>) -> Lab {
     let dir = tempfile::tempdir().unwrap();
     checkpoint(dir.path());
     let objects = ObjectStore::open(&fixture.directory.path().join("objects"), 1 << 24).unwrap();
-    let council = Council::new(vec![served], None).unwrap().with_objects(objects);
+    let council = Api::new(vec![served], None).unwrap().with_objects(objects);
     // With no weights, the folder belongs to another engine, so the served model `toy` has none.
     let engine = if weights { ENGINE } else { "another-engine" };
     let mut council = council.with_lab(BTreeMap::from([(engine.to_owned(), dir.path().to_path_buf())]));
@@ -119,13 +119,7 @@ fn council_lab_with(weights: bool, lens: Option<(&str, &[Vec<f32>])>) -> Lab {
     }
 }
 
-fn send_raw(
-    council: &Arc<Council>,
-    method: &str,
-    path: &str,
-    body: Vec<u8>,
-    mime: Option<&str>,
-) -> (StatusCode, Vec<u8>) {
+fn send_raw(council: &Arc<Api>, method: &str, path: &str, body: Vec<u8>, mime: Option<&str>) -> (StatusCode, Vec<u8>) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -145,26 +139,26 @@ fn send_raw(
     })
 }
 
-fn send(council: &Arc<Council>, body: Value) -> (StatusCode, Value) {
+fn send(council: &Arc<Api>, body: Value) -> (StatusCode, Value) {
     let (status, bytes) = send_raw(council, "POST", PATH, body.to_string().into_bytes(), None);
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
 }
 
 /// Put a control vector of `weight_hash` with `layers`, and give its id.
-fn put(council: &Arc<Council>, weight_hash: &str, layers: &[(u32, Vec<f32>)]) -> String {
+fn put(council: &Arc<Api>, weight_hash: &str, layers: &[(u32, Vec<f32>)]) -> String {
     let bytes = ControlVector {
         model: "toy".to_owned(),
         weight_hash: weight_hash.to_owned(),
         layers: layers.iter().cloned().collect(),
     }
     .to_bytes();
-    let id = gogi_proto::content_id(&bytes);
+    let id = nagaya_api::content_id(&bytes);
     // The puts of every test in this binary share the limit of puts at once, and a 429 busy says to try again.
     for _ in 0..200 {
         let (status, body) = send_raw(
             council,
             "PUT",
-            &format!("/council/v2/objects/{id}"),
+            &format!("/v1/nagaya/objects/{id}"),
             bytes.clone(),
             Some(MEDIA_TYPE),
         );
@@ -288,7 +282,7 @@ fn project_gives_the_ends_of_the_scores_of_each_layer() {
     seen.dedup();
     assert_eq!(seen.len(), ROWS);
     for entry in entries {
-        let past = entry["id"].as_u64().unwrap() as usize >= gogi_toy::VOCAB;
+        let past = entry["id"].as_u64().unwrap() as usize >= nagaya_toy::VOCAB;
         assert_eq!(
             entry["token"].is_null(),
             past,
@@ -344,17 +338,17 @@ fn project_refuses_what_breaks_its_rules() {
     assert_refused(send(c, with("vector", json!([1.0, 2.0, 1e39, 4.0]))), bad, "vector");
     assert_refused(send(c, with("vector", json!(7))), bad, "vector");
     assert_refused(send(c, with("vector", json!("blake3:zz"))), bad, "vector");
-    let unheld = gogi_proto::content_id(b"no such vector");
+    let unheld = nagaya_api::content_id(b"no such vector");
     assert_refused(send(c, with("vector", json!(unheld))), StatusCode::NOT_FOUND, "vector");
     let other = put(c, "fake:other", &[(0, vec![1.0, 0.0, 0.0, 0.0])]);
     assert_refused(send(c, with("vector", json!(other))), bad, "vector");
     let wide = put(c, "fake:0", &[(0, vec![1.0; 5])]);
     assert_refused(send(c, with("vector", json!(wide))), bad, "vector");
-    let text = gogi_proto::content_id(b"text");
+    let text = nagaya_api::content_id(b"text");
     let (status, _) = send_raw(
         c,
         "PUT",
-        &format!("/council/v2/objects/{text}"),
+        &format!("/v1/nagaya/objects/{text}"),
         b"text".to_vec(),
         Some("text/plain"),
     );
@@ -452,11 +446,11 @@ fn project_through_the_jlens_refuses_a_model_with_no_lens_a_lens_of_other_weight
 }
 
 /// Send a request to `compose` (`docs/lab.md`, "compose").
-fn compose(council: &Arc<Council>, body: Value) -> (StatusCode, Value) {
+fn compose(council: &Arc<Api>, body: Value) -> (StatusCode, Value) {
     let (status, bytes) = send_raw(
         council,
         "POST",
-        "/nagaya/v1/lab/compose",
+        "/v1/nagaya/lab/compose",
         body.to_string().into_bytes(),
         None,
     );
@@ -464,8 +458,8 @@ fn compose(council: &Arc<Council>, body: Value) -> (StatusCode, Value) {
 }
 
 /// The layers of the control vector object `id`.
-fn layers_of(council: &Arc<Council>, id: &str) -> BTreeMap<u32, Vec<f32>> {
-    let (status, bytes) = send_raw(council, "GET", &format!("/council/v2/objects/{id}"), Vec::new(), None);
+fn layers_of(council: &Arc<Api>, id: &str) -> BTreeMap<u32, Vec<f32>> {
+    let (status, bytes) = send_raw(council, "GET", &format!("/v1/nagaya/objects/{id}"), Vec::new(), None);
     assert!(status.is_success(), "{status}");
     let vector = ControlVector::parse(&bytes).unwrap();
     assert_eq!((vector.model.as_str(), vector.weight_hash.as_str()), ("toy", "fake:0"));
@@ -581,7 +575,7 @@ fn compose_refuses_a_part_that_breaks_its_rules() {
 }
 
 /// A council whose served model `toy` reads the model folder `folder`.
-fn council_on(folder: &Path) -> (Fixture, Arc<Council>) {
+fn council_on(folder: &Path) -> (Fixture, Arc<Api>) {
     let factory = TermFactory {
         control: Some(4),
         ..TermFactory::toy()
@@ -600,7 +594,7 @@ fn council_on(folder: &Path) -> (Fixture, Arc<Council>) {
         aliases: Vec::new(),
         device: Some("fake-0".to_owned()),
     };
-    let council = Council::new(vec![served], None)
+    let council = Api::new(vec![served], None)
         .unwrap()
         .with_lab(BTreeMap::from([(ENGINE.to_owned(), folder.to_path_buf())]));
     (fixture, Arc::new(council))
@@ -638,7 +632,7 @@ fn project_reads_the_head_of_inkling_2() {
     let (status, bytes) = send_raw(
         &council,
         "POST",
-        "/nagaya/v1/lab/compose",
+        "/v1/nagaya/lab/compose",
         compose.to_string().into_bytes(),
         None,
     );

@@ -1,4 +1,4 @@
-//! `POST /nagaya/v1/analysis/beats` (spec 11.19): the beat and downbeat times of an `audio/wav` object.
+//! `POST /v1/nagaya/analysis/beats` (spec 11.19): the beat and downbeat times of an `audio/wav` object.
 //!
 //! The family reads the WAV, computes the log-mel and splits it into chunks on a call thread. The engine runs each
 //! chunk as one quantum of kind `beats` on the CPU group. The family joins the chunks and picks the peaks.
@@ -11,24 +11,24 @@ use axum::body::Body;
 use axum::extract::{Extension, State};
 use axum::response::Response;
 use axum::routing::post;
-use gogi_proto::Invalid;
+use nagaya_api::Invalid;
 use nagaya_family_beatthis::{audio, chunks, mel, peaks, plan};
 use serde::{Deserialize, Serialize};
 
 use super::errors::{Failure, parse};
 use super::routes::{answer, bytes};
-use super::{Council, RequestId};
+use super::{Api, RequestId};
 use crate::beats::{BeatsError, DEFAULT_TIMEOUT, MAX_SECONDS};
-use crate::council::Schedule;
-use crate::council::error::ServiceError;
 use crate::embedding::Cancel;
+use crate::service::Schedule;
+use crate::service::error::ServiceError;
 
-type Shared = State<Arc<Council>>;
+type Shared = State<Arc<Api>>;
 type Id = Extension<RequestId>;
 
 /// The route of the beats services.
-pub fn routes() -> Router<Arc<Council>> {
-    Router::new().route("/nagaya/v1/analysis/beats", post(beats))
+pub fn routes() -> Router<Arc<Api>> {
+    Router::new().route("/v1/nagaya/analysis/beats", post(beats))
 }
 
 #[derive(Deserialize)]
@@ -36,7 +36,7 @@ pub fn routes() -> Router<Arc<Council>> {
 struct BeatsRequest {
     model: String,
     audio: String,
-    class: Option<gogi_proto::identity::Class>,
+    class: Option<nagaya_api::identity::Class>,
     priority: Option<i32>,
     timeout_ms: Option<u64>,
     #[serde(default)]
@@ -72,8 +72,8 @@ fn invalid(param: &str, message: impl Into<String>) -> ServiceError {
 }
 
 /// The bytes and the media type of a held object, or the 404 that names `audio`.
-fn object(council: &Council, id: &str) -> Result<(Vec<u8>, String), ServiceError> {
-    let store = council
+fn object(api: &Api, id: &str) -> Result<(Vec<u8>, String), ServiceError> {
+    let store = api
         .objects()
         .ok_or_else(|| ServiceError::NotFound("nothing ran: this node holds no objects; put the audio first".into()))?;
     let content = id
@@ -110,11 +110,11 @@ struct Made {
     downbeat: Vec<f32>,
 }
 
-async fn beats(State(council): Shared, Extension(id): Id, body: Body) -> Response {
+async fn beats(State(api): Shared, Extension(id): Id, body: Body) -> Response {
     let start = Instant::now();
     let checked = async {
         let request: BeatsRequest = parse(&bytes(body).await?, "beats")?;
-        let service = council.beats_service(&request.model).ok_or_else(|| {
+        let service = api.beats_service(&request.model).ok_or_else(|| {
             Failure::from(ServiceError::NotFound(format!(
                 "nothing ran: this node serves no beats model `{}`",
                 request.model
@@ -122,12 +122,12 @@ async fn beats(State(council): Shared, Extension(id): Id, body: Body) -> Respons
         })?;
         let state = service.engine_state();
         if state != nagaya_telemetry::EngineState::Ready {
-            return Err(council.failed(ServiceError::Unavailable {
+            return Err(api.failed(ServiceError::Unavailable {
                 engine: request.model.clone(),
                 state,
             }));
         }
-        let (wav, mime) = object(&council, &request.audio).map_err(Failure::from)?;
+        let (wav, mime) = object(&api, &request.audio).map_err(Failure::from)?;
         if mime != "audio/wav" {
             return Err(Failure::from(invalid(
                 "audio",
@@ -149,7 +149,7 @@ async fn beats(State(council): Shared, Extension(id): Id, body: Body) -> Respons
     // The token lives in this future. A client that goes away drops it, and the job ends at its next quantum.
     let cancel = Cancel::new();
     let cancelled = cancel.flag();
-    let result = council
+    let result = api
         .call(move || {
             let samples = audio::read_wav(&wav).map_err(|e| invalid("audio", e.to_string()))?;
             let most = MAX_SECONDS as usize * audio::SAMPLE_RATE as usize;
@@ -223,7 +223,7 @@ fn service_error(error: BeatsError) -> ServiceError {
             } else {
                 format!("nothing ran: {message}")
             };
-            ServiceError::Invalid(gogi_proto::Invalid::param("audio", text))
+            ServiceError::Invalid(nagaya_api::Invalid::param("audio", text))
         }
         BeatsError::Failed(message) => ServiceError::internal(message),
     }

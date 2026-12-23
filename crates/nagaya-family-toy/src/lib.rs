@@ -1,18 +1,18 @@
-//! The toy family library: nagaya's family interface on gogi's `gogi-toy` (spec 11.3b).
+//! The toy family library: nagaya's family interface on `nagaya-toy` (spec 11.3b).
 //!
-//! The tokens, the template, the boundaries, the rendering of an open message and the council read come from
-//! `gogi_toy`, so they equal the tokens of `gogi-fake`. The fake engine gives logits over `gogi_toy::VOCAB` tokens (engine-abi, "Logit outputs").
+//! The tokens, the template, the boundaries, the rendering of an open message and the decision read come from
+//! `nagaya_toy`, so they equal the tokens of `nagaya-api-fake`. The fake engine gives logits over `nagaya_toy::VOCAB` tokens (engine-abi, "Logit outputs").
 
 mod plan;
 mod reply;
 mod test_set;
 
-use gogi_proto::context::{Context, Tool};
-use gogi_toy as toy;
-use nagaya_council::family::{
+use nagaya_api::context::{Context, Tool};
+use nagaya_model::family::{
     Boundary, ControlHit, DecisionInput, Family, FamilyError, RawRead, ReadPlan, Rendering, ReplyParser, ReplyStart,
 };
-use nagaya_council::template_id::{hash16, template_id};
+use nagaya_model::template_id::{hash16, template_id};
+use nagaya_toy as toy;
 
 /// The name of the family in the template id.
 const FAMILY: &str = "toy";
@@ -71,8 +71,8 @@ impl ToyFamily {
     }
 
     fn compute_template_id(&self) -> String {
-        let council = nagaya_council::template_id::council_hash(&test_set::renders(self));
-        template_id(&council, FAMILY, &hash16(chat_template_text().as_bytes()))
+        let render = nagaya_model::template_id::render_hash(&test_set::renders(self));
+        template_id(&render, FAMILY, &hash16(chat_template_text().as_bytes()))
     }
 
     #[cfg_attr(not(test), allow(unused_variables))]
@@ -93,8 +93,8 @@ impl Default for ToyFamily {
 /// The fake engine's logits look random, so a greedy reply holds bytes of 0x80 and up and markers. The template does
 /// not render those back as the same tokens: a byte of 0x80 and up becomes U+FFFD, and a marker in a part adds no
 /// text. The bias keeps the ASCII bytes and `<end>` at their values, and moves each other token down by 40. Thus a
-/// reply is ASCII text that the template renders back, and a generation can hold its head (gogi "Generations").
-/// `<end>` gets 1 more, so that a greedy reply ends after about ten tokens. gogi-fake picks from the same set.
+/// reply is ASCII text that the template renders back, and a generation can hold its head (docs/spec.md "Generations").
+/// `<end>` gets 1 more, so that a greedy reply ends after about ten tokens. `nagaya-api-fake` picks from the same set.
 pub fn speaking_bias() -> Vec<f32> {
     (0..toy::VOCAB as u32)
         .map(|token| match token {
@@ -107,7 +107,7 @@ pub fn speaking_bias() -> Vec<f32> {
 
 /// The text of the toy chat template: its name and its marker table. A change to a marker changes the digest.
 fn chat_template_text() -> String {
-    let mut text = String::from("gogi-toy chat template\n");
+    let mut text = String::from("nagaya-toy chat template\n");
     for (marker, id) in toy::MARKERS {
         text.push_str(&format!("{marker}={id}\n"));
     }
@@ -132,7 +132,7 @@ pub(crate) fn hits(place: &str, text: &str) -> Vec<ControlHit> {
 impl Family for ToyFamily {
     fn render(&self, context: &Context, generation_prompt: bool) -> Result<Rendering, FamilyError> {
         context.check()?;
-        // An open message renders without its end (gogi-toy). Each open field must tokenize on its own. A toy token
+        // An open message renders without its end (`nagaya-toy`). Each open field must tokenize on its own. A toy token
         // is a byte, so the check never refuses, but it is the check that every family makes.
         toy::check_open(&context.tools, context.thinking, &context.messages)?;
         let r = toy::render(&context.tools, context.thinking, &context.messages, generation_prompt);
@@ -144,7 +144,7 @@ impl Family for ToyFamily {
             .enumerate()
             .flat_map(|(i, m)| {
                 let place = format!("message:{i}");
-                let content = hits(&place, &nagaya_council::family::content_text(m).unwrap_or_default());
+                let content = hits(&place, &nagaya_model::family::content_text(m).unwrap_or_default());
                 let reasoning = hits(&place, m.reasoning.as_deref().unwrap_or(""));
                 content.into_iter().chain(reasoning).collect::<Vec<_>>()
             })

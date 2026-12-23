@@ -7,11 +7,11 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use nagaya::admission::{Factory, GroupDevice, OpenError, PlanError, Registry};
-use nagaya::http::{Council, router};
+use nagaya::http::{Api, router};
 use nagaya::inventory::{Device, Inventory};
 use nagaya::process::{Event, Process, Start};
 use nagaya::profile::{BudgetSpec, EnginePlacement, PlacementProfile, Residency, StoreSpec, TierSpec};
-use nagaya::serving::{Described, FamilyRegistry, OpenedFamily, council_with, describe_on_demand};
+use nagaya::serving::{Described, FamilyRegistry, OpenedFamily, api_with, describe_on_demand};
 use nagaya_abi::fake::FakeAlways;
 use nagaya_abi::{
     Capability, Coverage, Engine, Identity, Limits, Parts, PassError, PassOut, Seal, Segment, SlotLimit, Slots, Tap,
@@ -29,7 +29,7 @@ fn fake() -> FakeAlways {
         tokens: 4096,
     }];
     FakeAlways::with_slots(slots)
-        .with_vocab(gogi_toy::VOCAB)
+        .with_vocab(nagaya_toy::VOCAB)
         .with_family("toy")
 }
 
@@ -200,7 +200,7 @@ fn start(directory: &std::path::Path, profile: PlacementProfile) -> Process {
     process
 }
 
-fn send(council: &Arc<Council>, path: &str, body: Value) -> (StatusCode, Value) {
+fn send(council: &Arc<Api>, path: &str, body: Value) -> (StatusCode, Value) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -245,7 +245,7 @@ fn a_described_engine_is_a_served_model_that_answers_after_a_load() {
         })
     });
     let council = Arc::new(
-        council_with(
+        api_with(
             &families,
             &profile,
             &[],
@@ -263,13 +263,13 @@ fn a_described_engine_is_a_served_model_that_answers_after_a_load() {
         "context": {"thinking": true, "messages": [{"role": "user", "content": "hi"}]},
         "max_tokens": 1,
     });
-    let (status, body) = send(&council, "/council/v2/generations", generation.clone());
+    let (status, body) = send(&council, "/v1/nagaya/generations", generation.clone());
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["error"]["type"], json!("model_unavailable"), "{body}");
 
-    let (status, body) = send(&council, "/nagaya/v1/engines/chat/load", json!({}));
+    let (status, body) = send(&council, "/v1/nagaya/engines/chat/load", json!({}));
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(swapped(&process), vec!["chat".to_owned()]);
-    let (status, body) = send(&council, "/council/v2/generations", generation);
+    let (status, body) = send(&council, "/v1/nagaya/generations", generation);
     assert_eq!(status, StatusCode::OK, "{body}");
 }

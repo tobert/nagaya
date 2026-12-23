@@ -215,7 +215,7 @@ impl ImageService {
     pub fn generate(
         &self,
         image: ImageJob,
-        schedule: crate::council::Schedule,
+        schedule: crate::service::Schedule,
     ) -> Result<Receiver<Result<Made, ImageError>>, ImageError> {
         let deadline = Instant::now() + self.config.timeout;
         let slot: SlotId = self.pool.take(deadline).ok_or_else(|| {

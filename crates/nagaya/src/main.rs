@@ -317,9 +317,9 @@ fn serve(
         .cloned()
         .collect();
     published(node.engines_state(&waiting, EngineState::Unloaded));
-    // The council routes attach before READY (spec 10.1, 11.7). A failure here refuses the start (spec 10.4).
+    // The API routes attach before READY (spec 10.1, 11.7). A failure here refuses the start (spec 10.4).
     let ports = ready.process.ports();
-    let council = match serving::council_with(
+    let api = match serving::api_with(
         &serving::FamilyRegistry::compiled_in(),
         &served_profile,
         &ready.opened,
@@ -329,8 +329,8 @@ fn serve(
         &nagaya::qwen3tts::peers(&served_profile),
         call_cpus,
     )
-    .and_then(|council| {
-        Ok(council
+    .and_then(|api| {
+        Ok(api
             .with_speech(nagaya::qwen3tts::speech_services(
                 &served_profile,
                 &ports,
@@ -347,7 +347,7 @@ fn serve(
             .with_profile(profile_calls.clone())
             .with_cluster(Arc::clone(&cluster)))
     }) {
-        Ok(council) => Arc::new(council),
+        Ok(api) => Arc::new(api),
         Err(error) => {
             tracing::error!("{error}");
             server.stop(HTTP_STOP);
@@ -357,7 +357,7 @@ fn serve(
         }
     };
     // The served models of this node. A peer that serves one of their names clashes with it (spec 2.3).
-    let local_models: Vec<_> = council.served_by_engine().into_values().flatten().collect();
+    let local_models: Vec<_> = api.served_by_engine().into_values().flatten().collect();
     // A name that a live peer serves refuses the start, before peers see it (spec 2.3, 10.4).
     if let Some(refusal) = clash_at_start(node, node_name, &local_models) {
         tracing::error!("{refusal}");
@@ -368,9 +368,9 @@ fn serve(
     }
     // Peers read the served models and the server from gossip (spec 2.3, "What a node publishes for the cluster"). A
     // value past the bound refuses the start.
-    let local = council.local_identity();
+    let local = api.local_identity();
     if let Err(error) = node
-        .engines_served(&council.served_by_engine())
+        .engines_served(&api.served_by_engine())
         .and_then(|()| node.publish_server(&local.limits, &local.capabilities))
     {
         tracing::error!("{error}");
@@ -379,14 +379,14 @@ fn serve(
         std::mem::forget(ready.process);
         return ExitCode::RefusedStart;
     }
-    server.attach(Arc::clone(&council));
+    server.attach(Arc::clone(&api));
     lifecycle::notify_ready(notifier.as_ref(), &ready.opened);
     tracing::info!("ready with {} engines", ready.opened.len());
     let code = {
         // A desired profile from a peer arrives through gossip (spec 2.4 note, 3.3).
         let process = &ready.process;
         let opened = &mut ready.opened;
-        let council = &council;
+        let api = &api;
         let mut feed = nagaya::state_feed::StateFeed::new();
         let mut published_profile = swap.active().clone();
         // The swaps in place that the wait heard of. The tick keeps their identities, because it holds the node.
@@ -406,10 +406,10 @@ fn serve(
                 return Some(ExitCode::Crash);
             }
             node.check_name();
-            let current_local: Vec<_> = council.served_by_engine().into_values().flatten().collect();
+            let current_local: Vec<_> = api.served_by_engine().into_values().flatten().collect();
             node.observe_cluster(&cluster, &current_local);
             // An internal error of a route, or of a profile change, stops the process (spec 8.5, 11.5).
-            if council.failure().is_some() || process.ports().failure().is_some() {
+            if api.failure().is_some() || process.ports().failure().is_some() {
                 return Some(ExitCode::Crash);
             }
             match changer.tick(&mut swap, process) {
@@ -462,7 +462,7 @@ fn serve(
     let opened: Vec<String> = ready.opened.iter().map(|engine| engine.name.clone()).collect();
     published(node.engines_state(&opened, EngineState::Draining));
     // Spec 10.3 step 1: accept no new job. A request now gets a 503, and a job that the stop cancels ends its request.
-    council.drain();
+    api.drain();
     let report = lifecycle::stop(&mut ready, notifier.as_ref(), budget, &SIGNALS);
     server.stop(HTTP_STOP);
     let (parked, unparked) = report.split_parked(&opened);
@@ -474,7 +474,7 @@ fn serve(
     tracing::info!("{}", report.log_line());
     // A planned restart stops as in 10.3, then exits 4 (spec 3.3). A failed stop is still a crash. A route can fail
     // after the last wait tick, so the stop path checks the council again (spec 8.5, 11.7).
-    let code = after_stop(code, report.exit_code(), council.failure().is_some());
+    let code = after_stop(code, report.exit_code(), api.failure().is_some());
     // Spec 10.3: exit after the park budget. Do not join a group that is still parking.
     std::mem::forget(ready.process);
     code
@@ -482,7 +482,7 @@ fn serve(
 
 /// The refusal of a start whose served models have a name that a live peer serves, or `None` (spec 2.3, "The check of
 /// a name"). The node does not wait for its seeds, so it checks the peers that gossip shows now.
-fn clash_at_start(node: &Node, node_name: &str, local: &[gogi_proto::identity::ServedModel]) -> Option<String> {
+fn clash_at_start(node: &Node, node_name: &str, local: &[nagaya_api::identity::ServedModel]) -> Option<String> {
     let peers = nagaya::cluster::ClusterState::observe(&Default::default(), &node.gossip().view(), node_name, &[]);
     local.iter().find_map(|model| {
         if let Some(peer) = peers.raw_served_by_peer(&model.model) {

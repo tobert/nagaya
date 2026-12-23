@@ -11,7 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gogi_conformance::{Opts, Report, Restart, Status, run};
+use nagaya_api_conformance::{Opts, Report, Restart, Status, run};
 use support::Lines;
 
 /// The engine has a control table of 4 entries, so the suite runs its control checks (spec 11.12). The table is a
@@ -274,7 +274,7 @@ fn failures(report: &Report) -> Vec<String> {
 }
 
 #[test]
-fn gogi_conformance_passes_against_the_process_with_the_fake_engine() {
+fn nagaya_api_conformance_passes_against_the_process_with_the_fake_engine() {
     let nagaya = Rc::new(RefCell::new(Nagaya::start()));
     let url = nagaya.borrow().url();
     // The restart check stops the process with SIGTERM and starts it again on the same store and port (spec 6.11).
@@ -428,7 +428,7 @@ fn an_http_bind_that_fails_refuses_the_start() {
 /// The suite against each of two text served models of one process. Both share the specs, the pins and the snapshots
 /// of the server, and each restart check stops the whole process.
 #[test]
-fn gogi_conformance_passes_on_each_of_two_text_models_of_one_process() {
+fn nagaya_api_conformance_passes_on_each_of_two_text_models_of_one_process() {
     let nagaya = Rc::new(RefCell::new(Nagaya::start_with(TWO_MODELS)));
     let url = nagaya.borrow().url();
     for model in ["toy-a", "toy-b"] {

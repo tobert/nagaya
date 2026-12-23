@@ -1,4 +1,4 @@
-//! The load routes (spec 3.3b): `POST /nagaya/v1/engines/{name}/load` and `/unload` start a swap on the group
+//! The load routes (spec 3.3b): `POST /v1/nagaya/engines/{name}/load` and `/unload` start a swap on the group
 //! thread of the engine. A request never starts a load (spec 3.3).
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use nagaya::http::{Council, router};
+use nagaya::http::{Api, router};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -214,23 +214,23 @@ fn swapped(process: &Process) -> (Vec<String>, Vec<String>) {
     panic!("no swap came in 5 s");
 }
 
-fn council(process: &Process) -> Arc<Council> {
-    Arc::new(Council::new(Vec::new(), None).unwrap().with_loads(process.ports()))
+fn council(process: &Process) -> Arc<Api> {
+    Arc::new(Api::new(Vec::new(), None).unwrap().with_loads(process.ports()))
 }
 
-fn post(council: &Arc<Council>, path: &str) -> (StatusCode, Value) {
+fn post(council: &Arc<Api>, path: &str) -> (StatusCode, Value) {
     send(council, "POST", path)
 }
 
-fn send(council: &Arc<Council>, method: &str, path: &str) -> (StatusCode, Value) {
+fn send(council: &Arc<Api>, method: &str, path: &str) -> (StatusCode, Value) {
     send_body(council, method, path, Body::empty())
 }
 
-fn post_json(council: &Arc<Council>, path: &str, body: &Value) -> (StatusCode, Value) {
+fn post_json(council: &Arc<Api>, path: &str, body: &Value) -> (StatusCode, Value) {
     send_body(council, "POST", path, Body::from(body.to_string()))
 }
 
-fn send_body(council: &Arc<Council>, method: &str, path: &str, body: Body) -> (StatusCode, Value) {
+fn send_body(council: &Arc<Api>, method: &str, path: &str, body: Body) -> (StatusCode, Value) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -249,7 +249,7 @@ fn a_load_with_an_unload_list_is_a_202_that_names_the_engines_of_the_swap() {
     let directory = tempfile::tempdir().unwrap();
     let (process, log) = start(directory.path());
     let council = council(&process);
-    let (status, body) = post_json(&council, "/nagaya/v1/engines/voice/load", &json!({"unload": ["chat"]}));
+    let (status, body) = post_json(&council, "/v1/nagaya/engines/voice/load", &json!({"unload": ["chat"]}));
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body, json!({"engine": "voice", "unload": ["chat"], "load": ["voice"]}));
     assert_eq!(swapped(&process), (vec!["chat".to_owned()], vec!["voice".to_owned()]));
@@ -261,7 +261,7 @@ fn a_load_of_a_ready_engine_is_a_200_with_its_status() {
     let directory = tempfile::tempdir().unwrap();
     let (process, _log) = start(directory.path());
     let council = council(&process);
-    let (status, body) = post(&council, "/nagaya/v1/engines/chat/load");
+    let (status, body) = post(&council, "/v1/nagaya/engines/chat/load");
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body, json!({"engine": "chat", "status": "ready"}));
 }
@@ -273,7 +273,7 @@ fn a_load_that_does_not_fit_is_a_409_that_names_the_engine_in_the_way() {
     let directory = tempfile::tempdir().unwrap();
     let (process, log) = start(directory.path());
     let council = council(&process);
-    let (status, body) = post(&council, "/nagaya/v1/engines/voice/load");
+    let (status, body) = post(&council, "/v1/nagaya/engines/voice/load");
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"]["type"], json!("invalid_request"), "{body}");
     assert_eq!(body["error"]["param"], json!("name"), "{body}");
@@ -293,7 +293,7 @@ fn a_load_that_the_open_check_refuses_is_a_409_and_the_process_lives() {
     let council = council(&process);
     // An empty list frees nothing and leaves `chat` in the way. The ledger would refuse this load too, but the check
     // of the engine comes first, so the message is the shortfall of the engine.
-    let (status, body) = post(&council, "/nagaya/v1/engines/voice/load");
+    let (status, body) = post(&council, "/v1/nagaya/engines/voice/load");
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"]["type"], json!("invalid_request"), "{body}");
     assert_eq!(body["error"]["param"], json!("name"), "{body}");
@@ -302,7 +302,7 @@ fn a_load_that_the_open_check_refuses_is_a_409_and_the_process_lives() {
     assert!(message.contains("frees only 0 bytes"), "{body}");
     assert!(message.contains("`chat`") && message.contains("`unload`"), "{body}");
     // A list that names `chat` frees its 600 bytes, and the check still refuses.
-    let (status, body) = post_json(&council, "/nagaya/v1/engines/voice/load", &json!({"unload": ["chat"]}));
+    let (status, body) = post_json(&council, "/v1/nagaya/engines/voice/load", &json!({"unload": ["chat"]}));
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     let message = body["error"]["message"].as_str().unwrap();
     assert!(message.contains("frees only 600 bytes"), "{body}");
@@ -311,11 +311,11 @@ fn a_load_that_the_open_check_refuses_is_a_409_and_the_process_lives() {
     assert_eq!(ports.engine_state("voice").unwrap().as_str(), "unloaded");
     assert_eq!(ports.engine_state("chat").unwrap().as_str(), "ready");
     // The process lives: the group answers the next request.
-    let (status, body) = post(&council, "/nagaya/v1/engines/chat/load");
+    let (status, body) = post(&council, "/v1/nagaya/engines/chat/load");
     assert_eq!(status, StatusCode::OK, "{body}");
     // The same load goes on when the check passes.
     refuse.store(false, Ordering::SeqCst);
-    let (status, body) = post_json(&council, "/nagaya/v1/engines/voice/load", &json!({"unload": ["chat"]}));
+    let (status, body) = post_json(&council, "/v1/nagaya/engines/voice/load", &json!({"unload": ["chat"]}));
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(swapped(&process), (vec!["chat".to_owned()], vec!["voice".to_owned()]));
     assert_eq!(log_of(&log), ["open:chat", "close:chat", "open:voice"]);
@@ -328,7 +328,7 @@ fn a_load_that_the_open_check_passes_is_a_202() {
     let refuse = Arc::new(AtomicBool::new(false));
     let (process, log) = start_checked(directory.path(), &refuse);
     let council = council(&process);
-    let (status, body) = post_json(&council, "/nagaya/v1/engines/voice/load", &json!({"unload": ["chat"]}));
+    let (status, body) = post_json(&council, "/v1/nagaya/engines/voice/load", &json!({"unload": ["chat"]}));
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(swapped(&process), (vec!["chat".to_owned()], vec!["voice".to_owned()]));
     assert_eq!(log_of(&log), ["open:chat", "close:chat", "open:voice"]);
@@ -345,7 +345,7 @@ fn a_load_with_a_bad_unload_list_is_a_400_that_names_unload() {
         json!({"drop": ["chat"]}),
         json!({"unload": ["voice"]}),
     ] {
-        let (status, answer) = post_json(&council, "/nagaya/v1/engines/voice/load", &body);
+        let (status, answer) = post_json(&council, "/v1/nagaya/engines/voice/load", &body);
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body} gave {answer}");
         assert_eq!(answer["error"]["param"], json!("unload"), "{answer}");
     }
@@ -361,13 +361,13 @@ fn a_repeated_name_in_unload_is_a_400_and_the_process_lives() {
     let council = council(&process);
     let (status, answer) = post_json(
         &council,
-        "/nagaya/v1/engines/voice/load",
+        "/v1/nagaya/engines/voice/load",
         &json!({"unload": ["chat", "chat"]}),
     );
     assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
     assert_eq!(answer["error"]["param"], json!("unload"), "{answer}");
     assert_eq!(log_of(&log), ["open:chat"]);
-    let (status, body) = post_json(&council, "/nagaya/v1/engines/voice/load", &json!({"unload": ["chat"]}));
+    let (status, body) = post_json(&council, "/v1/nagaya/engines/voice/load", &json!({"unload": ["chat"]}));
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(swapped(&process), (vec!["chat".to_owned()], vec!["voice".to_owned()]));
 }
@@ -379,11 +379,11 @@ fn a_load_of_a_loaded_engine_checks_its_unload_list() {
     let (process, log) = start(directory.path());
     let council = council(&process);
     for body in [json!({"unload": ["chat"]}), json!({"unload": ["voice", "voice"]})] {
-        let (status, answer) = post_json(&council, "/nagaya/v1/engines/chat/load", &body);
+        let (status, answer) = post_json(&council, "/v1/nagaya/engines/chat/load", &body);
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body} gave {answer}");
         assert_eq!(answer["error"]["param"], json!("unload"), "{answer}");
     }
-    let (status, body) = post_json(&council, "/nagaya/v1/engines/chat/load", &json!({}));
+    let (status, body) = post_json(&council, "/v1/nagaya/engines/chat/load", &json!({}));
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(log_of(&log), ["open:chat"]);
 }
@@ -393,9 +393,9 @@ fn an_unload_is_a_202_and_no_engine_loads() {
     let directory = tempfile::tempdir().unwrap();
     let (process, _log) = start(directory.path());
     let council = council(&process);
-    post_json(&council, "/nagaya/v1/engines/voice/load", &json!({"unload": ["chat"]}));
+    post_json(&council, "/v1/nagaya/engines/voice/load", &json!({"unload": ["chat"]}));
     swapped(&process);
-    let (status, body) = post(&council, "/nagaya/v1/engines/voice/unload");
+    let (status, body) = post(&council, "/v1/nagaya/engines/voice/unload");
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body, json!({"engine": "voice", "unload": ["voice"], "load": []}));
     assert_eq!(swapped(&process), (vec!["voice".to_owned()], Vec::new()));
@@ -406,7 +406,7 @@ fn an_unload_of_an_unloaded_engine_is_a_200() {
     let directory = tempfile::tempdir().unwrap();
     let (process, _log) = start(directory.path());
     let council = council(&process);
-    let (status, body) = post(&council, "/nagaya/v1/engines/voice/unload");
+    let (status, body) = post(&council, "/v1/nagaya/engines/voice/unload");
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body, json!({"engine": "voice", "status": "unloaded"}));
 }
@@ -416,7 +416,7 @@ fn an_unknown_engine_is_a_404_that_names_name() {
     let directory = tempfile::tempdir().unwrap();
     let (process, _log) = start(directory.path());
     let council = council(&process);
-    for path in ["/nagaya/v1/engines/nobody/load", "/nagaya/v1/engines/nobody/unload"] {
+    for path in ["/v1/nagaya/engines/nobody/load", "/v1/nagaya/engines/nobody/unload"] {
         let (status, body) = post(&council, path);
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
         assert_eq!(body["error"]["type"], json!("not_found"), "{body}");
@@ -430,13 +430,13 @@ fn an_unload_of_a_pinned_engine_is_a_409_that_names_name() {
     let directory = tempfile::tempdir().unwrap();
     let (process, log) = start_pinned(directory.path(), true);
     let council = council(&process);
-    let (status, body) = post(&council, "/nagaya/v1/engines/chat/unload");
+    let (status, body) = post(&council, "/v1/nagaya/engines/chat/unload");
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"]["type"], json!("invalid_request"), "{body}");
     assert_eq!(body["error"]["param"], json!("name"), "{body}");
     assert!(body["error"]["message"].as_str().unwrap().contains("pinned"), "{body}");
     // A load that needs the memory of the pin is a 409 that names the pin, and an `unload` of it is refused too.
-    let (status, body) = post(&council, "/nagaya/v1/engines/voice/load");
+    let (status, body) = post(&council, "/v1/nagaya/engines/voice/load");
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert!(
         body["error"]["message"]
@@ -445,7 +445,7 @@ fn an_unload_of_a_pinned_engine_is_a_409_that_names_name() {
             .contains("pinned engines `chat`"),
         "{body}"
     );
-    let (status, body) = post_json(&council, "/nagaya/v1/engines/voice/load", &json!({"unload": ["chat"]}));
+    let (status, body) = post_json(&council, "/v1/nagaya/engines/voice/load", &json!({"unload": ["chat"]}));
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(log_of(&log), ["open:chat"]);
 }
@@ -456,7 +456,7 @@ fn an_unload_of_a_resident_engine_that_is_not_pinned_is_a_202() {
     let directory = tempfile::tempdir().unwrap();
     let (process, _log) = start(directory.path());
     let council = council(&process);
-    let (status, body) = post(&council, "/nagaya/v1/engines/chat/unload");
+    let (status, body) = post(&council, "/v1/nagaya/engines/chat/unload");
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body, json!({"engine": "chat", "unload": ["chat"], "load": []}));
     assert_eq!(swapped(&process), (vec!["chat".to_owned()], Vec::new()));
@@ -464,8 +464,8 @@ fn an_unload_of_a_resident_engine_that_is_not_pinned_is_a_202() {
 
 #[test]
 fn a_council_with_no_process_has_no_load_routes() {
-    let council = Arc::new(Council::new(Vec::new(), None).unwrap());
-    let (status, body) = post(&council, "/nagaya/v1/engines/chat/load");
+    let council = Arc::new(Api::new(Vec::new(), None).unwrap());
+    let (status, body) = post(&council, "/v1/nagaya/engines/chat/load");
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["error"]["param"], Value::Null, "{body}");
 }
@@ -475,12 +475,12 @@ fn a_get_of_a_load_route_is_a_404() {
     let directory = tempfile::tempdir().unwrap();
     let (process, _log) = start(directory.path());
     let council = council(&process);
-    let (status, _) = send(&council, "GET", "/nagaya/v1/engines/voice/load");
+    let (status, _) = send(&council, "GET", "/v1/nagaya/engines/voice/load");
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 /// A council with the load ports of `process`, and with a main loop that answers the active profile.
-fn council_with_profile(process: &Process, profile: PlacementProfile) -> Arc<Council> {
+fn council_with_profile(process: &Process, profile: PlacementProfile) -> Arc<Api> {
     let (calls, asked) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         while let Ok(call) = asked.recv() {
@@ -489,7 +489,7 @@ fn council_with_profile(process: &Process, profile: PlacementProfile) -> Arc<Cou
             }
         }
     });
-    let council = Council::new(Vec::new(), None).unwrap();
+    let council = Api::new(Vec::new(), None).unwrap();
     Arc::new(council.with_loads(process.ports()).with_profile(calls))
 }
 
@@ -502,32 +502,32 @@ fn a_release_is_a_202_then_a_load_is_a_409_and_a_reclaim_is_a_202() {
     let directory = tempfile::tempdir().unwrap();
     let (process, _log) = start(directory.path());
     let council = council_with_profile(&process, profile(false));
-    let (status, body) = post(&council, "/nagaya/v1/devices/0/release");
+    let (status, body) = post(&council, "/v1/nagaya/devices/0/release");
     assert_eq!(
         (status, &body),
         (StatusCode::ACCEPTED, &json!({"device": 0, "unload": ["chat"]}))
     );
     swapped(&process);
-    let (status, body) = post(&council, "/nagaya/v1/engines/voice/load");
+    let (status, body) = post(&council, "/v1/nagaya/engines/voice/load");
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"]["param"], "name");
     let message = body["error"]["message"].as_str().unwrap();
     assert!(
-        message.contains("device 0") && message.contains("/nagaya/v1/devices/0/reclaim"),
+        message.contains("device 0") && message.contains("/v1/nagaya/devices/0/reclaim"),
         "{message}"
     );
-    let (status, body) = post(&council, "/nagaya/v1/devices/0/release");
+    let (status, body) = post(&council, "/v1/nagaya/devices/0/release");
     assert_eq!(
         (status, &body),
         (StatusCode::OK, &json!({"device": 0, "status": "released"}))
     );
-    let (status, body) = post(&council, "/nagaya/v1/devices/0/reclaim");
+    let (status, body) = post(&council, "/v1/nagaya/devices/0/reclaim");
     assert_eq!(
         (status, &body),
         (StatusCode::ACCEPTED, &json!({"device": 0, "load": ["chat"]}))
     );
     swapped(&process);
-    let (status, body) = post(&council, "/nagaya/v1/devices/0/reclaim");
+    let (status, body) = post(&council, "/v1/nagaya/devices/0/reclaim");
     assert_eq!(
         (status, &body),
         (StatusCode::OK, &json!({"device": 0, "status": "in use"}))
@@ -541,7 +541,7 @@ fn a_release_of_a_pinned_device_is_a_409_and_an_unknown_device_is_a_404() {
     let directory = tempfile::tempdir().unwrap();
     let (process, log) = start_pinned(directory.path(), true);
     let council = council_with_profile(&process, profile(true));
-    let (status, body) = post(&council, "/nagaya/v1/devices/0/release");
+    let (status, body) = post(&council, "/v1/nagaya/devices/0/release");
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"]["param"], "name");
     assert!(
@@ -550,9 +550,9 @@ fn a_release_of_a_pinned_device_is_a_409_and_an_unknown_device_is_a_404() {
     );
     assert_eq!(log_of(&log), ["open:chat"]);
     for path in [
-        "/nagaya/v1/devices/7/release",
-        "/nagaya/v1/devices/7/reclaim",
-        "/nagaya/v1/devices/x/release",
+        "/v1/nagaya/devices/7/release",
+        "/v1/nagaya/devices/7/reclaim",
+        "/v1/nagaya/devices/x/release",
     ] {
         let (status, body) = post(&council, path);
         assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");

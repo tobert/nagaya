@@ -1,4 +1,4 @@
-//! The cluster route (spec 11.4a, "The cluster route"): `GET /nagaya/v1/cluster` gives the gossip view.
+//! The cluster route (spec 11.4a, "The cluster route"): `GET /v1/nagaya/cluster` gives the gossip view.
 
 mod peer_support;
 
@@ -67,7 +67,7 @@ fn the_route_gives_each_live_node_its_engines_conflicts_and_refusal() {
     };
     a.cluster
         .set(ClusterState::observe(&ClusterState::default(), &view, "host-a", &[]));
-    let reply = a.send("GET", "/nagaya/v1/cluster", &[], &[]);
+    let reply = a.send("GET", "/v1/nagaya/cluster", &[], &[]);
     assert_eq!(reply.status, 200, "{}", reply.text());
     let body = reply.json();
     assert_eq!(body["node"], "host-a");
@@ -104,7 +104,7 @@ fn the_route_gives_each_live_node_its_engines_conflicts_and_refusal() {
 #[test]
 fn the_route_never_forwards_and_takes_no_query() {
     let a = Node::start("host-a", Has::Objects);
-    let reply = a.send("GET", "/nagaya/v1/cluster?host=host-b", &[], &[]);
+    let reply = a.send("GET", "/v1/nagaya/cluster?host=host-b", &[], &[]);
     assert_eq!(reply.status, 400, "{}", reply.text());
     assert_eq!(reply.json()["error"]["param"], "host");
 }

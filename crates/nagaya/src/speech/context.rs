@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nagaya_abi::{Engine, Kind, PassErrorKind, SlotId, SpeechPosition, SpeechSampler, State};
-use nagaya_council::build::root_recipe;
+use nagaya_model::build::root_recipe;
 use nagaya_sched::JobState;
 use nagaya_store::{
     ContentId, EngineFacts, EntryState, Put, Reason, RecipeId, Restored, Store, StoreError, Tier, Tolerance,
@@ -17,13 +17,13 @@ use nagaya_store::{
 use nagaya_telemetry::EngineState;
 
 use super::{Frame, SlotPool, SpeechError};
-use crate::council::build::COUNCIL_OWNER;
-use crate::council::error::ServiceError;
-use crate::council::staging::{Staging, state_bytes};
-use crate::council::{Clock, Schedule};
 use crate::jobs::{JobBody, Ran};
 use crate::park::{identity_digest, park_snapshot};
 use crate::process::Ports;
+use crate::service::build::SERVICE_OWNER;
+use crate::service::error::ServiceError;
+use crate::service::staging::{Staging, state_bytes};
+use crate::service::{Clock, Schedule};
 
 /// The geometry key of the root recipe of a speech context. It keeps the position words of speech apart from tokens.
 const GEOMETRY: &[u8] = b"speech positions";
@@ -287,7 +287,7 @@ impl ContextJob {
             chains_from: None,
             engine: EngineFacts::of(&self.engine_name, &limits),
             identity: self.digest,
-            owner: COUNCIL_OWNER,
+            owner: SERVICE_OWNER,
             tier: Tier::Host,
             reason,
             sealed_recipe: None,

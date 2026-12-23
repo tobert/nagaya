@@ -23,12 +23,12 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use nagaya::admission::Registry;
 use nagaya::cpu_sets::for_machine_with_devices_ignoring;
-use nagaya::http::{Council, router};
+use nagaya::http::{Api, router};
 use nagaya::inventory::Probe;
 use nagaya::lifecycle::{self, Options, Ready};
 use nagaya::probe::FileProbe;
 use nagaya::profile::PlacementProfile;
-use nagaya::serving::{FamilyRegistry, council};
+use nagaya::serving::{FamilyRegistry, api};
 use nagaya::signal::SignalFlag;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -71,7 +71,7 @@ fn profile(dir: &Path) -> PlacementProfile {
 /// A nagaya with the model on card 0, and a new store.
 struct Nagaya {
     ready: Ready,
-    council: Arc<Council>,
+    council: Arc<Api>,
     _store: tempfile::TempDir,
 }
 
@@ -97,7 +97,7 @@ impl Nagaya {
         println!("opened in {} ms", start.elapsed().as_millis());
         let ports = ready.process.ports();
         let council = Arc::new(
-            council(
+            api(
                 &FamilyRegistry::compiled_in(),
                 &profile,
                 &ready.opened,
@@ -147,7 +147,7 @@ impl Nagaya {
     fn generate(&self, context: &Value, sample: &Value) -> Value {
         let started = Instant::now();
         let body = json!({"model": MODEL, "context": context, "max_tokens": 96, "sample": sample});
-        let done = self.send("POST", "/council/v2/generations", Some(body));
+        let done = self.send("POST", "/v1/nagaya/generations", Some(body));
         println!(
             "generation in {} ms: finish {}, usage {}, head {}",
             started.elapsed().as_millis(),
@@ -163,7 +163,7 @@ impl Nagaya {
     fn read(&self, context: &Value) -> (BTreeMap<String, f64>, Value) {
         let body = json!({"model": MODEL, "contexts": [context], "suffixes": ["\nVerdict: "],
                           "letters": ["A", "B", "C", "D"], "top": 64});
-        let response = self.send("POST", "/council/v2/reads", Some(body));
+        let response = self.send("POST", "/v1/nagaya/reads", Some(body));
         let read = &response["reads"][0];
         let mut logprobs = BTreeMap::new();
         for top in read["top"].as_array().expect("a read lists its top tokens") {
@@ -239,7 +239,7 @@ fn a_turn_by_parent_starts_from_the_decoded_head_on_card_0() {
     // Gate 3: the next-token log probabilities from the decoded head, and from a build of the text on a new nagaya.
     let (from_head, head_usage) = nagaya.read(&turn);
     assert!(count(&head_usage["kept"]) >= head_tokens, "{head_usage}");
-    let record = nagaya.send("GET", &format!("/council/v2/contexts/{parent}"), None);
+    let record = nagaya.send("GET", &format!("/v1/nagaya/contexts/{parent}"), None);
     let mut whole = record["context"].clone();
     whole["messages"]
         .as_array_mut()

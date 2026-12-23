@@ -51,7 +51,7 @@ fn a_forward_has_its_span_under_the_server_span_and_names_it_to_the_peer() {
     let reply = send(
         &council,
         "POST",
-        "/council/v2/generations",
+        "/v1/nagaya/generations",
         "{\"model\": \"toy-b\"}",
         &headers,
     );
@@ -59,7 +59,7 @@ fn a_forward_has_its_span_under_the_server_span_and_names_it_to_the_peer() {
     let forwards = named(&capture, "nagaya.forward");
     assert_eq!(forwards.len(), 1, "one span for one forward");
     let forward = &forwards[0];
-    let server = named(&capture, "POST /council/v2/generations")
+    let server = named(&capture, "POST /v1/nagaya/generations")
         .pop()
         .expect("a server span");
     assert_eq!(forward.parent_span_id, server.span_context.span_id());
@@ -77,7 +77,7 @@ fn a_forward_has_its_span_under_the_server_span_and_names_it_to_the_peer() {
     let reply = send(
         &council,
         "POST",
-        "/nagaya/v1/tokenize",
+        "/v1/nagaya/tokenize",
         "{\"model\": \"toy-b\", \"text\": \"a\"}",
         &[],
     );
@@ -99,7 +99,7 @@ fn a_forward_has_its_span_under_the_server_span_and_names_it_to_the_peer() {
     let reply = send(
         &council,
         "POST",
-        "/council/v2/generations",
+        "/v1/nagaya/generations",
         "{\"model\": \"toy-b\"}",
         &headers,
     );

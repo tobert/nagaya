@@ -192,7 +192,7 @@ impl EmbeddingService {
     pub fn embed(
         &self,
         inputs: Vec<Vec<u32>>,
-        schedule: crate::council::Schedule,
+        schedule: crate::service::Schedule,
         cancelled: Arc<AtomicBool>,
     ) -> Result<Vectors, EmbedError> {
         assert!(!inputs.is_empty(), "the route sends at least one input");

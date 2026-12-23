@@ -107,7 +107,7 @@ fn a_routed_call_sends_the_request_as_it_came_with_the_headers_of_the_cluster() 
     let runtime = runtime();
     let peer = stub(&runtime, "host-b", 400, "{\"error\":1}");
     let caller = Caller::new("host-a");
-    let sent = call(Method::POST, "/council/v2/generations?x=1", "{\"model\":\"m\"}");
+    let sent = call(Method::POST, "/v1/nagaya/generations?x=1", "{\"model\":\"m\"}");
     let (status, body) = runtime.block_on(async { text(caller.routed(&peer.peer, &sent).await.unwrap()).await });
     // A 4xx is the answer of the peer. The layer does not hide it.
     assert_eq!((status, body.as_str()), (400, "{\"error\":1}"));
@@ -115,7 +115,7 @@ fn a_routed_call_sends_the_request_as_it_came_with_the_headers_of_the_cluster() 
     assert_eq!(seen.len(), 1, "one call and no retry");
     let seen = &seen[0];
     assert_eq!(seen.method, "POST");
-    assert_eq!(seen.uri, "/council/v2/generations?x=1");
+    assert_eq!(seen.uri, "/v1/nagaya/generations?x=1");
     assert_eq!(seen.body, Bytes::from_static(b"{\"model\":\"m\"}"));
     assert_eq!(seen.headers["content-type"], "application/json");
     assert_eq!(seen.headers["accept"], "text/event-stream");
@@ -147,7 +147,7 @@ fn a_broadcast_read_takes_the_first_answer_that_is_not_a_404() {
     let caller = Caller::new("host-a");
     let peers = [refused("host-gone"), miss.peer.clone(), hit.peer.clone()];
     let (peer, response) = runtime
-        .block_on(caller.broadcast_read(&peers, &call(Method::GET, "/council/v2/objects/blake3:00", "")))
+        .block_on(caller.broadcast_read(&peers, &call(Method::GET, "/v1/nagaya/objects/blake3:00", "")))
         .expect("one peer holds the id");
     assert_eq!(peer, hit.peer);
     assert_eq!(runtime.block_on(text(response)), (200, "hit".to_owned()));
@@ -199,7 +199,7 @@ fn a_broadcast_write_gives_each_answer_and_leaves_out_a_peer_that_does_not_conne
     let failed = stub(&runtime, "host-c", 503, "busy");
     let caller = Caller::new("host-a");
     let peers = [failed.peer.clone(), refused("host-gone"), done.peer.clone()];
-    let answers = runtime.block_on(caller.broadcast_write(&peers, &call(Method::DELETE, "/council/v2/specs/x", "")));
+    let answers = runtime.block_on(caller.broadcast_write(&peers, &call(Method::DELETE, "/v1/nagaya/specs/x", "")));
     let seen: Vec<(String, u16, Bytes)> = answers
         .into_iter()
         .map(|(peer, response)| (peer.node, response.status().as_u16(), response.into_body()))

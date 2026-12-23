@@ -4,7 +4,7 @@ mod common;
 
 use common::ids;
 use common::model::{absent_any, family, fixture};
-use nagaya_council::family::Family;
+use nagaya_model::family::Family;
 
 const MODELS: [&str; 2] = ["omni", "text"];
 

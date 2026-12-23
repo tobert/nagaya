@@ -1,4 +1,4 @@
-//! The cluster route (spec 11.4a, "The cluster route"): `GET /nagaya/v1/cluster` gives the gossip view of this node.
+//! The cluster route (spec 11.4a, "The cluster route"): `GET /v1/nagaya/cluster` gives the gossip view of this node.
 
 use std::sync::Arc;
 
@@ -7,20 +7,20 @@ use axum::extract::{Extension, State};
 use axum::http::{StatusCode, Uri};
 use axum::response::Response;
 use axum::routing::get;
-use gogi_proto::error::ErrorType;
+use nagaya_api::error::ErrorType;
 use serde_json::{Value, json};
 
 use super::errors::Failure;
 use super::routes::json;
-use super::{Council, RequestId};
+use super::{Api, RequestId};
 use crate::gossip::{ClusterView, Key, NodeView};
 
 /// The cluster route. The caller adds the fallbacks.
-pub(super) fn routes() -> Router<Arc<Council>> {
-    Router::new().route("/nagaya/v1/cluster", get(cluster))
+pub(super) fn routes() -> Router<Arc<Api>> {
+    Router::new().route("/v1/nagaya/cluster", get(cluster))
 }
 
-async fn cluster(State(council): State<Arc<Council>>, Extension(id): Extension<RequestId>, uri: Uri) -> Response {
+async fn cluster(State(api): State<Arc<Api>>, Extension(id): Extension<RequestId>, uri: Uri) -> Response {
     if let Some(query) = uri.query().filter(|query| !query.is_empty()) {
         let name = query.split(['=', '&']).next().unwrap_or(query);
         let mut failure = Failure::new(
@@ -31,7 +31,7 @@ async fn cluster(State(council): State<Arc<Council>>, Extension(id): Extension<R
         failure.body.error.param = Some(name.to_owned());
         return failure.respond(&id);
     }
-    let Some(cluster) = council.cluster() else {
+    let Some(cluster) = api.cluster() else {
         return Failure::new(
             StatusCode::NOT_FOUND,
             ErrorType::NotFound,

@@ -160,7 +160,7 @@ mod tests {
     fn an_output_reads_as_it_grows_and_seals_to_its_id() {
         let ids = PendingIds::default();
         let (pending, output) = ids.start("audio/wav");
-        assert!(gogi_proto::ids::pending_id_problem(&pending).is_none(), "{pending}");
+        assert!(nagaya_api::ids::pending_id_problem(&pending).is_none(), "{pending}");
         output.push(b"RIFF");
         output.push(b"data");
         assert_eq!(output.read(2), (b"FFdata".to_vec(), None));

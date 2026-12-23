@@ -1,12 +1,12 @@
-//! The test renders that the family keeps (spec 11.3a). The council hash of the template id is over their tokens.
+//! The test renders that the family keeps (spec 11.3a). The render hash of the template id is over their tokens.
 //!
 //! The set covers contexts with and without a generation prompt, thinking on and off, tools, reasoning that stays and
 //! reasoning that goes, a failed tool result, and plain and queue decisions. A change to a rendered token changes a
 //! render of the set. A change to a comment or to the code structure does not.
 
-use gogi_proto::context::Context;
-use gogi_proto::spec::{SpecRules, parse_spec};
-use nagaya_council::family::{Advance, Asked, DecisionInput, Family, ReadPlan};
+use nagaya_api::context::Context;
+use nagaya_api::spec::{SpecRules, parse_spec};
+use nagaya_model::family::{Advance, Asked, DecisionInput, Family, ReadPlan};
 use serde_json::{Value, json};
 
 use crate::ToyFamily;

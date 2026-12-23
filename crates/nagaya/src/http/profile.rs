@@ -1,4 +1,4 @@
-//! The profile routes (spec 3.3, "The profile routes"): `GET` and `PUT /nagaya/v1/profile`.
+//! The profile routes (spec 3.3, "The profile routes"): `GET` and `PUT /v1/nagaya/profile`.
 //!
 //! The main loop owns the active profile, so each route sends it a call and waits for the answer on a call thread.
 
@@ -11,29 +11,29 @@ use axum::extract::{Extension, State};
 use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use gogi_proto::error::ErrorType;
+use nagaya_api::error::ErrorType;
 use serde_json::{Value, json};
 
 use super::errors::Failure;
 use super::routes::{bytes, json};
-use super::{Council, RequestId};
-use crate::council::error::ServiceError;
+use super::{Api, RequestId};
 use crate::gossip::Key;
 use crate::profile::PlacementProfile;
 use crate::reprofile::{Desire, DesireAnswer, ProfileCall, PutAnswer};
+use crate::service::error::ServiceError;
 use crate::swap::Shortfall;
 
-type Shared = State<Arc<Council>>;
+type Shared = State<Arc<Api>>;
 type Id = Extension<RequestId>;
 
 /// The profile routes. The caller adds the fallbacks.
-pub(super) fn routes() -> Router<Arc<Council>> {
-    Router::new().route("/nagaya/v1/profile", get(read).put(change))
+pub(super) fn routes() -> Router<Arc<Api>> {
+    Router::new().route("/v1/nagaya/profile", get(read).put(change))
 }
 
-/// The main loop, or the 404 of a council that has none.
-fn main_loop(council: &Council) -> Result<Sender<ProfileCall>, Failure> {
-    council.profile_calls().ok_or_else(|| {
+/// The main loop, or the 404 of an [`Api`] that has none.
+fn main_loop(api: &Api) -> Result<Sender<ProfileCall>, Failure> {
+    api.profile_calls().ok_or_else(|| {
         Failure::new(
             StatusCode::NOT_FOUND,
             ErrorType::NotFound,
@@ -60,22 +60,22 @@ fn unknown_host(host: &str) -> Failure {
         StatusCode::NOT_FOUND,
         ErrorType::NotFound,
         "host",
-        format!("nothing changed: no live node has the name `{host}`; GET /nagaya/v1/cluster lists the nodes"),
+        format!("nothing changed: no live node has the name `{host}`; GET /v1/nagaya/cluster lists the nodes"),
     )
 }
 
 /// The other host that the query `host` names, or `None` for this node (spec 2.4, "The routes of a profile for another
 /// host").
-fn other_host(council: &Council, uri: &Uri) -> Option<String> {
+fn other_host(api: &Api, uri: &Uri) -> Option<String> {
     let host = super::peers::query_value(uri, "host")?;
-    let own = council.cluster().map(|cluster| cluster.own().to_owned());
+    let own = api.cluster().map(|cluster| cluster.own().to_owned());
     (own.as_deref() != Some(host)).then(|| host.to_owned())
 }
 
-async fn read(State(council): Shared, Extension(id): Id, uri: Uri) -> Response {
-    if let Some(host) = other_host(&council, &uri) {
+async fn read(State(api): Shared, Extension(id): Id, uri: Uri) -> Response {
+    if let Some(host) = other_host(&api, &uri) {
         // The `profile:active` of a live node, from gossip (spec 2.4).
-        let state = council.cluster().map(|cluster| cluster.state());
+        let state = api.cluster().map(|cluster| cluster.state());
         let active = state.as_ref().and_then(|state| {
             state
                 .view()
@@ -96,11 +96,11 @@ async fn read(State(council): Shared, Extension(id): Id, uri: Uri) -> Response {
             None => unknown_host(&host).respond(&id),
         };
     }
-    let calls = match main_loop(&council) {
+    let calls = match main_loop(&api) {
         Ok(calls) => calls,
         Err(failure) => return failure.respond(&id),
     };
-    let result = council
+    let result = api
         .call(move || {
             let (reply, answer) = mpsc::channel();
             calls.send(ProfileCall::Get(reply)).map_err(|_| stopped())?;
@@ -124,12 +124,12 @@ fn invalid(message: String) -> Failure {
     failure
 }
 
-async fn change(State(council): Shared, Extension(id): Id, uri: Uri, body: Body) -> Response {
-    let calls = match main_loop(&council) {
+async fn change(State(api): Shared, Extension(id): Id, uri: Uri, body: Body) -> Response {
+    let calls = match main_loop(&api) {
         Ok(calls) => calls,
         Err(failure) => return failure.respond(&id),
     };
-    if council.draining() {
+    if api.draining() {
         return Failure::from(ServiceError::Stopping)
             .with_message("nothing changed: the process is stopping; send the profile after its start")
             .respond(&id);
@@ -139,8 +139,8 @@ async fn change(State(council): Shared, Extension(id): Id, uri: Uri, body: Body)
         Err(failure) => return failure.respond(&id),
     };
     let version = super::peers::query_value(&uri, "version");
-    if let Some(host) = other_host(&council, &uri) {
-        return desire(&council, calls, host, version, &body, &id).await;
+    if let Some(host) = other_host(&api, &uri) {
+        return desire(&api, calls, host, version, &body, &id).await;
     }
     if version.is_some() {
         return named(
@@ -156,7 +156,7 @@ async fn change(State(council): Shared, Extension(id): Id, uri: Uri, body: Body)
         Ok(profile) => profile,
         Err(error) => return invalid(format!("the profile does not decode: {error}")).respond(&id),
     };
-    let result = council
+    let result = api
         .call(move || {
             let (reply, answer) = mpsc::channel();
             calls.send(ProfileCall::Put(profile, reply)).map_err(|_| stopped())?;
@@ -188,7 +188,7 @@ async fn change(State(council): Shared, Extension(id): Id, uri: Uri, body: Body)
 /// another host"). The main loop owns the gossip, so it checks the host and the version and writes the key. The target
 /// checks the profile, so this node checks only that the body is a JSON object.
 async fn desire(
-    council: &Council,
+    api: &Api,
     calls: Sender<ProfileCall>,
     host: String,
     version: Option<&str>,
@@ -212,7 +212,7 @@ async fn desire(
         _ => return invalid("the body is not a JSON object; send the profile as JSON".to_owned()).respond(id),
     };
     let target = host.clone();
-    let result = council
+    let result = api
         .call(move || {
             let (reply, answer) = mpsc::channel();
             let desire = Desire {

@@ -2,17 +2,17 @@
 //! fake engine, and the family is the toy family. gogi's suite checks the shape of the response
 //! (`http_conformance.rs`). These tests check what the suite cannot see.
 
-mod council_support;
+mod service_support;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use council_support::{ControlLog, ENGINE, Fixture, TermFactory};
-use nagaya::council::ServiceConfig;
-use nagaya::http::{Council, Served, router};
+use nagaya::http::{Api, Served, router};
+use nagaya::service::ServiceConfig;
 use serde_json::{Value, json};
+use service_support::{ControlLog, ENGINE, Fixture, TermFactory};
 use tower::ServiceExt;
 
 /// A nagaya whose engine takes 20 ms for each pass, with `slots` slots. Thus a reply of 40 tokens takes 0.8 s or
@@ -21,7 +21,7 @@ use tower::ServiceExt;
 fn slow(slots: u32, log: &ControlLog) -> Fixture {
     let factory = TermFactory {
         delay: Duration::from_millis(20),
-        slots: council_support::roomy_slots(slots),
+        slots: service_support::roomy_slots(slots),
         segments: 4,
         log: log.clone(),
         ..TermFactory::toy()
@@ -29,17 +29,17 @@ fn slow(slots: u32, log: &ControlLog) -> Fixture {
     Fixture::with_factory(factory, 1 << 20, None, ServiceConfig::new("toy", ENGINE))
 }
 
-fn council(f: &Fixture) -> Arc<Council> {
+fn council(f: &Fixture) -> Arc<Api> {
     let served = Served {
         service: f.attach_again(),
         aliases: Vec::new(),
         device: None,
     };
-    Arc::new(Council::new(vec![served], None).unwrap())
+    Arc::new(Api::new(vec![served], None).unwrap())
 }
 
 /// Send one generation through the router. Give the status and the JSON body.
-fn generate(council: &Arc<Council>, body: &Value) -> (StatusCode, Value) {
+fn generate(council: &Arc<Api>, body: &Value) -> (StatusCode, Value) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -47,7 +47,7 @@ fn generate(council: &Arc<Council>, body: &Value) -> (StatusCode, Value) {
     runtime.block_on(async {
         let request = Request::builder()
             .method("POST")
-            .uri("/council/v2/generations")
+            .uri("/v1/nagaya/generations")
             .body(Body::from(body.to_string()))
             .unwrap();
         let response = router(Arc::clone(council)).oneshot(request).await.unwrap();

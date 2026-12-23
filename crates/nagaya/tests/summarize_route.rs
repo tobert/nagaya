@@ -1,4 +1,4 @@
-//! Integration tests for `POST /nagaya/v1/analysis/summarize` (spec 11.20).
+//! Integration tests for `POST /v1/nagaya/analysis/summarize` (spec 11.20).
 //!
 //! Covers single-pass `brief`/`bullets`, `keep_record` retention, `shape: "sections"` via in-memory `describe`
 //! specs and non-`describe` fallback, `loop: true` resolution (`{6, 10, 2}`) and refusal, UTF-8 text objects,
@@ -16,22 +16,22 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use gogi_proto::context::{Context, Tool};
 use nagaya::admission::{Factory, GroupDevice, OpenError, PlanError, Registry};
-use nagaya::council::speech_out::SpeechOut;
-use nagaya::council::{Clock, Service, ServiceConfig};
-use nagaya::http::{Council, Served, router};
+use nagaya::http::{Api, Served, router};
 use nagaya::lfm3::StoreObjects;
 use nagaya::process::{Process, Start};
+use nagaya::service::speech_out::SpeechOut;
+use nagaya::service::{Clock, Service, ServiceConfig};
 use nagaya_abi::fake::FakeAlways;
 use nagaya_abi::{
     Capability, Coverage, Engine, FrameDraw, FrameOut, Identity, Inputs, LayerLoop, LayerLoopLimit, Limits,
     OutputsWanted, Parts, PassError, PassErrorKind, PassOut, Seal, Segment, SegmentInputs, SlotId, Slots, SpeechFrames,
     State,
 };
-use nagaya_council::family::{Advance, DecisionInput, Family, FamilyError, ReadPlan, WriteStep, Written};
+use nagaya_api::context::{Context, Tool};
 use nagaya_family_lfm3::Lfm3Family;
 use nagaya_family_toy::ToyFamily;
+use nagaya_model::family::{Advance, DecisionInput, Family, FamilyError, ReadPlan, WriteStep, Written};
 use nagaya_store::ContentId;
 use nagaya_store::objects::ObjectStore;
 use peer_support::{ENGINE, Has, Node, inventory, object, profile_with_copies};
@@ -268,8 +268,8 @@ impl Engine for FakeOmni {
         }
         let mut out = self.inner.pass(&stripped, taps)?;
         if self.cite_oracle {
-            let yes_id = gogi_toy::read::option_letter(0) as usize;
-            let no_id = gogi_toy::read::option_letter(1) as usize;
+            let yes_id = nagaya_toy::read::option_letter(0) as usize;
+            let no_id = nagaya_toy::read::option_letter(1) as usize;
             for (output, maybe_pair) in out.outputs.iter_mut().filter(|o| o.name == "logits").zip(overrides) {
                 if let Some((yes_logit, no_logit)) = maybe_pair {
                     let y = yes_id * 4;
@@ -442,7 +442,7 @@ impl ReadPlan for FourSectionPlan {
         self.inner.prefix()
     }
 
-    fn control_text(&self) -> &[nagaya_council::family::ControlHit] {
+    fn control_text(&self) -> &[nagaya_model::family::ControlHit] {
         self.inner.control_text()
     }
 
@@ -484,7 +484,7 @@ impl Family for DescribingToy {
         &self,
         context: &Context,
         generation_prompt: bool,
-    ) -> Result<nagaya_council::family::Rendering, FamilyError> {
+    ) -> Result<nagaya_model::family::Rendering, FamilyError> {
         self.toy.render(context, generation_prompt)
     }
 
@@ -493,7 +493,7 @@ impl Family for DescribingToy {
             .spec
             .questions
             .iter()
-            .any(|q| matches!(q.kind, gogi_proto::spec::QuestionKind::Text { .. }));
+            .any(|q| matches!(q.kind, nagaya_api::spec::QuestionKind::Text { .. }));
         if !has_text {
             return self.toy.decision_read(input);
         }
@@ -509,19 +509,15 @@ impl Family for DescribingToy {
         true
     }
 
-    fn raw_read(
-        &self,
-        letters: &[String],
-        suffixes: &[String],
-    ) -> Result<nagaya_council::family::RawRead, FamilyError> {
+    fn raw_read(&self, letters: &[String], suffixes: &[String]) -> Result<nagaya_model::family::RawRead, FamilyError> {
         self.toy.raw_read(letters, suffixes)
     }
 
     fn reply_parser(
         &self,
-        start: nagaya_council::family::ReplyStart,
+        start: nagaya_model::family::ReplyStart,
         tools: &[Tool],
-    ) -> Result<Box<dyn nagaya_council::family::ReplyParser>, FamilyError> {
+    ) -> Result<Box<dyn nagaya_model::family::ReplyParser>, FamilyError> {
         self.toy.reply_parser(start, tools)
     }
 
@@ -556,7 +552,7 @@ impl Family for DescribingToy {
 
 struct AppRig {
     app: axum::Router,
-    council: Arc<Council>,
+    council: Arc<Api>,
     store: Arc<Mutex<ObjectStore>>,
     rec: SharedRec,
     _process: Process,
@@ -661,7 +657,7 @@ fn start_rig_with_speech(
             audio_delay_ms,
             max_speech_frames,
             slots,
-            vocab: gogi_toy::VOCAB,
+            vocab: nagaya_toy::VOCAB,
         }),
     );
     let profile = profile_with_copies(1 << 20, 1 << 24, None, 0);
@@ -691,7 +687,7 @@ fn start_rig_with_speech(
         .unwrap()
         .with_objects(Arc::clone(&store));
     let council = Arc::new(
-        Council::new(
+        Api::new(
             vec![Served {
                 service,
                 aliases: Vec::new(),
@@ -719,7 +715,7 @@ async fn single_pass_brief_bullets_determinism_and_keep_record() {
     let (st1, b1) = send_json(
         &rig.app,
         "POST",
-        "/nagaya/v1/analysis/summarize",
+        "/v1/nagaya/analysis/summarize",
         Some(json!({
             "model": "lfm3-test",
             "inputs": [{"type": "text", "text": "hello world"}],
@@ -742,7 +738,7 @@ async fn single_pass_brief_bullets_determinism_and_keep_record() {
     let (st2, b2) = send_json(
         &rig.app,
         "POST",
-        "/nagaya/v1/analysis/summarize",
+        "/v1/nagaya/analysis/summarize",
         Some(json!({
             "model": "lfm3-test",
             "inputs": [{"type": "text", "text": "hello world"}],
@@ -759,7 +755,7 @@ async fn single_pass_brief_bullets_determinism_and_keep_record() {
     let (st3, b3) = send_json(
         &rig.app,
         "POST",
-        "/nagaya/v1/analysis/summarize",
+        "/v1/nagaya/analysis/summarize",
         Some(json!({
             "model": "lfm3-test",
             "inputs": [{"type": "text", "text": "hello world"}],
@@ -772,7 +768,7 @@ async fn single_pass_brief_bullets_determinism_and_keep_record() {
     let record_id = b3["record_id"]
         .as_str()
         .expect("record_id present when keep_record=true");
-    let (st_get, rec_body) = send_json(&rig.app, "GET", &format!("/council/v2/contexts/{record_id}"), None).await;
+    let (st_get, rec_body) = send_json(&rig.app, "GET", &format!("/v1/nagaya/contexts/{record_id}"), None).await;
     assert_eq!(st_get, StatusCode::OK, "{rec_body}");
 }
 
@@ -793,7 +789,7 @@ async fn sections_uses_describe_without_persisting_specs_and_falls_back_when_abs
     let (st, body) = send_json(
         &rig.app,
         "POST",
-        "/nagaya/v1/analysis/summarize",
+        "/v1/nagaya/analysis/summarize",
         Some(json!({
             "model": "lfm3-test",
             "inputs": [{"type": "text", "text": "arrangement notes"}],
@@ -819,14 +815,14 @@ async fn sections_uses_describe_without_persisting_specs_and_falls_back_when_abs
         cases[0]
     );
     let record_id = body["record_id"].as_str().expect("record_id present");
-    let (st_rec, rec_body) = send_json(&rig.app, "GET", &format!("/council/v2/contexts/{record_id}"), None).await;
+    let (st_rec, rec_body) = send_json(&rig.app, "GET", &format!("/v1/nagaya/contexts/{record_id}"), None).await;
     assert_eq!(st_rec, StatusCode::OK, "{rec_body}");
     assert_eq!(
         rec_body["context"]["loop"],
         json!({"start": 6, "end": 10, "count": 2}),
         "stored sections record must preserve resolved loop: {rec_body}"
     );
-    let (st_specs, specs_body) = send_json(&rig.app, "GET", "/council/v2/specs", None).await;
+    let (st_specs, specs_body) = send_json(&rig.app, "GET", "/v1/nagaya/specs", None).await;
     assert_eq!(st_specs, StatusCode::OK);
     assert_eq!(
         specs_body["specs"].as_array().unwrap().len(),
@@ -839,7 +835,7 @@ async fn sections_uses_describe_without_persisting_specs_and_falls_back_when_abs
     let (st_plain, body_plain) = send_json(
         &plain.app,
         "POST",
-        "/nagaya/v1/analysis/summarize",
+        "/v1/nagaya/analysis/summarize",
         Some(json!({
             "model": "lfm3-test",
             "inputs": [{"type": "text", "text": "arrangement notes"}],
@@ -857,7 +853,7 @@ async fn loop_true_resolves_to_6_10_2_and_refuses_when_unsupported() {
     let (st, body) = send_json(
         &rig.app,
         "POST",
-        "/nagaya/v1/analysis/summarize",
+        "/v1/nagaya/analysis/summarize",
         Some(json!({
             "model": "lfm3-test",
             "inputs": [{"type": "text", "text": "loop check"}],
@@ -882,7 +878,7 @@ async fn loop_true_resolves_to_6_10_2_and_refuses_when_unsupported() {
     let (st_err, err_body) = send_json(
         &no_loop.app,
         "POST",
-        "/nagaya/v1/analysis/summarize",
+        "/v1/nagaya/analysis/summarize",
         Some(json!({
             "model": "lfm3-test",
             "inputs": [{"type": "text", "text": "loop check"}],
@@ -906,7 +902,7 @@ async fn text_objects_context_records_and_error_reporting() {
     let (st_ctx, ctx_body) = send_json(
         &rig.app,
         "POST",
-        "/council/v2/contexts",
+        "/v1/nagaya/contexts",
         Some(json!({
             "model": "lfm3-test",
             "context": {
@@ -922,7 +918,7 @@ async fn text_objects_context_records_and_error_reporting() {
     let (st, body) = send_json(
         &rig.app,
         "POST",
-        "/nagaya/v1/analysis/summarize",
+        "/v1/nagaya/analysis/summarize",
         Some(json!({
             "model": "lfm3-test",
             "inputs": [
@@ -939,7 +935,7 @@ async fn text_objects_context_records_and_error_reporting() {
     let (st_utf8, b_utf8) = send_json(
         &rig.app,
         "POST",
-        "/nagaya/v1/analysis/summarize",
+        "/v1/nagaya/analysis/summarize",
         Some(json!({
             "model": "lfm3-test",
             "inputs": [
@@ -955,7 +951,7 @@ async fn text_objects_context_records_and_error_reporting() {
     let (st_miss_obj, b_miss_obj) = send_json(
         &rig.app,
         "POST",
-        "/nagaya/v1/analysis/summarize",
+        "/v1/nagaya/analysis/summarize",
         Some(json!({
             "model": "lfm3-test",
             "inputs": [{"type": "object", "id": missing_id, "mime": "text/plain"}]
@@ -968,7 +964,7 @@ async fn text_objects_context_records_and_error_reporting() {
     let (st_miss_ctx, b_miss_ctx) = send_json(
         &rig.app,
         "POST",
-        "/nagaya/v1/analysis/summarize",
+        "/v1/nagaya/analysis/summarize",
         Some(json!({
             "model": "lfm3-test",
             "inputs": [{"type": "context", "id": missing_id}]
@@ -995,7 +991,7 @@ async fn text_objects_context_records_and_error_reporting() {
     let (st_evicted, b_evicted) = send_json(
         &rig.app,
         "POST",
-        "/nagaya/v1/analysis/summarize",
+        "/v1/nagaya/analysis/summarize",
         Some(json!({
             "model": "lfm3-test",
             "inputs": [{"type": "context", "id": missing_ctx_id.to_string()}]
@@ -1021,7 +1017,7 @@ async fn text_objects_context_records_and_error_reporting() {
     let (st_bad_ctx, b_bad_ctx) = send_json(
         &rig.app,
         "POST",
-        "/nagaya/v1/analysis/summarize",
+        "/v1/nagaya/analysis/summarize",
         Some(json!({
             "model": "lfm3-test",
             "inputs": [{"type": "context", "id": bad_utf8_ctx_id.to_string()}]
@@ -1047,7 +1043,7 @@ async fn text_objects_context_records_and_error_reporting() {
     let (st_pdf, b_pdf) = send_json(
         &rig.app,
         "POST",
-        "/nagaya/v1/analysis/summarize",
+        "/v1/nagaya/analysis/summarize",
         Some(json!({
             "model": "lfm3-test",
             "inputs": [{"type": "context", "id": pdf_ctx_id.to_string()}]
@@ -1065,7 +1061,7 @@ async fn map_reduce_chunks_oversized_text_without_keeping_records() {
     let (st, body) = send_json(
         &rig.app,
         "POST",
-        "/nagaya/v1/analysis/summarize",
+        "/v1/nagaya/analysis/summarize",
         Some(json!({
             "model": "lfm3-test",
             "inputs": [{"type": "text", "text": long_text}],
@@ -1089,7 +1085,7 @@ async fn audio_out_seals_wav_even_with_loop_true_and_refuses_text_only_model() {
     let (st, body) = send_json(
         &rig.app,
         "POST",
-        "/nagaya/v1/analysis/summarize",
+        "/v1/nagaya/analysis/summarize",
         Some(json!({
             "model": "lfm3-test",
             "inputs": [{"type": "text", "text": "voice briefing"}],
@@ -1103,7 +1099,7 @@ async fn audio_out_seals_wav_even_with_loop_true_and_refuses_text_only_model() {
     let audio_id = body["audio"]["id"].as_str().expect("audio.id present");
     assert_eq!(body["audio"]["mime"], "audio/wav");
     assert!(body["audio"]["duration_s"].as_f64().unwrap() > 0.0);
-    let (st_obj, wav_bytes, mime) = send_raw(&rig.app, "GET", &format!("/council/v2/objects/{audio_id}")).await;
+    let (st_obj, wav_bytes, mime) = send_raw(&rig.app, "GET", &format!("/v1/nagaya/objects/{audio_id}")).await;
     assert_eq!(st_obj, StatusCode::OK);
     assert_eq!(mime.as_deref(), Some("audio/wav"));
     assert_eq!(&wav_bytes[0..4], b"RIFF");
@@ -1113,7 +1109,7 @@ async fn audio_out_seals_wav_even_with_loop_true_and_refuses_text_only_model() {
     let (st_err, err_body) = send_json(
         &text_only.app,
         "POST",
-        "/nagaya/v1/analysis/summarize",
+        "/v1/nagaya/analysis/summarize",
         Some(json!({
             "model": "lfm3-test",
             "inputs": [{"type": "text", "text": "no audio"}],
@@ -1139,7 +1135,7 @@ async fn audio_out_seals_wav_even_with_loop_true_and_refuses_text_only_model() {
     let (st_to, b_to) = send_json(
         &slow_rig.app,
         "POST",
-        "/nagaya/v1/analysis/summarize",
+        "/v1/nagaya/analysis/summarize",
         Some(json!({
             "model": "lfm3-test",
             "inputs": [{"type": "text", "text": "voice briefing"}],
@@ -1202,7 +1198,7 @@ fn peer_forwarding_carries_summarize_input_objects_before_forwarding() {
     });
     let reply = a.send(
         "POST",
-        "/nagaya/v1/analysis/summarize",
+        "/v1/nagaya/analysis/summarize",
         req.to_string().as_bytes(),
         &[("content-type", "application/json")],
     );
@@ -1272,7 +1268,7 @@ async fn real_lfm3_family_multi_window_wav_writes_no_temp_objects() {
         .unwrap()
         .with_objects(Arc::clone(&store));
     let council = Arc::new(
-        Council::new(
+        Api::new(
             vec![Served {
                 service,
                 aliases: Vec::new(),
@@ -1291,7 +1287,7 @@ async fn real_lfm3_family_multi_window_wav_writes_no_temp_objects() {
     let (st, body) = send_json(
         &app,
         "POST",
-        "/nagaya/v1/analysis/summarize",
+        "/v1/nagaya/analysis/summarize",
         Some(json!({
             "model": "lfm3-omni",
             "inputs": [{"type": "object", "id": wav_id, "mime": "audio/wav", "label": "mix"}],
@@ -1319,7 +1315,7 @@ async fn real_lfm3_family_multi_window_wav_writes_no_temp_objects() {
     let (st_cite, cite_body) = send_json(
         &app,
         "POST",
-        "/nagaya/v1/analysis/summarize",
+        "/v1/nagaya/analysis/summarize",
         Some(json!({
             "model": "lfm3-omni",
             "inputs": [{"type": "object", "id": wav_id, "mime": "audio/wav", "label": "mix"}],
@@ -1345,7 +1341,7 @@ async fn real_lfm3_family_multi_window_wav_writes_no_temp_objects() {
     let (st_mw_rec, mw_rec_body) = send_json(
         &app,
         "POST",
-        "/nagaya/v1/analysis/summarize",
+        "/v1/nagaya/analysis/summarize",
         Some(json!({
             "model": "lfm3-omni",
             "inputs": [{"type": "object", "id": wav_id, "mime": "audio/wav", "label": "mix"}],
@@ -1359,7 +1355,7 @@ async fn real_lfm3_family_multi_window_wav_writes_no_temp_objects() {
     .await;
     assert_eq!(st_mw_rec, StatusCode::OK, "{mw_rec_body}");
     let mw_record_id = mw_rec_body["record_id"].as_str().expect("record_id present");
-    let (st_mw_get, mw_get_body) = send_json(&app, "GET", &format!("/council/v2/contexts/{mw_record_id}"), None).await;
+    let (st_mw_get, mw_get_body) = send_json(&app, "GET", &format!("/v1/nagaya/contexts/{mw_record_id}"), None).await;
     assert_eq!(st_mw_get, StatusCode::OK, "{mw_get_body}");
     let mw_text = mw_get_body["context"].to_string();
     assert!(
@@ -1377,7 +1373,7 @@ async fn real_lfm3_family_multi_window_wav_writes_no_temp_objects() {
     let (st_sw_rec, sw_rec_body) = send_json(
         &app,
         "POST",
-        "/nagaya/v1/analysis/summarize",
+        "/v1/nagaya/analysis/summarize",
         Some(json!({
             "model": "lfm3-omni",
             "inputs": [{"type": "object", "id": short_wav_id, "mime": "audio/wav", "label": "short"}],
@@ -1389,14 +1385,14 @@ async fn real_lfm3_family_multi_window_wav_writes_no_temp_objects() {
     .await;
     assert_eq!(st_sw_rec, StatusCode::OK, "{sw_rec_body}");
     let sw_record_id = sw_rec_body["record_id"].as_str().expect("record_id present");
-    let (st_sw_get, sw_get_body) = send_json(&app, "GET", &format!("/council/v2/contexts/{sw_record_id}"), None).await;
+    let (st_sw_get, sw_get_body) = send_json(&app, "GET", &format!("/v1/nagaya/contexts/{sw_record_id}"), None).await;
     assert_eq!(st_sw_get, StatusCode::OK, "{sw_get_body}");
     let sw_text = sw_get_body["context"].to_string();
     assert!(
         sw_text.contains(&short_wav_id),
         "single-window record must keep real object id: {sw_text}"
     );
-    let (st_specs, specs_body) = send_json(&app, "GET", "/council/v2/specs", None).await;
+    let (st_specs, specs_body) = send_json(&app, "GET", "/v1/nagaya/specs", None).await;
     assert_eq!(st_specs, StatusCode::OK);
     assert_eq!(specs_body["specs"].as_array().unwrap().len(), 0);
     // Verify only the uploaded WAVs sit in the object store.
@@ -1428,7 +1424,7 @@ async fn cite_attributes_claims_ranks_sources_flags_ungrounded_and_persists_noth
     let (st, body) = send_json(
         &rig.app,
         "POST",
-        "/nagaya/v1/analysis/summarize",
+        "/v1/nagaya/analysis/summarize",
         Some(json!({
             "model": "lfm3-test",
             "inputs": [
@@ -1480,7 +1476,7 @@ async fn cite_attributes_claims_ranks_sources_flags_ungrounded_and_persists_noth
     assert_eq!(open["grounded"], false, "{open}");
     assert_eq!(open["sources"].as_array().unwrap().len(), 0, "{open}");
 
-    let (st_specs, specs_body) = send_json(&rig.app, "GET", "/council/v2/specs", None).await;
+    let (st_specs, specs_body) = send_json(&rig.app, "GET", "/v1/nagaya/specs", None).await;
     assert_eq!(st_specs, StatusCode::OK);
     assert_eq!(
         specs_body["specs"].as_array().unwrap().len(),
@@ -1507,7 +1503,7 @@ async fn cite_attributes_claims_ranks_sources_flags_ungrounded_and_persists_noth
     let (st_mr, mr_body) = send_json(
         &small.app,
         "POST",
-        "/nagaya/v1/analysis/summarize",
+        "/v1/nagaya/analysis/summarize",
         Some(json!({
             "model": "lfm3-test",
             "inputs": [{"type": "text", "text": long_text}],
@@ -1527,7 +1523,7 @@ async fn cite_attributes_claims_ranks_sources_flags_ungrounded_and_persists_noth
     let (st_empty, empty_body) = send_json(
         &rig.app,
         "POST",
-        "/nagaya/v1/analysis/summarize",
+        "/v1/nagaya/analysis/summarize",
         Some(json!({
             "model": "lfm3-test",
             "inputs": [{"type": "text", "text": ""}],
@@ -1566,7 +1562,7 @@ async fn cite_runs_unlooped_and_omits_trailing_newline_after_final_input() {
     let (st, body) = send_json(
         &rig.app,
         "POST",
-        "/nagaya/v1/analysis/summarize",
+        "/v1/nagaya/analysis/summarize",
         Some(json!({
             "model": "lfm3-test",
             "inputs": [
@@ -1653,7 +1649,7 @@ async fn cite_runs_unlooped_and_omits_trailing_newline_after_final_input() {
     let (st_one, b_one) = send_json(
         &rig.app,
         "POST",
-        "/nagaya/v1/analysis/summarize",
+        "/v1/nagaya/analysis/summarize",
         Some(json!({
             "model": "lfm3-test",
             "inputs": [{"type": "text", "text": "solo_body", "label": "solo"}],
@@ -1695,7 +1691,7 @@ async fn audio_out_caps_speech_frames_proportionally_without_affecting_generatio
     let (st, body) = send_json(
         &rig.app,
         "POST",
-        "/nagaya/v1/analysis/summarize",
+        "/v1/nagaya/analysis/summarize",
         Some(json!({
             "model": "lfm3-test",
             "inputs": [{"type": "text", "text": "short spoken summary"}],
@@ -1717,13 +1713,13 @@ async fn audio_out_caps_speech_frames_proportionally_without_affecting_generatio
         "expected capped duration <= 8.5s for 100 frames, got {duration_s}"
     );
     let audio_id = body["audio"]["id"].as_str().expect("audio.id present");
-    let (st_obj, wav_bytes, mime) = send_raw(&rig.app, "GET", &format!("/council/v2/objects/{audio_id}")).await;
+    let (st_obj, wav_bytes, mime) = send_raw(&rig.app, "GET", &format!("/v1/nagaya/objects/{audio_id}")).await;
     assert_eq!(st_obj, StatusCode::OK);
     assert_eq!(mime.as_deref(), Some("audio/wav"));
     assert_eq!(&wav_bytes[0..4], b"RIFF");
     assert_eq!(&wav_bytes[8..12], b"WAVE");
 
-    // Plain /council/v2/generations with speech mode remains uncapped (spec 11.11).
+    // Plain /v1/nagaya/generations with speech mode remains uncapped (spec 11.11).
     let gen_rig = start_rig_with_speech(
         Arc::new(ToyFamily::new()),
         true,
@@ -1739,7 +1735,7 @@ async fn audio_out_caps_speech_frames_proportionally_without_affecting_generatio
     let (st_gen, b_gen) = send_json(
         &gen_rig.app,
         "POST",
-        "/council/v2/generations",
+        "/v1/nagaya/generations",
         Some(json!({
             "model": "lfm3-test",
             "context": {"thinking": false, "messages": [{"role": "user", "content": "hi"}]},

@@ -40,7 +40,7 @@ fn wait_until(what: &str, read: impl Fn() -> Value, ready: impl Fn(&Value) -> bo
 
 /// The node `name` in the cluster route of `member`.
 fn cluster_node(member: &Member, name: &str) -> Value {
-    let body = send(member.http, "GET", "/nagaya/v1/cluster", None, &[]).json();
+    let body = send(member.http, "GET", "/v1/nagaya/cluster", None, &[]).json();
     body["nodes"]
         .as_array()
         .unwrap()
@@ -58,7 +58,7 @@ fn a_put_for_another_host_changes_it_in_place_and_a_get_reads_its_active_profile
     let reply = send(
         a.http,
         "PUT",
-        "/nagaya/v1/profile?host=host-b&version=1",
+        "/v1/nagaya/profile?host=host-b&version=1",
         Some(&wanted),
         &[],
     );
@@ -67,7 +67,7 @@ fn a_put_for_another_host_changes_it_in_place_and_a_get_reads_its_active_profile
     // The target keeps its engine and takes the share in place, so its active profile in gossip changes.
     let active = wait_until(
         "the new share of host-b in gossip",
-        || send(a.http, "GET", "/nagaya/v1/profile?host=host-b", None, &[]).json(),
+        || send(a.http, "GET", "/v1/nagaya/profile?host=host-b", None, &[]).json(),
         |profile| profile["engines"][0]["share"] == 2,
     );
     assert_eq!(active["engines"][0]["config"]["model"], "toy-b");
@@ -81,7 +81,7 @@ fn a_put_for_another_host_changes_it_in_place_and_a_get_reads_its_active_profile
     let again = send(
         a.http,
         "PUT",
-        "/nagaya/v1/profile?host=host-b&version=1",
+        "/v1/nagaya/profile?host=host-b&version=1",
         Some(&wanted),
         &[],
     );
@@ -96,11 +96,11 @@ fn the_checks_of_the_query_and_the_body() {
     let (a, _b) = pair();
     let body = profile_json(Some("toy-b"));
     let cases: [(&str, u16, &str); 5] = [
-        ("/nagaya/v1/profile?host=host-b", 400, "version"),
-        ("/nagaya/v1/profile?host=host-b&version=0", 400, "version"),
-        ("/nagaya/v1/profile?host=host-b&version=x", 400, "version"),
-        ("/nagaya/v1/profile?host=host-d&version=1", 404, "host"),
-        ("/nagaya/v1/profile?host=host-a&version=1", 400, "version"),
+        ("/v1/nagaya/profile?host=host-b", 400, "version"),
+        ("/v1/nagaya/profile?host=host-b&version=0", 400, "version"),
+        ("/v1/nagaya/profile?host=host-b&version=x", 400, "version"),
+        ("/v1/nagaya/profile?host=host-d&version=1", 404, "host"),
+        ("/v1/nagaya/profile?host=host-a&version=1", 400, "version"),
     ];
     for (path, status, param) in cases {
         let reply = send(a.http, "PUT", path, Some(&body), &[]);
@@ -110,17 +110,17 @@ fn the_checks_of_the_query_and_the_body() {
     let list = send(
         a.http,
         "PUT",
-        "/nagaya/v1/profile?host=host-b&version=1",
+        "/v1/nagaya/profile?host=host-b&version=1",
         Some(&json!([1, 2])),
         &[],
     );
     assert_eq!(list.status, 400, "{}", list.text());
     assert_eq!(list.json()["error"]["param"], "profile");
-    let unknown = send(a.http, "GET", "/nagaya/v1/profile?host=host-d", None, &[]);
+    let unknown = send(a.http, "GET", "/v1/nagaya/profile?host=host-d", None, &[]);
     assert_eq!(unknown.status, 404, "{}", unknown.text());
     assert_eq!(unknown.json()["error"]["param"], "host");
     // The own name is the local profile.
-    let own = send(a.http, "GET", "/nagaya/v1/profile?host=host-a", None, &[]);
+    let own = send(a.http, "GET", "/v1/nagaya/profile?host=host-a", None, &[]);
     assert_eq!(own.json()["engines"][0]["config"]["model"], "toy-a");
 }
 
@@ -131,7 +131,7 @@ fn a_desired_profile_with_a_name_of_a_live_peer_is_refused_and_the_cluster_route
     let reply = send(
         a.http,
         "PUT",
-        "/nagaya/v1/profile?host=host-b&version=3",
+        "/v1/nagaya/profile?host=host-b&version=3",
         Some(&profile_json(Some("toy-a"))),
         &[],
     );
@@ -145,7 +145,7 @@ fn a_desired_profile_with_a_name_of_a_live_peer_is_refused_and_the_cluster_route
     let reason = node["refused"]["reason"].as_str().unwrap();
     assert!(reason.contains("toy-a") && reason.contains("host-a"), "{reason}");
     assert_eq!(
-        send(b.http, "GET", "/nagaya/v1/profile", None, &[]).json()["engines"][0]["config"]["model"],
+        send(b.http, "GET", "/v1/nagaya/profile", None, &[]).json()["engines"][0]["config"]["model"],
         "toy-b",
         "the active profile stays"
     );

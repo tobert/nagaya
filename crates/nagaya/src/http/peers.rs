@@ -8,10 +8,10 @@
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderName, Method, StatusCode, header};
 use axum::response::Response;
-use gogi_proto::identity::Capability;
 use hyper::body::Incoming;
+use nagaya_api::identity::Capability;
 
-use super::{Council, RequestId};
+use super::{Api, RequestId};
 use crate::cluster::call::{Call, FORWARDED_HEADER, Peer};
 
 /// The path and the query of a request as it came, for a call to a peer.
@@ -35,8 +35,8 @@ pub(super) fn forwarded(headers: &HeaderMap) -> bool {
 /// The live peers that a call of a route goes to: each peer with a `server` value, and with `capability` when the route
 /// names one (spec 11.1a). A peer whose name another live node has is left out, because a call to it can reach either
 /// node (spec 2.3).
-pub(super) fn peers(council: &Council, capability: Option<Capability>) -> Vec<Peer> {
-    let Some(cluster) = council.cluster() else {
+pub(super) fn peers(api: &Api, capability: Option<Capability>) -> Vec<Peer> {
+    let Some(cluster) = api.cluster() else {
         return Vec::new();
     };
     let mut peers: Vec<Peer> = cluster
@@ -94,7 +94,7 @@ pub(super) fn pass_on(response: Response<Incoming>) -> Response {
 /// first, and the peer that holds the thing gets the request itself (spec 6.15, "The read"). With no hit, `local`
 /// stays the answer.
 pub(super) async fn read_on_miss(
-    council: &Council,
+    api: &Api,
     local: Response,
     missed: bool,
     probe: bool,
@@ -105,10 +105,10 @@ pub(super) async fn read_on_miss(
     if !missed || forwarded(headers) {
         return local;
     }
-    let Some(cluster) = council.cluster() else {
+    let Some(cluster) = api.cluster() else {
         return local;
     };
-    let peers = peers(council, capability);
+    let peers = peers(api, capability);
     if peers.is_empty() {
         return local;
     }
@@ -167,7 +167,7 @@ impl Answer {
 /// The answers of a write: `local`, the answer of this node when it takes part, and the answer of each live peer that
 /// declares `capability` (spec 11.1a, "The routes with no model"). A request that a peer sent goes to no peer.
 pub(super) async fn write_all(
-    council: &Council,
+    api: &Api,
     local: Option<Response>,
     call: Call,
     capability: Capability,
@@ -188,10 +188,10 @@ pub(super) async fn write_all(
     if forwarded(headers) {
         return answers;
     }
-    let Some(cluster) = council.cluster() else {
+    let Some(cluster) = api.cluster() else {
         return answers;
     };
-    let peers = peers(council, Some(capability));
+    let peers = peers(api, Some(capability));
     for (_, response) in cluster.caller().broadcast_write(&peers, &call).await {
         let (head, body) = response.into_parts();
         let mut headers = head.headers;

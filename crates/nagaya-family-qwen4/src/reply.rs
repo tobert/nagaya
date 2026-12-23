@@ -43,7 +43,7 @@ pub enum Ending {
     ContextFull,
 }
 
-/// Why the reply ended, in the words of the council API (`finish`).
+/// Why the reply ended, in the words of the API (`finish`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Finish {
     /// The model ended its turn with no tool call.
@@ -54,7 +54,7 @@ pub enum Finish {
     ContextFull,
 }
 
-/// The ends of the reply that [`ReplyParser::finish_keeping`] leaves untrimmed (gogi "Continuations").
+/// The ends of the reply that [`ReplyParser::finish_keeping`] leaves untrimmed (docs/spec.md "Continuations").
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Keep {
     /// Keep the whitespace at the start of the first part (used when continuing from an open message).

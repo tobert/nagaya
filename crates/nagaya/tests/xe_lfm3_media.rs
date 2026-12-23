@@ -15,15 +15,15 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use gogi_conformance::{Opts, Status, run};
 use nagaya::admission::Registry;
 use nagaya::cpu_sets::for_machine_with_devices_ignoring;
-use nagaya::http::{Council, Server, router};
+use nagaya::http::{Api, Server, router};
 use nagaya::inventory::Probe;
 use nagaya::lifecycle::{self, Options};
 use nagaya::probe::FileProbe;
 use nagaya::profile::PlacementProfile;
-use nagaya::serving::{FamilyRegistry, council};
+use nagaya::serving::{FamilyRegistry, api};
+use nagaya_api_conformance::{Opts, Status, run};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -89,7 +89,7 @@ fn profile(dir: &Path) -> PlacementProfile {
 }
 
 /// Send a request. Give the status and the body as text.
-fn send(council: &Arc<Council>, method: &str, path: &str, body: Body, mime: &str) -> (StatusCode, String) {
+fn send(council: &Arc<Api>, method: &str, path: &str, body: Body, mime: &str) -> (StatusCode, String) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -118,12 +118,12 @@ fn free_port() -> u16 {
 }
 
 /// Put an object through the route, and give its id.
-fn put(council: &Arc<Council>, bytes: Vec<u8>, mime: &str) -> String {
+fn put(council: &Arc<Api>, bytes: Vec<u8>, mime: &str) -> String {
     let id = format!("blake3:{}", blake3::hash(&bytes).to_hex());
     let (status, body) = send(
         council,
         "PUT",
-        &format!("/council/v2/objects/{id}"),
+        &format!("/v1/nagaya/objects/{id}"),
         Body::from(bytes),
         mime,
     );
@@ -179,7 +179,7 @@ fn a_generation_of_omni_reads_the_image_and_the_clip_of_the_oracle() {
     .expect("the process opens the engine");
     let ports = ready.process.ports();
     let council = Arc::new(
-        council(
+        api(
             &FamilyRegistry::compiled_in(),
             &profile,
             &ready.opened,
@@ -194,7 +194,7 @@ fn a_generation_of_omni_reads_the_image_and_the_clip_of_the_oracle() {
     let (status, identity) = send(
         &council,
         "GET",
-        "/council/v2/identity",
+        "/v1/nagaya/identity",
         Body::empty(),
         "application/json",
     );
@@ -240,7 +240,7 @@ fn a_generation_of_omni_reads_the_image_and_the_clip_of_the_oracle() {
         let (status, rendered) = send(
             &council,
             "POST",
-            "/nagaya/v1/render",
+            "/v1/nagaya/render",
             Body::from(body.to_string()),
             "application/json",
         );
@@ -253,7 +253,7 @@ fn a_generation_of_omni_reads_the_image_and_the_clip_of_the_oracle() {
         let (status, sse) = send(
             &council,
             "POST",
-            "/council/v2/generations",
+            "/v1/nagaya/generations",
             Body::from(body.to_string()),
             "application/json",
         );
@@ -304,10 +304,10 @@ fn a_generation_of_omni_reads_the_image_and_the_clip_of_the_oracle() {
         .map(|check| format!("{}: {}", check.name, check.detail))
         .collect();
     println!(
-        "gogi-conformance on lfm3-omni: {} ok, {} FAIL, {} skip",
+        "conformance on lfm3-omni: {} ok, {} FAIL, {} skip",
         count(Status::Ok),
         count(Status::Fail),
         count(Status::Skip)
     );
-    assert!(failed.is_empty(), "gogi checks failed: {failed:#?}");
+    assert!(failed.is_empty(), "conformance checks failed: {failed:#?}");
 }

@@ -1,12 +1,12 @@
-//! The toy family gives the tokens and the numbers of gogi-toy and gogi-fake (spec 11.3b).
+//! The toy family gives the tokens and the numbers of nagaya-toy and nagaya-api-fake (spec 11.3b).
 
 mod support;
 
-use gogi_fake::{Config, Server};
-use gogi_proto::generation::Phase;
-use gogi_toy::{self as toy, State, log_softmax};
-use nagaya_council::family::{Asked, Boundary, ControlHit, DecisionInput, Family, FamilyError, ReplyCall, ReplyStart};
+use nagaya_api::generation::Phase;
+use nagaya_api_fake::{Config, Server};
 use nagaya_family_toy::ToyFamily;
+use nagaya_model::family::{Asked, Boundary, ControlHit, DecisionInput, Family, FamilyError, ReplyCall, ReplyStart};
+use nagaya_toy::{self as toy, State, log_softmax};
 use serde_json::{Value, json};
 use support::{SEED, context, drive, post, spec};
 
@@ -32,7 +32,7 @@ fn contexts() -> Vec<Value> {
 }
 
 #[test]
-fn a_context_renders_to_the_tokens_and_boundaries_of_gogi_toy() {
+fn a_context_renders_to_the_tokens_and_boundaries_of_nagaya_toy() {
     let f = family();
     for (i, v) in contexts().into_iter().enumerate() {
         let c = context(v);
@@ -59,10 +59,10 @@ fn a_context_renders_to_the_tokens_and_boundaries_of_gogi_toy() {
     }
 }
 
-/// gogi "Continuations": an open last message renders as gogi-toy renders it, without its end and in place of the
-/// generation prompt. So nagaya and gogi-fake feed the same prompt.
+/// docs/spec.md "Continuations": an open last message renders as nagaya-toy renders it, without its end and in place of the
+/// generation prompt. So nagaya and nagaya-api-fake feed the same prompt.
 #[test]
-fn an_open_message_renders_to_the_tokens_of_gogi_toy_without_its_end() {
+fn an_open_message_renders_to_the_tokens_of_nagaya_toy_without_its_end() {
     let f = family();
     let u = json!({"role": "user", "content": "u", "snap": true});
     for (thinking, open) in [
@@ -221,7 +221,7 @@ fn spec_json() -> Value {
         {"id": "undo", "type": "score", "instructions": "how", "criteria": ["easy", "hard"]}]})
 }
 
-/// What gogi-fake answers for a decision: for each question id, its letter log probabilities, and the hash.
+/// What nagaya-api-fake answers for a decision: for each question id, its letter log probabilities, and the hash.
 fn fake_answers(
     s: &Server,
     ask: Option<Value>,
@@ -229,7 +229,7 @@ fn fake_answers(
     ctx: Option<Value>,
     case: &str,
 ) -> (Value, String) {
-    let (_, held) = post(s, "/council/v2/specs", spec_json());
+    let (_, held) = post(s, "/v1/nagaya/specs", spec_json());
     let mut req = json!({"model": "toy", "spec_id": held["spec_id"], "case": case});
     if let Some(a) = ask {
         req["ask"] = a;
@@ -240,7 +240,7 @@ fn fake_answers(
     if let Some(c) = ctx {
         req["contexts"] = json!([c]);
     }
-    let (code, d) = post(s, "/council/v2/decisions", req);
+    let (code, d) = post(s, "/v1/nagaya/decisions", req);
     assert_eq!(code, 200, "{d}");
     (
         d["reads"][0]["answers"].clone(),
@@ -248,7 +248,7 @@ fn fake_answers(
     )
 }
 
-/// The numbers of a plan, as gogi-fake writes them: for each question id, a map of answer key to log probability.
+/// The numbers of a plan, as nagaya-api-fake writes them: for each question id, a map of answer key to log probability.
 fn run_plan(spec_value: &Value, ctx: Option<&Value>, case: &str, asked: &[Asked]) -> (Value, String) {
     let f = family();
     let spec = spec(spec_value);
@@ -304,7 +304,7 @@ fn both() -> Vec<Asked> {
 }
 
 #[test]
-fn a_decision_with_no_context_gives_the_numbers_and_the_hash_of_gogi_fake() {
+fn a_decision_with_no_context_gives_the_numbers_and_the_hash_of_nagaya_api_fake() {
     let s = Server::start(Config::default()).unwrap();
     let (want, hash) = fake_answers(&s, None, None, None, "rm -rf build");
     let (got, got_hash) = run_plan(&spec_json(), None, "rm -rf build", &both());
@@ -313,7 +313,7 @@ fn a_decision_with_no_context_gives_the_numbers_and_the_hash_of_gogi_fake() {
 }
 
 #[test]
-fn a_decision_over_a_context_with_narrowed_options_gives_the_numbers_of_gogi_fake() {
+fn a_decision_over_a_context_with_narrowed_options_gives_the_numbers_of_nagaya_api_fake() {
     let s = Server::start(Config::default()).unwrap();
     let ctx = contexts()[1].clone();
     let (want, hash) = fake_answers(
@@ -349,22 +349,22 @@ fn a_plain_read_reads_each_question_after_the_same_prefix() {
     assert_eq!(plan.prefix()[0], toy::BOS, "no context: the prefix starts with <bos>");
     assert_eq!(plan.prefix()[1], toy::USER);
     assert_eq!(&plan.prefix()[plan.prefix().len() - 2..], [toy::END, toy::ASST]);
-    let nagaya_council::family::Advance::Step(first) = plan.advance(None).unwrap() else {
+    let nagaya_model::family::Advance::Step(first) = plan.advance(None).unwrap() else {
         panic!()
     };
     assert_eq!(
         (first.question, first.continues, text(&first.feed).as_str()),
-        (0, nagaya_council::family::Continues::Prefix, "verdict what:")
+        (0, nagaya_model::family::Continues::Prefix, "verdict what:")
     );
     assert_eq!(first.letters, [65, 66, 67]);
-    let nagaya_council::family::Advance::Step(second) = plan.advance(Some(&[-1.0, -2.0, -3.0])).unwrap() else {
+    let nagaya_model::family::Advance::Step(second) = plan.advance(Some(&[-1.0, -2.0, -3.0])).unwrap() else {
         panic!()
     };
     assert_eq!((second.question, text(&second.feed).as_str()), (1, "undo how:"));
     assert_eq!(second.letters, [65, 66]);
     assert!(matches!(
         plan.advance(Some(&[-1.0, -2.0])).unwrap(),
-        nagaya_council::family::Advance::Done(_)
+        nagaya_model::family::Advance::Done(_)
     ));
 }
 
@@ -389,7 +389,7 @@ fn the_control_text_of_a_spec_and_a_case_is_reported_by_place() {
 }
 
 #[test]
-fn a_queue_read_follows_the_most_likely_letter_and_matches_gogi_fake() {
+fn a_queue_read_follows_the_most_likely_letter_and_matches_nagaya_api_fake() {
     let s = Server::start(Config::default()).unwrap();
     let ctx = queue_context(&["A", "B"]);
     let (want, hash) = fake_answers(&s, None, None, Some(ctx.clone()), "git push");
@@ -419,13 +419,13 @@ fn a_queue_read_asked_in_another_order_still_reads_by_question_id() {
             asked: &asked,
         })
         .unwrap();
-    let nagaya_council::family::Advance::Step(first) = plan.advance(None).unwrap() else {
+    let nagaya_model::family::Advance::Step(first) = plan.advance(None).unwrap() else {
         panic!()
     };
     assert_eq!(first.question, 1);
-    assert_eq!(first.continues, nagaya_council::family::Continues::PreviousStep);
+    assert_eq!(first.continues, nagaya_model::family::Continues::PreviousStep);
     assert_eq!(first.feed, "undo:\"".bytes().map(u32::from).collect::<Vec<_>>());
-    let nagaya_council::family::Advance::Step(second) = plan.advance(Some(&[-0.5, -0.1])).unwrap() else {
+    let nagaya_model::family::Advance::Step(second) = plan.advance(Some(&[-0.5, -0.1])).unwrap() else {
         panic!()
     };
     assert_eq!(second.question, 0);
@@ -528,11 +528,11 @@ fn a_caller_that_breaks_the_rules_of_a_plan_gets_an_internal_error() {
 }
 
 #[test]
-fn a_raw_read_gives_the_letters_and_suffix_tokens_of_gogi_fake() {
+fn a_raw_read_gives_the_letters_and_suffix_tokens_of_nagaya_api_fake() {
     let s = Server::start(Config::default()).unwrap();
     let ctx = contexts()[0].clone();
     let body = json!({"model": "toy", "contexts": [ctx.clone()], "suffixes": ["<asst>A", "plain"], "letters": ["A", "B", "C"], "top": 3});
-    let (code, d) = post(&s, "/council/v2/reads", body);
+    let (code, d) = post(&s, "/v1/nagaya/reads", body);
     assert_eq!(code, 200, "{d}");
     let f = family();
     let letters: Vec<String> = ["A", "B", "C"].map(String::from).to_vec();
@@ -621,8 +621,8 @@ fn a_reply_parser_labels_tokens_and_parses_the_reply() {
 #[test]
 fn the_tools_of_the_context_do_not_change_a_toy_reply() {
     let f = family();
-    let tools = [gogi_proto::context::Tool::new("sh", json!({"type": "object"}))];
-    let parse = |tools: &[gogi_proto::context::Tool]| {
+    let tools = [nagaya_api::context::Tool::new("sh", json!({"type": "object"}))];
+    let parse = |tools: &[nagaya_api::context::Tool]| {
         let mut parser = f.reply_parser(ReplyStart::prompt(false), tools).unwrap();
         for t in [toy::CALL]
             .into_iter()
@@ -646,7 +646,7 @@ fn a_reply_without_thinking_is_content_and_a_reply_with_no_end_has_not_ended() {
     assert!(reply.tail.is_empty(), "the toy parser holds nothing back");
 }
 
-/// gogi "Continuations": `done.phase` of a cut reply is the phase that its next token would have.
+/// docs/spec.md "Continuations": `done.phase` of a cut reply is the phase that its next token would have.
 #[test]
 fn a_reply_parser_names_the_phase_of_the_next_token() {
     let f = family();
@@ -654,13 +654,13 @@ fn a_reply_parser_names_the_phase_of_the_next_token() {
     assert_eq!(parser.phase(), Phase::Reasoning);
     parser.push(u32::from(b'a')).unwrap();
     assert_eq!(parser.phase(), Phase::Reasoning);
-    parser.push(gogi_toy::ENDTHINK).unwrap();
+    parser.push(nagaya_toy::ENDTHINK).unwrap();
     assert_eq!(
         parser.phase(),
         Phase::Content,
         "a reply cut just after <endthink> resumes in its content"
     );
-    parser.push(gogi_toy::CALL).unwrap();
+    parser.push(nagaya_toy::CALL).unwrap();
     assert_eq!(parser.phase(), Phase::Call);
     let open = f
         .reply_parser(
@@ -712,14 +712,10 @@ fn the_template_id_is_stable_and_has_the_form_of_spec_11_3a() {
     let id = ToyFamily::new().template_id().to_owned();
     assert_eq!(id, ToyFamily::new().template_id());
     let re = |s: &str| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit());
-    let (council, chat) = id
-        .strip_prefix("nagaya-council:")
-        .unwrap()
-        .split_once("+toy-chat:")
-        .unwrap();
+    let (council, chat) = id.strip_prefix("nagaya:").unwrap().split_once("+toy-chat:").unwrap();
     assert!(re(council) && re(chat), "{id}");
     // A fixed value, so that a change in the toy rendering shows in review.
-    assert_eq!(id, "nagaya-council:b4d0ab381879513e+toy-chat:8cd37a15493d0e2e");
+    assert_eq!(id, "nagaya:b4d0ab381879513e+toy-chat:ada8d7a1d790e25f");
 }
 
 #[test]

@@ -19,12 +19,12 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use nagaya::admission::Registry;
 use nagaya::cpu_sets::for_machine_with_devices_ignoring;
-use nagaya::http::{Council, router};
+use nagaya::http::{Api, router};
 use nagaya::inventory::Probe;
 use nagaya::lifecycle::{self, Options};
 use nagaya::probe::FileProbe;
 use nagaya::profile::PlacementProfile;
-use nagaya::serving::{FamilyRegistry, council};
+use nagaya::serving::{FamilyRegistry, api};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -63,7 +63,7 @@ fn profile(dir: &Path) -> PlacementProfile {
     .expect("the profile parses")
 }
 
-fn send(council: &Arc<Council>, method: &str, path: &str, body: Body, mime: &str) -> (StatusCode, Value) {
+fn send(council: &Arc<Api>, method: &str, path: &str, body: Body, mime: &str) -> (StatusCode, Value) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -139,7 +139,7 @@ fn a_cold_image_of_2048_px_runs_its_tower_in_a_long_pass_with_no_stall() {
         }
     });
     let council = Arc::new(
-        council(
+        api(
             &FamilyRegistry::compiled_in(),
             &profile,
             &ready.opened,
@@ -158,7 +158,7 @@ fn a_cold_image_of_2048_px_runs_its_tower_in_a_long_pass_with_no_stall() {
     let (status, body) = send(
         &council,
         "PUT",
-        &format!("/council/v2/objects/{id}"),
+        &format!("/v1/nagaya/objects/{id}"),
         Body::from(image),
         "image/png",
     );
@@ -173,12 +173,12 @@ fn a_cold_image_of_2048_px_runs_its_tower_in_a_long_pass_with_no_stall() {
         send(
             &asking,
             "POST",
-            "/council/v2/generations",
+            "/v1/nagaya/generations",
             Body::from(request.to_string()),
             "application/json",
         )
     });
-    let busy = format!("/nagaya/v1/devices/{card}/busy");
+    let busy = format!("/v1/nagaya/devices/{card}/busy");
     let mut seen: Option<Value> = None;
     while !generation.is_finished() {
         let (status, body) = send(&council, "GET", &busy, Body::empty(), "application/json");

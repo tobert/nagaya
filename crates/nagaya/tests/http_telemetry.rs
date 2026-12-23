@@ -1,30 +1,30 @@
 //! The HTTP server span and the request duration (spec 9.2, 9.4, 9.5). The test has its own binary, because a
 //! tracing call site caches its interest across the threads of one process.
 
-mod council_support;
+mod service_support;
 
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use council_support::Fixture;
-use nagaya::http::{Council, Served, router};
+use nagaya::http::{Api, Served, router};
 use nagaya_telemetry::testing::Capture;
 use serde_json::Value;
+use service_support::Fixture;
 use tower::ServiceExt;
 
-fn council(f: &Fixture) -> Arc<Council> {
+fn council(f: &Fixture) -> Arc<Api> {
     let served = Served {
         service: f.attach_again(),
         aliases: Vec::new(),
         device: None,
     };
-    Arc::new(Council::new(vec![served], None).unwrap())
+    Arc::new(Api::new(vec![served], None).unwrap())
 }
 
 /// Send one request through the router on this thread, so that the capture of this thread sees it.
 fn send_with(
-    council: &Arc<Council>,
+    council: &Arc<Api>,
     method: &str,
     path: &str,
     body: Option<Value>,
@@ -63,7 +63,7 @@ fn a_request_has_a_server_span_under_the_callers_span_and_a_duration_point() {
     let (status, _, _) = send_with(
         &council,
         "GET",
-        "/council/v2/identity",
+        "/v1/nagaya/identity",
         None,
         &[("traceparent", &traceparent)],
     );
@@ -71,7 +71,7 @@ fn a_request_has_a_server_span_under_the_callers_span_and_a_duration_point() {
     let (status, _, _) = send_with(
         &council,
         "GET",
-        "/council/v2/pins/nobody",
+        "/v1/nagaya/pins/nobody",
         None,
         &[("traceparent", &traceparent)],
     );
@@ -79,7 +79,7 @@ fn a_request_has_a_server_span_under_the_callers_span_and_a_duration_point() {
     send_with(&council, "GET", "/nowhere", None, &[("traceparent", &traceparent)]);
     let spans = capture.spans();
     let names: Vec<String> = spans.iter().map(|span| span.name.to_string()).collect();
-    for name in ["GET /council/v2/identity", "GET /council/v2/pins/{owner}", "GET"] {
+    for name in ["GET /v1/nagaya/identity", "GET /v1/nagaya/pins/{owner}", "GET"] {
         let span = spans
             .iter()
             .find(|span| span.name == name)
@@ -102,8 +102,8 @@ fn a_request_has_a_server_span_under_the_callers_span_and_a_duration_point() {
     assert_eq!(
         seen,
         [
-            ("/council/v2/identity".to_owned(), "200".to_owned(), 1),
-            ("/council/v2/pins/{owner}".to_owned(), "404".to_owned(), 1),
+            ("/v1/nagaya/identity".to_owned(), "200".to_owned(), 1),
+            ("/v1/nagaya/pins/{owner}".to_owned(), "404".to_owned(), 1),
             ("unmatched".to_owned(), "404".to_owned(), 1),
         ]
     );

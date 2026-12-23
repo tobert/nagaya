@@ -1,9 +1,9 @@
-//! The reply parser of the toy family, on `gogi_toy::reply`.
+//! The reply parser of the toy family, on `nagaya_toy::reply`.
 
-use gogi_proto::generation::Phase;
-use gogi_toy::VOCAB;
-use gogi_toy::reply::{Call, ReplyParser as Inner};
-use nagaya_council::family::{FamilyError, ParsedReply, ReplyCall, ReplyParser, ReplyStep};
+use nagaya_api::generation::Phase;
+use nagaya_model::family::{FamilyError, ParsedReply, ReplyCall, ReplyParser, ReplyStep};
+use nagaya_toy::VOCAB;
+use nagaya_toy::reply::{Call, ReplyParser as Inner};
 
 pub(crate) struct ToyReplyParser {
     inner: Inner,
@@ -33,7 +33,7 @@ impl ReplyParser for ToyReplyParser {
                 VOCAB - 1
             )));
         }
-        if token == gogi_toy::END {
+        if token == nagaya_toy::END {
             self.ended = true;
         }
         let step = self.inner.push(token);

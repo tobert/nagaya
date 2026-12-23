@@ -6,7 +6,7 @@ mod peer_support;
 use peer_support::{ENGINE, Has, Node, bare_peer, refused_addr, with_engine};
 
 fn load(node: &Node, query: &str) -> peer_support::Reply {
-    node.send("POST", &format!("/nagaya/v1/engines/{ENGINE}/load{query}"), &[], &[])
+    node.send("POST", &format!("/v1/nagaya/engines/{ENGINE}/load{query}"), &[], &[])
 }
 
 #[test]
@@ -22,7 +22,7 @@ fn a_load_of_an_engine_of_one_peer_goes_to_that_peer() {
     }
     let unload = a.send(
         "POST",
-        &format!("/nagaya/v1/engines/{ENGINE}/unload?host=host-b"),
+        &format!("/v1/nagaya/engines/{ENGINE}/unload?host=host-b"),
         &[],
         &[],
     );
@@ -79,7 +79,7 @@ fn a_peer_that_does_not_connect_is_a_503_that_names_it() {
 #[test]
 fn an_engine_that_no_node_has_is_the_404_of_an_unknown_name() {
     let a = Node::start("host-a", Has::Model);
-    let reply = a.send("POST", "/nagaya/v1/engines/nowhere/load", &[], &[]);
+    let reply = a.send("POST", "/v1/nagaya/engines/nowhere/load", &[], &[]);
     assert_eq!(reply.status, 404, "{}", reply.text());
     assert_eq!(reply.json()["error"]["param"], "name");
 }

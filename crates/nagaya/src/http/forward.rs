@@ -14,29 +14,29 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header}
 use axum::middleware::Next;
 use axum::response::Response;
 use futures_util::StreamExt;
-use gogi_proto::error::{ErrorBody, ErrorType};
-use gogi_proto::identity::{ModelStatus, ServedModel};
-use gogi_proto::ids::TRACEPARENT_HEADER;
 use http_body_util::BodyExt;
+use nagaya_api::error::{ErrorBody, ErrorType};
+use nagaya_api::identity::{ModelStatus, ServedModel};
+use nagaya_api::ids::TRACEPARENT_HEADER;
 use tracing::Instrument;
 
-use super::{Council, Failure, RequestId, TRACESTATE_HEADER};
+use super::{Api, Failure, RequestId, TRACESTATE_HEADER};
 use crate::cluster::call::{CONNECT_LIMIT, Call, CallError, FORWARDED_HEADER, Peer};
 use crate::cluster::{Cluster, PeerModel};
-use crate::council::error::ServiceError;
+use crate::service::error::ServiceError;
 
 /// The job routes. They carry `model`, and they forward (spec 11.1a).
 const JOB_ROUTES: [&str; 6] = [
-    "/council/v2/contexts",
-    "/council/v2/decisions",
-    "/council/v2/reads",
-    "/council/v2/generations",
-    "/council/v2/embeddings",
-    "/nagaya/v1/analysis/summarize",
+    "/v1/nagaya/contexts",
+    "/v1/nagaya/decisions",
+    "/v1/nagaya/reads",
+    "/v1/nagaya/generations",
+    "/v1/nagaya/embeddings",
+    "/v1/nagaya/analysis/summarize",
 ];
 
 /// The text routes. They run here when a local family has the model, and else they forward (spec 11.1a).
-const TEXT_ROUTES: [&str; 3] = ["/nagaya/v1/render", "/nagaya/v1/tokenize", "/nagaya/v1/detokenize"];
+const TEXT_ROUTES: [&str; 3] = ["/v1/nagaya/render", "/v1/nagaya/tokenize", "/v1/nagaya/detokenize"];
 
 /// Where a request for a served model runs.
 #[derive(Debug)]
@@ -50,7 +50,7 @@ pub(crate) enum Place {
 }
 
 /// The layer of the forward. Each other request goes on to its route.
-pub(super) async fn forward(State(council): State<Arc<Council>>, request: Request, next: Next) -> Response {
+pub(super) async fn forward(State(api): State<Arc<Api>>, request: Request, next: Next) -> Response {
     if request.method() != Method::POST {
         return next.run(request).await;
     }
@@ -59,7 +59,7 @@ pub(super) async fn forward(State(council): State<Arc<Council>>, request: Reques
     if !text && !JOB_ROUTES.contains(&path) {
         return next.run(request).await;
     }
-    let Some(cluster) = council.cluster().cloned() else {
+    let Some(cluster) = api.cluster().cloned() else {
         return next.run(request).await;
     };
     let id = request
@@ -78,7 +78,7 @@ pub(super) async fn forward(State(council): State<Arc<Council>>, request: Reques
         return local(parts, bytes).await;
     };
     let forwarded = parts.headers.contains_key(FORWARDED_HEADER);
-    match council.place(&model, text) {
+    match api.place(&model, text) {
         Place::Local => local(parts, bytes).await,
         Place::Unknown if !forwarded => local(parts, bytes).await,
         Place::Unknown | Place::Peer(_) if forwarded => {
@@ -95,7 +95,7 @@ pub(super) async fn forward(State(council): State<Arc<Council>>, request: Reques
         }
         Place::Unknown => unreachable!("a request that was not forwarded matched the arm above"),
         Place::Peer(peer) => {
-            if council.draining() {
+            if api.draining() {
                 return Failure::from(ServiceError::Stopping)
                     .with_message("nothing ran: the server is stopping; send the request to another node")
                     .respond(&id);
@@ -114,7 +114,7 @@ pub(super) async fn forward(State(council): State<Arc<Council>>, request: Reques
                 )
                 .respond(&id);
             }
-            forward_to(&council, cluster, *peer, parts, bytes, id).await
+            forward_to(&api, cluster, *peer, parts, bytes, id).await
         }
     }
 }
@@ -212,7 +212,7 @@ fn lost(cluster: &Cluster, node_id: String) -> Lost {
 
 /// Send the request to the peer, and give its answer as it comes.
 async fn forward_to(
-    council: &Council,
+    api: &Api,
     cluster: Arc<Cluster>,
     peer: PeerModel,
     parts: axum::http::request::Parts,
@@ -271,7 +271,7 @@ async fn forward_to(
         http: peer.http,
     };
     let mut gone = lost(&cluster, peer.node_id.clone());
-    let carried = carry(council, &cluster, &target, &call).instrument(span.clone()).await;
+    let carried = carry(api, &cluster, &target, &call).instrument(span.clone()).await;
     let answer = match carried {
         Err(Stop::Answer(response)) => {
             // The target refused what the forward takes first, and its answer is the response (spec 6.15).
@@ -413,7 +413,7 @@ enum Stop {
 /// Take to the target what the body of `call` names, before the forward (spec 6.15, "The objects of a forward", and
 /// 11.1a, "The routes with no model"). The spec of a decision goes first, then each object that the target lacks. A
 /// spec or an object that no node holds does not stop the forward: the target's 404 names it.
-async fn carry(council: &Council, cluster: &Cluster, target: &Peer, call: &Call) -> Result<(), Stop> {
+async fn carry(api: &Api, cluster: &Cluster, target: &Peer, call: &Call) -> Result<(), Stop> {
     let caller = cluster.caller();
     let json = |method: Method, path: String, body: Bytes| {
         let mut headers = HeaderMap::new();
@@ -426,24 +426,24 @@ async fn carry(council: &Council, cluster: &Cluster, target: &Peer, call: &Call)
             request_id: call.request_id.clone(),
         }
     };
-    if call.path.split('?').next() == Some("/council/v2/decisions")
-        && let Some(spec) = spec_of(council, &call.body)
+    if call.path.split('?').next() == Some("/v1/nagaya/decisions")
+        && let Some(spec) = spec_of(api, &call.body)
     {
-        let post = json(Method::POST, "/council/v2/specs".to_owned(), spec);
+        let post = json(Method::POST, "/v1/nagaya/specs".to_owned(), spec);
         let answer = caller.routed(target, &post).await.map_err(Stop::Call)?;
         if !answer.status().is_success() {
             return Err(Stop::Answer(Box::new(answer)));
         }
     }
     for object in object_ids(&call.body) {
-        let path = format!("/council/v2/objects/{object}");
+        let path = format!("/v1/nagaya/objects/{object}");
         let head = json(Method::HEAD, path.clone(), Bytes::new());
         let answer = caller.routed(target, &head).await.map_err(Stop::Call)?;
         if answer.status() != StatusCode::NOT_FOUND {
             continue;
         }
         let read = super::objects::read(
-            council,
+            api,
             Method::GET,
             &object,
             &HeaderMap::new(),
@@ -480,10 +480,10 @@ async fn carry(council: &Council, cluster: &Cluster, target: &Peer, call: &Call)
 }
 
 /// The spec that a decision names, as JSON bytes, when this node holds it.
-fn spec_of(council: &Council, body: &[u8]) -> Option<Bytes> {
+fn spec_of(api: &Api, body: &[u8]) -> Option<Bytes> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
     let spec_id = value.get("spec_id")?.as_str()?;
-    let held = council.home().ok()?.service.spec(spec_id).ok()?;
+    let held = api.home().ok()?.service.spec(spec_id).ok()?;
     Some(Bytes::from(serde_json::to_vec(&held.spec).expect("a spec is JSON")))
 }
 
@@ -515,7 +515,7 @@ fn object_ids(body: &[u8]) -> Vec<String> {
         .chain(value["case_media"].as_array().into_iter().flatten())
         .filter_map(|part| part["id"].as_str());
     for id in named {
-        if gogi_proto::content_id_problem(id).is_none() && !ids.iter().any(|known| known == id) {
+        if nagaya_api::content_id_problem(id).is_none() && !ids.iter().any(|known| known == id) {
             ids.push(id.to_owned());
         }
     }

@@ -17,14 +17,14 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use nagaya::admission::{Factory, GroupDevice, OpenError, PlanError, Registry};
 use nagaya::cpu_sets::for_machine_with_devices_ignoring;
-use nagaya::http::{Council, router};
+use nagaya::http::{Api, router};
 use nagaya::inventory::Probe;
 use nagaya::jobs::{JobBody, JobSpec, Ran};
 use nagaya::lifecycle::{self, Options};
 use nagaya::probe::FileProbe;
 use nagaya::process::Event;
 use nagaya::profile::PlacementProfile;
-use nagaya::serving::{FamilyRegistry, council};
+use nagaya::serving::{FamilyRegistry, api};
 use nagaya::signal::SignalFlag;
 use nagaya_abi::fake::FakeAlways;
 use nagaya_abi::{Capability, Engine, Kind, Limits};
@@ -132,7 +132,7 @@ fn profile(dir: &std::path::Path) -> PlacementProfile {
     .expect("the profile parses")
 }
 
-fn send(council: &Arc<Council>, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+fn send(council: &Arc<Api>, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -150,11 +150,11 @@ fn send(council: &Arc<Council>, method: &str, path: &str, body: Option<Value>) -
     })
 }
 
-fn generate(council: &Arc<Council>) -> (String, u128) {
+fn generate(council: &Arc<Api>) -> (String, u128) {
     let body = json!({"model": MODEL, "max_tokens": 32, "sample": {"temperature": 0},
         "context": {"thinking": true, "messages": [{"role": "user", "content": "Name three colors of the rainbow."}]}});
     let start = Instant::now();
-    let (status, generation) = send(council, "POST", "/council/v2/generations", Some(body));
+    let (status, generation) = send(council, "POST", "/v1/nagaya/generations", Some(body));
     assert_eq!(status, StatusCode::OK, "{generation}");
     // Gemma 4 can think for all its tokens, so the reply is the reasoning and the content.
     let reply = format!(
@@ -241,7 +241,7 @@ fn gemma4_unloads_for_an_engine_on_demand_and_loads_again_with_the_same_reply() 
     .expect("the process opens Gemma 4");
     println!("opened in {} ms", start.elapsed().as_millis());
     let council = Arc::new(
-        council(
+        api(
             &FamilyRegistry::compiled_in(),
             &profile,
             &ready.opened,

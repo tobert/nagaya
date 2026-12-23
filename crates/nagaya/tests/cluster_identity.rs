@@ -33,7 +33,7 @@ fn each_node_lists_the_served_models_of_both_nodes_in_byte_order() {
     // Both nodes declare pins, with one limit, and both list the extensions.
     assert_eq!(on_a["limits"], on_b["limits"]);
     assert!(on_a["capabilities"].as_array().unwrap().contains(&json!("pins")));
-    assert_eq!(on_a["extensions"], json!(["/nagaya/v1"]));
+    assert_eq!(on_a["extensions"], json!(["/v1", "/v1/nagaya"]));
     assert_eq!(a.terminate().code(), Some(0));
     assert_eq!(b.terminate().code(), Some(0));
 }
@@ -46,7 +46,7 @@ fn a_node_with_no_engine_lists_the_models_and_the_pins_of_its_peer() {
     let own = peer.identity();
     assert_eq!(identity["limits"]["pin_bytes"], own["limits"]["pin_bytes"]);
     assert!(identity["capabilities"].as_array().unwrap().contains(&json!("pins")));
-    assert_eq!(identity["extensions"], json!(["/nagaya/v1"]));
+    assert_eq!(identity["extensions"], json!(["/v1", "/v1/nagaya"]));
     assert_eq!(coordinator.terminate().code(), Some(0));
     assert_eq!(peer.terminate().code(), Some(0));
 }

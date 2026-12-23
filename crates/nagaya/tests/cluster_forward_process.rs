@@ -48,14 +48,14 @@ fn a_forwarded_generation_has_the_bytes_of_a_direct_one() {
         let direct = send(
             b1.http,
             "POST",
-            "/council/v2/generations",
+            "/v1/nagaya/generations",
             Some(&prompt("toy-b", text, stream)),
             &[],
         );
         let forwarded = send(
             a2.http,
             "POST",
-            "/council/v2/generations",
+            "/v1/nagaya/generations",
             Some(&prompt("toy-b", text, stream)),
             &[],
         );
@@ -74,14 +74,14 @@ fn a_forwarded_generation_has_the_bytes_of_a_direct_one() {
         let direct = send(
             a1.http,
             "POST",
-            "/council/v2/generations",
+            "/v1/nagaya/generations",
             Some(&prompt("toy-a", text, stream)),
             &[],
         );
         let forwarded = send(
             b2.http,
             "POST",
-            "/council/v2/generations",
+            "/v1/nagaya/generations",
             Some(&prompt("toy-a", text, stream)),
             &[],
         );
@@ -103,7 +103,7 @@ fn a_forwarded_request_is_not_forwarded_again() {
     let reply = send(
         a.http,
         "POST",
-        "/council/v2/generations",
+        "/v1/nagaya/generations",
         Some(&body),
         &[("nagaya-forwarded", "host-c"), ("nagaya-request-id", "req_c_1")],
     );
@@ -123,7 +123,7 @@ fn a_peer_that_is_gone_gives_a_503_unloaded() {
     let reply = send(
         a.http,
         "POST",
-        "/council/v2/generations",
+        "/v1/nagaya/generations",
         Some(&generation("toy-b", false)),
         &[],
     );
@@ -141,8 +141,8 @@ fn a_node_with_no_family_forwards_the_text_routes() {
     let mut c = Member::start("host-c", &[b.gossip], &toy_profile(None));
     c.wait_models(&[("toy-b", "ready")]);
     let body = json!({"model": "toy-b", "text": "hello there"});
-    let direct = send(b.http, "POST", "/nagaya/v1/tokenize", Some(&body), &[]);
-    let forwarded = send(c.http, "POST", "/nagaya/v1/tokenize", Some(&body), &[]);
+    let direct = send(b.http, "POST", "/v1/nagaya/tokenize", Some(&body), &[]);
+    let forwarded = send(c.http, "POST", "/v1/nagaya/tokenize", Some(&body), &[]);
     assert_eq!(direct.status, 200, "{}", direct.text());
     assert_eq!(forwarded.text(), direct.text());
     assert_eq!(c.terminate().code(), Some(0));

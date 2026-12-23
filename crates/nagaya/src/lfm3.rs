@@ -12,7 +12,7 @@ use nagaya_abi::{Identity, Limits};
 use nagaya_mk_lfm3_bmg::spec::{self, Config};
 
 use crate::admission::{GroupDevice, PlanError};
-use crate::council::speech_out::SpeechOut;
+use crate::service::speech_out::SpeechOut;
 use crate::serving::OpenedFamily;
 
 /// The engine kind in a placement profile.
@@ -216,7 +216,7 @@ fn speech_out(family: &nagaya_family_lfm3::Lfm3Family, dir: &std::path::Path) ->
         })
     };
     let token = |text: &str, key: &str| -> Result<u32, String> {
-        use nagaya_council::family::Family;
+        use nagaya_model::family::Family;
         let ids = family
             .tokenize_special(text)
             .map_err(|error| format!("the tokenizer of `{}` cannot read {text}: {error}", dir.display()))?;

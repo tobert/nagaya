@@ -15,13 +15,13 @@ use axum::response::Response;
 use http_body_util::BodyExt;
 use nagaya::cluster::{Cluster, ClusterState};
 use nagaya::gossip::{ClusterView, NodeView};
-use nagaya::http::{Council, Served, router};
+use nagaya::http::{Api, Served, router};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-#[path = "../council_support/mod.rs"]
-mod council_support;
-pub use council_support::Fixture;
+#[path = "../service_support/mod.rs"]
+mod service_support;
+pub use service_support::Fixture;
 
 /// The name of this node in the tests.
 pub const OWN: &str = "host-a";
@@ -127,21 +127,19 @@ pub fn refused_addr() -> SocketAddr {
 }
 
 /// A council of the fixture's toy model `toy` on the node `host-a`, with a cluster that the test sets.
-pub fn council(fixture: &Fixture) -> (Arc<Council>, Arc<Cluster>) {
+pub fn council(fixture: &Fixture) -> (Arc<Api>, Arc<Cluster>) {
     let served = Served {
         service: fixture.attach_again(),
         aliases: Vec::new(),
         device: None,
     };
     let cluster = Arc::new(Cluster::new(OWN));
-    let council = Council::new(vec![served], None)
-        .unwrap()
-        .with_cluster(Arc::clone(&cluster));
+    let council = Api::new(vec![served], None).unwrap().with_cluster(Arc::clone(&cluster));
     (Arc::new(council), cluster)
 }
 
 /// The gossip entry of the local toy model under another name: the same family, so the same tokenizer and template.
-pub fn entry_like_local(council: &Council, model: &str) -> Value {
+pub fn entry_like_local(council: &Api, model: &str) -> Value {
     let local = council.local_identity().models[0].clone();
     let mut value = serde_json::to_value(local).unwrap();
     let object = value.as_object_mut().unwrap();
@@ -186,7 +184,7 @@ pub fn own_node() -> NodeView {
 }
 
 /// Set the cluster of `council` to this node and `peers`.
-pub fn set_peers(council: &Council, cluster: &Cluster, peers: Vec<NodeView>) {
+pub fn set_peers(council: &Api, cluster: &Cluster, peers: Vec<NodeView>) {
     let mut live = vec![own_node()];
     live.extend(peers);
     let view = ClusterView { live, dead: Vec::new() };
@@ -208,7 +206,7 @@ impl Reply {
 }
 
 /// Send one request through the router on this thread, so that a capture of this thread sees its spans.
-pub fn send(council: &Arc<Council>, method: &str, path: &str, body: &str, headers: &[(&str, &str)]) -> Reply {
+pub fn send(council: &Arc<Api>, method: &str, path: &str, body: &str, headers: &[(&str, &str)]) -> Reply {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

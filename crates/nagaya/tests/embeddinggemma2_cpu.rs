@@ -1,4 +1,4 @@
-//! Wiring, admission, refusal, and end-to-end `/council/v2/embeddings` tests for `mk-embeddinggemma2-cpu`.
+//! Wiring, admission, refusal, and end-to-end `/v1/nagaya/embeddings` tests for `mk-embeddinggemma2-cpu`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -6,14 +6,14 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use gogi_proto::embeddings::norm;
 use nagaya::admission::{Factory, GroupDevice, Registry};
 use nagaya::embeddinggemma2::{EmbeddingGemma2CpuFactory, KIND_CPU, embedding_services};
-use nagaya::http::{Council, router};
+use nagaya::http::{Api, router};
 use nagaya::inventory::Inventory;
 use nagaya::process::Start;
 use nagaya::profile::{BudgetSpec, CpuSpec, EnginePlacement, PlacementProfile, Residency, StoreSpec, TierSpec};
 use nagaya_abi::Tier;
+use nagaya_api::embeddings::norm;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -34,7 +34,7 @@ fn table(text: &str) -> toml::Table {
     text.parse().unwrap()
 }
 
-fn send(council: &Arc<Council>, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+fn send(council: &Arc<Api>, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -137,7 +137,7 @@ fn cpu_profile_admits_and_serves_council_embeddings() {
     let services = embedding_services(&profile, &process.ports()).expect("embedding_services builds for KIND_CPU");
     assert_eq!(services.len(), 1);
     let council = Arc::new(
-        Council::new(Vec::new(), None)
+        Api::new(Vec::new(), None)
             .unwrap()
             .with_embeddings(services)
             .with_loads(process.ports()),
@@ -146,7 +146,7 @@ fn cpu_profile_admits_and_serves_council_embeddings() {
     let (status, body) = send(
         &council,
         "POST",
-        "/council/v2/embeddings",
+        "/v1/nagaya/embeddings",
         json!({
             "model": "embeddinggemma-2",
             "task": "query",

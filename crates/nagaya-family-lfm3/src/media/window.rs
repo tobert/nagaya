@@ -1,4 +1,4 @@
-//! Deterministic host-side media windowing for `POST /nagaya/v1/analysis/summarize` (spec 11.20).
+//! Deterministic host-side media windowing for `POST /v1/nagaya/analysis/summarize` (spec 11.20).
 //!
 //! Splits long audio clips (up to 1,800 s / 30 min) and long video soundtracks into in-memory [`AudioRows`] spans
 //! that fit inside the audio encoder's single-span cap ([`audio::MAX_FRAMES`]), writing no temporary objects.

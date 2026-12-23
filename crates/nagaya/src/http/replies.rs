@@ -1,22 +1,22 @@
 //! Several replies from one generation (gogi "Several replies", spec 11.15).
 //!
-//! `gogi_proto::replies::split` gives one plain generation body for each reply. The route runs each body as a plain
-//! generation, all at the same time, and `gogi_proto::replies::join` makes the response. Thus reply `i` is the reply
+//! `nagaya_api::replies::split` gives one plain generation body for each reply. The route runs each body as a plain
+//! generation, all at the same time, and `nagaya_api::replies::join` makes the response. Thus reply `i` is the reply
 //! that the same request gives alone, and no rule of a generation has a second form here.
 
 use std::sync::Arc;
 
 use axum::http::StatusCode;
 use axum::response::Response;
-use gogi_proto::error::ErrorType;
-use gogi_proto::generation::{GenerationDone, GenerationRequest};
-use gogi_proto::identity::Capability;
-use gogi_proto::replies::{Split, join, param_in, split};
+use nagaya_api::error::ErrorType;
+use nagaya_api::generation::{GenerationDone, GenerationRequest};
+use nagaya_api::identity::Capability;
+use nagaya_api::replies::{Split, join, param_in, split};
 use serde_json::Value;
 
 use super::errors::{Failure, parse};
-use super::{Council, RequestId};
-use crate::council::error::ServiceError;
+use super::{Api, RequestId};
+use crate::service::error::ServiceError;
 
 /// The most replies of one generation: `limits.replies_per_generation` of each served model that declares `replies`.
 pub const REPLIES_PER_GENERATION: u64 = 8;
@@ -29,7 +29,7 @@ const MEMBERS: [&str; 3] = ["forks", "contexts", "replies"];
 ///
 /// A body that is not JSON, or that names no model, is a plain generation: its decode gives the 400. A served model
 /// that does not declare `replies` refuses the member with a 400 that names it.
-pub(super) fn several(council: &Council, body: &[u8]) -> Result<Option<Split>, Failure> {
+pub(super) fn several(api: &Api, body: &[u8]) -> Result<Option<Split>, Failure> {
     let Ok(value) = serde_json::from_slice::<Value>(body) else {
         return Ok(None);
     };
@@ -39,10 +39,10 @@ pub(super) fn several(council: &Council, body: &[u8]) -> Result<Option<Split>, F
     let Some(name) = value.get("model").and_then(Value::as_str) else {
         return Ok(None);
     };
-    let identity = council.identity();
+    let identity = api.identity();
     let model = identity.route(name).map_err(ServiceError::Invalid)?;
     if !model.has(Capability::Replies) {
-        return Err(ServiceError::Invalid(gogi_proto::Invalid::param(
+        return Err(ServiceError::Invalid(nagaya_api::Invalid::param(
             member,
             format!(
                 "nothing ran: model {} does not declare the capability replies, so a generation takes no {member}; \
@@ -59,7 +59,7 @@ pub(super) fn several(council: &Council, body: &[u8]) -> Result<Option<Split>, F
         ))
     })?;
     // A request with no seed gets the seed of reply 0 as a plain generation gets its seed.
-    split(&value, limit, crate::council::generations::fresh_seed)
+    split(&value, limit, crate::service::generations::fresh_seed)
         .map_err(|invalid| ServiceError::Invalid(invalid).into())
 }
 
@@ -70,11 +70,11 @@ pub(super) fn several(council: &Council, body: &[u8]) -> Result<Option<Split>, F
 /// route runs the waiting replies again (spec 11.15). When no reply of the request ended, the request has nothing
 /// to wait for, and the `busy` stands. The error of the failed reply with the lowest index is the error of the
 /// request.
-pub(super) async fn generation(council: Arc<Council>, split: Split, id: RequestId) -> Response {
+pub(super) async fn generation(api: Arc<Api>, split: Split, id: RequestId) -> Response {
     let mut results: Vec<Option<Result<GenerationDone, Failure>>> = split.requests.iter().map(|_| None).collect();
     let mut waiting: Vec<usize> = (0..split.requests.len()).collect();
     while !waiting.is_empty() {
-        let runs = waiting.iter().map(|&i| one(&council, &split.requests[i]));
+        let runs = waiting.iter().map(|&i| one(&api, &split.requests[i]));
         let round = futures_util::future::join_all(runs).await;
         let mut ended = false;
         let mut busy = Vec::new();
@@ -110,11 +110,11 @@ pub(super) async fn generation(council: Arc<Council>, split: Split, id: RequestI
 }
 
 /// One reply: a plain generation of a text served model, with no stream and no output.
-async fn one(council: &Council, body: &Value) -> Result<GenerationDone, Failure> {
+async fn one(api: &Api, body: &Value) -> Result<GenerationDone, Failure> {
     let bytes = serde_json::to_vec(body).expect("a JSON value is JSON");
     let request: GenerationRequest = parse(&bytes, "generation")?;
-    let served = council.route_contexts(&request.model, &[&request.context], false)?;
-    council.call(move || served.service.generate(&request, None)).await
+    let served = api.route_contexts(&request.model, &[&request.context], false)?;
+    api.call(move || served.service.generate(&request, None)).await
 }
 
 /// Give reply 0 of `forks` the `kept` and the `fed` of the fork that fed the most tokens.
@@ -135,9 +135,9 @@ fn count_the_feed(split: &Split, dones: &mut [GenerationDone]) {
 
 #[cfg(test)]
 mod tests {
-    use gogi_proto::context::Usage;
-    use gogi_proto::generation::Finish;
-    use gogi_proto::replies::Wanted;
+    use nagaya_api::context::Usage;
+    use nagaya_api::generation::Finish;
+    use nagaya_api::replies::Wanted;
 
     use super::*;
 

@@ -553,14 +553,14 @@ impl FakeToyFactory {
         }];
         FakeAlways::with_slots(slots)
             .with_family("toy")
-            .with_vocab(gogi_toy_vocab())
+            .with_vocab(nagaya_toy_vocab())
             .with_logit_bias(nagaya_family_toy::speaking_bias())
     }
 }
 
 /// The size of the toy vocabulary.
 #[cfg(feature = "fake")]
-fn gogi_toy_vocab() -> usize {
+fn nagaya_toy_vocab() -> usize {
     nagaya_family_toy::speaking_bias().len()
 }
 

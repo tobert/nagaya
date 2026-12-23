@@ -41,7 +41,7 @@ pub(super) struct Running {
     pub reported: bool,
 }
 
-/// What the route `GET /nagaya/v1/devices/{id}/busy` shows of a long pass (spec 7.4).
+/// What the route `GET /v1/nagaya/devices/{id}/busy` shows of a long pass (spec 7.4).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct LongPass {
     /// The group of the pass.

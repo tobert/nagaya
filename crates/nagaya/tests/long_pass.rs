@@ -532,7 +532,7 @@ impl JobBody for Ending {
 }
 
 /// A council with the ports of `process`, and with a main loop that answers the active profile `profile`.
-fn council(process: &Process, profile: PlacementProfile) -> Arc<nagaya::http::Council> {
+fn council(process: &Process, profile: PlacementProfile) -> Arc<nagaya::http::Api> {
     let (calls, asked) = mpsc::channel();
     thread::spawn(move || {
         while let Ok(call) = asked.recv() {
@@ -541,11 +541,11 @@ fn council(process: &Process, profile: PlacementProfile) -> Arc<nagaya::http::Co
             }
         }
     });
-    let council = nagaya::http::Council::new(Vec::new(), None).unwrap();
+    let council = nagaya::http::Api::new(Vec::new(), None).unwrap();
     Arc::new(council.with_loads(process.ports()).with_profile(calls))
 }
 
-fn get(council: &Arc<nagaya::http::Council>, path: &str) -> (axum::http::StatusCode, serde_json::Value) {
+fn get(council: &Arc<nagaya::http::Api>, path: &str) -> (axum::http::StatusCode, serde_json::Value) {
     use tower::ServiceExt;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -584,7 +584,7 @@ fn the_route_busy_shows_the_long_pass_of_a_device() {
         cpu: None,
     };
     let council = council(&process, profile);
-    let path = "/nagaya/v1/devices/0/busy";
+    let path = "/v1/nagaya/devices/0/busy";
     assert_eq!(
         get(&council, path),
         (StatusCode::OK, serde_json::json!({"device": 0, "long_pass": null}))
@@ -613,7 +613,7 @@ fn the_route_busy_shows_the_long_pass_of_a_device() {
     assert!((50..400).contains(&elapsed), "{body}");
     results.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
     assert_eq!(get(&council, path).1["long_pass"], serde_json::Value::Null);
-    for path in ["/nagaya/v1/devices/7/busy", "/nagaya/v1/devices/x/busy"] {
+    for path in ["/v1/nagaya/devices/7/busy", "/v1/nagaya/devices/x/busy"] {
         let (status, body) = get(&council, path);
         assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
         assert_eq!(body["error"]["param"], "id", "{path}");

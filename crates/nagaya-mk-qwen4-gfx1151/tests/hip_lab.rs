@@ -5,13 +5,13 @@
 #![cfg(feature = "hip")]
 
 use nagaya_abi::{Engine, OutputsWanted, Segment, SegmentInputs, State, Tap};
-use nagaya_council::latent::{LatentMap, top};
 use nagaya_mk_qwen4_gfx1151::canary::CanaryCheck;
 use nagaya_mk_qwen4_gfx1151::control::FOLD_TAP;
 use nagaya_mk_qwen4_gfx1151::lab::Head;
 use nagaya_mk_qwen4_gfx1151::media::{LATENT_KIND, LATENT_PLACEHOLDER, RECORD_BYTES};
 use nagaya_mk_qwen4_gfx1151::spec::{EMBD, HC_DIM, LAYERS, SlotClass, VOCAB};
 use nagaya_mk_qwen4_gfx1151::{Qwen4Paths, open_with_classes};
+use nagaya_model::latent::{LatentMap, top};
 
 fn latent_meta(first: u64, count: u32) -> Vec<u8> {
     let mut rec = Vec::with_capacity(RECORD_BYTES);

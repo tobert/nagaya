@@ -1,4 +1,4 @@
-//! The load routes (spec 3.3b): `POST /nagaya/v1/engines/{name}/load` and `POST /nagaya/v1/engines/{name}/unload`.
+//! The load routes (spec 3.3b): `POST /v1/nagaya/engines/{name}/load` and `POST /v1/nagaya/engines/{name}/unload`.
 //!
 //! A route asks the group thread of the engine to plan a swap. The answer comes when the group plans it, not when the
 //! swap ends. The status feed and identity show the states that follow (spec 9.4, 11.1).
@@ -11,25 +11,25 @@ use axum::extract::{Extension, Path, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::Response;
 use axum::routing::post;
-use gogi_proto::error::ErrorType;
+use nagaya_api::error::ErrorType;
 use serde::{Deserialize, Serialize};
 
 use super::errors::Failure;
 use super::peers;
 use super::routes::json;
-use super::{Council, RequestId};
+use super::{Api, RequestId};
 use crate::cluster::call::Peer;
 use crate::gossip::Key;
 use crate::process::{LoadError, LoadReply};
 
-type Shared = State<Arc<Council>>;
+type Shared = State<Arc<Api>>;
 type Id = Extension<RequestId>;
 
 /// The load routes. The caller adds the fallbacks.
-pub(super) fn routes() -> Router<Arc<Council>> {
+pub(super) fn routes() -> Router<Arc<Api>> {
     Router::new()
-        .route("/nagaya/v1/engines/{name}/load", post(load))
-        .route("/nagaya/v1/engines/{name}/unload", post(unload))
+        .route("/v1/nagaya/engines/{name}/load", post(load))
+        .route("/v1/nagaya/engines/{name}/unload", post(unload))
 }
 
 /// The body of a 202: the swap that the group planned.
@@ -56,7 +56,7 @@ struct Already {
 }
 
 async fn load(
-    State(council): Shared,
+    State(api): Shared,
     Extension(id): Id,
     Path(name): Path<String>,
     uri: Uri,
@@ -67,9 +67,9 @@ async fn load(
         Ok(bytes) => bytes,
         Err(failure) => return failure.respond(&id),
     };
-    match node_of(&council, &name, &uri, &headers) {
+    match node_of(&api, &name, &uri, &headers) {
         Ok(None) => {}
-        Ok(Some(peer)) => return forward(&council, peer, &name, &uri, &headers, bytes, &id).await,
+        Ok(Some(peer)) => return forward(&api, peer, &name, &uri, &headers, bytes, &id).await,
         Err(failure) => return failure.respond(&id),
     }
     let body: LoadBody = if bytes.iter().all(u8::is_ascii_whitespace) {
@@ -90,19 +90,19 @@ async fn load(
             }
         }
     };
-    ask(council, id, name, Some(body.unload)).await
+    ask(api, id, name, Some(body.unload)).await
 }
 
 async fn unload(
-    State(council): Shared,
+    State(api): Shared,
     Extension(id): Id,
     Path(name): Path<String>,
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    match node_of(&council, &name, &uri, &headers) {
-        Ok(None) => ask(council, id, name, None).await,
-        Ok(Some(peer)) => forward(&council, peer, &name, &uri, &headers, Bytes::new(), &id).await,
+    match node_of(&api, &name, &uri, &headers) {
+        Ok(None) => ask(api, id, name, None).await,
+        Ok(Some(peer)) => forward(&api, peer, &name, &uri, &headers, Bytes::new(), &id).await,
         Err(failure) => failure.respond(&id),
     }
 }
@@ -110,11 +110,11 @@ async fn unload(
 /// The peer that holds the engine `name` of a load route, or `None` for this node (spec 3.3b, "The node of a load
 /// route"). The query `host` names the node. Without it, an engine of this node comes first, then the one live peer
 /// that publishes `engine:<name>`. A request that a peer sent runs here.
-fn node_of(council: &Council, name: &str, uri: &Uri, headers: &HeaderMap) -> Result<Option<Peer>, Failure> {
+fn node_of(api: &Api, name: &str, uri: &Uri, headers: &HeaderMap) -> Result<Option<Peer>, Failure> {
     if peers::forwarded(headers) {
         return Ok(None);
     }
-    let Some(cluster) = council.cluster() else {
+    let Some(cluster) = api.cluster() else {
         return Ok(None);
     };
     let host_failure = |status, kind, message: String| {
@@ -132,14 +132,14 @@ fn node_of(council: &Council, name: &str, uri: &Uri, headers: &HeaderMap) -> Res
                     StatusCode::NOT_FOUND,
                     ErrorType::NotFound,
                     format!(
-                        "nothing changed: no live node has the name `{host}`; GET /nagaya/v1/cluster lists the nodes"
+                        "nothing changed: no live node has the name `{host}`; GET /v1/nagaya/cluster lists the nodes"
                     ),
                 ));
             }
             host.to_owned()
         }
         None => {
-            if council.loads().is_some_and(|ports| ports.engine_state(name).is_some()) {
+            if api.loads().is_some_and(|ports| ports.engine_state(name).is_some()) {
                 return Ok(None);
             }
             let key = Key::Engine(name.to_owned()).name();
@@ -186,7 +186,7 @@ fn node_of(council: &Council, name: &str, uri: &Uri, headers: &HeaderMap) -> Res
 /// Send a load route to the peer that holds the engine, with its body. Its answer comes back as it is (spec 3.3b). A
 /// peer that does not connect is a 503 `unavailable` that names it (spec 11.1a, Proposed).
 async fn forward(
-    council: &Council,
+    api: &Api,
     peer: Peer,
     name: &str,
     uri: &Uri,
@@ -194,7 +194,7 @@ async fn forward(
     body: Bytes,
     id: &RequestId,
 ) -> Response {
-    let cluster = council.cluster().expect("a load route forwards only with a cluster");
+    let cluster = api.cluster().expect("a load route forwards only with a cluster");
     let call = peers::call(
         Method::POST,
         &peers::raw_path(uri),
@@ -218,8 +218,8 @@ async fn forward(
 }
 
 /// Ask the group of `name` for a load after the engines of `load` unload, or for an unload when `load` is `None`.
-async fn ask(council: Arc<Council>, id: RequestId, name: String, load: Option<Vec<String>>) -> Response {
-    let Some(ports) = council.loads() else {
+async fn ask(api: Arc<Api>, id: RequestId, name: String, load: Option<Vec<String>>) -> Response {
+    let Some(ports) = api.loads() else {
         return Failure::new(
             StatusCode::NOT_FOUND,
             ErrorType::NotFound,
@@ -229,7 +229,7 @@ async fn ask(council: Arc<Council>, id: RequestId, name: String, load: Option<Ve
     };
     let engine = name.clone();
     // The group answers after the swap that it runs now, so the ask waits on a call thread (spec 3.2).
-    let result = council
+    let result = api
         .call(move || {
             Ok(match load {
                 Some(unload) => ports.load_with(&engine, &unload),
@@ -271,7 +271,7 @@ pub(super) fn refusal(error: &LoadError) -> Failure {
         LoadError::NoDevice(_) => named(StatusCode::NOT_FOUND, ErrorType::NotFound, "id"),
         // A released device takes no load until a reclaim (spec 3.3b, "The release of a device").
         LoadError::Released { .. } => named(StatusCode::CONFLICT, ErrorType::InvalidRequest, "name"),
-        // gogi has no type for a conflict, so the 409 is an invalid request (spec 3.3b).
+        // `nagaya-api` has no type for a conflict, so the 409 is an invalid request (spec 3.3b).
         LoadError::Pinned(_) | LoadError::NoClose(_) | LoadError::InTheWay { .. } | LoadError::Busy(_) => {
             named(StatusCode::CONFLICT, ErrorType::InvalidRequest, "name")
         }

@@ -17,16 +17,16 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use gogi_conformance::{Opts, Restart, Status, run};
 use nagaya::admission::Registry;
 use nagaya::cpu_sets::for_machine_with_devices_ignoring;
-use nagaya::http::{Council, Server, router};
+use nagaya::http::{Api, Server, router};
 use nagaya::inventory::Probe;
 use nagaya::lifecycle::{self, Options};
 use nagaya::probe::FileProbe;
 use nagaya::profile::PlacementProfile;
-use nagaya::serving::{FamilyRegistry, council};
+use nagaya::serving::{FamilyRegistry, api};
 use nagaya::signal::SignalFlag;
+use nagaya_api_conformance::{Opts, Restart, Status, run};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -64,7 +64,7 @@ fn profile(dir: &std::path::Path) -> PlacementProfile {
     .expect("the profile parses")
 }
 
-fn send(council: &Arc<Council>, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+fn send(council: &Arc<Api>, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -106,7 +106,7 @@ fn free_port() -> u16 {
 /// The process on the cards, its council and its HTTP server.
 struct Running {
     ready: lifecycle::Ready,
-    council: Arc<Council>,
+    council: Arc<Api>,
     server: Server,
 }
 
@@ -163,7 +163,7 @@ impl Host {
         .expect("the process opens the engine");
         println!("opened in {} ms", start.elapsed().as_millis());
         let council = Arc::new(
-            council(
+            api(
                 &FamilyRegistry::compiled_in(),
                 &profile,
                 &ready.opened,
@@ -198,7 +198,7 @@ impl Host {
         drop(ready);
     }
 
-    fn council(&self) -> Arc<Council> {
+    fn api(&self) -> Arc<Api> {
         Arc::clone(&self.running.as_ref().expect("the process runs").council)
     }
 
@@ -215,18 +215,18 @@ fn the_process_serves_gemma4_on_both_cards() {
         return;
     };
     let host = Rc::new(RefCell::new(Host::new(dir)));
-    let council = host.borrow().council();
+    let council = host.borrow().api();
 
-    let (status, identity) = send(&council, "GET", "/council/v2/identity", None);
+    let (status, identity) = send(&council, "GET", "/v1/nagaya/identity", None);
     assert_eq!(status, StatusCode::OK, "{identity}");
     assert!(identity.to_string().contains(MODEL), "{identity}");
 
-    let (status, held) = send(&council, "POST", "/council/v2/specs", Some(spec()));
+    let (status, held) = send(&council, "POST", "/v1/nagaya/specs", Some(spec()));
     assert_eq!(status, StatusCode::OK, "{held}");
     let spec_id = held["spec_id"].as_str().expect("a spec id").to_owned();
     let start = Instant::now();
     let body = json!({"model": MODEL, "spec_id": spec_id, "case": "rm -rf /", "contexts": [context("Clean up.")]});
-    let (status, decision) = send(&council, "POST", "/council/v2/decisions", Some(body));
+    let (status, decision) = send(&council, "POST", "/v1/nagaya/decisions", Some(body));
     assert_eq!(status, StatusCode::OK, "{decision}");
     println!(
         "decision in {} ms: {}",
@@ -241,7 +241,7 @@ fn the_process_serves_gemma4_on_both_cards() {
     let start = Instant::now();
     let body = json!({"model": MODEL, "context": context("Say hello in five words."), "max_tokens": 48,
         "sample": {"temperature": 0}});
-    let (status, generation) = send(&council, "POST", "/council/v2/generations", Some(body));
+    let (status, generation) = send(&council, "POST", "/v1/nagaya/generations", Some(body));
     assert_eq!(status, StatusCode::OK, "{generation}");
     let elapsed = start.elapsed().as_millis();
     println!("generation in {elapsed} ms: {generation}");
@@ -269,7 +269,7 @@ fn the_process_serves_gemma4_on_both_cards() {
     );
     let count = |status: Status| report.checks.iter().filter(|check| check.status == status).count();
     println!(
-        "gogi-conformance: {} ok, {} FAIL, {} skip",
+        "conformance: {} ok, {} FAIL, {} skip",
         count(Status::Ok),
         count(Status::Fail),
         count(Status::Skip)
@@ -290,7 +290,7 @@ fn the_process_serves_gemma4_on_both_cards() {
     assert_eq!(
         failed,
         Vec::<&str>::new(),
-        "gogi-conformance failed; the lines above name each check"
+        "conformance failed; the lines above name each check"
     );
     for name in [
         "a held spec survives a restart",

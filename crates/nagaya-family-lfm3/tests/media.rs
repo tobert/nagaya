@@ -459,7 +459,7 @@ fn a_clip_longer_than_the_audio_encoder_takes_is_a_client_error_before_any_rows(
             ),
         ];
         for (call, e) in errors {
-            // The council turns this error into a 400 that names the part (`media_error`, its unit test).
+            // The server turns this error into a 400 that names the part (`media_error`, its unit test).
             assert!(
                 matches!(e, MediaError::Clip { frames: f } if f == frames),
                 "{call} of {frames} frames: {e:?}"

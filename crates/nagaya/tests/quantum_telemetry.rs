@@ -1,18 +1,18 @@
 //! The group thread records each quantum that it runs (spec 9.2, 9.4, 9.5). The tests run a council build and a
 //! generation on the fake engine through the process, and read the spans and the points from memory.
 
-mod council_support;
+mod service_support;
 mod telemetry_support;
 
 use std::time::{Duration, Instant};
 
-use council_support::{ENGINE, Fixture, Script, TermFactory};
-use gogi_proto::context::Context;
-use gogi_proto::generation::GenerationRequest;
-use nagaya::council::ServiceConfig;
+use nagaya::service::ServiceConfig;
+use nagaya_api::context::Context;
+use nagaya_api::generation::GenerationRequest;
 use nagaya_family_toy::ToyFamily;
 use nagaya_telemetry::testing::{Capture, Point, SpanData};
 use serde_json::{Value, json};
+use service_support::{ENGINE, Fixture, Script, TermFactory};
 
 fn ctx(messages: Vec<Value>) -> Value {
     json!({"thinking": true, "tools": [{"name": "sh", "input_schema": {"type": "object"}}], "messages": messages})
@@ -57,12 +57,12 @@ fn run(capture: &Capture) {
     let config = ServiceConfig::new("toy", ENGINE);
     let f = Fixture::with_factory(factory, 1 << 20, None, config);
     let value = ctx(opening());
-    let prompt = nagaya_council::family::Family::render(&ToyFamily::new(), &context(&value), true)
+    let prompt = nagaya_model::family::Family::render(&ToyFamily::new(), &context(&value), true)
         .unwrap()
         .tokens
         .len();
     let mut reply: Vec<u32> = "ok".bytes().map(u32::from).collect();
-    reply.push(gogi_toy::END);
+    reply.push(nagaya_toy::END);
     script.set(prompt, reply);
     f.service.build(&context(&value), false, Default::default()).unwrap();
     let request: GenerationRequest = serde_json::from_value(

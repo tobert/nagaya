@@ -5,7 +5,7 @@
 //!
 //! The loop of the test is the job's (`council/generations.rs`, design 1.1): per block, `Drafts::draft` after the anchor,
 //! a `K`, one verify pass of the anchor and `K` drafts with `Segment::decode_rows` and a logit row for each token, the
-//! plain draw of each row (`nagaya_council::sampler::pick`, purpose 0, at the position of the token it draws), an
+//! plain draw of each row (`nagaya_model::sampler::pick`, purpose 0, at the position of the token it draws), an
 //! equality test of each draft against the token drawn before it, and `Drafts::rewind` past the rows of the refused
 //! drafts. Slot 0 runs the reply with no drafts (one token a pass) once for each request, and the blake3 of each part
 //! of its slot is the reference; slot 1 runs it with drafts for each way of picking `K`.
@@ -39,11 +39,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use nagaya_abi::{DraftOut, Engine, PartKind, PassErrorKind, Segment, Slots, State, WriteResult};
-use nagaya_council::sampler::{Settings, pick};
 use nagaya_mk_cuda::attn::CacheFormat;
 use nagaya_mk_cuda::test_cards;
 use nagaya_mk_inkling2_sm121::engine::Inkling2Sm121Engine;
 use nagaya_mk_inkling2_sm121::spec::{Config, LOGITS};
+use nagaya_model::sampler::{Settings, pick};
 
 use engine_support::{config, logit_bits, model_dir, segment, watchdog};
 

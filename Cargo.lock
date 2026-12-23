@@ -660,51 +660,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
-name = "gogi-conformance"
-version = "0.1.0"
-source = "git+https://github.com/tobert/gogi?rev=2a9364078b0a293f6f859a60c1d873bfb07a54d6#2a9364078b0a293f6f859a60c1d873bfb07a54d6"
-dependencies = [
- "gogi-proto",
- "serde",
- "serde_json",
- "ureq",
-]
-
-[[package]]
-name = "gogi-fake"
-version = "0.1.0"
-source = "git+https://github.com/tobert/gogi?rev=2a9364078b0a293f6f859a60c1d873bfb07a54d6#2a9364078b0a293f6f859a60c1d873bfb07a54d6"
-dependencies = [
- "blake3",
- "gogi-proto",
- "gogi-toy",
- "indexmap",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "gogi-proto"
-version = "0.1.0"
-source = "git+https://github.com/tobert/gogi?rev=2a9364078b0a293f6f859a60c1d873bfb07a54d6#2a9364078b0a293f6f859a60c1d873bfb07a54d6"
-dependencies = [
- "blake3",
- "indexmap",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "gogi-toy"
-version = "0.1.0"
-source = "git+https://github.com/tobert/gogi?rev=2a9364078b0a293f6f859a60c1d873bfb07a54d6#2a9364078b0a293f6f859a60c1d873bfb07a54d6"
-dependencies = [
- "gogi-proto",
- "serde_json",
-]
-
-[[package]]
 name = "h2"
 version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1208,10 +1163,6 @@ dependencies = [
  "blake3",
  "chitchat",
  "futures-util",
- "gogi-conformance",
- "gogi-fake",
- "gogi-proto",
- "gogi-toy",
  "hound",
  "http-body-util",
  "hyper",
@@ -1220,7 +1171,9 @@ dependencies = [
  "libc",
  "nagaya",
  "nagaya-abi",
- "nagaya-council",
+ "nagaya-api",
+ "nagaya-api-conformance",
+ "nagaya-api-fake",
  "nagaya-family-beatthis",
  "nagaya-family-embeddinggemma2",
  "nagaya-family-gemma4",
@@ -1247,9 +1200,11 @@ dependencies = [
  "nagaya-mk-qwen4-gfx1151",
  "nagaya-mk-qwenimage21-gfx1151",
  "nagaya-mk-sdxl-bmg",
+ "nagaya-model",
  "nagaya-sched",
  "nagaya-store",
  "nagaya-telemetry",
+ "nagaya-toy",
  "opentelemetry",
  "png",
  "rayon",
@@ -1273,6 +1228,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "nagaya-api"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "indexmap",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "nagaya-api-conformance"
+version = "0.1.0"
+dependencies = [
+ "nagaya-api",
+ "nagaya-api-fake",
+ "serde",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
+name = "nagaya-api-fake"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "indexmap",
+ "nagaya-api",
+ "nagaya-toy",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nagaya-conformance"
 version = "0.1.0"
 dependencies = [
@@ -1280,21 +1269,6 @@ dependencies = [
  "nagaya-ledger",
  "nagaya-store",
  "tempfile",
-]
-
-[[package]]
-name = "nagaya-council"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "gogi-proto",
- "indexmap",
- "nagaya-abi",
- "nagaya-store",
- "safetensors",
- "serde",
- "serde_json",
- "sha2",
 ]
 
 [[package]]
@@ -1322,9 +1296,9 @@ dependencies = [
 name = "nagaya-family-gemma4"
 version = "0.1.0"
 dependencies = [
- "gogi-proto",
- "nagaya-council",
+ "nagaya-api",
  "nagaya-jinja",
+ "nagaya-model",
  "serde_json",
  "sha2",
  "tokenizers",
@@ -1334,9 +1308,9 @@ dependencies = [
 name = "nagaya-family-inkling2"
 version = "0.1.0"
 dependencies = [
- "gogi-proto",
- "nagaya-council",
+ "nagaya-api",
  "nagaya-jinja",
+ "nagaya-model",
  "png",
  "safetensors",
  "serde_json",
@@ -1350,10 +1324,10 @@ name = "nagaya-family-lfm3"
 version = "0.1.0"
 dependencies = [
  "ffmpeg-next",
- "gogi-proto",
  "libc",
- "nagaya-council",
+ "nagaya-api",
  "nagaya-jinja",
+ "nagaya-model",
  "png",
  "safetensors",
  "serde_json",
@@ -1366,9 +1340,9 @@ dependencies = [
 name = "nagaya-family-qwen38"
 version = "0.1.0"
 dependencies = [
- "gogi-proto",
- "nagaya-council",
+ "nagaya-api",
  "nagaya-jinja",
+ "nagaya-model",
  "serde_json",
  "sha2",
 ]
@@ -1386,9 +1360,9 @@ name = "nagaya-family-qwen4"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "gogi-proto",
- "nagaya-council",
+ "nagaya-api",
  "nagaya-jinja",
+ "nagaya-model",
  "png",
  "serde_json",
  "sha2",
@@ -1417,11 +1391,11 @@ dependencies = [
 name = "nagaya-family-toy"
 version = "0.1.0"
 dependencies = [
- "gogi-fake",
- "gogi-proto",
- "gogi-toy",
  "nagaya-abi",
- "nagaya-council",
+ "nagaya-api",
+ "nagaya-api-fake",
+ "nagaya-model",
+ "nagaya-toy",
  "serde_json",
 ]
 
@@ -1559,12 +1533,12 @@ dependencies = [
  "blake3",
  "nagaya-abi",
  "nagaya-conformance",
- "nagaya-council",
  "nagaya-family-inkling2",
  "nagaya-jinja",
  "nagaya-mk-bmg",
  "nagaya-mk-cuda",
  "nagaya-mk-inkling2-bmg",
+ "nagaya-model",
  "serde_json",
  "sha2",
  "tempfile",
@@ -1577,9 +1551,9 @@ dependencies = [
  "blake3",
  "nagaya-abi",
  "nagaya-conformance",
- "nagaya-council",
  "nagaya-family-lfm3",
  "nagaya-mk-bmg",
+ "nagaya-model",
  "serde_json",
  "tempfile",
 ]
@@ -1620,8 +1594,8 @@ dependencies = [
  "libc",
  "nagaya-abi",
  "nagaya-conformance",
- "nagaya-council",
  "nagaya-family-qwen4",
+ "nagaya-model",
  "nagaya-sched",
  "nagaya-store",
  "rayon",
@@ -1657,6 +1631,21 @@ dependencies = [
  "nagaya-mk-bmg",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "nagaya-model"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "indexmap",
+ "nagaya-abi",
+ "nagaya-api",
+ "nagaya-store",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -1697,6 +1686,14 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "nagaya-toy"
+version = "0.1.0"
+dependencies = [
+ "nagaya-api",
+ "serde_json",
 ]
 
 [[package]]

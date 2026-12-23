@@ -1,9 +1,9 @@
-//! The text routes under `/nagaya/v1` with the Qwen3.8 family: the real tokenizer and chat template of the GGUF file
+//! The text routes under `/v1/nagaya` with the Qwen3.8 family: the real tokenizer and chat template of the GGUF file
 //! and the fake engine (spec 11.4b to 11.4d). A missing file fails the tests. They never skip.
 
-mod council_support;
 #[path = "../../nagaya-family-qwen38/tests/common/model.rs"]
 mod qwen_model;
+mod service_support;
 
 use qwen_model::gguf_path;
 
@@ -11,12 +11,12 @@ use std::sync::{Arc, OnceLock};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use council_support::{Fixture, TermFactory, roomy_slots};
-use nagaya::council::ServiceConfig;
-use nagaya::http::{Council, Served, router};
-use nagaya_council::family::Family;
+use nagaya::http::{Api, Served, router};
+use nagaya::service::ServiceConfig;
 use nagaya_family_qwen38::{Qwen38, Qwen38Family, Tokenizer};
+use nagaya_model::family::Family;
 use serde_json::{Value, json};
+use service_support::{Fixture, TermFactory, roomy_slots};
 use tower::ServiceExt;
 
 const MODEL: &str = "qwen-3.8-flash-next";
@@ -34,7 +34,7 @@ fn tokenizer() -> &'static Tokenizer {
 /// A council on a fake engine with the Qwen3.8 vocabulary, and the family of the GGUF file. The fixture lives as
 /// long as the council.
 struct Qwen {
-    council: Arc<Council>,
+    council: Arc<Api>,
     _fixture: Fixture,
 }
 
@@ -52,13 +52,13 @@ fn qwen() -> Qwen {
         family(),
         1 << 20,
         None,
-        ServiceConfig::new(MODEL, council_support::ENGINE),
+        ServiceConfig::new(MODEL, service_support::ENGINE),
     );
-    let service = nagaya::council::Service::attach(
+    let service = nagaya::service::Service::attach(
         fixture.process.ports(),
         family(),
         fixture.directory.path(),
-        ServiceConfig::new(MODEL, council_support::ENGINE),
+        ServiceConfig::new(MODEL, service_support::ENGINE),
     )
     .expect("a second service attaches");
     let served = Served {
@@ -67,7 +67,7 @@ fn qwen() -> Qwen {
         device: None,
     };
     Qwen {
-        council: Arc::new(Council::new(vec![served], None).unwrap()),
+        council: Arc::new(Api::new(vec![served], None).unwrap()),
         _fixture: fixture,
     }
 }
@@ -90,7 +90,7 @@ fn send(q: &Qwen, path: &str, body: Value) -> (StatusCode, Value) {
 }
 
 fn post(q: &Qwen, route: &str, body: Value) -> (StatusCode, Value) {
-    send(q, &format!("/nagaya/v1/{route}"), body)
+    send(q, &format!("/v1/nagaya/{route}"), body)
 }
 
 fn ids(value: &Value) -> Vec<u32> {
@@ -121,7 +121,7 @@ fn tool_context() -> Value {
 fn dry_run_prompt(q: &Qwen, context: &Value) -> u64 {
     let (status, built) = send(
         q,
-        "/council/v2/contexts",
+        "/v1/nagaya/contexts",
         json!({"model": MODEL, "context": context, "dry_run": true}),
     );
     assert_eq!(status, StatusCode::OK, "{built}");

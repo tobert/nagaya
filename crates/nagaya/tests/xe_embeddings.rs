@@ -15,21 +15,21 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use gogi_conformance::{Opts, Status, run};
-use gogi_proto::embeddings::norm;
 use nagaya::admission::{Factory, GroupDevice, OpenError, PlanError, Registry};
 use nagaya::cpu_sets::for_machine_with_devices_ignoring;
-use nagaya::http::{Council, Server, router};
+use nagaya::http::{Api, Server, router};
 use nagaya::inventory::Probe;
 use nagaya::lifecycle::{self, Options};
 use nagaya::notify::EngineState;
 use nagaya::probe::FileProbe;
 use nagaya::process::{Event, LoadReply};
 use nagaya::profile::PlacementProfile;
-use nagaya::serving::{FamilyRegistry, council};
+use nagaya::serving::{FamilyRegistry, api};
 use nagaya::signal::SignalFlag;
 use nagaya_abi::fake::FakeAlways;
 use nagaya_abi::{Capability, Engine, Limits};
+use nagaya_api::embeddings::norm;
+use nagaya_api_conformance::{Opts, Status, run};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -149,18 +149,18 @@ fn swapped(ready: &lifecycle::Ready) -> (Vec<String>, Vec<String>) {
 }
 
 /// The vector of one query, as JSON numbers.
-fn embed(council: &Arc<Council>, text: &str) -> Vec<f32> {
+fn embed(council: &Arc<Api>, text: &str) -> Vec<f32> {
     let (status, body) = send(
         council,
         "POST",
-        "/council/v2/embeddings",
+        "/v1/nagaya/embeddings",
         Some(json!({"model": EMBEDDER, "task": "query", "inputs": [text]})),
     );
     assert_eq!(status, StatusCode::OK, "{body}");
     vector(&body["embeddings"][0]["vector"])
 }
 
-fn send(council: &Arc<Council>, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+fn send(council: &Arc<Api>, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -248,7 +248,7 @@ fn the_process_serves_embeddings_beside_gemma4() {
     println!("opened in {} ms", start.elapsed().as_millis());
     let ports = ready.process.ports();
     let council = Arc::new(
-        council(
+        api(
             &FamilyRegistry::compiled_in(),
             &profile,
             &ready.opened,
@@ -262,7 +262,7 @@ fn the_process_serves_embeddings_beside_gemma4() {
         .with_loads(ports.clone()),
     );
 
-    let (status, identity) = send(&council, "GET", "/council/v2/identity", None);
+    let (status, identity) = send(&council, "GET", "/v1/nagaya/identity", None);
     assert_eq!(status, StatusCode::OK, "{identity}");
     let models: Vec<(String, String)> = identity["models"]
         .as_array()
@@ -290,14 +290,14 @@ fn the_process_serves_embeddings_beside_gemma4() {
     let (status, query) = send(
         &council,
         "POST",
-        "/council/v2/embeddings",
+        "/v1/nagaya/embeddings",
         Some(json!({"model": EMBEDDER, "task": "query", "inputs": [texts[0]]})),
     );
     assert_eq!(status, StatusCode::OK, "{query}");
     let (status, documents) = send(
         &council,
         "POST",
-        "/council/v2/embeddings",
+        "/v1/nagaya/embeddings",
         Some(json!({"model": EMBEDDER, "task": "document", "inputs": [texts[1], texts[2]]})),
     );
     assert_eq!(status, StatusCode::OK, "{documents}");
@@ -315,7 +315,7 @@ fn the_process_serves_embeddings_beside_gemma4() {
     let started = Instant::now();
     let body = json!({"model": GEMMA, "context": {"thinking": true, "messages": [{"role": "user", "content": "Say hello."}]},
         "max_tokens": 16, "sample": {"temperature": 0}});
-    let (status, generation) = send(&council, "POST", "/council/v2/generations", Some(body));
+    let (status, generation) = send(&council, "POST", "/v1/nagaya/generations", Some(body));
     assert_eq!(status, StatusCode::OK, "{generation}");
     println!("generation in {} ms", started.elapsed().as_millis());
 
@@ -332,9 +332,9 @@ fn the_process_serves_embeddings_beside_gemma4() {
     .expect("the HTTP server binds a loopback port");
     let url = format!("http://{}", server.local_addr());
     let (ok, fail, skip, embed_failed) = suite(&url, EMBEDDER);
-    println!("gogi-conformance on {EMBEDDER}: {ok} ok, {fail} FAIL, {skip} skip");
+    println!("conformance on {EMBEDDER}: {ok} ok, {fail} FAIL, {skip} skip");
     let (ok, fail, skip, gemma_failed) = suite(&url, GEMMA);
-    println!("gogi-conformance on {GEMMA}: {ok} ok, {fail} FAIL, {skip} skip");
+    println!("conformance on {GEMMA}: {ok} ok, {fail} FAIL, {skip} skip");
     server.stop(Duration::from_secs(2));
     council.drain();
     let stopped = lifecycle::stop(&mut ready, None, Duration::from_secs(30), &SignalFlag::new());
@@ -374,7 +374,7 @@ fn a_swap_of_gemma4_out_and_back_keeps_the_pinned_embedder() {
     .expect("the process opens both engines");
     let ports = ready.process.ports();
     let council = Arc::new(
-        council(
+        api(
             &FamilyRegistry::compiled_in(),
             &profile,
             &ready.opened,
@@ -448,7 +448,7 @@ fn a_swap_of_gemma4_out_and_back_keeps_the_pinned_embedder() {
     assert_eq!(embed(&council, query), before, "the same bits beside gemma again");
     let body = json!({"model": GEMMA, "context": {"thinking": true, "messages": [{"role": "user", "content": "Say hello."}]},
         "max_tokens": 16, "sample": {"temperature": 0}});
-    let (status, generation) = send(&council, "POST", "/council/v2/generations", Some(body));
+    let (status, generation) = send(&council, "POST", "/v1/nagaya/generations", Some(body));
     assert_eq!(status, StatusCode::OK, "{generation}");
 
     council.drain();

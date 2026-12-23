@@ -1,4 +1,4 @@
-//! The profile routes (spec 3.3, "The profile routes"): `GET` and `PUT /nagaya/v1/profile`, through the main loop.
+//! The profile routes (spec 3.3, "The profile routes"): `GET` and `PUT /v1/nagaya/profile`, through the main loop.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -6,7 +6,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use nagaya::admission::{Factory, GroupDevice, OpenError, PlanError, Registry};
-use nagaya::http::{Council, router};
+use nagaya::http::{Api, router};
 use nagaya::inventory::{Device, Inventory};
 use nagaya::process::{Event, Process, Start};
 use nagaya::profile::{BudgetSpec, EnginePlacement, PlacementProfile, Residency, StoreSpec, TierSpec};
@@ -177,7 +177,7 @@ fn start(directory: &std::path::Path) -> (Process, Log) {
 /// A process whose main loop ticks on its own thread, and a council with the profile routes. The tick thread ends when
 /// the guard drops.
 struct Main {
-    council: Arc<Council>,
+    council: Arc<Api>,
     stop: Arc<AtomicBool>,
     restarts: Arc<AtomicBool>,
     events: std::sync::mpsc::Receiver<(Vec<String>, Vec<String>)>,
@@ -191,7 +191,7 @@ impl Main {
         profile(1000).write(directory.path()).unwrap();
         let mut swap = Swap::open(directory.path(), "host", profile(1000)).unwrap();
         let (mut changer, calls) = Changer::new();
-        let council = Arc::new(Council::new(Vec::new(), None).unwrap().with_profile(calls));
+        let council = Arc::new(Api::new(Vec::new(), None).unwrap().with_profile(calls));
         let stop = Arc::new(AtomicBool::new(false));
         let restarts = Arc::new(AtomicBool::new(false));
         let (events_tx, events) = std::sync::mpsc::channel();
@@ -221,7 +221,7 @@ impl Main {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let mut request = Request::builder().method(method).uri("/nagaya/v1/profile");
+            let mut request = Request::builder().method(method).uri("/v1/nagaya/profile");
             if body.is_some() {
                 request = request.header("content-type", "application/json");
             }
@@ -376,7 +376,7 @@ fn a_profile_with_an_idle_time_is_a_400_that_says_the_key_is_gone() {
 
 #[test]
 fn a_council_with_no_main_loop_has_no_profile_routes() {
-    let council = Arc::new(Council::new(Vec::new(), None).unwrap());
+    let council = Arc::new(Api::new(Vec::new(), None).unwrap());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -384,7 +384,7 @@ fn a_council_with_no_main_loop_has_no_profile_routes() {
     let status = runtime.block_on(async {
         let request = Request::builder()
             .method("GET")
-            .uri("/nagaya/v1/profile")
+            .uri("/v1/nagaya/profile")
             .body(Body::empty())
             .unwrap();
         router(council).oneshot(request).await.unwrap().status()

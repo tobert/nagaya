@@ -5,9 +5,9 @@ mod common;
 
 use common::ids;
 use common::model::{absent_any, family, fixture};
-use gogi_proto::context::{Context, Tool};
-use gogi_proto::generation::Phase;
-use nagaya_council::family::{Family, ParsedReply, ReplyCall, ReplyStart, ReplyStep};
+use nagaya_api::context::{Context, Tool};
+use nagaya_api::generation::Phase;
+use nagaya_model::family::{Family, ParsedReply, ReplyCall, ReplyStart, ReplyStep};
 use serde_json::{Value, json};
 
 fn tools_of(v: &Value) -> Vec<Tool> {

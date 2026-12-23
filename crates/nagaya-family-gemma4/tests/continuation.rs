@@ -1,4 +1,4 @@
-//! Continuations in the Gemma 4 family (gogi "Continuations", spec 11.3c): the rendering of an open message, its seam
+//! Continuations in the Gemma 4 family (docs/spec.md "Continuations", spec 11.3c): the rendering of an open message, its seam
 //! check, and the reply parser after it.
 //!
 //! The generation prompt is `<|turn>model\n<|channel>thought\n` with thinking on, and
@@ -8,10 +8,10 @@
 mod common;
 
 use common::model::{absent, family};
-use gogi_proto::context::Context;
-use gogi_proto::generation::Phase;
-use gogi_proto::message::Message;
-use nagaya_council::family::{Family, FamilyError, ReplyStart};
+use nagaya_api::context::Context;
+use nagaya_api::generation::Phase;
+use nagaya_api::message::Message;
+use nagaya_model::family::{Family, FamilyError, ReplyStart};
 use serde_json::{Value, json};
 
 fn text(ids: &[u32]) -> String {
@@ -47,7 +47,7 @@ fn before(c: &Context) -> Context {
     c
 }
 
-fn refusal(e: FamilyError) -> gogi_proto::Invalid {
+fn refusal(e: FamilyError) -> nagaya_api::Invalid {
     match e {
         FamilyError::Client(invalid) => invalid,
         other => panic!("want a client error, got {other:?}"),
@@ -183,7 +183,7 @@ fn an_open_field_that_merges_with_the_text_before_it_is_refused_naming_continue(
         .unwrap();
 }
 
-/// gogi rule 2: the open text is content, never control. `<channel|>` in it is text.
+/// docs/spec.md rule 2: the open text is content, never control. `<channel|>` in it is text.
 #[test]
 fn template_text_in_an_open_field_stays_text() {
     if absent() {
@@ -237,7 +237,7 @@ fn a_cut_reply_sent_back_open_renders_as_its_prompt_and_its_tokens() {
         }
         let phase = parser.phase();
         let parsed = parser.finish(true);
-        // gogi "Continuations": `phase` content sends the reply back with a `content` member, and reasoning without.
+        // docs/spec.md "Continuations": `phase` content sends the reply back with a `content` member, and reasoning without.
         let mut message = json!({"role": "assistant", "continue": true});
         if !parsed.reasoning.is_empty() {
             message["reasoning"] = json!(parsed.reasoning);
@@ -256,7 +256,7 @@ fn a_cut_reply_sent_back_open_renders_as_its_prompt_and_its_tokens() {
     }
 }
 
-/// gogi "Continuations": `done` joins the open text and the new text, and the server trims nothing at the seam. A
+/// docs/spec.md "Continuations": `done` joins the open text and the new text, and the server trims nothing at the seam. A
 /// reply that ends with `max_tokens` keeps its trailing white space. The Gemma 4 parser trims no reply.
 #[test]
 fn a_continuation_and_a_cut_reply_keep_their_white_space() {
