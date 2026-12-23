@@ -52,6 +52,8 @@ impl Effort {
 pub struct Options {
     /// `reasoning_effort`. When `None`, the template uses its default (0.9).
     pub effort: Option<Effort>,
+    /// `add_generation_prompt`. Passed to Jinja only when `Some`, so existing chat templates see unchanged variables.
+    pub add_generation_prompt: Option<bool>,
 }
 
 /// A rendered chat.
@@ -139,6 +141,9 @@ impl Chat {
         }
         if let Some(effort) = options.effort {
             variables.push(("reasoning_effort", effort.to_json()));
+        }
+        if let Some(add_prompt) = options.add_generation_prompt {
+            variables.push(("add_generation_prompt", Json::Bool(add_prompt)));
         }
         let escaped = self.template.render(&variables)?;
         self.finish(escaped)

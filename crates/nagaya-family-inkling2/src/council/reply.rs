@@ -28,6 +28,15 @@ enum State {
 }
 
 pub(crate) fn reply_parser(family: &Inkling2Family, start: ReplyStart, _tools: &[Tool]) -> Box<dyn ReplyParser> {
+    if family.mode() == super::Mode::Base {
+        return Box::new(BaseReplyParser {
+            tokenizer: family.shared_tokenizer(),
+            stop: family.stop.clone(),
+            content: String::new(),
+            held: Vec::new(),
+            ended: false,
+        });
+    }
     // A reply after the generation prompt starts inside `<|message_model|>`, so its header text is not content.
     let state = match (start.open, start.thinking) {
         (true, true) => State::Thinking,
@@ -46,6 +55,77 @@ pub(crate) fn reply_parser(family: &Inkling2Family, start: ReplyStart, _tools: &
         held: Vec::new(),
         ended: false,
     })
+}
+
+/// Raw base-model reply parser: emits every non-stop token verbatim as `Phase::Content` and stops on `stop`.
+struct BaseReplyParser {
+    tokenizer: Arc<Tokenizer>,
+    stop: Vec<u32>,
+    content: String,
+    held: Vec<u8>,
+    ended: bool,
+}
+
+impl ReplyParser for BaseReplyParser {
+    fn push(&mut self, token: u32) -> Result<ReplyStep, FamilyError> {
+        if self.ended {
+            return Err(FamilyError::internal(format!(
+                "token {token} came after the stop token: the reply is over"
+            )));
+        }
+        if token as usize >= self.tokenizer.len() {
+            return Err(FamilyError::internal(format!(
+                "token {token} is not in the vocabulary of {} tokens",
+                self.tokenizer.len()
+            )));
+        }
+        if self.stop.contains(&token) {
+            self.ended = true;
+            return Ok(ReplyStep {
+                phase: Phase::Content,
+                piece: String::new(),
+            });
+        }
+        let bytes = self
+            .tokenizer
+            .token_bytes(token)
+            .map_err(|e| FamilyError::internal(e.to_string()))?;
+        self.held.extend(bytes);
+        let (text, rest) = whole_text(&self.held);
+        self.held = rest;
+        self.content.push_str(&text);
+        Ok(ReplyStep {
+            phase: Phase::Content,
+            piece: text,
+        })
+    }
+
+    fn ended(&self) -> bool {
+        self.ended
+    }
+
+    fn phase(&self) -> Phase {
+        Phase::Content
+    }
+
+    fn finish(mut self: Box<Self>, _max_tokens: bool) -> ParsedReply {
+        let mut tail = Vec::new();
+        if !self.held.is_empty() {
+            self.held.clear();
+            self.content.push('\u{FFFD}');
+            tail.push(ReplyStep {
+                phase: Phase::Content,
+                piece: "\u{FFFD}".to_string(),
+            });
+        }
+        ParsedReply {
+            content: self.content,
+            reasoning: String::new(),
+            calls: Vec::new(),
+            ended: self.ended,
+            tail,
+        }
+    }
 }
 
 struct Inkling2ReplyParser {

@@ -71,6 +71,7 @@ fn chat_template_matches_chat_fixture() {
         }
         let options = Options {
             effort: effort_of(&vars["reasoning_effort"]),
+            add_generation_prompt: None,
         };
         let result = chat.render_with(&messages, &tools, options);
         if let Some(err) = case.get("error").and_then(Value::as_str) {

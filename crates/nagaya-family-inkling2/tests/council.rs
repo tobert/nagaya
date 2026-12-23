@@ -324,3 +324,151 @@ fn a_latent_span_holds_the_pad_token_and_a_record_of_kind_5() {
         "the width and three 0"
     );
 }
+
+/// Base mode auto-detects when `chat_template.jinja` is absent, renders a single message verbatim with
+/// `end == tokens.len()`, joins multiple messages with `\n\n`, disables `thinks()`, reports `inkling2-base` in its
+/// `template_id`, uses `\n\nAnswer:` in plain `decision_read`, refuses queue reads and empty prompts, and honors a
+/// custom template with `add_generation_prompt`.
+#[test]
+fn base_mode_autodetects_renders_verbatim_and_supports_custom_templates() {
+    if absent() {
+        return;
+    }
+    let src = mini_dir();
+    let dir = std::env::temp_dir().join(format!("nagaya-inkling2-base-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for file in ["tokenizer.json", "config.json"] {
+        std::fs::copy(src.join(file), dir.join(file)).unwrap();
+    }
+    // Also exercise fallback generation_config.json synthesis when absent.
+    let files = Files::read(&dir).unwrap();
+    assert_eq!(files.mode, nagaya_family_inkling2::Mode::Base);
+    assert_eq!(files.template, nagaya_family_inkling2::BASE_RAW_TEMPLATE);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fam = Inkling2Family::from_files(files.clone()).unwrap();
+    assert!(!fam.thinks());
+    assert!(
+        fam.template_id().contains("+inkling2-base-chat:"),
+        "{}",
+        fam.template_id()
+    );
+
+    // Single message renders verbatim with zero generation-prompt tokens.
+    let single: Context = serde_json::from_value(json!({
+        "thinking": false,
+        "messages": [{"role": "user", "content": "The capital of France is"}]
+    }))
+    .unwrap();
+    let r = fam.render(&single, true).unwrap();
+    assert_eq!(r.end, r.tokens.len());
+    assert_eq!(
+        fam.tokenizer().decode_lossy(&r.tokens).unwrap(),
+        "The capital of France is"
+    );
+
+    // Multi-message joins with \n\n and keeps snap boundary.
+    let multi: Context = serde_json::from_value(json!({
+        "thinking": false,
+        "messages": [
+            {"role": "user", "content": "First block.", "snap": true},
+            {"role": "user", "content": "Second block."}
+        ]
+    }))
+    .unwrap();
+    let rm = fam.render(&multi, true).unwrap();
+    assert_eq!(rm.end, rm.tokens.len());
+    assert_eq!(rm.boundaries.len(), 2);
+    assert_eq!(
+        fam.tokenizer().decode_lossy(&rm.tokens).unwrap(),
+        "First block.\n\nSecond block."
+    );
+
+    // Empty base rendering is a 400 naming `messages`.
+    let empty: Context = serde_json::from_value(json!({
+        "thinking": false,
+        "messages": [{"role": "user", "content": ""}]
+    }))
+    .unwrap();
+    assert!(fam.render(&empty, true).is_err());
+
+    // Plain decision read ends with `\n\nAnswer:` (no chat markers).
+    let spec = parse_spec(
+        &json!({"name": "g", "instructions": "Pick one.", "input_label": "Text", "questions": [
+            {"id": "q", "type": "noul", "instructions": "Is it true?"}]}),
+        &SpecRules::default(),
+    )
+    .unwrap();
+    let mut plan = fam
+        .decision_read(&DecisionInput {
+            context: None,
+            spec: &spec,
+            case: "Water is wet.",
+            asked: &[Asked {
+                question: 0,
+                options: vec![0, 1],
+            }],
+        })
+        .unwrap();
+    let Advance::Step(step) = plan.advance(None).unwrap() else {
+        panic!("expected decision step");
+    };
+    let q_text = fam.tokenizer().decode_lossy(&step.feed).unwrap();
+    assert!(q_text.ends_with("\n\nAnswer:"), "{q_text:?}");
+    assert!(!q_text.contains("<|message_model|>"), "{q_text:?}");
+
+    // Queue reads are refused in base mode.
+    let q_tool = json!({"name": "next", "input_schema": {"type": "object", "properties": {"answers": {"type": "object",
+        "properties": {"q": {"type": "string", "enum": ["A", "B"]}}}}}});
+    let q_ctx: Context = serde_json::from_value(json!({
+        "thinking": false,
+        "tools": [q_tool],
+        "queue": "next",
+        "messages": [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "tool_calls": [{"id": "c0", "name": "next", "input": {}}]}
+        ]
+    }))
+    .unwrap();
+    let q_ren = fam.render(&q_ctx, false).unwrap();
+    assert!(
+        fam.decision_read(&DecisionInput {
+            context: Some((&q_ctx, &q_ren)),
+            spec: &spec,
+            case: "x",
+            asked: &[Asked {
+                question: 0,
+                options: vec![0, 1],
+            }],
+        })
+        .is_err()
+    );
+
+    // Custom Jinja template using `add_generation_prompt` emits a trailing prompt suffix after `end`.
+    let mut custom = files;
+    custom.template = concat!(
+        "{% for m in messages %}",
+        "{% if not loop.first %}{{\"\\n\"}}{% endif %}",
+        "{{ m.role }}: ",
+        "{% if m.content is string %}{{ m.content }}",
+        "{% elif m.content %}{% for p in m.content %}",
+        "{% if p.type == \"text\" %}{{ p.text }}",
+        "{% elif p.type == \"image\" %}<|unused_200054|>",
+        "{% endif %}{% endfor %}{% endif %}",
+        "{% endfor %}",
+        "{% if add_generation_prompt %}{{\"\\nassistant:\"}}{% endif %}",
+    )
+    .to_owned();
+    let custom_fam = Inkling2Family::from_files(custom).unwrap();
+    let cr = custom_fam.render(&single, true).unwrap();
+    assert!(cr.end < cr.tokens.len());
+    assert_eq!(
+        custom_fam.tokenizer().decode_lossy(&cr.tokens[..cr.end]).unwrap(),
+        "user: The capital of France is"
+    );
+    assert_eq!(
+        custom_fam.tokenizer().decode_lossy(&cr.tokens[cr.end..]).unwrap(),
+        "\nassistant:"
+    );
+}

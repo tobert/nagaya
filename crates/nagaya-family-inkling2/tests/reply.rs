@@ -129,3 +129,35 @@ fn a_reply_after_the_generation_prompt_starts_in_the_header() {
         );
     }
 }
+
+/// In base mode, the reply parser starts directly in `Content`, emits tokens verbatim without `<|content_text|>`,
+/// and stops on `<|endoftext|>` (199,999).
+#[test]
+fn base_reply_parser_streams_verbatim_and_stops_on_endoftext() {
+    if absent() {
+        return;
+    }
+    let mut files = nagaya_family_inkling2::Files::read(&mini_dir()).unwrap();
+    files.mode = nagaya_family_inkling2::Mode::Base;
+    files.template = nagaya_family_inkling2::BASE_RAW_TEMPLATE.to_owned();
+    let fam = Inkling2Family::from_files(files).unwrap();
+    let eot = fam.tokenizer().token_id("<|endoftext|>").unwrap();
+    assert_eq!(eot, 199_999);
+
+    let mut parser = fam.reply_parser(ReplyStart::prompt(false), &[]).unwrap();
+    assert_eq!(parser.phase(), Phase::Content);
+    let mut streamed = String::new();
+    for id in fam.tokenize_special("Paris is the capital.<|endoftext|>").unwrap() {
+        let step = parser.push(id).unwrap();
+        assert_eq!(step.phase, Phase::Content);
+        streamed.push_str(&step.piece);
+    }
+    assert!(parser.ended());
+    assert!(parser.push(eot).is_err());
+    let parsed = parser.finish(false);
+    assert_eq!(streamed, "Paris is the capital.");
+    assert_eq!(parsed.content, "Paris is the capital.");
+    assert_eq!(parsed.reasoning, "");
+    assert!(parsed.calls.is_empty());
+    assert!(parsed.ended);
+}

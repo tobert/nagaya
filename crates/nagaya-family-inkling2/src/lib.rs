@@ -19,6 +19,6 @@ pub mod processor;
 pub mod tokenizer;
 
 pub use chat::{Chat, Effort, Options, Rendered};
-pub use council::{Files, ImagePart, Inkling2Family, Objects};
+pub use council::{BASE_RAW_TEMPLATE, FAMILY, FAMILY_BASE, Files, ImagePart, Inkling2Family, Mode, Objects};
 pub use error::Error;
 pub use tokenizer::Tokenizer;

@@ -22,6 +22,31 @@ use crate::chat::{Effort, Options};
 use crate::tokenizer::{Tokenizer, check_text};
 
 pub const FAMILY: &str = "inkling2";
+pub const FAMILY_BASE: &str = "inkling2-base";
+
+/// Default Jinja template for pretrained base Inkling 2 checkpoints without `chat_template.jinja`.
+/// Renders a single message verbatim and joins multiple messages with `\n\n`, with no chat markers.
+pub const BASE_RAW_TEMPLATE: &str = concat!(
+    "{%- for m in messages -%}",
+    "{%- if not loop.first %}{{\"\\n\\n\"}}{% endif -%}",
+    "{%- if m.content is string -%}{{ m.content }}",
+    "{%- elif m.content -%}",
+    "{%- for p in m.content -%}",
+    "{%- if p.type == \"text\" -%}{{ p.text }}",
+    "{%- elif p.type == \"image\" -%}<|unused_200054|>",
+    "{%- endif -%}",
+    "{%- endfor -%}",
+    "{%- endif -%}",
+    "{%- endfor -%}",
+);
+
+/// Rendering and reply-parsing mode for the Inkling 2 family library.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Chat,
+    Base,
+}
 
 pub use messages::ImagePart;
 
@@ -42,6 +67,7 @@ pub struct Files {
     pub template: String,
     pub generation: String,
     pub config: String,
+    pub mode: Mode,
 }
 
 impl Files {
@@ -55,11 +81,44 @@ impl Files {
         };
         let text =
             |name: &str| String::from_utf8(read(name)?).map_err(|_| Error::Model(format!("{name} is not UTF-8 text")));
+        let config = text(CONFIG_FILE)?;
+        let generation = match std::fs::read(dir.join(GENERATION_FILE)) {
+            Ok(bytes) => {
+                String::from_utf8(bytes).map_err(|_| Error::Model(format!("{GENERATION_FILE} is not UTF-8 text")))?
+            }
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                let eos = serde_json::from_str::<serde_json::Value>(&config)
+                    .ok()
+                    .and_then(|v| v["eos_token_id"].as_u64())
+                    .unwrap_or(199_999);
+                serde_json::json!({"eos_token_id": eos, "pad_token_id": 199_999}).to_string()
+            }
+            Err(source) => {
+                return Err(Error::Io {
+                    path: dir.join(GENERATION_FILE).display().to_string(),
+                    source,
+                });
+            }
+        };
+        let (template, mode) = match std::fs::read(dir.join(TEMPLATE_FILE)) {
+            Ok(bytes) => (
+                String::from_utf8(bytes).map_err(|_| Error::Model(format!("{TEMPLATE_FILE} is not UTF-8 text")))?,
+                Mode::Chat,
+            ),
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => (BASE_RAW_TEMPLATE.to_owned(), Mode::Base),
+            Err(source) => {
+                return Err(Error::Io {
+                    path: dir.join(TEMPLATE_FILE).display().to_string(),
+                    source,
+                });
+            }
+        };
         Ok(Files {
             tokenizer: read(TOKENIZER_FILE)?,
-            template: text(TEMPLATE_FILE)?,
-            generation: text(GENERATION_FILE)?,
-            config: text(CONFIG_FILE)?,
+            template,
+            generation,
+            config,
+            mode,
         })
     }
 }
@@ -77,6 +136,7 @@ pub(crate) struct Marks {
 
 pub struct Inkling2Family {
     chat: Chat,
+    mode: Mode,
     vocab_size: usize,
     letters: Vec<u32>,
     bare_letters: Vec<u32>,
@@ -188,7 +248,13 @@ impl Inkling2Family {
     pub fn from_files(files: Files) -> Result<Self, Error> {
         let tokenizer = Arc::new(Tokenizer::from_bytes(&files.tokenizer)?);
         let vocab_size = unpadded_vocab_size_of(&files.config, &tokenizer)?;
-        let stop = stop_of(&files.generation, &tokenizer)?;
+        let mut stop = stop_of(&files.generation, &tokenizer)?;
+        if files.mode == Mode::Base
+            && let Some(eot) = tokenizer.token_id(LATENT_PLACEHOLDER)
+            && !stop.contains(&eot)
+        {
+            stop.push(eot);
+        }
         let marks = Marks {
             message_model: mark(&tokenizer, "<|message_model|>")?,
             content_thinking: mark(&tokenizer, "<|content_thinking|>")?,
@@ -210,6 +276,7 @@ impl Inkling2Family {
         let chat = Chat::new(&files.template, Arc::clone(&tokenizer))?;
         let mut family = Inkling2Family {
             chat,
+            mode: files.mode,
             vocab_size,
             letters,
             bare_letters,
@@ -220,8 +287,16 @@ impl Inkling2Family {
         };
         let c_hash = council_hash(&test_set::renders(&family)?);
         let t_hash = hash16(files.template.as_bytes());
-        family.template_id = template_id(&c_hash, FAMILY, &t_hash);
+        let family_name = match files.mode {
+            Mode::Chat => FAMILY,
+            Mode::Base => FAMILY_BASE,
+        };
+        family.template_id = template_id(&c_hash, family_name, &t_hash);
         Ok(family)
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
     }
 
     /// The rendering of `context`, with the grid of each image part from `grid`. The test renders give fixed grids,
@@ -255,6 +330,12 @@ impl Inkling2Family {
             None => self.run(&msgs, &tools, context.thinking)?,
         };
         let end = base.tokens.len();
+        if self.mode == Mode::Base && end == 0 {
+            return Err(FamilyError::client_param(
+                "messages",
+                "nothing ran: the context rendered no tokens; send non-empty prompt text",
+            ));
+        }
         let last = msgs.len() - 1;
         let mut boundaries: Vec<Boundary> = Vec::new();
         for (i, message) in context.messages.iter().enumerate().take(last) {
@@ -288,7 +369,25 @@ impl Inkling2Family {
             .collect();
         let mut tokens = base.tokens;
         if generation_prompt && open.is_none() {
-            tokens.push(self.marks.message_model);
+            match self.mode {
+                Mode::Chat => tokens.push(self.marks.message_model),
+                Mode::Base => {
+                    let with_prompt = self
+                        .chat
+                        .render_with(
+                            &msgs,
+                            &tools,
+                            Options {
+                                effort: None,
+                                add_generation_prompt: Some(true),
+                            },
+                        )
+                        .map_err(refusal)?;
+                    if with_prompt.tokens.len() > tokens.len() && with_prompt.tokens.starts_with(&tokens) {
+                        tokens = with_prompt.tokens;
+                    }
+                }
+            }
         }
         let rendering = Rendering {
             tokens,
@@ -318,9 +417,14 @@ impl Inkling2Family {
         if cartridge.next().is_some() {
             return Err(FamilyError::internal("unused prepared cartridge"));
         }
-        let image_marker = self.tokenizer().token_id("<|content_image|>");
-        let text_marker = self.tokenizer().token_id("<|content_text|>");
-        expand(rendering, &parts, &counts, image_marker.zip(text_marker))
+        let markers = match self.mode {
+            Mode::Chat => self
+                .tokenizer()
+                .token_id("<|content_image|>")
+                .zip(self.tokenizer().token_id("<|content_text|>")),
+            Mode::Base => None,
+        };
+        expand(rendering, &parts, &counts, markers)
     }
 
     pub fn tokenizer(&self) -> &Tokenizer {
@@ -414,12 +518,20 @@ impl Inkling2Family {
     }
 
     /// Render the messages with the effort that `thinking` chooses: with thinking off the template writes the effort
-    /// "none", and with thinking on its default, 0.9.
+    /// "none", and with thinking on its default, 0.9. In base mode, `add_generation_prompt: false` is passed and no
+    /// effort variable is added.
     pub(crate) fn run(&self, messages: &[Json], tools: &[Json], thinking: bool) -> Result<Rendered, FamilyError> {
-        let effort = if thinking { None } else { Some(Effort::None) };
-        self.chat
-            .render_with(messages, tools, Options { effort })
-            .map_err(refusal)
+        let options = match self.mode {
+            Mode::Chat => Options {
+                effort: if thinking { None } else { Some(Effort::None) },
+                add_generation_prompt: None,
+            },
+            Mode::Base => Options {
+                effort: None,
+                add_generation_prompt: Some(false),
+            },
+        };
+        self.chat.render_with(messages, tools, options).map_err(refusal)
     }
 
     pub(crate) fn run_open(
@@ -429,6 +541,18 @@ impl Inkling2Family {
         tools: &[Json],
         thinking: bool,
     ) -> Result<Rendered, FamilyError> {
+        if self.mode == Mode::Base {
+            let mut escaped = if before.is_empty() {
+                String::new()
+            } else {
+                self.run(before, tools, false)?.escaped
+            };
+            if !escaped.is_empty() {
+                escaped.push_str("\n\n");
+            }
+            escaped.push_str(&self.escaped(open.text().unwrap_or(""))?);
+            return self.chat.finish(escaped).map_err(refusal);
+        }
         let prompt = self.run(before, tools, thinking)?;
         let mut escaped = prompt.escaped;
         escaped.push_str("<|message_model|>");
@@ -557,7 +681,7 @@ impl Family for Inkling2Family {
     }
 
     fn thinks(&self) -> bool {
-        true
+        self.mode == Mode::Chat
     }
 
     fn media_inputs(&self) -> Vec<String> {
@@ -620,8 +744,9 @@ fn expand(
                  changed shape.",
             ));
         };
-        if part.mime == gogi_proto::objects::CARTRIDGE_MIME {
-            let (image, text) = markers.ok_or_else(|| FamilyError::internal("missing cartridge content markers"))?;
+        if part.mime == gogi_proto::objects::CARTRIDGE_MIME
+            && let Some((image, text)) = markers
+        {
             let last = tokens
                 .last_mut()
                 .filter(|last| **last == image)

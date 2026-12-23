@@ -71,8 +71,10 @@ fn plan_tokens(context: &[u32], plan: &mut dyn ReadPlan) -> Result<Vec<u32>, Err
 /// template fails and does not panic.
 pub(crate) fn renders(family: &Inkling2Family) -> Result<Vec<Vec<u32>>, Error> {
     let mut out = Vec::new();
+    let is_base = family.mode() == super::Mode::Base;
     let all = contexts();
-    for c in &all {
+    let ctx_iter = all.iter().filter(|c| !(is_base && c.thinking));
+    for c in ctx_iter {
         for prompt in [false, true] {
             out.push(family.render(c, prompt).map_err(|e| failed("a context", e))?.tokens);
         }
@@ -108,7 +110,12 @@ pub(crate) fn renders(family: &Inkling2Family) -> Result<Vec<Vec<u32>>, Error> {
         },
     ];
     let queue = queue_context();
-    for c in [None, Some(&all[1]), Some(&queue)] {
+    let decision_contexts: Vec<Option<&Context>> = if is_base {
+        vec![None, Some(&all[1])]
+    } else {
+        vec![None, Some(&all[1]), Some(&queue)]
+    };
+    for c in decision_contexts {
         let rendering = c
             .map(|c| family.render(c, false).map_err(|e| failed("a context", e)))
             .transpose()?;

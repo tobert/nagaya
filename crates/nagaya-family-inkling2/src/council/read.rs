@@ -19,6 +19,8 @@ use crate::tokenizer::{Tokenizer, check_text};
 
 /// The end of a question turn: the turn of the model, and the words before the letter (spec 11.18, "Reads").
 const ANSWER_TURN: &str = "<|message_model|><|content_text|>Answer:";
+/// The end of a plain question turn for base models (spec 11.18, "Base models").
+const BASE_ANSWER_TURN: &str = "\n\nAnswer:";
 
 pub(crate) fn raw_read(
     family: &Inkling2Family,
@@ -237,6 +239,12 @@ pub(crate) fn decision_read(
     if let Some((context, rendering)) = input.context
         && queue_call(context).is_some()
     {
+        if family.mode() == super::Mode::Base {
+            return Err(FamilyError::client_param(
+                "queue",
+                "nothing ran: queue reads require a chat template; send a plain decision without queue.",
+            ));
+        }
         // spec 11.18, "Reads": the case of a queue read is the result of its call, so the read holds no image.
         if let Some(part) = family.image_parts(context)?.first() {
             return Err(FamilyError::client_param(
@@ -381,6 +389,10 @@ fn plain_read(
     parts.extend(case);
     let (prefix, media) = expand_read(family, &case_turn.tokens, context, &parts, context_parts)?;
 
+    let answer_turn = match family.mode() {
+        super::Mode::Chat => ANSWER_TURN,
+        super::Mode::Base => BASE_ANSWER_TURN,
+    };
     let mut steps = Vec::with_capacity(input.asked.len());
     let mut max_feed = 0usize;
     let mut read_text = case_turn.escaped.clone();
@@ -392,20 +404,26 @@ fn plain_read(
             ("role".to_string(), Json::Str("user".to_string())),
             ("content".to_string(), Json::Str(q.text)),
         ]));
-        let escaped = format!("{}{ANSWER_TURN}", family.run(&with, &tools, thinking)?.escaped);
+        let escaped = format!("{}{answer_turn}", family.run(&with, &tools, thinking)?.escaped);
         let ids = family.encode(&escaped)?;
         // Each question goes on from the tokens of the case turn, so the model state is the same.
-        let Some(turn) = escaped
-            .strip_prefix(case_turn.escaped.as_str())
-            .filter(|_| ids.starts_with(&case_turn.tokens))
-        else {
+        let Some(turn) = escaped.strip_prefix(case_turn.escaped.as_str()) else {
+            return Err(FamilyError::internal(
+                "the question turn changes the tokens of the case turn. The rendering has a token border it cannot \
+                 keep.",
+            ));
+        };
+        let feed = if ids.starts_with(&case_turn.tokens) {
+            ids[case_turn.tokens.len()..].to_vec()
+        } else if family.mode() == super::Mode::Base {
+            family.encode(turn)?
+        } else {
             return Err(FamilyError::internal(
                 "the question turn changes the tokens of the case turn. The rendering has a token border it cannot \
                  keep.",
             ));
         };
         read_text.push_str(turn);
-        let feed = ids[case_turn.tokens.len()..].to_vec();
         max_feed = max_feed.max(feed.len());
         let letters: Vec<u32> = asked.options.iter().map(|&opt| family.letters[opt]).collect();
         steps.push(PlainStep { feed, letters });
