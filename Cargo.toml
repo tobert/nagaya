@@ -32,6 +32,7 @@ members = [
     "crates/nagaya-mk-beatthis-cpu",
     "crates/nagaya-mk-beatthis-gfx1151",
     "crates/nagaya-api",
+    "crates/nagaya-client",
     "crates/nagaya-toy",
     "crates/nagaya-api-fake",
     "crates/nagaya-api-conformance",

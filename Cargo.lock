@@ -1263,6 +1263,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "nagaya-client"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "nagaya",
+ "nagaya-abi",
+ "nagaya-api",
+ "nagaya-family-toy",
+ "nagaya-model",
+ "nagaya-store",
+ "nagaya-toy",
+ "png",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "nagaya-conformance"
 version = "0.1.0"
 dependencies = [
