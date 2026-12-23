@@ -996,3 +996,130 @@ fn a_dry_run_of_an_open_context_that_no_slot_holds_is_too_large() {
         "{dry:?}"
     );
 }
+
+// ---------------------------------------------------------------- zero-token generation prompts (base models)
+
+/// A `Family` wrapper whose `render(context, true)` appends no generation-prompt token (`end == tokens.len()`), as a
+/// raw base model family does (`spec 11.18`, "Base models").
+struct NoGenPrompt {
+    toy: ToyFamily,
+}
+
+impl nagaya_council::family::Family for NoGenPrompt {
+    fn render(
+        &self,
+        context: &Context,
+        _generation_prompt: bool,
+    ) -> Result<nagaya_council::family::Rendering, nagaya_council::family::FamilyError> {
+        let mut r = self.toy.render(context, false)?;
+        r.end = r.tokens.len();
+        Ok(r)
+    }
+
+    fn decision_read(
+        &self,
+        input: &nagaya_council::family::DecisionInput<'_>,
+    ) -> Result<Box<dyn nagaya_council::family::ReadPlan>, nagaya_council::family::FamilyError> {
+        self.toy.decision_read(input)
+    }
+
+    fn raw_read(
+        &self,
+        letters: &[String],
+        suffixes: &[String],
+    ) -> Result<nagaya_council::family::RawRead, nagaya_council::family::FamilyError> {
+        self.toy.raw_read(letters, suffixes)
+    }
+
+    fn reply_parser(
+        &self,
+        start: nagaya_council::family::ReplyStart,
+        tools: &[gogi_proto::context::Tool],
+    ) -> Result<Box<dyn nagaya_council::family::ReplyParser>, nagaya_council::family::FamilyError> {
+        self.toy.reply_parser(start, tools)
+    }
+
+    fn tokenize(&self, text: &str) -> Result<Vec<u32>, nagaya_council::family::FamilyError> {
+        self.toy.tokenize(text)
+    }
+
+    fn tokenize_special(&self, text: &str) -> Result<Vec<u32>, nagaya_council::family::FamilyError> {
+        self.toy.tokenize_special(text)
+    }
+
+    fn detokenize(&self, tokens: &[u32]) -> Result<String, nagaya_council::family::FamilyError> {
+        self.toy.detokenize(tokens)
+    }
+
+    fn pieces(&self, tokens: &[u32]) -> Result<Vec<String>, nagaya_council::family::FamilyError> {
+        self.toy.pieces(tokens)
+    }
+
+    fn template_id(&self) -> &str {
+        self.toy.template_id()
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.toy.vocab_size()
+    }
+
+    fn thinks(&self) -> bool {
+        false
+    }
+}
+
+fn no_gen_prompt() -> (Fixture, Script, std::sync::Arc<NoGenPrompt>) {
+    let script = Script::default();
+    let factory = TermFactory {
+        script: script.clone(),
+        ..TermFactory::toy()
+    };
+    let config = ServiceConfig::new("toy", council_support::ENGINE);
+    let family = std::sync::Arc::new(NoGenPrompt { toy: ToyFamily::new() });
+    let fixture = Fixture::with_family(factory, family.clone(), 1 << 20, None, config);
+    (fixture, script, family)
+}
+
+#[test]
+fn a_zero_token_generation_prompt_feeds_a_single_message_and_replies() {
+    let (f, script, family) = no_gen_prompt();
+    let value = ctx(false, vec![json!({"role": "user", "content": "Hello"})]);
+    let rendered = nagaya_council::family::Family::render(family.as_ref(), &context(&value), true).unwrap();
+    assert_eq!(rendered.end, rendered.tokens.len());
+    let mut reply = bytes(" world");
+    reply.push(gogi_toy::END);
+    script.set(rendered.tokens.len(), reply);
+    let done = generate(&f, &value, 20, json!({"temperature": 0}));
+    assert_eq!(done.content, " world");
+    assert_eq!(done.finish, Finish::EndTurn);
+    assert_eq!(done.usage.prompt, rendered.tokens.len() as u64);
+    assert_eq!(done.usage.kept, 0);
+    assert_eq!(done.usage.fed, rendered.tokens.len() as u64);
+}
+
+#[test]
+fn a_zero_token_generation_prompt_seals_and_reuses_earlier_boundaries() {
+    let (f, script, family) = no_gen_prompt();
+    let first_msg = json!({"role": "user", "content": "prefix ", "snap": true});
+    let value = ctx(false, vec![first_msg.clone(), json!({"role": "user", "content": "one"})]);
+    let rendered = nagaya_council::family::Family::render(family.as_ref(), &context(&value), true).unwrap();
+    let prefix_len = rendered.boundaries[0].tokens;
+    assert_eq!(rendered.end, rendered.tokens.len());
+    assert!(prefix_len > 0 && prefix_len < rendered.end);
+    let mut reply = bytes("ok");
+    reply.push(gogi_toy::END);
+    script.set(rendered.tokens.len(), reply.clone());
+    let first = generate(&f, &value, 10, json!({"temperature": 0}));
+    assert_eq!(first.content, "ok");
+    assert_eq!(first.usage.kept, 0);
+    assert_eq!(first.usage.fed, rendered.tokens.len() as u64);
+
+    // A second generation sharing message 0 keeps the sealed boundary and feeds only message 1.
+    let value2 = ctx(false, vec![first_msg, json!({"role": "user", "content": "two"})]);
+    let rendered2 = nagaya_council::family::Family::render(family.as_ref(), &context(&value2), true).unwrap();
+    script.set(rendered2.tokens.len(), reply);
+    let second = generate(&f, &value2, 10, json!({"temperature": 0}));
+    assert_eq!(second.content, "ok");
+    assert_eq!(second.usage.kept, prefix_len as u64);
+    assert_eq!(second.usage.fed, (rendered2.tokens.len() - prefix_len) as u64);
+}

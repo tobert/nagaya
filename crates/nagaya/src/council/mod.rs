@@ -1078,7 +1078,11 @@ impl Service {
         plan: &Rendering,
     ) -> Result<Starts, ServiceError> {
         let open = context.open().is_some();
-        let limit = if open { tokens.len().saturating_sub(1) } else { plan.end };
+        let limit = if open || tokens.len() > plan.end {
+            tokens.len().saturating_sub(1)
+        } else {
+            plan.end
+        };
         // The message of a seal that is not a boundary: the message of the next boundary, or the open message.
         let message_at = |position: usize| {
             plan.boundaries

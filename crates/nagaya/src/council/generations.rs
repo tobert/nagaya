@@ -1601,13 +1601,23 @@ impl Service {
             });
         }
         // The build makes the context and the generation feeds the generation prompt. A continuation builds the
-        // context before its open message and feeds the open message (spec 11.3c).
+        // context before its open message and feeds the open message (spec 11.3c). A base model whose rendering adds
+        // no generation-prompt token builds boundaries strictly before the last message and feeds the trailing span.
+        let trailing_prompt = context.open().is_none() && rendering.end == rendering.tokens.len();
+        if trailing_prompt && rendering.tokens.is_empty() {
+            return Err(Invalid::param(
+                "messages",
+                "nothing ran: the context rendered no tokens; send non-empty prompt text",
+            )
+            .into());
+        }
         let built = match context.open() {
             Some(_) => self.open_plan(
                 context,
                 &rendering,
                 &mounts.iter().map(|mount| mount.count).collect::<Vec<_>>(),
             )?,
+            None if trailing_prompt => nagaya_council::continuation::trailing_prompt_plan(&rendering)?,
             None => Rendering {
                 tokens: rendering.tokens[..rendering.end].to_vec(),
                 end: rendering.end,
@@ -1623,9 +1633,10 @@ impl Service {
         let end = built.end;
         let room = (prompt + steps + max_tokens + HEAD_FEED).min(context_tokens);
         let tokens: Arc<[u32]> = built.tokens[..end].into();
-        let starts = match context.open() {
-            Some(_) => self.starts(root, context, &rendering.tokens, &built)?,
-            None => self.starts(root, context, &built.tokens[..built.end], &built)?,
+        let starts = if context.open().is_some() || trailing_prompt {
+            self.starts(root, context, &rendering.tokens, &built)?
+        } else {
+            self.starts(root, context, &built.tokens[..built.end], &built)?
         };
         let (cuts, extension, decoded) = (starts.cuts, starts.extension, starts.decoded);
         // The rows of each span of the prompt. A prompt with no build plan feeds its spans in the work.

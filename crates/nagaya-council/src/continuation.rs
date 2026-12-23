@@ -53,6 +53,39 @@ pub fn open_plan(open: &Rendering, before: &Rendering) -> Result<Rendering, Fami
     })
 }
 
+/// The build plan of a rendering whose generation prompt appends no tokens (`rendering.end == rendering.tokens.len()`),
+/// as in a raw base model: build and seal every boundary strictly before the final message, then feed the trailing
+/// tokens so the last prompt token gives the first logit row (`spec 11.18`, "Base models").
+pub fn trailing_prompt_plan(rendering: &Rendering) -> Result<Rendering, FamilyError> {
+    let len = rendering.tokens.len();
+    let Some((last, marked)) = rendering
+        .boundaries
+        .split_last()
+        .filter(|(last, _)| rendering.end == len && last.tokens == len)
+    else {
+        return Err(FamilyError::internal(format!(
+            "the rendering ends at token {} of {len}, with its last boundary at {:?}; a zero-token generation prompt \
+             ends at its last boundary",
+            rendering.end,
+            rendering.boundaries.last().map(|b| b.tokens)
+        )));
+    };
+    let start = marked.last().map_or(0, |b| b.tokens);
+    if start >= last.tokens {
+        return Err(FamilyError::internal(format!(
+            "the last message ends at token {} but starts at token {start}",
+            last.tokens
+        )));
+    }
+    Ok(Rendering {
+        tokens: rendering.tokens[..start].to_vec(),
+        end: start,
+        boundaries: marked.to_vec(),
+        control_text: Vec::new(),
+        media: spans_before(&rendering.media, start),
+    })
+}
+
 /// The media spans that end at or before the position `end`: the spans of a plan that ends there.
 fn spans_before(media: &[crate::family::MediaSpan], end: usize) -> Vec<crate::family::MediaSpan> {
     media
