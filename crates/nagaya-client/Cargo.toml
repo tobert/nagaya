@@ -7,7 +7,7 @@ license = "MIT"
 publish = false
 
 [dependencies]
-nagaya-api.workspace = true
+nagaya-api = { version = "0.1.0", path = "../nagaya-api" }
 bytes = "1.12.1"
 futures-util = { version = "0.3.34", default-features = false }
 http = "1.5.0"
@@ -25,7 +25,7 @@ nagaya-abi = { path = "../nagaya-abi", features = ["fake"] }
 nagaya-family-toy = { path = "../nagaya-family-toy" }
 nagaya-model = { path = "../nagaya-model" }
 nagaya-store = { path = "../nagaya-store" }
-nagaya-toy.workspace = true
+nagaya-toy = { version = "0.1.0", path = "../nagaya-toy" }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "matched-path"] }
 base64 = "0.22"
 png = "0.18"
