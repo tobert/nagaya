@@ -398,7 +398,7 @@ class RunGb10ScriptTests(unittest.TestCase):
             systemctl.chmod(systemctl.stat().st_mode | stat.S_IXUSR)
 
             container = bin_dir / "fake-docker"
-            container.write_text("#!/usr/bin/env bash\necho 'OK_LAUNCHED'\n")
+            container.write_text("#!/usr/bin/env bash\necho 'OK_LAUNCHED'\nprintf '%s\\n' \"$@\"\n")
             container.chmod(container.stat().st_mode | stat.S_IXUSR)
 
             env = os.environ.copy()
@@ -438,6 +438,52 @@ class RunGb10ScriptTests(unittest.TestCase):
         proc = self._run_with_stubs(systemctl_out="active", nvidia_out=None)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("nagaya.service", proc.stderr)
+
+    def test_docker_mode_invokes_top_level_jlens_to_avoid_ngc_tools_shadowing(self):
+        import os
+        import subprocess
+
+        repo_root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as tmp:
+            shadow = Path(tmp)
+            (shadow / "tools").mkdir()
+            (shadow / "tools" / "__init__.py").write_text("")
+            env = os.environ.copy()
+            env["PYTHONPATH"] = f"{shadow}:{repo_root / 'tools'}"
+            help_proc = subprocess.run(
+                [sys.executable, "-m", "jlens.fit", "--help"],
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(help_proc.returncode, 0, msg=help_proc.stderr)
+
+        proc = self._run_with_stubs(systemctl_out="inactive", nvidia_out="")
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("PYTHONPATH=/workspace/tools", proc.stdout)
+        self.assertIn("export PYTHONPATH=/workspace/tools", proc.stdout)
+        self.assertIn("python3 -m jlens.fit", proc.stdout)
+        self.assertIn("python3 -m jlens.merge", proc.stdout)
+        self.assertIn("python3 -m jlens.validate", proc.stdout)
+        self.assertNotIn("tools.jlens.", proc.stdout)
+
+        # Also verify built-in upstream weight_hash default works without env.sh.
+        script = Path(__file__).resolve().parent / "scripts" / "run-gb10.sh"
+        env = os.environ.copy()
+        env.pop("INKLING2_BASE_WEIGHT_HASH", None)
+        env["JLENS_ENV_FILE"] = "/nonexistent/env.sh"
+        dry = subprocess.run(
+            [str(script), "--dry-run", "--model-kind", "inkling2-base"],
+            env=env,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(dry.returncode, 0, msg=dry.stderr)
+        self.assertIn(
+            "blake3:0daa37f2d6e76ffaeea45e6a3fa3539c28b3305890fc305bce491e3d2fc04461",
+            dry.stdout,
+        )
+        self.assertIn("python3 -m jlens.fit", dry.stdout)
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
-ENV_FILE="${SCRIPT_DIR}/env.sh"
+ENV_FILE="${JLENS_ENV_FILE:-${SCRIPT_DIR}/env.sh}"
 
 if [ -f "${ENV_FILE}" ]; then
     # shellcheck source=/dev/null
@@ -48,12 +48,12 @@ done
 
 case "${MODEL_KIND}" in
     inkling2-base)
-        WEIGHT_HASH="${INKLING2_BASE_WEIGHT_HASH:-}"
+        WEIGHT_HASH="${INKLING2_BASE_WEIGHT_HASH:-blake3:0daa37f2d6e76ffaeea45e6a3fa3539c28b3305890fc305bce491e3d2fc04461}"
         REVISION="${INKLING2_BASE_REVISION:-b733a3f3232b24bf3f8015d80ca16705d972d40a}"
         OUT_STEM="inkling2-mini-base"
         ;;
     inkling2)
-        WEIGHT_HASH="${INKLING2_WEIGHT_HASH:-}"
+        WEIGHT_HASH="${INKLING2_WEIGHT_HASH:-blake3:dd559ba318dcd25ed1f11ccb2b74144cf91db7526047d9ed879bd132736b1b9a}"
         REVISION="${INKLING2_REVISION:-ed40e7da625f594fc9c4990f5f66be24873c22d7}"
         OUT_STEM="inkling2-mini"
         ;;
@@ -136,8 +136,8 @@ case "${MODE}" in
     venv)
         if [ "${DRY_RUN}" -eq 1 ]; then
             echo "Mode: venv (${VENV_DIR})"
-            echo "PYTHONPATH=${REPO_ROOT} HF_HOME=${DATA_DIR}/hf-cache PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \\"
-            echo "  ${VENV_DIR}/bin/python3 -m tools.jlens.fit ${FIT_ARGS[*]} --out-dir ${RUN_DIR}"
+            echo "PYTHONPATH=${REPO_ROOT}/tools HF_HOME=${DATA_DIR}/hf-cache PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \\"
+            echo "  ${VENV_DIR}/bin/python3 -m jlens.fit ${FIT_ARGS[*]} --out-dir ${RUN_DIR}"
             echo "Merge & validate: ${OUT_DIR}/${OUT_STEM}.{runs,layers}.jlens.safetensors"
             exit 0
         fi
@@ -148,25 +148,25 @@ case "${MODE}" in
             "${VENV_DIR}/bin/pip" install -r "${REPO_ROOT}/tools/jlens/requirements.txt" \
                 "git+https://github.com/huggingface/transformers.git@046bdb8cc2"
         fi
-        export PYTHONPATH="${REPO_ROOT}"
+        export PYTHONPATH="${REPO_ROOT}/tools"
         export HF_HOME="${DATA_DIR}/hf-cache"
         export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
-        "${VENV_DIR}/bin/python3" -m tools.jlens.fit "${FIT_ARGS[@]}" --out-dir "${RUN_DIR}"
-        "${VENV_DIR}/bin/python3" -m tools.jlens.merge \
+        "${VENV_DIR}/bin/python3" -m jlens.fit "${FIT_ARGS[@]}" --out-dir "${RUN_DIR}"
+        "${VENV_DIR}/bin/python3" -m jlens.merge \
             --shards-dir "${RUN_DIR}" --view runs \
             --out "${OUT_DIR}/${OUT_STEM}.runs.jlens.safetensors"
-        "${VENV_DIR}/bin/python3" -m tools.jlens.merge \
+        "${VENV_DIR}/bin/python3" -m jlens.merge \
             --shards-dir "${RUN_DIR}" --view layers \
             --out "${OUT_DIR}/${OUT_STEM}.layers.jlens.safetensors"
-        "${VENV_DIR}/bin/python3" -m tools.jlens.validate \
+        "${VENV_DIR}/bin/python3" -m jlens.validate \
             --lens "${OUT_DIR}/${OUT_STEM}.runs.jlens.safetensors" --weight-hash "${WEIGHT_HASH}"
-        "${VENV_DIR}/bin/python3" -m tools.jlens.validate \
+        "${VENV_DIR}/bin/python3" -m jlens.validate \
             --lens "${OUT_DIR}/${OUT_STEM}.layers.jlens.safetensors" --weight-hash "${WEIGHT_HASH}"
         ;;
     docker)
         if [ "${DRY_RUN}" -eq 1 ]; then
             echo "Mode: docker (${GB10_PYTORCH_IMAGE})"
-            echo "${CONTAINER_CLI} run --rm --gpus all -v ${REPO_ROOT}:/workspace -v ${DATA_DIR}:/data ${GB10_PYTORCH_IMAGE} ..."
+            echo "${CONTAINER_CLI} run --rm --gpus all -e PYTHONPATH=/workspace/tools -v ${REPO_ROOT}:/workspace:ro -v ${DATA_DIR}:/data ${GB10_PYTORCH_IMAGE} python3 -m jlens.fit ${FIT_ARGS[*]} --out-dir /data/runs/${MODEL_KIND}"
             echo "Merge & validate: ${OUT_DIR}/${OUT_STEM}.{runs,layers}.jlens.safetensors"
             exit 0
         fi
@@ -178,19 +178,20 @@ case "${MODE}" in
             "${HF_ENV[@]}" \
             -e HF_HOME=/data/hf-cache \
             -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
-            -e PYTHONPATH=/workspace \
+            -e PYTHONPATH=/workspace/tools \
             -v "${REPO_ROOT}:/workspace:ro" \
             -v "${DATA_DIR}:/data" \
             -w /workspace \
             "${GB10_PYTORCH_IMAGE}" \
-            /bin/bash -lc "
+            /bin/bash -c "
+                export PYTHONPATH=/workspace/tools &&
                 pip install --no-cache-dir -r tools/jlens/requirements.txt \
                     'git+https://github.com/huggingface/transformers.git@046bdb8cc2' &&
-                python3 -m tools.jlens.fit ${FIT_ARGS[*]} --out-dir /data/runs/${MODEL_KIND} &&
-                python3 -m tools.jlens.merge --shards-dir /data/runs/${MODEL_KIND} --view runs --out /data/out/${OUT_STEM}.runs.jlens.safetensors &&
-                python3 -m tools.jlens.merge --shards-dir /data/runs/${MODEL_KIND} --view layers --out /data/out/${OUT_STEM}.layers.jlens.safetensors &&
-                python3 -m tools.jlens.validate --lens /data/out/${OUT_STEM}.runs.jlens.safetensors --weight-hash '${WEIGHT_HASH}' &&
-                python3 -m tools.jlens.validate --lens /data/out/${OUT_STEM}.layers.jlens.safetensors --weight-hash '${WEIGHT_HASH}'
+                python3 -m jlens.fit ${FIT_ARGS[*]} --out-dir /data/runs/${MODEL_KIND} &&
+                python3 -m jlens.merge --shards-dir /data/runs/${MODEL_KIND} --view runs --out /data/out/${OUT_STEM}.runs.jlens.safetensors &&
+                python3 -m jlens.merge --shards-dir /data/runs/${MODEL_KIND} --view layers --out /data/out/${OUT_STEM}.layers.jlens.safetensors &&
+                python3 -m jlens.validate --lens /data/out/${OUT_STEM}.runs.jlens.safetensors --weight-hash '${WEIGHT_HASH}' &&
+                python3 -m jlens.validate --lens /data/out/${OUT_STEM}.layers.jlens.safetensors --weight-hash '${WEIGHT_HASH}'
             "
         ;;
     *)
