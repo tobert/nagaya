@@ -118,19 +118,21 @@ If `HF_UPLOAD_ORG` is set in `env.sh`, Step 5 uploads:
 The Kubernetes Dockerfile targets `x86_64` CUDA 12.8. On an `aarch64` DGX Spark (GB10, 128 GB unified memory), use `tools/jlens/scripts/run-gb10.sh` for a single-shard resumable fit (`--mode venv` or `--mode docker` with an `sm_121`-capable NGC PyTorch image such as `nvcr.io/nvidia/pytorch:25.11-py3`):
 
 ```bash
-# Stop nagaya first (spec 3.1: single compute client per GPU)
-systemctl --user stop nagaya.service
+# Free device 0 while keeping CPU engines and the object store online (spec 3.1, 3.3b)
+curl -sS -X POST http://<http_bind>/nagaya/v1/devices/0/release
+nvidia-smi   # confirm 0 compute processes
+# (Alternative: systemctl --user stop nagaya.service)
 
 # Run Inkling-2-Mini-Base J-Lens fit (checkpoints every 5 prompts; safe to interrupt & resume)
 DATA_DIR=/srv/nagaya/jlens ./tools/jlens/scripts/run-gb10.sh --mode venv --model-kind inkling2-base
 # Or with NGC PyTorch container:
 DATA_DIR=/srv/nagaya/jlens ./tools/jlens/scripts/run-gb10.sh --mode docker --model-kind inkling2-base
 
-# Restart nagaya once complete
-systemctl --user start nagaya.service
+# Reclaim device 0 once complete (or systemctl --user start nagaya.service)
+curl -sS -X POST http://<http_bind>/nagaya/v1/devices/0/reclaim
 ```
 
-`run-gb10.sh` reads `tools/jlens/scripts/env.sh` when present (`INKLING2_BASE_WEIGHT_HASH`, `INKLING2_BASE_REVISION`, `PROMPTS_N`, `DIM_BATCH`, `MAX_SEQ_LEN`), refuses to run while `nagaya.service` or another GPU compute process is active, and merges + validates both `runs` (`48 × [2304, 2304]`) and `layers` (`24 × [2304, 2304]`) canonical D10 files.
+`run-gb10.sh` reads `tools/jlens/scripts/env.sh` when present (`INKLING2_BASE_WEIGHT_HASH`, `INKLING2_BASE_REVISION`, `PROMPTS_N`, `DIM_BATCH`, `MAX_SEQ_LEN`), refuses to run while `nvidia-smi` reports any GPU compute process (or while `nagaya.service` is active if `nvidia-smi` is absent), and merges + validates both `runs` (`48 × [2304, 2304]`) and `layers` (`24 × [2304, 2304]`) canonical D10 files.
 
 ---
 

@@ -381,5 +381,64 @@ class AdapterTests(unittest.TestCase):
         self.assertIn("--model-name", src)
 
 
+class RunGb10ScriptTests(unittest.TestCase):
+    def _run_with_stubs(self, *, systemctl_out: str, nvidia_out: str | None, nvidia_rc: int = 0):
+        import os
+        import stat
+        import subprocess
+
+        script = Path(__file__).resolve().parent / "scripts" / "run-gb10.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bin_dir = tmp_path / "bin"
+            bin_dir.mkdir()
+
+            systemctl = bin_dir / "systemctl"
+            systemctl.write_text(f"#!/usr/bin/env bash\necho '{systemctl_out}'\n")
+            systemctl.chmod(systemctl.stat().st_mode | stat.S_IXUSR)
+
+            container = bin_dir / "fake-docker"
+            container.write_text("#!/usr/bin/env bash\necho 'OK_LAUNCHED'\n")
+            container.chmod(container.stat().st_mode | stat.S_IXUSR)
+
+            env = os.environ.copy()
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+            env["DATA_DIR"] = str(tmp_path / "data")
+            env["CONTAINER_CLI"] = str(container)
+            env["INKLING2_BASE_WEIGHT_HASH"] = "blake3:" + "1" * 64
+
+            if nvidia_out is None:
+                env["NVIDIA_SMI"] = str(tmp_path / "missing-nvidia-smi")
+            else:
+                nvidia = bin_dir / "nvidia-smi"
+                nvidia.write_text(
+                    f"#!/usr/bin/env bash\nprintf '%s' {nvidia_out!r}\nexit {nvidia_rc}\n"
+                )
+                nvidia.chmod(nvidia.stat().st_mode | stat.S_IXUSR)
+                env["NVIDIA_SMI"] = str(nvidia)
+
+            return subprocess.run(
+                [str(script), "--mode", "docker", "--model-kind", "inkling2-base"],
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+
+    def test_allows_active_nagaya_when_device_is_released_and_nvidia_smi_is_empty(self):
+        proc = self._run_with_stubs(systemctl_out="active", nvidia_out="")
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("OK_LAUNCHED", proc.stdout)
+
+    def test_refuses_when_nvidia_smi_reports_compute_process(self):
+        proc = self._run_with_stubs(systemctl_out="active", nvidia_out="12345, nagaya\n")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("/nagaya/v1/devices/0/release", proc.stderr)
+
+    def test_refuses_when_nvidia_smi_missing_and_nagaya_active(self):
+        proc = self._run_with_stubs(systemctl_out="active", nvidia_out=None)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("nagaya.service", proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

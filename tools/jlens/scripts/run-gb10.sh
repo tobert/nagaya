@@ -75,28 +75,41 @@ MAX_SEQ_LEN="${MAX_SEQ_LEN:-128}"
 VENV_DIR="${VENV_DIR:-${DATA_DIR}/venv-gb10}"
 GB10_PYTORCH_IMAGE="${GB10_PYTORCH_IMAGE:-nvcr.io/nvidia/pytorch:25.11-py3}"
 CONTAINER_CLI="${CONTAINER_CLI:-docker}"
+NVIDIA_SMI="${NVIDIA_SMI:-nvidia-smi}"
 
 RUN_DIR="${DATA_DIR}/runs/${MODEL_KIND}"
 OUT_DIR="${DATA_DIR}/out"
 
-# Spec 3.1 GPU safety: refuse to start while nagaya.service or any other compute client holds the GPU.
+# Spec 3.1 GPU safety: refuse to start while another compute client holds the GPU.
+# When nvidia-smi is available, gate on active compute apps so a running nagaya.service
+# whose device 0 was released (POST /nagaya/v1/devices/0/release, spec 3.3b) can keep
+# serving CPU engines and the object store. Otherwise fail closed on nagaya.service.
 check_gpu_free() {
+    if command -v "${NVIDIA_SMI}" >/dev/null 2>&1; then
+        local apps
+        if ! apps="$("${NVIDIA_SMI}" --query-compute-apps=pid,process_name --format=csv,noheader)"; then
+            echo "error: ${NVIDIA_SMI} failed while checking GPU compute processes (spec 3.1)." >&2
+            exit 1
+        fi
+        apps="$(printf '%s\n' "${apps}" | sed '/^[[:space:]]*$/d')"
+        if [ -n "${apps}" ]; then
+            echo "error: GPU compute processes are already running (spec 3.1):" >&2
+            echo "${apps}" >&2
+            echo "       Release device 0 (keeps CPU engines and object store online):" >&2
+            echo "         curl -sS -X POST http://<http_bind>/nagaya/v1/devices/0/release" >&2
+            echo "       (reclaim after: curl -sS -X POST http://<http_bind>/nagaya/v1/devices/0/reclaim)" >&2
+            echo "       Or stop the unit: systemctl --user stop nagaya.service" >&2
+            exit 1
+        fi
+        return 0
+    fi
     if command -v systemctl >/dev/null 2>&1; then
         local svc_state
         svc_state="$(systemctl --user is-active nagaya.service 2>/dev/null || true)"
         if [ "${svc_state}" = "active" ]; then
-            echo "error: nagaya.service is active (spec 3.1: single compute client per GPU)." >&2
-            echo "       Stop it first: systemctl --user stop nagaya.service" >&2
-            echo "       Restart it after the fit finishes: systemctl --user start nagaya.service" >&2
-            exit 1
-        fi
-    fi
-    if command -v nvidia-smi >/dev/null 2>&1; then
-        local apps
-        apps="$(nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader 2>/dev/null | sed '/^[[:space:]]*$/d' || true)"
-        if [ -n "${apps}" ]; then
-            echo "error: GPU compute processes are already running (spec 3.1):" >&2
-            echo "${apps}" >&2
+            echo "error: nagaya.service is active and ${NVIDIA_SMI} is unavailable (spec 3.1: single compute client per GPU)." >&2
+            echo "       Release device 0 first: curl -sS -X POST http://<http_bind>/nagaya/v1/devices/0/release" >&2
+            echo "       Or stop it: systemctl --user stop nagaya.service" >&2
             exit 1
         fi
     fi
