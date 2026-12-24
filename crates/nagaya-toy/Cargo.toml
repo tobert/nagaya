@@ -9,3 +9,5 @@ publish = false
 [dependencies]
 nagaya-api = { path = "../nagaya-api" }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
+
+[lints]

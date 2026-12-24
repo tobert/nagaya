@@ -1306,6 +1306,7 @@ async fn api_errors_preserve_status_request_id_type_and_param() {
             status,
             request_id,
             error,
+            ..
         } => {
             assert_eq!(status, 400);
             assert!(request_id.as_deref().is_some_and(|s| s.starts_with("req_")));
@@ -1442,4 +1443,260 @@ async fn extension_cluster_profile_device_and_lab_routes_round_trip() {
                 || r.query.as_deref() == Some("version=2&host=node-b"))),
         "expected profile PUT query params in {seen:?}"
     );
+}
+
+#[tokio::test]
+async fn custom_headers_respect_precedence_and_reject_invalid_names_before_connect() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let bad_client = Client::new("http://127.0.0.1:1").unwrap();
+    for bad in ["Bad Name", "", "x:y"] {
+        let err = bad_client.clone().with_header(bad, "v").identity().await.unwrap_err();
+        assert!(matches!(err, ClientError::InvalidRequest(_)), "{bad:?}: {err:?}");
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::<(String, Vec<(String, String)>)>::new()));
+    let seen_bg = seen.clone();
+    tokio::spawn(async move {
+        for _ in 0..3 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let (head_end, len) = loop {
+                let n = sock.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..i]).to_ascii_lowercase();
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    break (i + 4, len);
+                }
+            };
+            while buf.len() < head_end + len {
+                let n = sock.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+            let mut lines = head.lines();
+            let first = lines.next().unwrap().to_owned();
+            let headers = lines
+                .filter_map(|l| l.split_once(':'))
+                .map(|(n, v)| (n.trim().to_ascii_lowercase(), v.trim().to_owned()))
+                .collect();
+            seen_bg.lock().unwrap().push((first, headers));
+            let body = "{}";
+            let reply = format!(
+                "HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(reply.as_bytes()).await;
+        }
+    });
+
+    let c = Client::new(format!("http://{addr}"))
+        .unwrap()
+        .with_headers([("X-Session-Id", "s0"), ("content-type", "text/x-mine")])
+        .with_headers([("x-session-id", "s1")]);
+    let _ = c.identity().await;
+    let payload = Bytes::from_static(b"png");
+    let _ = c
+        .put_object(&nagaya_api::content_id(&payload), "image/png", payload)
+        .await;
+    let _ = c.create_spec(&json!({"name": "g"})).await;
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    for (_, headers) in seen.iter() {
+        let sessions: Vec<_> = headers
+            .iter()
+            .filter(|(n, _)| n == "x-session-id")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(sessions, ["s1"], "{headers:?}");
+    }
+    let put_cts: Vec<_> = seen[1]
+        .1
+        .iter()
+        .filter(|(n, _)| n == "content-type")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(put_cts, ["image/png"]);
+    let spec_cts: Vec<_> = seen[2]
+        .1
+        .iter()
+        .filter(|(n, _)| n == "content-type")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(spec_cts, ["text/x-mine"]);
+}
+
+#[tokio::test]
+async fn retry_after_request_id_precedence_http_status_has_object_and_sse_status() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let replies = vec![
+        "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\nretry-after: 3\r\nrequest-id: req_head\r\nconnection: close\r\ncontent-length: 71\r\n\r\n{\"error\":{\"type\":\"busy\",\"message\":\"full\"},\"request_id\":\"req_body_1234\"}"
+            .to_owned(),
+        "HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\nconnection: close\r\ncontent-length: 13\r\n\r\nno such route"
+            .to_owned(),
+        "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n".to_owned(),
+        "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: 51\r\n\r\n{\"error\":{\"type\":\"not_found\",\"message\":\"not held\"}}"
+            .to_owned(),
+        "HTTP/1.1 202 Accepted\r\ncontent-type: text/event-stream\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
+            .to_owned(),
+    ];
+    tokio::spawn(async move {
+        for raw_reply in replies {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock.write_all(raw_reply.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let c = Client::new(format!("http://{addr}")).unwrap();
+    match c.identity().await.unwrap_err() {
+        ClientError::Api {
+            status,
+            request_id,
+            retry_after,
+            body,
+            error,
+        } => {
+            assert_eq!(status, 429);
+            assert_eq!(request_id.as_deref(), Some("req_head"));
+            assert_eq!(retry_after, Some(Duration::from_secs(3)));
+            assert!(body.contains("busy"));
+            assert_eq!(error.r#type, ErrorType::Busy);
+        }
+        other => panic!("expected ClientError::Api, got {other:?}"),
+    }
+
+    match c.identity().await.unwrap_err() {
+        ClientError::HttpStatus { status, body, .. } => {
+            assert_eq!(status, 404);
+            assert_eq!(body, "no such route");
+        }
+        other => panic!("expected ClientError::HttpStatus, got {other:?}"),
+    }
+
+    let id = zero_id();
+    assert!(c.has_object(&id).await.unwrap());
+    assert!(!c.has_object(&id).await.unwrap());
+
+    let gen_req = GenerationRequest {
+        model: TEXT_MODEL.to_owned(),
+        context: Context::new(false, vec![Message::user("hi")]),
+        max_tokens: 4,
+        sample: None,
+        stream: Some(true),
+        decisions: Vec::new(),
+        class: None,
+        priority: None,
+        output: None,
+        previews: None,
+    };
+    let err = match c.generate_stream(&gen_req).await {
+        Err(e) => e,
+        Ok(_) => panic!("expected decode status error"),
+    };
+    assert!(
+        matches!(err, ClientError::Decode { what: "status", .. }),
+        "expected Decode status, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn request_timeout_sse_idle_timeout_and_strict_truncation() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let tok = json!({"id": 1, "piece": "a", "phase": "content", "p": 0.9, "h": 0.1, "n": 1, "tps": 10.0});
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\nevent: token\ndata: {tok}\n\n"
+        );
+        // 1: slow identity response -> request timeout
+        let (mut s1, _) = listener.accept().await.unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            let _ = s1.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let _ = s1.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}").await;
+        });
+
+        // 2: stalled SSE stream -> idle timeout
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let h2 = head.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            let _ = s2.read(&mut buf).await;
+            let _ = s2.write_all(h2.as_bytes()).await;
+            let _ = s2.flush().await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let _ = s2.shutdown().await;
+        });
+
+        // 3: truncated SSE stream before done -> Truncated
+        let (mut s3, _) = listener.accept().await.unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            let _ = s3.read(&mut buf).await;
+            let _ = s3.write_all(head.as_bytes()).await;
+            let _ = s3.shutdown().await;
+        });
+    });
+
+    let base = format!("http://{addr}");
+    let slow = Client::new(&base)
+        .unwrap()
+        .with_request_timeout(Duration::from_millis(120));
+    assert!(matches!(slow.identity().await.unwrap_err(), ClientError::Timeout));
+
+    let gen_req = GenerationRequest {
+        model: TEXT_MODEL.to_owned(),
+        context: Context::new(false, vec![Message::user("hi")]),
+        max_tokens: 4,
+        sample: None,
+        stream: Some(true),
+        decisions: Vec::new(),
+        class: None,
+        priority: None,
+        output: None,
+        previews: None,
+    };
+    let c = Client::new(&base).unwrap();
+    let mut stalled = c
+        .generate_stream_with_idle(&gen_req, Duration::from_millis(120))
+        .await
+        .unwrap();
+    assert!(matches!(stalled.next().await, Some(Ok(StreamEvent::Token(_)))));
+    assert!(matches!(stalled.next().await, Some(Err(ClientError::Timeout))));
+    assert!(stalled.next().await.is_none());
+
+    let mut cut = c
+        .generate_stream_with_idle(&gen_req, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(matches!(cut.next().await, Some(Ok(StreamEvent::Token(_)))));
+    assert!(matches!(cut.next().await, Some(Err(ClientError::Truncated(_)))));
+    assert!(cut.next().await.is_none());
 }

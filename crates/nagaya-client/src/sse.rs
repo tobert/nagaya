@@ -1,6 +1,7 @@
 //! Incremental UTF-8 Server-Sent Events (SSE) parser and stream decoders.
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use futures_util::stream;
 use http_body_util::BodyExt;
@@ -9,24 +10,27 @@ use nagaya_api::error::{ErrorBody, ErrorType};
 use nagaya_api::generation::StreamEvent;
 use nagaya_api::openai::ChatCompletionChunk;
 
+use crate::transport::excerpt;
 use crate::{ClientError, EventStream};
 
-/// One complete SSE frame delimited by a blank line or EOF.
+/// One complete SSE frame delimited by a blank line or (in lenient mode) EOF.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SseFrame {
     pub(crate) event: Option<String>,
     pub(crate) data: String,
 }
 
-/// Incremental SSE parser operating over arbitrary byte chunks.
+/// Incremental SSE parser operating byte-by-byte over arbitrary chunks.
 ///
-/// Bytes are buffered until `\n` (or EOF) so multi-byte UTF-8 sequences split across TCP chunks
-/// decode cleanly without spurious errors.
+/// Supports LF, CRLF, and lone CR line ends and decodes UTF-8 only when a line ends, so multi-byte
+/// sequences split across TCP chunks decode cleanly.
 #[derive(Debug, Default)]
 pub(crate) struct SseParser {
-    buf: Vec<u8>,
+    line: Vec<u8>,
+    after_cr: bool,
     event: Option<String>,
     data_lines: Vec<String>,
+    started: bool,
 }
 
 impl SseParser {
@@ -36,61 +40,77 @@ impl SseParser {
 
     /// Feed a chunk of response bytes and return every frame completed by it.
     pub(crate) fn push(&mut self, chunk: &[u8]) -> Result<Vec<SseFrame>, ClientError> {
-        self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
-        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-            let mut raw_line: Vec<u8> = self.buf.drain(..=pos).collect();
-            raw_line.pop(); // trailing '\n'
-            if raw_line.last() == Some(&b'\r') {
-                raw_line.pop();
-            }
-            let line = std::str::from_utf8(&raw_line)
-                .map_err(|e| ClientError::Decode(format!("invalid UTF-8 in SSE stream: {e}")))?;
-            if let Some(frame) = self.process_line(line) {
-                out.push(frame);
+        for &b in chunk {
+            let after_cr = std::mem::replace(&mut self.after_cr, b == b'\r');
+            match b {
+                b'\n' if after_cr => {}
+                b'\n' | b'\r' => {
+                    let raw_line = std::mem::take(&mut self.line);
+                    if let Some(frame) = self.line_ended(&raw_line)? {
+                        out.push(frame);
+                    }
+                }
+                _ => self.line.push(b),
             }
         }
         Ok(out)
     }
 
-    /// Flush any trailing line and pending frame on EOF.
-    pub(crate) fn finish(mut self) -> Result<Option<SseFrame>, ClientError> {
-        if !self.buf.is_empty() {
-            if self.buf.last() == Some(&b'\r') {
-                self.buf.pop();
-            }
-            let raw = std::mem::take(&mut self.buf);
-            let line = std::str::from_utf8(&raw)
-                .map_err(|e| ClientError::Decode(format!("invalid UTF-8 at end of SSE stream: {e}")))?;
-            if let Some(frame) = self.process_line(line) {
+    /// Flush any trailing line and pending frame on EOF (lenient mode for OpenAI streams).
+    pub(crate) fn finish_lenient(mut self) -> Result<Option<SseFrame>, ClientError> {
+        if !self.line.is_empty() {
+            let raw_line = std::mem::take(&mut self.line);
+            if let Some(frame) = self.line_ended(&raw_line)? {
                 return Ok(Some(frame));
             }
         }
         Ok(self.flush_frame())
     }
 
-    fn process_line(&mut self, line: &str) -> Option<SseFrame> {
-        if line.is_empty() {
-            return self.flush_frame();
+    /// Reject EOF that occurs mid-line or mid-event (strict mode for native `/v1/nagaya` streams).
+    pub(crate) fn finish_strict(&self) -> Result<(), ClientError> {
+        if !self.line.is_empty() {
+            return Err(ClientError::Truncated(format!(
+                "it ended inside a line: {:?}",
+                String::from_utf8_lossy(&self.line)
+            )));
         }
-        if line.starts_with(':') {
-            return None;
+        if self.started {
+            return Err(ClientError::Truncated("it ended inside an event".to_owned()));
         }
+        Ok(())
+    }
+
+    fn line_ended(&mut self, raw_line: &[u8]) -> Result<Option<SseFrame>, ClientError> {
+        if raw_line.is_empty() {
+            return Ok(self.flush_frame());
+        }
+        if raw_line[0] == b':' {
+            return Ok(None);
+        }
+        let line = std::str::from_utf8(raw_line).map_err(|e| ClientError::Decode {
+            what: "event stream",
+            message: format!("invalid UTF-8 in SSE stream: {e}"),
+            body: excerpt(raw_line),
+        })?;
         let (field, value) = match line.split_once(':') {
             Some((f, rest)) => (f, rest.strip_prefix(' ').unwrap_or(rest)),
             None => (line, ""),
         };
+        self.started = true;
         match field {
             "event" => self.event = Some(value.to_owned()),
             "data" => self.data_lines.push(value.to_owned()),
             _ => {}
         }
-        None
+        Ok(None)
     }
 
     fn flush_frame(&mut self) -> Option<SseFrame> {
         let event = self.event.take();
-        if self.data_lines.is_empty() {
+        let started = std::mem::replace(&mut self.started, false);
+        if !started || self.data_lines.is_empty() {
             return None;
         }
         let data = self.data_lines.join("\n");
@@ -102,18 +122,56 @@ impl SseParser {
 /// Disposition returned by a frame mapper inside [`decode_sse_stream`].
 pub(crate) enum FrameAction<T> {
     Emit(T),
+    EmitLast(T),
     Skip,
     Stop,
 }
 
-/// Convert a hyper response body into a typed [`EventStream`].
-pub(crate) fn decode_sse_stream<T, F>(body: Incoming, mapper: F) -> EventStream<T>
+async fn next_frame(
+    body: &mut Incoming,
+    idle: Option<Duration>,
+) -> Result<Option<hyper::body::Frame<bytes::Bytes>>, ClientError> {
+    match idle {
+        Some(duration) => match tokio::time::timeout(duration, body.frame()).await {
+            Err(_) => Err(ClientError::Timeout),
+            Ok(Some(Ok(frame))) => Ok(Some(frame)),
+            Ok(Some(Err(err))) => Err(ClientError::Transport(format!("SSE body read failed: {err}"))),
+            Ok(None) => Ok(None),
+        },
+        None => match body.frame().await {
+            Some(Ok(frame)) => Ok(Some(frame)),
+            Some(Err(err)) => Err(ClientError::Transport(format!("SSE body read failed: {err}"))),
+            None => Ok(None),
+        },
+    }
+}
+
+/// Convert a hyper response body into a typed lenient [`EventStream`] (flushes trailing frame on EOF).
+pub(crate) fn decode_sse_stream<T, F>(body: Incoming, idle: Option<Duration>, mapper: F) -> EventStream<T>
+where
+    T: Send + 'static,
+    F: FnMut(SseFrame) -> Result<FrameAction<T>, ClientError> + Send + 'static,
+{
+    decode_sse_stream_inner(body, idle, false, mapper)
+}
+
+/// Convert a native `/v1/nagaya/generations` SSE response body into a strict [`EventStream`].
+///
+/// Stops after `StreamEvent::Done(_)` or `StreamEvent::Error(_)`, and fails with
+/// [`ClientError::Truncated`] if the stream ends before either terminal event arrives.
+pub(crate) fn decode_native_sse_stream(body: Incoming, idle: Option<Duration>) -> EventStream<StreamEvent> {
+    decode_sse_stream_inner(body, idle, true, decode_stream_event)
+}
+
+fn decode_sse_stream_inner<T, F>(body: Incoming, idle: Option<Duration>, strict: bool, mapper: F) -> EventStream<T>
 where
     T: Send + 'static,
     F: FnMut(SseFrame) -> Result<FrameAction<T>, ClientError> + Send + 'static,
 {
     struct State<F> {
         body: Incoming,
+        idle: Option<Duration>,
+        strict: bool,
         parser: Option<SseParser>,
         pending: VecDeque<SseFrame>,
         mapper: F,
@@ -122,6 +180,8 @@ where
 
     let state = State {
         body,
+        idle,
+        strict,
         parser: Some(SseParser::new()),
         pending: VecDeque::new(),
         mapper,
@@ -136,6 +196,10 @@ where
             if let Some(frame) = state.pending.pop_front() {
                 match (state.mapper)(frame) {
                     Ok(FrameAction::Emit(item)) => return Some((Ok(item), state)),
+                    Ok(FrameAction::EmitLast(item)) => {
+                        state.done = true;
+                        return Some((Ok(item), state));
+                    }
                     Ok(FrameAction::Skip) => continue,
                     Ok(FrameAction::Stop) => {
                         return None;
@@ -147,8 +211,8 @@ where
                 }
             }
             state.parser.as_ref()?;
-            match state.body.frame().await {
-                Some(Ok(frame)) => {
+            match next_frame(&mut state.body, state.idle).await {
+                Ok(Some(frame)) => {
                     if let Ok(data) = frame.into_data() {
                         let parser = state.parser.as_mut().expect("checked parser present");
                         match parser.push(&data) {
@@ -161,16 +225,21 @@ where
                     }
                     // HTTP trailers are ignored.
                 }
-                Some(Err(err)) => {
+                Err(err) => {
                     state.done = true;
-                    return Some((
-                        Err(ClientError::Transport(format!("SSE body read failed: {err}"))),
-                        state,
-                    ));
+                    return Some((Err(err), state));
                 }
-                None => {
+                Ok(None) => {
                     let parser = state.parser.take().expect("checked parser present");
-                    match parser.finish() {
+                    if state.strict {
+                        state.done = true;
+                        let err = parser
+                            .finish_strict()
+                            .err()
+                            .unwrap_or_else(|| ClientError::Truncated("the connection closed".to_owned()));
+                        return Some((Err(err), state));
+                    }
+                    match parser.finish_lenient() {
                         Ok(Some(frame)) => state.pending.push_back(frame),
                         Ok(None) => {
                             return None;
@@ -190,9 +259,14 @@ where
 pub(crate) fn decode_stream_event(frame: SseFrame) -> Result<FrameAction<StreamEvent>, ClientError> {
     let name = frame.event.as_deref().unwrap_or("message");
     match StreamEvent::parse(name, &frame.data) {
+        Ok(Some(ev @ (StreamEvent::Done(_) | StreamEvent::Error(_)))) => Ok(FrameAction::EmitLast(ev)),
         Ok(Some(ev)) => Ok(FrameAction::Emit(ev)),
         Ok(None) => Ok(FrameAction::Skip),
-        Err(msg) => Err(ClientError::Decode(msg)),
+        Err(msg) => Err(ClientError::Decode {
+            what: "event stream",
+            message: msg,
+            body: excerpt(frame.data.as_bytes()),
+        }),
     }
 }
 
@@ -215,12 +289,16 @@ pub(crate) fn decode_openai_chunk(
                 return Err(ClientError::Api {
                     status,
                     request_id,
+                    retry_after: None,
+                    body: excerpt(frame.data.as_bytes()),
                     error: err_body.error,
                 });
             }
-            Err(ClientError::Decode(format!(
-                "failed to decode OpenAI SSE chunk: {chunk_err}"
-            )))
+            Err(ClientError::Decode {
+                what: "openai sse chunk",
+                message: format!("failed to decode OpenAI SSE chunk: {chunk_err}"),
+                body: excerpt(frame.data.as_bytes()),
+            })
         }
     }
 }
@@ -269,10 +347,10 @@ mod tests {
             }]
         );
 
-        // Trailing data without final blank line flushes at EOF.
+        // Trailing data without final blank line flushes at EOF in lenient mode.
         assert!(parser.push(b"data: [DONE]").unwrap().is_empty());
         assert_eq!(
-            parser.finish().unwrap(),
+            parser.finish_lenient().unwrap(),
             Some(SseFrame {
                 event: None,
                 data: "[DONE]".to_owned(),
@@ -301,7 +379,7 @@ mod tests {
         let err = parser
             .push(&[b'd', b'a', b't', b'a', b':', b' ', 0xFF, b'\n'])
             .unwrap_err();
-        assert!(matches!(err, ClientError::Decode(_)));
+        assert!(matches!(err, ClientError::Decode { .. }));
     }
 
     #[test]
@@ -332,6 +410,7 @@ mod tests {
                 status,
                 request_id,
                 error,
+                ..
             } => {
                 assert_eq!(status, 429);
                 assert_eq!(request_id.as_deref(), Some("req_1"));
@@ -339,5 +418,51 @@ mod tests {
             }
             other => panic!("expected ClientError::Api, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parser_handles_lf_crlf_and_lone_cr_across_chunk_sizes() {
+        let lf = "event: token\ndata: {\"a\":1}\n\n: comment\nevent: done\ndata: x\ndata: y\n\n";
+        let want = vec![
+            SseFrame {
+                event: Some("token".to_owned()),
+                data: "{\"a\":1}".to_owned(),
+            },
+            SseFrame {
+                event: Some("done".to_owned()),
+                data: "x\ny".to_owned(),
+            },
+        ];
+        for text in [lf.to_owned(), lf.replace('\n', "\r\n"), lf.replace('\n', "\r")] {
+            for chunk in [1, 2, 3, 5, 64] {
+                let mut parser = SseParser::new();
+                let mut frames = Vec::new();
+                for piece in text.as_bytes().chunks(chunk) {
+                    frames.extend(parser.push(piece).unwrap());
+                }
+                parser.finish_strict().unwrap();
+                assert_eq!(frames, want, "{text:?} in chunks of {chunk}");
+            }
+        }
+    }
+
+    #[test]
+    fn finish_strict_rejects_mid_line_and_mid_event_eof() {
+        let mut mid_line = SseParser::new();
+        mid_line.push(b"event: token\ndata: {\"a\"").unwrap();
+        assert!(matches!(
+            mid_line.finish_strict(),
+            Err(ClientError::Truncated(msg)) if msg.contains("inside a line")
+        ));
+
+        let mut mid_event = SseParser::new();
+        mid_event.push(b"event: token\ndata: {}\n").unwrap();
+        assert!(matches!(
+            mid_event.finish_strict(),
+            Err(ClientError::Truncated(msg)) if msg.contains("inside an event")
+        ));
+
+        let empty = SseParser::new();
+        empty.finish_strict().unwrap();
     }
 }

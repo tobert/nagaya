@@ -1,26 +1,32 @@
 //! HTTP/1.1 transport built on `hyper` and `tokio::net::TcpStream`.
 
 use std::fmt::Write as _;
+use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::Stream;
-use http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HOST, RANGE};
+use http::header::{
+    ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HOST, HeaderName, HeaderValue, RANGE, RETRY_AFTER,
+};
 use http::{HeaderMap, Method, Request, StatusCode, Uri};
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Empty, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
-use nagaya_api::error::{ErrorBody, ErrorDetail, ErrorType};
-use nagaya_api::ids::{REQUEST_ID_HEADER, TRACEPARENT_HEADER};
+use nagaya_api::error::ErrorBody;
+use nagaya_api::ids::{REQUEST_ID_HEADER, is_request_id};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::net::TcpStream;
 
-use crate::{AudioSpeechResponse, ClientError, ObjectBytes, ObjectHead};
+use crate::{AudioSpeechResponse, ClientError, JSON_MIME, ObjectBytes, ObjectHead};
+
+/// Longest slice of a raw body retained in errors.
+const BODY_EXCERPT_CHARS: usize = 512;
 
 type RequestBody = UnsyncBoxBody<Bytes, std::io::Error>;
 
@@ -127,6 +133,14 @@ fn split_host_port(authority: &str, raw: &str) -> Result<(String, u16), ClientEr
     }
 }
 
+/// Return up to [`BODY_EXCERPT_CHARS`] characters of lossy UTF-8 text from `bytes`.
+pub(crate) fn excerpt(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .chars()
+        .take(BODY_EXCERPT_CHARS)
+        .collect()
+}
+
 /// Percent-encode bytes that are not safe in a URI path segment (preserving `:` for `blake3:...`).
 pub(crate) fn encode_segment(segment: &str) -> String {
     let mut out = String::with_capacity(segment.len());
@@ -212,49 +226,60 @@ where
 pub(crate) fn json_body<T: Serialize>(value: &T) -> Result<Bytes, ClientError> {
     serde_json::to_vec(value)
         .map(Bytes::from)
-        .map_err(|e| ClientError::Decode(format!("failed to serialize request body: {e}")))
+        .map_err(|e| ClientError::InvalidRequest(format!("failed to serialize request body: {e}")))
 }
 
 fn header_str(headers: &HeaderMap, name: impl http::header::AsHeaderName) -> Option<String> {
     headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_owned)
 }
 
+fn validate_header_name(name: &str) -> Result<HeaderName, ClientError> {
+    HeaderName::from_bytes(name.as_bytes())
+        .map_err(|_| ClientError::InvalidRequest(format!("{name:?} is not a valid header name")))
+}
+
+fn validate_header_value(name: &str, value: &str) -> Result<HeaderValue, ClientError> {
+    HeaderValue::from_str(value).map_err(|_| ClientError::InvalidRequest(format!("{name} header value is not valid")))
+}
+
+fn format_expected(expect: &[u16]) -> String {
+    expect.iter().map(u16::to_string).collect::<Vec<_>>().join(" or ")
+}
+
 async fn read_api_error(status: StatusCode, resp: hyper::Response<Incoming>) -> ClientError {
-    let header_req_id = header_str(resp.headers(), REQUEST_ID_HEADER);
+    let retry_after = resp
+        .headers()
+        .get(RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(Duration::from_secs);
+    let header_req_id = resp
+        .headers()
+        .get(REQUEST_ID_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| is_request_id(v))
+        .map(str::to_owned);
     let raw = match resp.into_body().collect().await {
         Ok(collected) => collected.to_bytes(),
         Err(err) => {
             return ClientError::Transport(format!("failed reading error body for HTTP {}: {err}", status.as_u16()));
         }
     };
+    let body = excerpt(&raw);
     if let Ok(parsed) = serde_json::from_slice::<ErrorBody>(&raw) {
         return ClientError::Api {
             status: status.as_u16(),
-            request_id: parsed.request_id.or(header_req_id),
+            request_id: header_req_id.or(parsed.request_id),
+            retry_after,
+            body,
             error: parsed.error,
         };
     }
-    let text = String::from_utf8_lossy(&raw).trim().to_owned();
-    let message = if text.is_empty() {
-        status
-            .canonical_reason()
-            .unwrap_or("unexpected error status")
-            .to_owned()
-    } else {
-        text
-    };
-    ClientError::Api {
+    ClientError::HttpStatus {
         status: status.as_u16(),
         request_id: header_req_id,
-        error: ErrorDetail {
-            r#type: ErrorType::Internal,
-            message,
-            param: None,
-            prompt_tokens: None,
-            context_tokens: None,
-            model: None,
-            status: None,
-        },
+        retry_after,
+        body,
     }
 }
 
@@ -262,9 +287,11 @@ pub(crate) struct RawRequest<'a> {
     pub(crate) method: Method,
     pub(crate) path: &'a str,
     pub(crate) query: Option<&'a str>,
-    pub(crate) content_type: Option<&'a str>,
+    pub(crate) explicit_content_type: Option<&'a str>,
+    pub(crate) default_content_type: Option<&'a str>,
     pub(crate) content_length: Option<u64>,
     pub(crate) range: Option<&'a str>,
+    pub(crate) expect_status: &'static [u16],
     pub(crate) body: RequestBody,
 }
 
@@ -274,10 +301,27 @@ impl<'a> RawRequest<'a> {
             method,
             path,
             query: None,
-            content_type: None,
+            explicit_content_type: None,
+            default_content_type: None,
             content_length: None,
             range: None,
+            expect_status: &[200],
             body: empty_body(),
+        }
+    }
+
+    pub(crate) fn json(method: Method, path: &'a str, bytes: Bytes) -> Self {
+        let len = bytes.len() as u64;
+        Self {
+            method,
+            path,
+            query: None,
+            explicit_content_type: None,
+            default_content_type: Some(JSON_MIME),
+            content_length: Some(len),
+            range: None,
+            expect_status: &[200],
+            body: full_body(bytes),
         }
     }
 
@@ -287,9 +331,11 @@ impl<'a> RawRequest<'a> {
             method,
             path,
             query: None,
-            content_type: Some(content_type),
+            explicit_content_type: Some(content_type),
+            default_content_type: None,
             content_length: Some(len),
             range: None,
+            expect_status: &[200],
             body: full_body(bytes),
         }
     }
@@ -299,41 +345,80 @@ impl<'a> RawRequest<'a> {
 pub(crate) struct Transport<'a> {
     pub(crate) base: &'a ParsedBase,
     pub(crate) connect_timeout: Duration,
-    pub(crate) traceparent: Option<&'a str>,
+    pub(crate) request_timeout: Option<Duration>,
+    pub(crate) sse_idle_timeout: Option<Duration>,
+    pub(crate) headers: &'a [(String, String)],
 }
 
 impl<'a> Transport<'a> {
-    pub(crate) async fn send(&self, req: RawRequest<'_>) -> Result<hyper::Response<Incoming>, ClientError> {
+    fn build_request(&self, req: RawRequest<'_>) -> Result<(Request<RequestBody>, &'static [u16]), ClientError> {
         let uri = self.base.build_uri(req.path, req.query)?;
+        let expect_status = req.expect_status;
         let mut builder = Request::builder()
             .method(req.method)
             .uri(uri)
             .header(HOST, &self.base.host_header);
-        if let Some(tp) = self.traceparent {
-            builder = builder.header(TRACEPARENT_HEADER, tp);
+
+        let mut has_content_type = false;
+        if let Some(ct) = req.explicit_content_type {
+            builder = builder.header(CONTENT_TYPE, validate_header_value("content-type", ct)?);
+            has_content_type = true;
         }
-        if let Some(ct) = req.content_type {
-            builder = builder.header(CONTENT_TYPE, ct);
+        if let Some(range) = req.range {
+            builder = builder.header(RANGE, validate_header_value("range", range)?);
+        }
+        for (name, value) in self.headers {
+            let header_name = validate_header_name(name)?;
+            let header_value = validate_header_value(name, value)?;
+            if header_name == CONTENT_TYPE {
+                if req.explicit_content_type.is_some() {
+                    continue;
+                }
+                has_content_type = true;
+            }
+            if header_name == RANGE && req.range.is_some() {
+                continue;
+            }
+            builder = builder.header(header_name, header_value);
+        }
+        if !has_content_type && let Some(default_ct) = req.default_content_type {
+            builder = builder.header(CONTENT_TYPE, validate_header_value("content-type", default_ct)?);
         }
         if let Some(len) = req.content_length {
             builder = builder.header(CONTENT_LENGTH, len.to_string());
         }
-        if let Some(range) = req.range {
-            builder = builder.header(RANGE, range);
-        }
         let http_req = builder
             .body(req.body)
-            .map_err(|e| ClientError::InvalidUrl(format!("failed to build HTTP request: {e}")))?;
+            .map_err(|e| ClientError::InvalidRequest(format!("failed to build HTTP request: {e}")))?;
+        Ok((http_req, expect_status))
+    }
 
-        let stream = tokio::time::timeout(self.connect_timeout, TcpStream::connect(&self.base.connect_addr))
+    async fn with_timeout<T, F>(timeout: Option<Duration>, fut: F) -> Result<T, ClientError>
+    where
+        F: Future<Output = Result<T, ClientError>>,
+    {
+        match timeout {
+            Some(duration) => tokio::time::timeout(duration, fut)
+                .await
+                .unwrap_or(Err(ClientError::Timeout)),
+            None => fut.await,
+        }
+    }
+
+    async fn execute(
+        connect_addr: &str,
+        connect_timeout: Duration,
+        http_req: Request<RequestBody>,
+        expect_status: &'static [u16],
+    ) -> Result<hyper::Response<Incoming>, ClientError> {
+        let stream = tokio::time::timeout(connect_timeout, TcpStream::connect(connect_addr))
             .await
             .map_err(|_| {
                 ClientError::Connect(format!(
-                    "timed out connecting to {} after {:?}",
-                    self.base.connect_addr, self.connect_timeout
+                    "timed out connecting to {connect_addr} after {connect_timeout:?}"
                 ))
             })?
-            .map_err(|e| ClientError::Connect(format!("failed connecting to {}: {e}", self.base.connect_addr)))?;
+            .map_err(|e| ClientError::Connect(format!("failed connecting to {connect_addr}: {e}")))?;
         stream
             .set_nodelay(true)
             .map_err(|e| ClientError::Connect(format!("failed setting TCP_NODELAY: {e}")))?;
@@ -349,112 +434,198 @@ impl<'a> Transport<'a> {
             .send_request(http_req)
             .await
             .map_err(|e| ClientError::Transport(format!("HTTP request failed: {e}")))?;
-        if !resp.status().is_success() {
-            return Err(read_api_error(resp.status(), resp).await);
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(read_api_error(status, resp).await);
+        }
+        if !expect_status.contains(&status.as_u16()) {
+            let raw = resp
+                .into_body()
+                .collect()
+                .await
+                .map_err(|e| ClientError::Transport(format!("failed reading response body: {e}")))?
+                .to_bytes();
+            return Err(ClientError::Decode {
+                what: "status",
+                message: format!("expected {}, got {status}", format_expected(expect_status)),
+                body: excerpt(&raw),
+            });
         }
         Ok(resp)
     }
 
     pub(crate) async fn json<T: DeserializeOwned>(&self, req: RawRequest<'_>) -> Result<T, ClientError> {
-        let resp = self.send(req).await?;
-        let raw = resp
-            .into_body()
-            .collect()
-            .await
-            .map_err(|e| ClientError::Transport(format!("failed reading response body: {e}")))?
-            .to_bytes();
-        serde_json::from_slice(&raw).map_err(|e| ClientError::Decode(format!("failed decoding JSON response: {e}")))
+        let (http_req, expect_status) = self.build_request(req)?;
+        let connect_addr = &self.base.connect_addr;
+        let connect_timeout = self.connect_timeout;
+        Self::with_timeout(self.request_timeout, async {
+            let resp = Self::execute(connect_addr, connect_timeout, http_req, expect_status).await?;
+            let raw = resp
+                .into_body()
+                .collect()
+                .await
+                .map_err(|e| ClientError::Transport(format!("failed reading response body: {e}")))?
+                .to_bytes();
+            serde_json::from_slice(&raw).map_err(|e| ClientError::Decode {
+                what: "json",
+                message: e.to_string(),
+                body: excerpt(&raw),
+            })
+        })
+        .await
     }
 
     pub(crate) async fn empty(&self, req: RawRequest<'_>) -> Result<(), ClientError> {
-        let resp = self.send(req).await?;
-        let _ = resp
-            .into_body()
-            .collect()
-            .await
-            .map_err(|e| ClientError::Transport(format!("failed reading response body: {e}")))?;
-        Ok(())
+        let (http_req, expect_status) = self.build_request(req)?;
+        let connect_addr = &self.base.connect_addr;
+        let connect_timeout = self.connect_timeout;
+        Self::with_timeout(self.request_timeout, async {
+            let resp = Self::execute(connect_addr, connect_timeout, http_req, expect_status).await?;
+            let _ = resp
+                .into_body()
+                .collect()
+                .await
+                .map_err(|e| ClientError::Transport(format!("failed reading response body: {e}")))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn has_object(&self, path: &str) -> Result<bool, ClientError> {
+        let (http_req, expect_status) = self.build_request(RawRequest::empty(Method::HEAD, path))?;
+        let connect_addr = &self.base.connect_addr;
+        let connect_timeout = self.connect_timeout;
+        let result = Self::with_timeout(self.request_timeout, async {
+            let _ = Self::execute(connect_addr, connect_timeout, http_req, expect_status).await?;
+            Ok(())
+        })
+        .await;
+        match result {
+            Ok(()) => Ok(true),
+            Err(ClientError::Api { status: 404, .. } | ClientError::HttpStatus { status: 404, .. }) => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     pub(crate) async fn head_object(&self, path: &str) -> Result<ObjectHead, ClientError> {
-        let resp = self.send(RawRequest::empty(Method::HEAD, path)).await?;
-        let headers = resp.headers();
-        let mime = header_str(headers, CONTENT_TYPE).unwrap_or_default();
-        let bytes = match header_str(headers, CONTENT_LENGTH) {
-            Some(s) => s
-                .parse::<u64>()
-                .map_err(|e| ClientError::Decode(format!("invalid Content-Length header {s:?}: {e}")))?,
-            None => {
-                return Err(ClientError::Decode(
-                    "HEAD response missing Content-Length header".to_owned(),
-                ));
-            }
-        };
-        Ok(ObjectHead {
-            mime,
-            bytes,
-            accept_ranges: header_str(headers, ACCEPT_RANGES),
-            request_id: header_str(headers, REQUEST_ID_HEADER),
+        let (http_req, expect_status) = self.build_request(RawRequest::empty(Method::HEAD, path))?;
+        let connect_addr = &self.base.connect_addr;
+        let connect_timeout = self.connect_timeout;
+        Self::with_timeout(self.request_timeout, async {
+            let resp = Self::execute(connect_addr, connect_timeout, http_req, expect_status).await?;
+            let headers = resp.headers();
+            let mime = header_str(headers, CONTENT_TYPE).unwrap_or_default();
+            let bytes = match header_str(headers, CONTENT_LENGTH) {
+                Some(s) => s.parse::<u64>().map_err(|e| ClientError::Decode {
+                    what: "content-length",
+                    message: format!("invalid Content-Length header {s:?}: {e}"),
+                    body: String::new(),
+                })?,
+                None => {
+                    return Err(ClientError::Decode {
+                        what: "content-length",
+                        message: "HEAD response missing Content-Length header".to_owned(),
+                        body: String::new(),
+                    });
+                }
+            };
+            Ok(ObjectHead {
+                mime,
+                bytes,
+                accept_ranges: header_str(headers, ACCEPT_RANGES),
+                request_id: header_str(headers, REQUEST_ID_HEADER),
+            })
         })
+        .await
     }
 
     pub(crate) async fn get_object(&self, path: &str, range: Option<&str>) -> Result<ObjectBytes, ClientError> {
         let mut req = RawRequest::empty(Method::GET, path);
         req.range = range;
-        let resp = self.send(req).await?;
-        let status = resp.status().as_u16();
-        let headers = resp.headers();
-        let mime = header_str(headers, CONTENT_TYPE).unwrap_or_default();
-        let content_range = header_str(headers, CONTENT_RANGE);
-        let accept_ranges = header_str(headers, ACCEPT_RANGES);
-        let request_id = header_str(headers, REQUEST_ID_HEADER);
-        let bytes = resp
-            .into_body()
-            .collect()
-            .await
-            .map_err(|e| ClientError::Transport(format!("failed reading object bytes: {e}")))?
-            .to_bytes();
-        Ok(ObjectBytes {
-            status,
-            mime,
-            bytes,
-            content_range,
-            accept_ranges,
-            request_id,
+        req.expect_status = if range.is_some() { &[200, 206] } else { &[200] };
+        let (http_req, expect_status) = self.build_request(req)?;
+        let connect_addr = &self.base.connect_addr;
+        let connect_timeout = self.connect_timeout;
+        Self::with_timeout(self.request_timeout, async {
+            let resp = Self::execute(connect_addr, connect_timeout, http_req, expect_status).await?;
+            let status = resp.status().as_u16();
+            let headers = resp.headers();
+            let mime = header_str(headers, CONTENT_TYPE);
+            let content_range = header_str(headers, CONTENT_RANGE);
+            let accept_ranges = header_str(headers, ACCEPT_RANGES);
+            let request_id = header_str(headers, REQUEST_ID_HEADER);
+            let bytes = resp
+                .into_body()
+                .collect()
+                .await
+                .map_err(|e| ClientError::Transport(format!("failed reading object bytes: {e}")))?
+                .to_bytes();
+            let Some(mime) = mime else {
+                return Err(ClientError::Decode {
+                    what: "content type",
+                    message: "an object came back with no content-type".to_owned(),
+                    body: excerpt(&bytes),
+                });
+            };
+            Ok(ObjectBytes {
+                status,
+                mime,
+                bytes,
+                content_range,
+                accept_ranges,
+                request_id,
+            })
         })
+        .await
     }
 
     pub(crate) async fn audio_speech(&self, req: RawRequest<'_>) -> Result<AudioSpeechResponse, ClientError> {
-        let resp = self.send(req).await?;
-        let headers = resp.headers();
-        let content_type = header_str(headers, CONTENT_TYPE);
-        let request_id = header_str(headers, REQUEST_ID_HEADER);
-        let bytes = resp
-            .into_body()
-            .collect()
-            .await
-            .map_err(|e| ClientError::Transport(format!("failed reading audio response bytes: {e}")))?
-            .to_bytes();
-        Ok(AudioSpeechResponse {
-            content_type,
-            bytes,
-            request_id,
+        let (http_req, expect_status) = self.build_request(req)?;
+        let connect_addr = &self.base.connect_addr;
+        let connect_timeout = self.connect_timeout;
+        Self::with_timeout(self.request_timeout, async {
+            let resp = Self::execute(connect_addr, connect_timeout, http_req, expect_status).await?;
+            let headers = resp.headers();
+            let content_type = header_str(headers, CONTENT_TYPE);
+            let request_id = header_str(headers, REQUEST_ID_HEADER);
+            let bytes = resp
+                .into_body()
+                .collect()
+                .await
+                .map_err(|e| ClientError::Transport(format!("failed reading audio response bytes: {e}")))?
+                .to_bytes();
+            Ok(AudioSpeechResponse {
+                content_type,
+                bytes,
+                request_id,
+            })
         })
+        .await
     }
 
-    pub(crate) async fn sse_open(&self, req: RawRequest<'_>) -> Result<(Option<String>, Incoming), ClientError> {
-        let resp = self.send(req).await?;
-        let content_type = header_str(resp.headers(), CONTENT_TYPE);
-        let is_sse = content_type
-            .as_deref()
-            .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/event-stream"));
-        if !is_sse {
-            return Err(ClientError::Decode(format!(
-                "expected text/event-stream response, got {content_type:?}"
-            )));
-        }
-        let request_id = header_str(resp.headers(), REQUEST_ID_HEADER);
-        Ok((request_id, resp.into_body()))
+    pub(crate) async fn sse_open(&self, mut req: RawRequest<'_>) -> Result<(Option<String>, Incoming), ClientError> {
+        req.expect_status = &[200];
+        let (http_req, expect_status) = self.build_request(req)?;
+        let connect_addr = &self.base.connect_addr;
+        let connect_timeout = self.connect_timeout;
+        let idle = self.sse_idle_timeout.or(self.request_timeout);
+        Self::with_timeout(idle, async {
+            let resp = Self::execute(connect_addr, connect_timeout, http_req, expect_status).await?;
+            let content_type = header_str(resp.headers(), CONTENT_TYPE);
+            let is_sse = content_type
+                .as_deref()
+                .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/event-stream"));
+            if !is_sse {
+                return Err(ClientError::Decode {
+                    what: "content type",
+                    message: format!("expected text/event-stream response, got {content_type:?}"),
+                    body: String::new(),
+                });
+            }
+            let request_id = header_str(resp.headers(), REQUEST_ID_HEADER);
+            Ok((request_id, resp.into_body()))
+        })
+        .await
     }
 }
 
