@@ -1,4 +1,4 @@
-//! Layer loops through the council (spec 11.16, gogi "Layer loops"): the loop of a context reaches each segment of its
+//! Layer loops through the council (spec 11.16, nagaya-api "Layer loops"): the loop of a context reaches each segment of its
 //! job, it changes the numbers, and a speech reply refuses it until a frame carries it.
 
 mod service_support;

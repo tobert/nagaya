@@ -1,4 +1,4 @@
-//! gogi's suite on an engine with a feed rule (spec 6.14, engine-abi D11). A generation on such an engine holds a
+//! nagaya-api-conformance on an engine with a feed rule (spec 6.14, engine-abi D11). A generation on such an engine holds a
 //! decoded head, so the suite runs its head checks here: the head after a reply, the head of a cut reply, and the
 //! record of a reply. The engine is the fake with a feed rule, and the family is the toy family.
 
@@ -82,7 +82,7 @@ fn nagaya_api_conformance_passes_on_an_engine_with_a_feed_rule() {
         .filter(|check| check.status == Status::Fail)
         .map(|check| format!("{}: {}", check.name, check.detail))
         .collect();
-    assert!(failed.is_empty(), "gogi checks failed: {failed:#?}");
+    assert!(failed.is_empty(), "conformance checks failed: {failed:#?}");
     for name in HEAD_CHECKS {
         let status: Vec<Status> = report
             .checks

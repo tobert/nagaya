@@ -245,8 +245,8 @@ async fn desire(
     }
 }
 
-/// The 409 `conflict` of a profile `PUT` with an old version (spec 11.5). gogi has no such type, so the body is written
-/// here, in the shape of gogi's error body.
+/// The 409 `conflict` of a profile `PUT` with an old version (spec 11.5). nagaya-api has no such type, so the body is written
+/// here, in the shape of nagaya-api's error body.
 fn conflict(id: &RequestId, message: String) -> Response {
     let body = json!({"error": {"type": "conflict", "message": message, "param": "version"}, "request_id": id.0});
     (StatusCode::CONFLICT, axum::Json(body)).into_response()

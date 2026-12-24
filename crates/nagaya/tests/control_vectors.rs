@@ -1,5 +1,5 @@
 //! Control vectors through `/v1/nagaya` with the fake engine and the toy family (spec 11.12, engine-abi "Control
-//! vectors", gogi "Control vectors"): the capability, the route that makes a vector, the control list of a context, its
+//! vectors", nagaya-api "Control vectors"): the capability, the route that makes a vector, the control list of a context, its
 //! root recipe, and the worker of the control table.
 
 mod service_support;
@@ -269,7 +269,7 @@ fn the_route_puts_the_difference_of_the_means_as_an_object_and_leaves_no_state()
 }
 
 /// An engine with a checkpoint grain makes interval copies in a long feed (spec 6.13). The job of a vector makes none.
-/// A control-vector request holds the record of each context of both sets, and it names none (gogi "Context
+/// A control-vector request holds the record of each context of both sets, and it names none (nagaya-api "Context
 /// records", spec 11.13). A later request names a record as a `parent` and gives the same vector.
 ///
 /// Falsified by a `control_vector` that holds no record: the request with the parents is a 404.

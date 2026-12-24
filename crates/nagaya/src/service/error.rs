@@ -62,7 +62,7 @@ impl ServiceError {
     }
 
     /// The 413 `too_large` of a build or a raw read that needs more than `context_tokens` tokens. `context_full` is
-    /// only for the prompt of a generation (gogi "Errors").
+    /// only for the prompt of a generation (nagaya-api "Errors").
     pub fn past_context(tokens: usize, context_tokens: usize) -> Self {
         ServiceError::TooLarge {
             param: "context_tokens".to_owned(),

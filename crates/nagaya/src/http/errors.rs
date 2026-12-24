@@ -97,7 +97,7 @@ impl From<ServiceError> for Failure {
 }
 
 /// Decode a request body. A missing or unknown member, or a `continue` that is not a boolean, is a 400 that names it
-/// in `param` (gogi "Errors", "Continuations").
+/// in `param` (nagaya-api "Errors", "Continuations").
 pub fn parse<T: serde::de::DeserializeOwned>(body: &[u8], what: &str) -> Result<T, Failure> {
     serde_json::from_slice(body).map_err(|error| {
         let text = error.to_string();

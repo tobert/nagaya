@@ -102,7 +102,7 @@ fn ids(value: &Value) -> Vec<u32> {
         .collect()
 }
 
-/// A context in gogi's message shapes: a tool, reasoning, a call, a result and a marked message.
+/// A context in nagaya-api's message shapes: a tool, reasoning, a call, a result and a marked message.
 fn tool_context() -> Value {
     json!({
         "thinking": true,

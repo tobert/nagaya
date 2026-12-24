@@ -335,7 +335,7 @@ fn read_reply(stream: TcpStream, head: bool) -> Reply {
     Reply { status, headers, body }
 }
 
-/// The gogi toy prompt of a generation of `model`.
+/// The nagaya-api toy prompt of a generation of `model`.
 pub fn generation(model: &str, stream: bool) -> Value {
     serde_json::json!({
         "model": model,

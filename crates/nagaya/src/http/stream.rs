@@ -1,4 +1,4 @@
-//! A generation as server-sent events (gogi "Streams").
+//! A generation as server-sent events (nagaya-api "Streams").
 //!
 //! A call thread runs the generation, and a forward thread moves each token event to the response. The route waits
 //! for the first event before it sends the status. Thus a request that fails before its first token gets a status
@@ -105,7 +105,7 @@ pub async fn generation(api: Arc<Api>, served: Arc<Served>, request: GenerationR
     Sse::new(stream).into_response()
 }
 
-/// The `error` event of a failure after the `200`: an error body with the request id (gogi "Streams").
+/// The `error` event of a failure after the `200`: an error body with the request id (nagaya-api "Streams").
 pub(super) fn error_event(api: &Api, error: ServiceError, id: &RequestId) -> StreamEvent {
     let failure: Failure = api.failed(error);
     StreamEvent::Error((*failure.body).with_request_id(id.0.clone()))

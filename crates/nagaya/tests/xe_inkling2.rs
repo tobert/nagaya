@@ -1,5 +1,5 @@
 //! The nagaya process with an Inkling 2 model resident on one card (milestone 35 step 6, spec 11.18): the description
-//! of the factory against the open, the identity, a generation at the default count and at another count, and gogi's
+//! of the factory against the open, the identity, a generation at the default count and at another count, and nagaya-api's
 //! suite for the served model with its checks of cycles.
 //!
 //! It needs one card of `NAGAYA_TEST_CARDS`, and `INKLING2_MODEL_DIR` or `INKLING2_VARLOOP_MODEL_DIR`. The card must be
@@ -93,7 +93,7 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// Run gogi's suite on one served model, and give its counts and the names of the failed checks. Each check of
+/// Run nagaya-api-conformance on one served model, and give its counts and the names of the failed checks. Each check of
 /// cycles prints with its status.
 fn suite(url: &str, model: &str) -> (usize, usize, usize, Vec<String>) {
     let report = run(
@@ -142,7 +142,7 @@ fn the_process_serves_the_research_model_on_its_card() {
 }
 
 /// Start a process with the model `name` from `dir`, then check the description, the identity, two generations and
-/// gogi's suite.
+/// nagaya-api-conformance.
 fn serve(name: &str, dir: &Path) {
     let probe = FileProbe::new("/");
     let mut inventory = Probe::probe(&probe).expect("the inventory of this machine");

@@ -23,7 +23,7 @@ fn prompt(model: &str, text: &str, stream: bool) -> serde_json::Value {
 }
 
 /// The text with each `"tps":<number>` of a token event cut out. The rate is a clock reading of the target, so two
-/// runs differ in it (gogi "Streams"). A body with no stream has no rate, and it stays as it is.
+/// runs differ in it (nagaya-api "Streams"). A body with no stream has no rate, and it stays as it is.
 fn without_tps(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;

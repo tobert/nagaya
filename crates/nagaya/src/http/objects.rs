@@ -1,4 +1,4 @@
-//! The routes of objects and keeps (gogi "Objects and keeps", spec 6.15).
+//! The routes of objects and keeps (nagaya-api "Objects and keeps", spec 6.15).
 //!
 //! A put streams the body to a staged file and hashes it as it arrives, so a large object never sits in memory. Each
 //! call on the store runs on a call thread through [`Api::call`], so it never blocks the control runtime, a panic

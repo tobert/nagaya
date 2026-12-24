@@ -1,4 +1,4 @@
-//! The pending ids of the outputs that a reply writes (gogi "Outputs").
+//! The pending ids of the outputs that a reply writes (nagaya-api "Outputs").
 //!
 //! A pending id names an output while the server makes it. A `GET` of the id streams its bytes as they come, and ends
 //! when the output is sealed. After the seal, the id is a `308` to the content id for at least 60 s. A cancelled output
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 
-/// How long a sealed pending id stays a `308`. gogi asks for at least 60 s.
+/// How long a sealed pending id stays a `308`. nagaya-api asks for at least 60 s.
 pub const SEALED_FOR: Duration = Duration::from_secs(600);
 
 /// The bytes of one output so far, and how it ended.

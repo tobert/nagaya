@@ -1,4 +1,4 @@
-//! Generations (gogi "Generations"): a reply sampled after a context, with the sampler of spec 11.2.
+//! Generations (nagaya-api "Generations"): a reply sampled after a context, with the sampler of spec 11.2.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
@@ -28,7 +28,7 @@ use super::error::ServiceError;
 use super::records::{HeadNote, SealNote};
 use super::{Schedule, Service, snapshot_id};
 
-/// The most tokens that a generation feeds after its reply to hold the head (gogi "Generations": "at most a few
+/// The most tokens that a generation feeds after its reply to hold the head (nagaya-api "Generations": "at most a few
 /// tokens of feeding").
 pub const HEAD_FEED: usize = 8;
 
@@ -56,7 +56,7 @@ impl PartStats {
         self.entropy_max = self.entropy_max.max(h);
     }
 
-    /// The stats in gogi's shape. A part with no token has none.
+    /// The stats in nagaya-api's shape. A part with no token has none.
     pub(super) fn finish(&self) -> Option<TokenStats> {
         (self.tokens > 0).then(|| TokenStats {
             tokens: self.tokens,
@@ -197,7 +197,7 @@ enum Taken {
     Next,
     /// It ended at the token, for the reason `cut` (spec 11.2).
     Ended(Option<Finish>, ParsedReply),
-    /// The client went away (gogi "Streams").
+    /// The client went away (nagaya-api "Streams").
     Cancel,
 }
 
@@ -252,7 +252,7 @@ pub(crate) struct Reply {
 pub(crate) struct GenerateThen {
     family: Arc<dyn Family>,
     context: Context,
-    /// The open message of the context, for a continuation (gogi "Continuations").
+    /// The open message of the context, for a continuation (nagaya-api "Continuations").
     open: Option<Message>,
     root: RecipeId,
     /// The seals of the state after the build: the boundaries of the build, and the cut and the seals of its chain
@@ -574,7 +574,7 @@ impl GenerateThen {
         }
         let n = self.sampled.len();
         // The reply ends at this token when the parser ended it, or when it reaches a limit. A full context goes
-        // before `max_tokens` (gogi "Generations", `finish`).
+        // before `max_tokens` (nagaya-api "Generations", `finish`).
         let end = if ended {
             Some(None)
         } else if self.prompt.len() + self.latent_steps() + n >= self.context_tokens {
@@ -613,7 +613,7 @@ impl GenerateThen {
                 n: n as u64,
                 tps: (seconds > 0.0).then(|| n as f64 / seconds),
             };
-            // A closed stream cancels the reply (gogi "Streams").
+            // A closed stream cancels the reply (nagaya-api "Streams").
             if events.send(event).is_err() {
                 return Ok(Taken::Cancel);
             }
@@ -870,7 +870,7 @@ impl GenerateThen {
     /// parser read.
     ///
     /// The reply of a continuation is the whole message: the open text as sent, then the new text, with nothing
-    /// trimmed at the seam (gogi "Continuations"). The head after a reply is the end of its closed rendering. The head
+    /// trimmed at the seam (nagaya-api "Continuations"). The head after a reply is the end of its closed rendering. The head
     /// after a reply that ended with `max_tokens` is the seam of its open rendering (spec 11.3c).
     fn finish(&mut self, cut: Option<Finish>, mut parsed: ParsedReply) -> Result<Want, ServiceError> {
         let finish = match cut {
@@ -1143,7 +1143,7 @@ impl GenerateThen {
         Want::Done
     }
 
-    /// The id of each call of the reply. The server names the calls (gogi "Generations"). An id is a hash of the
+    /// The id of each call of the reply. The server names the calls (nagaya-api "Generations"). An id is a hash of the
     /// prompt and the reply, with the index of the call. Thus a reply that replays has the same ids, and the
     /// calls of a context with other tokens have other ids.
     fn call_ids(&self, count: usize) -> Vec<String> {
@@ -1161,7 +1161,7 @@ impl GenerateThen {
 
 /// The text that a parser released after the last token, for the step of that token.
 ///
-/// gogi: "A part's pieces join to its text in done". A token event has one phase, so the tail joins the last step
+/// nagaya-api: "A part's pieces join to its text in done". A token event has one phase, so the tail joins the last step
 /// only in the phase of that step. Each marker of a family is one token, so a family never releases text of
 /// another phase after the last token. Such text is a defect of the family library (spec 8.5).
 pub(super) fn tail_text(parsed: &ParsedReply, phase: Phase) -> Result<String, ServiceError> {
@@ -1182,7 +1182,7 @@ pub(super) fn tail_text(parsed: &ParsedReply, phase: Phase) -> Result<String, Se
     Ok(text)
 }
 
-/// The reply in gogi's shape, with the defaults of the fields that the caller sets. Its message form is the assistant
+/// The reply in nagaya-api's shape, with the defaults of the fields that the caller sets. Its message form is the assistant
 /// message that a client appends. A reply with a call that did not parse has none: a client sends that call back as
 /// text.
 fn reply_done(parsed: &ParsedReply, ids: &[String]) -> GenerationDone {
@@ -1204,7 +1204,7 @@ fn reply_done(parsed: &ParsedReply, ids: &[String]) -> GenerationDone {
     }
 }
 
-/// The calls of a reply in gogi's shape, with their ids.
+/// The calls of a reply in nagaya-api's shape, with their ids.
 pub(super) fn tool_calls(parsed: &ParsedReply, ids: &[String]) -> Vec<ReplyToolCall> {
     parsed
         .calls
@@ -1300,7 +1300,7 @@ pub(crate) fn fresh_seed() -> u64 {
 }
 
 impl Service {
-    /// Sample a reply after a context (gogi "Generations").
+    /// Sample a reply after a context (nagaya-api "Generations").
     ///
     /// The route chose this service by the request's `model`. The generation builds its context, as a build does,
     /// and samples from the head. Each sampled token goes to `events` as it is sampled, when the caller streams. A

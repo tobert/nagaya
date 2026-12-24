@@ -684,7 +684,7 @@ impl Direct {
     }
 }
 
-/// Post a JSON body to gogi-fake, and give the JSON of its 200 response.
+/// Post a JSON body to nagaya-api-fake, and give the JSON of its 200 response.
 pub fn post(server: &nagaya_api_fake::Server, path: &str, body: serde_json::Value) -> serde_json::Value {
     use std::io::{Read as _, Write as _};
     let addr = server.url().trim_start_matches("http://").to_string();

@@ -3505,13 +3505,13 @@ GET /v1/nagaya/cluster
 **11.4b The text routes.** `render`, `tokenize` and `detokenize` use the family library (11.3). They share the rules
 below.
 
-Bench tools use them to see what a council request feeds. The semantic search of kaijutsu uses them to count and to cut
+Bench tools use them to see what a native API request feeds. The semantic search of kaijutsu uses them to count and to cut
 text by tokens.
 
-- **The model.** Each body has a required `model`, as a council request has. A body without it, or with a name that
+- **The model.** Each body has a required `model`, as a native API request has. A body without it, or with a name that
   no served model has, is a 400 `invalid_request` that names `model`. The routes never choose a model for a client.
 - **A model that is not ready.** A served model that is not `ready` gets a 503 `model_unavailable`. The route calls
-  `Council::route` (`crates/nagaya/src/http/mod.rs`), as the council routes do. The other option was to serve the
+  `Api::route` (`crates/nagaya/src/http/mod.rs`), as the native API routes do. The other option was to serve the
   text routes while the model loads, because they need only the family. This rule keeps one rule for all routes, and
   `identity` tells a client when the model is `ready`.
 - **No engine.** The routes use no engine, no ledger charge and no job. The call runs on a call thread, and it counts

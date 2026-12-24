@@ -216,7 +216,7 @@ impl Caller {
     }
 }
 
-/// A header value of a node name or a request id. Both are printable ASCII (spec 2.1, gogi "Request ids and
+/// A header value of a node name or a request id. Both are printable ASCII (spec 2.1, nagaya-api "Request ids and
 /// tracing"), so another value is a defect.
 fn header_value(text: &str) -> HeaderValue {
     HeaderValue::from_str(text).unwrap_or_else(|error| panic!("`{text}` is not a header value: {error}"))

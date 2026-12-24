@@ -1,4 +1,4 @@
-//! Specs are held by content and persist in the store directory (gogi "Specs").
+//! Specs are held by content and persist in the store directory (nagaya-api "Specs").
 
 use std::path::Path;
 
@@ -137,7 +137,7 @@ fn a_spec_file_is_named_by_the_whole_spec_id() {
     assert!(directory.path().join("specs").join(&name).exists(), "{name}");
 }
 
-/// Before gogi's BLAKE3 ids, a spec file was the hex of a SHA-256 id with no scheme. The open renames such a file to
+/// Before nagaya-api's BLAKE3 ids, a spec file was the hex of a SHA-256 id with no scheme. The open renames such a file to
 /// the spec id of its content, so a store directory of an older nagaya opens and keeps its specs.
 #[test]
 fn a_spec_file_with_the_old_bare_hex_name_is_renamed_to_its_spec_id() {

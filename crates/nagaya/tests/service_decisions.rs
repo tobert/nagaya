@@ -1,4 +1,4 @@
-//! Decisions: a case read after each context, with the reads pooled (gogi "Decisions", spec 11.3a, 11.3c). The
+//! Decisions: a case read after each context, with the reads pooled (nagaya-api "Decisions", spec 11.3a, 11.3c). The
 //! engine is the fake engine over the toy vocabulary, and the family is the toy family.
 
 mod service_support;
@@ -300,7 +300,7 @@ fn usage_signals_and_hashes_match_nagaya_api_fake_for_the_same_requests() {
         let want = post(&fake, "/v1/nagaya/decisions", serde_json::to_value(&req).unwrap());
         let got = f.service.decide(&req).unwrap();
         let usage: Usage = serde_json::from_value(want["usage"].clone()).unwrap();
-        // gogi-fake counts the shared text of a plain read once for each question, and the letter that ends a queue
+        // nagaya-api-fake counts the shared text of a plain read once for each question, and the letter that ends a queue
         // read. The nagaya counts what it fed: the shared text once, and no last letter (spec 11.3c). The counts
         // agree for a plain read of one question.
         let queue = req.contexts.iter().any(|c| c.queue.is_some());

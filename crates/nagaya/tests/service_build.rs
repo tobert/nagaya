@@ -263,7 +263,7 @@ fn a_context_that_fits_no_slot_is_too_large() {
     assert_eq!(f.process.ports().unassigned().len(), 2);
 }
 
-/// gogi "Errors": a build past `context_tokens` is a 413 `too_large` that names `context_tokens`. `context_full` is
+/// nagaya-api "Errors": a build past `context_tokens` is a 413 `too_large` that names `context_tokens`. `context_full` is
 /// only for the prompt of a generation. A context of exactly `context_tokens` tokens builds.
 #[test]
 fn a_context_past_the_token_limit_is_too_large_and_one_at_the_limit_builds() {
@@ -373,7 +373,7 @@ fn usage_of(value: &Value) -> Usage {
     serde_json::from_value(value["usage"].clone()).unwrap()
 }
 
-/// The pairs (message, tokens) of the snapshots of a gogi-fake response.
+/// The pairs (message, tokens) of the snapshots of a nagaya-api-fake response.
 fn cuts_of(value: &Value) -> Vec<(u64, u64)> {
     value["snapshots"]
         .as_array()

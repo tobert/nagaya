@@ -286,7 +286,7 @@ fn open_qwen38(identity: &Identity, table: &toml::Table) -> Result<OpenedFamily,
     })
 }
 
-/// The most tokens of a written answer to a `text` question (gogi `text_tokens`).
+/// The most tokens of a written answer to a `text` question (nagaya-api `text_tokens`).
 const TEXT_TOKENS: usize = 256;
 
 /// An engine on demand that its factory describes: the facts that its open will report (`Factory::describe`).

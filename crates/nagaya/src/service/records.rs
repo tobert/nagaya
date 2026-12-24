@@ -1,4 +1,4 @@
-//! Context records: the contexts that the server read, each under its context id (gogi "Context records", spec 6.17).
+//! Context records: the contexts that the server read, each under its context id (nagaya-api "Context records", spec 6.17).
 //!
 //! A record is the file `contexts/<context id>.json` in the store directory. The book keeps the ids in memory, in
 //! the order of their last name, and it reads the text of a record from its file.
@@ -291,7 +291,7 @@ fn remove_file(path: &Path) -> Result<(), ServiceError> {
 }
 
 /// True when a context of a request body names a `parent`: `context`, or a context of `contexts`, `positive` or
-/// `negative` (gogi `resolve_request`). A body with none goes to its route as its bytes came (spec 11.13).
+/// `negative` (nagaya-api `resolve_request`). A body with none goes to its route as its bytes came (spec 11.13).
 pub fn names_parent(body: &serde_json::Value) -> bool {
     let one = body.get("context").into_iter();
     let lists = ["contexts", "positive", "negative"]

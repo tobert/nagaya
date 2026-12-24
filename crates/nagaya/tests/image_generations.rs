@@ -777,7 +777,7 @@ fn a_generation_names_each_member_out_of_range() {
         (json!({"count": 5}), "output.options.count"),
         (json!({"clip_skip": 1}), "output.options.clip_skip"),
         (json!({"clip_skip": 4}), "output.options.clip_skip"),
-        // `previews` is a member of the request (gogi "Steps and previews"), not an option of the output.
+        // `previews` is a member of the request (nagaya-api "Steps and previews"), not an option of the output.
         (json!({"previews": true}), "output.options.previews"),
         (json!({"negative": 3}), "output.options.negative"),
         (json!({"negative": "n".repeat(76)}), "output.options.negative"),
@@ -803,7 +803,7 @@ fn a_generation_names_each_member_out_of_range() {
     );
     let none = json!({"model": MODEL, "max_tokens": 1, "context": {"thinking": false, "messages": [{"role": "user", "content": "a fox"}]}});
     assert_eq!(refused(&council, none), (StatusCode::BAD_REQUEST, "output".to_owned()));
-    // An image model does not think, so it does not declare `thinking` (gogi "Contexts").
+    // An image model does not think, so it does not declare `thinking` (nagaya-api "Contexts").
     let mut thinking = request("a fox", json!({}), json!({}));
     thinking["context"]["thinking"] = json!(true);
     assert_eq!(
@@ -872,7 +872,7 @@ fn events(body: &[u8]) -> Vec<(String, Value)> {
         .collect()
 }
 
-/// The events of a stream as gogi decodes them, checked by gogi's rules of steps and previews.
+/// The events of a stream as nagaya-api decodes them, checked by nagaya-api's rules of steps and previews.
 fn checked_steps(events: &[(String, Value)], previews: bool) {
     let decoded: Vec<StreamEvent> = events
         .iter()
@@ -881,7 +881,7 @@ fn checked_steps(events: &[(String, Value)], previews: bool) {
     check_steps(&decoded, previews).unwrap();
 }
 
-/// Check the records of a generation with an output (gogi "The reply in a record", spec 11.13). `done.context` names
+/// Check the records of a generation with an output (nagaya-api "The reply in a record", spec 11.13). `done.context` names
 /// the record of the request's context with the reply after it: an assistant message with a mark, whose content
 /// ends with one object part for each output. The record of the request's context is held too.
 fn assert_reply_record(council: &Arc<Api>, context: &Value, done: &Value) {
@@ -1070,7 +1070,7 @@ fn an_unloaded_image_model_is_a_503_and_a_build_that_names_it_is_a_400() {
     assert_eq!(body["error"]["param"], json!("model"), "{body}");
 }
 
-/// The gogi suite against the image model, served in process over HTTP: a model with no text replies (gogi
+/// The nagaya-api suite against the image model, served in process over HTTP: a model with no text replies (nagaya-api
 /// `media.text_replies`).
 #[test]
 fn the_gogi_suite_passes_for_the_image_model() {
@@ -1176,7 +1176,7 @@ fn a_stream_with_no_previews_sends_the_progress_and_holds_no_preview() {
     );
 }
 
-/// A reply with no stream has nowhere to send a preview, so `previews` needs `stream` (gogi "Steps and previews").
+/// A reply with no stream has nowhere to send a preview, so `previews` needs `stream` (nagaya-api "Steps and previews").
 #[test]
 fn previews_with_no_stream_are_a_400_naming_previews() {
     let fixture = Fixture::new();

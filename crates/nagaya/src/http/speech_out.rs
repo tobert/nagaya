@@ -147,7 +147,7 @@ pub async fn generation(api: Arc<Api>, served: Arc<Served>, request: GenerationR
                 .speak(plan, Some(tokens), Some(sink(Arc::clone(&output), out.clone())));
             // The sender of the token events dropped with the job, so the forward thread ends.
             let _ = forwarder.join();
-            // The output is sealed, so the record with the reply names its object (gogi "The reply in a record").
+            // The output is sealed, so the record with the reply names its object (nagaya-api "The reply in a record").
             let mut done = sealed(&inner, &served, spoken?)?;
             served.service.name_reply(&request.context, &mut done)?;
             Ok(done)

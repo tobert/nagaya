@@ -51,7 +51,7 @@ pub use routes::keep_read_places;
 /// The most service calls that run at once. A request past this is a 429 `busy`.
 pub const MAX_CALLS: usize = 64;
 
-/// The most contexts on each side of a control-vector request (gogi `limits.control_vector_contexts`, spec 11.12,
+/// The most contexts on each side of a control-vector request (nagaya-api `limits.control_vector_contexts`, spec 11.12,
 /// Proposed). The job keeps the residual row of each context in host memory outside the ledger: for `LFM3-1.7B`, 24
 /// layers of 2,048 `f32` values, 192 KiB. Two sides of 64 hold 24 MiB.
 pub const CONTROL_VECTOR_CONTEXTS: u64 = 64;
@@ -75,7 +75,7 @@ pub struct Served {
     pub device: Option<String>,
 }
 
-/// The id of one request (gogi "Request ids and tracing").
+/// The id of one request (nagaya-api "Request ids and tracing").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestId(pub String);
 
@@ -128,7 +128,7 @@ pub struct Api {
     objects: Option<Arc<Mutex<nagaya_store::objects::ObjectStore>>>,
     /// `object_bytes` and `keep_bytes` of the object store. They are fixed at its open, so identity takes no lock.
     object_limits: Option<(u64, u64)>,
-    /// The pending ids of the outputs that replies make now (gogi "Outputs").
+    /// The pending ids of the outputs that replies make now (nagaya-api "Outputs").
     pending: pending::PendingIds,
     /// The ways into the process for the load routes (spec 3.3b). An `Api` with none has no load routes.
     loads: Option<crate::process::Ports>,
@@ -222,7 +222,7 @@ impl Api {
         self
     }
 
-    /// Serve objects and keeps from this store (spec 6.15, gogi "Objects and keeps").
+    /// Serve objects and keeps from this store (spec 6.15, nagaya-api "Objects and keeps").
     pub fn with_objects(self, store: nagaya_store::objects::ObjectStore) -> Self {
         self.with_object_store(Arc::new(Mutex::new(store)))
     }
@@ -450,7 +450,7 @@ impl Api {
         }
     }
 
-    /// The identity of the server: this node and each peer that gossip shows (gogi "Identity, limits, capabilities",
+    /// The identity of the server: this node and each peer that gossip shows (nagaya-api "Identity, limits, capabilities",
     /// spec 11.1a "The identity of the cluster").
     ///
     /// The models are those of this node, less each model whose name a peer keeps, and those of the peers, in byte
@@ -645,7 +645,7 @@ impl Api {
                 replies_per_generation: Some(replies::REPLIES_PER_GENERATION),
             },
             // Each family library renders an open message and checks its seams, so each served model continues a
-            // reply (gogi "Continuations"). Riding decisions are not built, so no model declares `ride`.
+            // reply (nagaya-api "Continuations"). Riding decisions are not built, so no model declares `ride`.
             embeddings: None,
             // A served model runs the loops of its engine (spec 11.16).
             layer_loops: service.layer_loops().map(|limit| nagaya_api::layer_loop::LayerLoops {
@@ -681,9 +681,9 @@ impl Api {
         }
     }
 
-    /// Refuse what a context asks of a served model that does not declare it (gogi "Contexts"): `thinking: true`
+    /// Refuse what a context asks of a served model that does not declare it (nagaya-api "Contexts"): `thinking: true`
     /// without `thinking`, a control list without `control_vectors` (spec 11.12), a loop that the served model's
-    /// `layer_loops` does not allow (gogi "Layer loops"), and a count of cycles that its `cycles` does not allow (gogi
+    /// `layer_loops` does not allow (nagaya-api "Layer loops"), and a count of cycles that its `cycles` does not allow (nagaya-api
     /// "Cycles", spec 11.17). The check of a loop and cycles together comes after the check of each member. The 400
     /// names the member, such as `thinking` or `loop.count`, under `contexts[i].` in a request with several contexts.
     fn check_thinking(model: &ServedModel, contexts: &[&nagaya_api::Context], several: bool) -> Result<(), Failure> {
@@ -762,7 +762,7 @@ impl Api {
     }
 
     /// The home: the first text service, which serves the routes of the specs, the pins and the snapshots. They belong
-    /// to the server, not to a served model (gogi "Served models"). Each text service shares the same files, and the
+    /// to the server, not to a served model (nagaya-api "Served models"). Each text service shares the same files, and the
     /// home reads the snapshots of each text engine (spec 11.7, "Several text models in one process").
     fn home(&self) -> Result<Arc<Served>, Failure> {
         self.models.first().cloned().ok_or_else(|| {
@@ -774,7 +774,7 @@ impl Api {
     /// The failure of a service error. An internal error stops the process (spec 8.5).
     ///
     /// A job whose engine was not ready names only its engine. The 503 names the served model of that engine and its
-    /// status (gogi "Errors").
+    /// status (nagaya-api "Errors").
     fn failed(&self, error: ServiceError) -> Failure {
         if let ServiceError::Internal(message) = &error {
             self.fail(message);
@@ -970,7 +970,7 @@ async fn observe(mut request: Request, next: Next) -> Response {
 }
 
 /// The request id that a forward carries, when the request has `nagaya-forwarded` and a valid `nagaya-request-id`.
-/// A valid id is printable ASCII without spaces, 1 to 128 bytes (gogi "Request ids and tracing").
+/// A valid id is printable ASCII without spaces, 1 to 128 bytes (nagaya-api "Request ids and tracing").
 fn forwarded_id(headers: &axum::http::HeaderMap) -> Option<RequestId> {
     use crate::cluster::call::{FORWARDED_HEADER, REQUEST_ID_HEADER};
     if !headers.contains_key(FORWARDED_HEADER) {

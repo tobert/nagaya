@@ -142,7 +142,7 @@ fn inserted(plan: &[BoundaryRecipe], chain: &[BoundaryRecipe]) -> Vec<Boundary> 
 
 /// Choose where a job starts. Give the recipes, the held entry of each, and the cut that the job starts from.
 ///
-/// The job starts from the highest held boundary, or from a held cut above it (gogi "Terms": build, the longest
+/// The job starts from the highest held boundary, or from a held cut above it (nagaya-api "Terms": build, the longest
 /// held snapshot whose tokens begin the context). A cut holds a snapshot only when an earlier context had a
 /// boundary there, such as the head of a generation after its reply. `cuts` run from the highest down.
 fn choose(

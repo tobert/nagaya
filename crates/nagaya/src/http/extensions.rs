@@ -80,7 +80,7 @@ async fn render(State(api): Shared, Extension(id): Id, body: Body) -> Response {
         let request: RenderRequest = parse(&bytes(body).await?, "render")?;
         let (served, model) = api.route_text(&request.model)?;
         api.call(move || {
-            // The object parts follow the rules of gogi "Contexts" before the family renders them.
+            // The object parts follow the rules of nagaya-api "Contexts" before the family renders them.
             served
                 .service
                 .check_objects(&nagaya_api::objects::objects_of(&request.context.messages))?;

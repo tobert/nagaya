@@ -1,4 +1,4 @@
-//! gogi's conformance suite against the nagaya process with the fake engine (milestone 12 step 6, spec 11.1).
+//! nagaya-api-conformance against the nagaya process with the fake engine (milestone 12 step 6, spec 11.1).
 //!
 //! The process is the binary, built with the feature `fake`. Its profile has one engine of the kind `fake-toy`: the
 //! fake engine over the toy vocabulary, which the process serves with the toy family (spec 11.3b).
@@ -22,7 +22,7 @@ const PROFILE: &str = "[[engines]]\nname = \"toy\"\nkind = \"fake-toy\"\ndevices
      [[budgets]]\ntiers = [\"host\"]\nbytes = 33554432\n\
      [store]\nnvme = 67108864\nhost = 16777216\nobjects = 25165824\n";
 
-/// The checks of gogi's suite for context records that do not depend on the reply (gogi `checks/records.rs`). Each
+/// The checks of nagaya-api-conformance for context records that do not depend on the reply (nagaya-api `checks/records.rs`). Each
 /// must run and pass, not skip.
 const RECORD_CHECKS: [&str; 24] = [
     "a build names the record of its context",
@@ -51,7 +51,7 @@ const RECORD_CHECKS: [&str; 24] = [
     "a generation names the record of its context and its reply",
 ];
 
-/// The checks of gogi's suite for several replies from one generation (gogi `checks/replies.rs`, spec 11.15). Each must
+/// The checks of nagaya-api-conformance for several replies from one generation (nagaya-api `checks/replies.rs`, spec 11.15). Each must
 /// run and pass, not skip.
 const REPLY_CHECKS: [&str; 26] = [
     "a served model with replies names replies_per_generation, at least 1",
@@ -82,7 +82,7 @@ const REPLY_CHECKS: [&str; 26] = [
     "replies that is not full or ids is a 400 naming replies",
 ];
 
-/// The checks of gogi's suite for a served model with `control_vectors` (gogi `checks/control.rs`). Each must run and
+/// The checks of nagaya-api-conformance for a served model with `control_vectors` (nagaya-api `checks/control.rs`). Each must run and
 /// pass, not skip.
 const CONTROL_CHECKS: [&str; 19] = [
     "a control vector response names its served model and counts each side",
@@ -115,7 +115,7 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// The checks of gogi's suite for a served model with `layer_loops` (gogi `checks/loops.rs`). Each must run and pass.
+/// The checks of nagaya-api-conformance for a served model with `layer_loops` (nagaya-api `checks/loops.rs`). Each must run and pass.
 const LOOP_CHECKS: [&str; 9] = [
     "a loop with count 1 gives the numbers of no loop",
     "a loop with count 1 still has model state of its own",
@@ -128,7 +128,7 @@ const LOOP_CHECKS: [&str; 9] = [
     "a control vector request with a looped context is a 400 naming positive[0].loop",
 ];
 
-/// The checks of gogi's suite for a served model with `cycles` (gogi `checks/cycles.rs`, spec 11.17). Each must run
+/// The checks of nagaya-api-conformance for a served model with `cycles` (nagaya-api `checks/cycles.rs`, spec 11.17). Each must run
 /// and pass.
 const CYCLE_CHECKS: [&str; 18] = [
     "cycles has 1 <= min <= default <= max and a span with start below end",
@@ -322,9 +322,9 @@ fn nagaya_api_conformance_passes_against_the_process_with_the_fake_engine() {
     // The generation and continuation checks ran: none of them is a skip.
     for name in [
         "the server answers again after the restart",
-        // No engine of the fake declares layer loops yet, so the suite checks the refusal (gogi "Layer loops").
+        // No engine of the fake declares layer loops yet, so the suite checks the refusal (nagaya-api "Layer loops").
         "a build with a loop to a model without layer_loops is a 400 naming loop",
-        // Its engine declares no cycles, so the suite checks the refusal (gogi "Cycles", spec 11.17).
+        // Its engine declares no cycles, so the suite checks the refusal (nagaya-api "Cycles", spec 11.17).
         "a build with cycles to a model without cycles is a 400 naming cycles",
         "a count of 0 to a model without cycles is refused for the capability first",
         "a held spec survives a restart",
@@ -360,12 +360,12 @@ fn nagaya_api_conformance_passes_against_the_process_with_the_fake_engine() {
     for name in CONTROL_CHECKS {
         assert!(ok(name), "{name}");
     }
-    // The record checks ran (gogi "Context records", spec 6.17, 11.13).
+    // The record checks ran (nagaya-api "Context records", spec 6.17, 11.13).
     for name in RECORD_CHECKS {
         assert!(ok(name), "{name}");
     }
     assert!(ok("a context record survives a restart"));
-    // The reply checks ran: the served model declares `replies` (gogi "Several replies", spec 11.15).
+    // The reply checks ran: the served model declares `replies` (nagaya-api "Several replies", spec 11.15).
     for name in REPLY_CHECKS {
         assert!(ok(name), "{name}");
     }
@@ -486,7 +486,7 @@ fn nagaya_api_conformance_passes_on_each_of_two_text_models_of_one_process() {
         for name in control {
             assert!(ok(name), "{model}: {name}");
         }
-        // toy-a runs the checks of layer loops, and toy-b, with no reserve, the refusal (gogi "Layer loops").
+        // toy-a runs the checks of layer loops, and toy-b, with no reserve, the refusal (nagaya-api "Layer loops").
         let loops: &[&str] = match model {
             "toy-a" => &LOOP_CHECKS,
             _ => &["a build with a loop to a model without layer_loops is a 400 naming loop"],
@@ -494,7 +494,7 @@ fn nagaya_api_conformance_passes_on_each_of_two_text_models_of_one_process() {
         for name in loops {
             assert!(ok(name), "{model}: {name}");
         }
-        // toy-a runs the checks of cycles, and toy-b, with none, the refusals (gogi "Cycles", spec 11.17).
+        // toy-a runs the checks of cycles, and toy-b, with none, the refusals (nagaya-api "Cycles", spec 11.17).
         let cycles: &[&str] = match model {
             "toy-a" => &CYCLE_CHECKS,
             _ => &[

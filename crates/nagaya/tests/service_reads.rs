@@ -1,4 +1,4 @@
-//! Raw reads: letter log probabilities after a suffix, read after each context (gogi "Raw reads", spec 11.3c). The
+//! Raw reads: letter log probabilities after a suffix, read after each context (nagaya-api "Raw reads", spec 11.3c). The
 //! engine is the fake engine over the toy vocabulary, and the family is the toy family.
 
 mod service_support;
@@ -151,7 +151,7 @@ fn a_request_that_breaks_the_contract_is_a_client_error_and_runs_nothing() {
     assert_eq!(f.service.free_slots(), 3);
 }
 
-/// gogi "Errors": a raw read whose context and longest suffix are longer than `context_tokens` is a 413 `too_large`
+/// nagaya-api "Errors": a raw read whose context and longest suffix are longer than `context_tokens` is a 413 `too_large`
 /// that names `context_tokens`. A read of exactly `context_tokens` tokens runs.
 #[test]
 fn a_read_past_the_token_limit_is_too_large_and_one_at_the_limit_runs() {

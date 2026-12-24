@@ -1,4 +1,4 @@
-//! Several replies from one generation (gogi "Several replies", spec 11.15).
+//! Several replies from one generation (nagaya-api "Several replies", spec 11.15).
 //!
 //! `nagaya_api::replies::split` gives one plain generation body for each reply. The route runs each body as a plain
 //! generation, all at the same time, and `nagaya_api::replies::join` makes the response. Thus reply `i` is the reply

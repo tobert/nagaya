@@ -1,6 +1,6 @@
 //! The nagaya process with `LFM3-Omni-2B` resident on card 0, with an object store (milestone 24 step 9, spec 11.11
 //! "Media through the council"). A generation with the image or the clip of the oracle gives the top token of
-//! transformers at its first step, and gogi's suite passes on `lfm3-omni`.
+//! transformers at its first step, and nagaya-api-conformance passes on `lfm3-omni`.
 //!
 //! It needs card 0, `LFM3_OMNI_MODEL_DIR`, and the oracle of `tools/lfm3_golden.sh` in `target/lfm3-golden` or
 //! `LFM3_GOLDEN_DIR`. Stop `nagaya.service` first. Run it alone:

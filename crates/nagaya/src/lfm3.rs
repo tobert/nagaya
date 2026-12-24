@@ -133,7 +133,7 @@ impl StoreObjects {
 
 impl nagaya_family_lfm3::Objects for StoreObjects {
     /// The bytes of a held object. An object that the store does not hold, or whose file went, is none: the family
-    /// then refuses the part, and the client puts it again (gogi "Objects and keeps").
+    /// then refuses the part, and the client puts it again (nagaya-api "Objects and keeps").
     fn bytes(&self, id: &str) -> Option<Vec<u8>> {
         let id = nagaya_store::ContentId::from_hex(id.strip_prefix("blake3:")?).ok()?;
         let now = std::time::SystemTime::now()

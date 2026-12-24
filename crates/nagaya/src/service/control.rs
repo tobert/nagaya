@@ -1,5 +1,5 @@
 //! Control vectors on the job path (spec 11.12, engine-abi "Control vectors"): the control list of a context after the
-//! checks of gogi "Control vectors", and the worker that keeps the vectors in the table of the engine.
+//! checks of nagaya-api "Control vectors", and the worker that keeps the vectors in the table of the engine.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -48,14 +48,14 @@ fn op_of(op: nagaya_api::control::ControlOp) -> ControlOp {
     }
 }
 
-/// The store id of a gogi content id. The member rules checked the text, so a failure is a defect.
+/// The store id of a nagaya-api content id. The member rules checked the text, so a failure is a defect.
 fn store_id(id: &nagaya_api::ids::ContentId) -> Result<ContentId, ServiceError> {
     ContentId::from_hex(id.as_str().trim_start_matches("blake3:")).map_err(|error| {
         ServiceError::internal(format!("a checked content id {} does not parse: {error}", id.as_str()))
     })
 }
 
-/// Check a control list in the order of gogi "Control vectors" (the member rules and the capability are checked
+/// Check a control list in the order of nagaya-api "Control vectors" (the member rules and the capability are checked
 /// before): the media type of a held object, a held object, the bytes of a control vector, and the fit with the model.
 /// A strength that is not finite as `f32` is refused too. `at` names the context, such as `contexts[0].`, or is empty.
 /// A list that names more vectors than the table holds is a 400 that names the list.
@@ -166,7 +166,7 @@ fn held_vector(
     Ok(values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>().into())
 }
 
-/// A held control vector after the checks of its object, in the order of gogi "Control vectors": a held object, its
+/// A held control vector after the checks of its object, in the order of nagaya-api "Control vectors": a held object, its
 /// media type, its bytes, and the fit with a model of `weight_hash`, `layers` layers and the residual width `width`.
 /// `param` names the member, and `quoted` is the id as the client sent it. An object that the store does not hold is a
 /// 404; each other fault is a 400.

@@ -1,6 +1,6 @@
-//! The pins of council owners (gogi "Snapshots and pins", spec 6.10, 11.3c).
+//! The pins of council owners (nagaya-api "Snapshots and pins", spec 6.10, 11.3c).
 //!
-//! gogi names an owner with text, and the store names an owner with a `u64`. The book keeps the text and the
+//! nagaya-api names an owner with text, and the store names an owner with a `u64`. The book keeps the text and the
 //! snapshots of each owner. The store keeps the pins themselves, so eviction sees them.
 
 use std::collections::BTreeMap;

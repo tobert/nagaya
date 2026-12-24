@@ -1,4 +1,4 @@
-//! Requests in flight share a prefix (gogi "Contexts", spec 11.13). Two requests can be in flight together with
+//! Requests in flight share a prefix (nagaya-api "Contexts", spec 11.13). Two requests can be in flight together with
 //! contexts that begin with the same tokens, while the store holds no snapshot of them. Then the nagaya feeds those
 //! tokens once. The engine is the fake engine, and the family is the toy family.
 

@@ -1,5 +1,5 @@
 //! The nagaya process with Gemma 4 on the two B70 cards and EmbeddingGemma 2 pinned beside it on card 1 (milestone 19
-//! step 6, spec 11.10): the embedding route, gogi's suite for both served models, and a generation of gemma beside.
+//! step 6, spec 11.10): the embedding route, nagaya-api-conformance for both served models, and a generation of gemma beside.
 //! The second test swaps Gemma 4 out for an engine on card 1 and back. The pinned engine stays loaded through both
 //! swaps, and it gives the same vector (spec 3.3a, "No moves").
 //!
@@ -200,7 +200,7 @@ fn dot(a: &[f32], b: &[f32]) -> f64 {
     a.iter().zip(b).map(|(x, y)| f64::from(*x) * f64::from(*y)).sum()
 }
 
-/// Run gogi's suite on one served model, and give its counts and the names of the failed checks.
+/// Run nagaya-api-conformance on one served model, and give its counts and the names of the failed checks.
 fn suite(url: &str, model: &str) -> (usize, usize, usize, Vec<String>) {
     let report = run(
         Opts {

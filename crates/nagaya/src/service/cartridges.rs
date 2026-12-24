@@ -63,7 +63,7 @@ impl Service {
         if !self.supports_cartridges() {
             return Err(Invalid::param("messages", "this model does not advertise cartridge input").into());
         }
-        // An open message is an assistant message, which holds no cartridge (gogi), so it continues after the mounts.
+        // An open message is an assistant message, which holds no cartridge (nagaya-api), so it continues after the mounts.
         // Service::open_plan renders the context before it with the same cartridges. Measured 2026-11-29: a continuation of Inkling 2 replies with no reasoning, about
         // 2 s for a line against 17 s or more.
         if !context.control.is_empty()

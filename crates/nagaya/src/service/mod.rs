@@ -91,7 +91,7 @@ impl Default for Schedule {
 }
 
 impl Schedule {
-    /// The schedule of a request, from its optional `class` and `priority` (gogi "Served models").
+    /// The schedule of a request, from its optional `class` and `priority` (nagaya-api "Served models").
     pub fn of(class: Option<nagaya_api::identity::Class>, priority: Option<i32>) -> Self {
         Self {
             class: match class.unwrap_or_default() {
@@ -110,7 +110,7 @@ pub struct ServiceConfig {
     pub model: String,
     /// The name of the engine in the placement profile.
     pub engine: String,
-    /// The most tokens of a context, or of a prompt and its reply (gogi "Identity, limits, capabilities").
+    /// The most tokens of a context, or of a prompt and its reply (nagaya-api "Identity, limits, capabilities").
     pub context_tokens: usize,
     /// The most tokens of a context that a decision reads, not counting the spec and the case after it.
     pub decision_context_tokens: usize,
@@ -129,7 +129,7 @@ pub struct ServiceConfig {
     /// What a spec may hold.
     pub spec_rules: SpecRules,
     /// The other engines of the server, whose snapshots this service reads and pins too: snapshots and pins belong to
-    /// the server (gogi "Served models"), such as those of a speech engine (spec 11.8a). Each is the name of the
+    /// the server (nagaya-api "Served models"), such as those of a speech engine (spec 11.8a). Each is the name of the
     /// engine in the profile and its served model.
     pub peers: Vec<(String, String)>,
     /// The speech path of a served model that also speaks (spec 11.11), from its family library. `None` writes text
@@ -171,7 +171,7 @@ impl Default for SampleDefaults {
 }
 
 impl ServiceConfig {
-    /// A config with the default limits: the decision limits of the first Gemma 4 engine (gogi "Identity, limits,
+    /// A config with the default limits: the decision limits of the first Gemma 4 engine (nagaya-api "Identity, limits,
     /// capabilities").
     pub fn new(model: &str, engine: &str) -> Self {
         Self {
@@ -194,7 +194,7 @@ impl ServiceConfig {
     }
 }
 
-/// The result of a build (gogi "Contexts").
+/// The result of a build (nagaya-api "Contexts").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Built {
     /// The snapshot at the end of the context. A dry run that finds none held gives `None` (spec 11.3c).
@@ -208,11 +208,11 @@ pub struct Built {
     pub snapshots: Vec<SnapshotInfo>,
     /// The recipe of the head. A dry run that finds no held head names the head with it (spec 11.3c).
     pub head_recipe: nagaya_store::RecipeId,
-    /// The record of the context. A dry run holds none (gogi "Context records").
+    /// The record of the context. A dry run holds none (nagaya-api "Context records").
     pub context: Option<ContextId>,
 }
 
-/// The pins of one owner (gogi "Snapshots and pins").
+/// The pins of one owner (nagaya-api "Snapshots and pins").
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PinListing {
     /// The owner.
@@ -400,7 +400,7 @@ impl nagaya_model::family::OutputCodes for CodesBook {
     }
 }
 
-/// The objects that a request reads, for `usage.media.read` (gogi "Generations"): each distinct object once.
+/// The objects that a request reads, for `usage.media.read` (nagaya-api "Generations"): each distinct object once.
 pub(crate) type MediaRead = Option<nagaya_api::context::MediaUsage>;
 
 impl Service {
@@ -607,7 +607,7 @@ impl Service {
             .max(1)
     }
 
-    /// The identity fields that a number depends on, with no spec (gogi "Identity, limits, capabilities").
+    /// The identity fields that a number depends on, with no spec (nagaya-api "Identity, limits, capabilities").
     ///
     /// The weight hash is the checkpoint digest (spec 12.2). The template is the template id of the family (spec
     /// 11.3a). The engine is `nagaya:` and the first 16 hex digits of the identity digest. The digest covers each
@@ -663,7 +663,7 @@ impl Service {
         self.shared.limits.cycles.as_ref()
     }
 
-    /// Check the control list of a context, and give its root recipe and the job's list (spec 11.12, gogi "Control
+    /// Check the control list of a context, and give its root recipe and the job's list (spec 11.12, nagaya-api "Control
     /// vectors"). `at` names the context in a request with several, such as `contexts[1].`, or is empty. A plain context
     /// gets the plain root.
     pub(crate) fn steer(&self, context: &Context, at: &str) -> Result<Steer, ServiceError> {
@@ -805,7 +805,7 @@ impl Service {
             .unwrap_or_else(|| panic!("engine `{}` of the service has no state", self.config.engine))
     }
 
-    /// What one token of a snapshot costs, in bytes: one row of each cells part (gogi "Identity, limits,
+    /// What one token of a snapshot costs, in bytes: one row of each cells part (nagaya-api "Identity, limits,
     /// capabilities").
     pub fn snapshot_bytes(&self) -> u64 {
         self.shared
@@ -832,10 +832,10 @@ impl Service {
 
     // ---- builds
 
-    /// Build a context (gogi "Contexts"): render it, start from the longest held prefix, feed the rest, and hold a
+    /// Build a context (nagaya-api "Contexts"): render it, start from the longest held prefix, feed the rest, and hold a
     /// snapshot at each boundary. A dry run renders and looks up, and feeds and holds nothing.
     ///
-    /// An open message builds only as a dry run (gogi "Continuations"). The dry run looks up the build plan of a
+    /// An open message builds only as a dry run (nagaya-api "Continuations"). The dry run looks up the build plan of a
     /// continuation: the context before the open message. Its `head` names the recipe of the open rendering, which
     /// the store never holds.
     pub fn build(&self, context: &Context, dry_run: bool, schedule: Schedule) -> Result<Built, ServiceError> {
@@ -957,7 +957,7 @@ impl Service {
         })
     }
 
-    /// The build plan of an open context (gogi "Continuations", spec 11.3c): the rendering of the context before its
+    /// The build plan of an open context (nagaya-api "Continuations", spec 11.3c): the rendering of the context before its
     /// open message. `rendering` is the rendering of the open context.
     /// `lengths` are the positions of the context's cartridges, in order. The open message is an assistant message, so
     /// each cartridge sits before it, and the context before the open message renders them the same way: the plain
@@ -1017,7 +1017,7 @@ impl Service {
         for index in replies {
             let mut prefix = context.clone();
             prefix.messages.truncate(index + 1);
-            // The record of a closed reply marks it (gogi `with_reply`). An open reply is the record as it is.
+            // The record of a closed reply marks it (nagaya-api `with_reply`). An open reply is the record as it is.
             if !prefix.messages[index].open {
                 prefix.messages[index].snap = true;
             }
@@ -1262,7 +1262,7 @@ impl Service {
     }
 
     /// Wait for each boundary of `recipes` that a job in flight will hold, and claim those that the store does not
-    /// hold (gogi "Requests in flight share a prefix"). The wait is on the call thread, before the request takes a
+    /// hold (nagaya-api "Requests in flight share a prefix"). The wait is on the call thread, before the request takes a
     /// charge or a slot. The claim lives as long as the job of the request.
     pub(crate) fn claim(&self, recipes: &[nagaya_model::build::BoundaryRecipe]) -> in_flight::Claim<'_> {
         let recipes: Vec<RecipeId> = recipes.iter().map(|boundary| boundary.recipe).collect();
@@ -1317,7 +1317,7 @@ impl Service {
 
     // ---- snapshots and pins
 
-    /// A held snapshot: its served model, tokens, tier, size and the owners that pin it (gogi "Snapshots and pins").
+    /// A held snapshot: its served model, tokens, tier, size and the owners that pin it (nagaya-api "Snapshots and pins").
     pub fn snapshot(&self, id: &SnapshotId) -> Result<SnapshotDetail, ServiceError> {
         let now = self.now();
         // Lock order: the pins, then the store (see the field `pins`). One store guard covers the check and the read,
@@ -1393,7 +1393,7 @@ impl Service {
             .sum()
     }
 
-    /// Check each object that a request names by the rules 1 to 4 of gogi "Contexts", in that order. The first rule that
+    /// Check each object that a request names by the rules 1 to 4 of nagaya-api "Contexts", in that order. The first rule that
     /// fails gives the error, which names the part. Rule 2 reads the media types of the family, so a text family
     /// refuses each object part with a `400`. Rule 4 is a `404`. The result counts each distinct object once, for
     /// `usage.media.read`, and it is `None` when the request names no object.
@@ -1509,7 +1509,7 @@ impl Service {
             .collect()
     }
 
-    /// Replace the pins of an owner (gogi "Snapshots and pins"). A snapshot that the store does not hold reports
+    /// Replace the pins of an owner (nagaya-api "Snapshots and pins"). A snapshot that the store does not hold reports
     /// `held: false` and pins nothing. So does an interval copy. A set past `pin_bytes` pins nothing and is `too_large`.
     /// A context record that the server does not hold reports `held: false` too. A record costs no `pin_bytes`.
     pub fn put_pins(&self, owner: &str, put: &PinsPut) -> Result<PinsPutResult, ServiceError> {
@@ -1698,7 +1698,7 @@ impl Service {
 
     // ---- context records
 
-    /// Hold the record of a context, and give its id (gogi "Context records", spec 6.17). Past the limit, the
+    /// Hold the record of a context, and give its id (nagaya-api "Context records", spec 6.17). Past the limit, the
     /// records that no live pin keeps go, the least recently named first.
     ///
     /// The hold keeps the lock of the pin book until its drops end. Thus a `PUT` of pins never pins a record between
@@ -1740,7 +1740,7 @@ impl Service {
         self.records.lock().expect("the record lock is poisoned").limit()
     }
 
-    /// Make each context of a request body whole (gogi "Context records", spec 11.13). `close` is false only for a
+    /// Make each context of a request body whole (nagaya-api "Context records", spec 11.13). `close` is false only for a
     /// generation, which continues an open message of a parent. A parent that the server does not hold is the 404
     /// that names it.
     pub fn resolve(&self, body: &mut Value, close: bool) -> Result<(), ServiceError> {
@@ -1752,7 +1752,7 @@ impl Service {
         })
     }
 
-    /// Hold the record of a generation's context with its reply after it, and name it in `done.context` (gogi "The
+    /// Hold the record of a generation's context with its reply after it, and name it in `done.context` (nagaya-api "The
     /// reply in a record").
     pub fn name_reply(&self, context: &Context, done: &mut GenerationDone) -> Result<(), ServiceError> {
         self.name_reply_with_head(context, done, None)
@@ -1793,7 +1793,7 @@ impl Service {
     }
 }
 
-/// Make each context of a request body whole, with `lookup` as the read of a record (gogi `resolve_request`). A read
+/// Make each context of a request body whole, with `lookup` as the read of a record (nagaya-api `resolve_request`). A read
 /// that fails ends the call with its error.
 pub fn resolve_with(
     body: &mut Value,

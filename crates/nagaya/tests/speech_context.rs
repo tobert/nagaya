@@ -789,7 +789,7 @@ fn a_generation_names_each_member_that_a_speech_model_does_not_take() {
 }
 
 /// The replies of a speech model hold no text, so it does not declare `replies` (spec 11.15). Then `forks` or
-/// `contexts` in a generation is a 400 that names the member (gogi "Several replies").
+/// `contexts` in a generation is a 400 that names the member (nagaya-api "Several replies").
 ///
 /// Falsified by a route with no capability check: the request is a 500, because the model names no limit.
 #[test]
@@ -837,7 +837,7 @@ fn events(body: &[u8]) -> Vec<(String, Value)> {
     out
 }
 
-/// Check the records of a generation with an output (gogi "The reply in a record", spec 11.13). `done.context` names
+/// Check the records of a generation with an output (nagaya-api "The reply in a record", spec 11.13). `done.context` names
 /// the record of the request's context with the reply after it: an assistant message with a mark, whose content
 /// ends with one object part for each output. The record of the request's context is held too.
 fn assert_reply_record(council: &Arc<Api>, context: &Value, done: &Value) {
@@ -919,7 +919,7 @@ fn a_speech_generation_names_the_record_with_its_output_and_the_next_line_takes_
 }
 
 /// A node with no text model has no home, so it holds no record (spec 6.17). Its speech generation names none, and
-/// a `parent` is gogi's 404.
+/// a `parent` is nagaya-api's 404.
 #[test]
 fn a_speech_generation_on_a_node_with_no_home_names_no_record() {
     let fixture = Fixture::new();
@@ -1099,7 +1099,7 @@ fn a_refused_copy_of_a_snapshot_is_busy_and_no_internal_error() {
     assert_eq!(council.speech_service(MODEL).unwrap().free_slots(), 2);
 }
 
-/// The gogi suite against the speech model, served in process over HTTP: a model with no text replies (gogi
+/// The nagaya-api suite against the speech model, served in process over HTTP: a model with no text replies (nagaya-api
 /// `media.text_replies`).
 #[test]
 fn the_gogi_suite_passes_for_the_speech_model() {
@@ -1187,7 +1187,7 @@ fn an_unloaded_speech_model_is_unloaded_and_its_generation_is_a_503() {
     assert_eq!(body["error"]["model"], json!(MODEL), "{body}");
     assert_eq!(body["error"]["status"], json!("unloaded"), "{body}");
     assert!(fixture.take_log().is_empty(), "nothing ran");
-    // Any route that names the model gives the same 503 first (gogi "models": a build naming a model that is not
+    // Any route that names the model gives the same 503 first (nagaya-api "models": a build naming a model that is not
     // ready).
     let build =
         json!({"model": MODEL, "context": {"thinking": false, "messages": [{"role": "user", "content": "hello"}]}});

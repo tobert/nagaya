@@ -454,7 +454,7 @@ fn identity_lists_the_prefix_if_and_only_if_the_text_routes_answer() {
 }
 
 /// The toy family reads text only, so the render route refuses an object part by name before the family sees it
-/// (gogi "Contexts"). A family that got the part would panic, and a panic stops the process.
+/// (nagaya-api "Contexts"). A family that got the part would panic, and a panic stops the process.
 #[test]
 fn render_refuses_an_object_part_by_name_and_the_process_answers_after() {
     let f = Fixture::new();

@@ -1,6 +1,6 @@
 //! The process with `LFM3-Omni-2B` resident on card 0 speaks through `/v1/nagaya` (milestone 24 step 9, spec 11.11): a
 //! generation with an `output` of `audio/wav`, in `speech` and `interleaved` mode, with the prompts of the oracle
-//! replies `tts` and `mixed` (`target/lfm3-golden`, `tools/lfm3_reference.py`). Then gogi's suite runs on the model.
+//! replies `tts` and `mixed` (`target/lfm3-golden`, `tools/lfm3_reference.py`). Then nagaya-api-conformance runs on the model.
 //!
 //! The codes of a reply are random, and the nagaya draws them with its own hash (engine-abi "The speech calls of
 //! LFM3"). Thus the gate checks the shape of the reply, not the codes of the oracle: the prompt, a WAV of 1,920

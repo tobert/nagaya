@@ -83,7 +83,7 @@ fn empty(id: &RequestId, result: Result<(), Failure>) -> Response {
 }
 
 /// The bytes of a request body. A body past [`MAX_BODY_BYTES`] is a 413 `too_large`. A body that does not arrive whole
-/// is a 400 `invalid_request`, because the body is outside the schema (gogi "Errors").
+/// is a 400 `invalid_request`, because the body is outside the schema (nagaya-api "Errors").
 pub(super) async fn bytes(body: Body) -> Result<Bytes, Failure> {
     axum::body::to_bytes(body, MAX_BODY_BYTES).await.map_err(|error| {
         let limit =
@@ -118,7 +118,7 @@ async fn identity(State(api): Shared) -> Response {
     json(StatusCode::OK, &api.identity())
 }
 
-/// The body of a request with each context that names a `parent` made whole (gogi "Context records", spec 11.13).
+/// The body of a request with each context that names a `parent` made whole (nagaya-api "Context records", spec 11.13).
 /// `close` is false only for a generation. A body with no `parent` goes on as its bytes came, and so does a body that
 /// is not JSON: its route gives the 400. The read of a parent runs on a call thread.
 pub(super) async fn whole(api: &Api, body: Bytes, close: bool) -> Result<Bytes, Failure> {
@@ -145,7 +145,7 @@ pub(super) async fn whole(api: &Api, body: Bytes, close: bool) -> Result<Bytes, 
     Ok(Bytes::from(serde_json::to_vec(&value).expect("a JSON value is JSON")))
 }
 
-/// A context record by its id (gogi "Context records"): `{id, context}`, with the context whole. On a miss, the
+/// A context record by its id (nagaya-api "Context records"): `{id, context}`, with the context whole. On a miss, the
 /// first peer that holds the record answers (spec 11.1a, "Context records in the cluster").
 async fn context_get(
     State(api): Shared,
@@ -335,7 +335,7 @@ async fn specs_list(State(api): Shared, Extension(id): Id) -> Response {
 }
 
 /// Checks a content id in a path: an id that is not whole is a `400` naming `id`, and the server never looks up a
-/// prefix (gogi "Content ids").
+/// prefix (nagaya-api "Content ids").
 pub(super) fn path_id(id: &str) -> Result<(), Failure> {
     match nagaya_api::content_id_problem(id) {
         None => Ok(()),
@@ -414,8 +414,8 @@ async fn reads(State(api): Shared, Extension(id): Id, body: Body) -> Response {
     answer(&id, result)
 }
 
-/// Embeddings (gogi "Embeddings"). A served embedding model gets its job (spec 11.10). Each other served model is a
-/// 400 that names `model`, as gogi's contract asks. gogi's checks run before the 503 of a model that is not ready.
+/// Embeddings (nagaya-api "Embeddings"). A served embedding model gets its job (spec 11.10). Each other served model is a
+/// 400 that names `model`, as nagaya-api's contract asks. nagaya-api's checks run before the 503 of a model that is not ready.
 async fn embeddings(State(api): Shared, Extension(id): Id, body: Body) -> Response {
     let request = async {
         let request: EmbeddingsRequest = parse(&bytes(body).await?, "embeddings")?;
@@ -426,7 +426,7 @@ async fn embeddings(State(api): Shared, Extension(id): Id, body: Body) -> Respon
             }
             return Ok((service, model, request));
         }
-        // Any other served model has no embedding service, so gogi's check refuses it with a 400 that names `model`.
+        // Any other served model has no embedding service, so nagaya-api's check refuses it with a 400 that names `model`.
         let identity = api.identity();
         let served = identity.route(&request.model).map_err(ServiceError::Invalid)?;
         request.check(served).map_err(ServiceError::Invalid)?;
@@ -448,7 +448,7 @@ async fn embeddings(State(api): Shared, Extension(id): Id, body: Body) -> Respon
     }
 }
 
-/// A control vector (gogi "Control vectors", spec 11.12). gogi's `validate` and `check` run first, then the 503 of a
+/// A control vector (nagaya-api "Control vectors", spec 11.12). nagaya-api's `validate` and `check` run first, then the 503 of a
 /// model that is not ready. The job of the text service makes the vector, and the object store holds its bytes.
 async fn control_vectors(State(api): Shared, Extension(id): Id, body: Body) -> Response {
     let result = async {
@@ -489,7 +489,7 @@ async fn generations(State(api): Shared, Extension(id): Id, body: Body) -> Respo
         Ok(body) => body,
         Err(failure) => return failure.respond(&id),
     };
-    // A request with `forks` or `contexts` writes several replies (gogi "Several replies", spec 11.15).
+    // A request with `forks` or `contexts` writes several replies (nagaya-api "Several replies", spec 11.15).
     match super::replies::several(&api, &body) {
         Ok(Some(split)) => return super::replies::generation(api, split, id).await,
         Ok(None) => {}

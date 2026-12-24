@@ -1,4 +1,4 @@
-//! Generations: a reply sampled after a context (gogi "Generations", spec 11.2, 11.3c). The engine is the fake
+//! Generations: a reply sampled after a context (nagaya-api "Generations", spec 11.2, 11.3c). The engine is the fake
 //! engine over the toy vocabulary, and the family is the toy family. A scripted engine favors the tokens of a known
 //! reply, so a test knows what the sampler picks.
 
@@ -133,7 +133,7 @@ fn the_next_request_starts_from_the_head_of_the_reply_and_keeps_its_boundary() {
     let done = generate(&f, &value, 50, json!({"temperature": 0}));
     let head = done.head.clone().expect("the generation holds its head");
     let head_tokens = done.snapshots.last().unwrap().tokens;
-    // The client sends the reply unmarked, then a new user message (gogi "Generations": head).
+    // The client sends the reply unmarked, then a new user message (nagaya-api "Generations": head).
     let mut messages = opening();
     messages.push(serde_json::to_value(done.as_message().unwrap()).unwrap());
     messages.push(json!({"role": "user", "content": "Now list what is left.", "snap": true}));
@@ -141,14 +141,14 @@ fn the_next_request_starts_from_the_head_of_the_reply_and_keeps_its_boundary() {
     let built = f.service.build(&context(&next), false, Default::default()).unwrap();
     assert_eq!(built.from, Some(head), "the build starts from the held head");
     assert!(built.usage.kept >= head_tokens, "{:?}", built.usage);
-    // The reply's end is not a boundary of the context, so it is not in the list (gogi "Terms": boundary).
+    // The reply's end is not a boundary of the context, so it is not in the list (nagaya-api "Terms": boundary).
     assert!(
         built.snapshots.iter().all(|snapshot| snapshot.message != 2),
         "{:?}",
         built.snapshots
     );
     // The state has the seal at the end of the reply, as the head was made. Thus it equals a straight build with the
-    // reply marked, and it differs from a straight build without the mark (gogi "Boundaries are content").
+    // reply marked, and it differs from a straight build without the mark (nagaya-api "Boundaries are content").
     let mut marked = next.clone();
     marked["messages"][2]["snap"] = json!(true);
     let fresh = Fixture::new();
@@ -598,7 +598,7 @@ fn text_released_after_the_last_token_in_another_phase_is_an_internal_error() {
     );
 }
 
-// ---------------------------------------------------------------- continuations (gogi "Continuations")
+// ---------------------------------------------------------------- continuations (nagaya-api "Continuations")
 
 /// The context `value` with its last message replaced by `open`.
 fn with_open(value: &Value, open: Value) -> Value {
@@ -738,7 +738,7 @@ fn a_cut_reply_sent_back_closed_starts_from_its_head() {
     let built = f.service.build(&context(&next), false, Default::default()).unwrap();
     assert_eq!(built.usage.kept, tokens);
     // The state keeps the seal of the head, so the build equals a straight build that seals there too. It differs
-    // from a straight build without that seal (gogi "Boundaries are content").
+    // from a straight build without that seal (nagaya-api "Boundaries are content").
     let fresh = Fixture::new();
     let straight = fresh.service.build(&context(&next), false, Default::default()).unwrap();
     assert_ne!(straight.head, built.head);

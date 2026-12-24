@@ -18,7 +18,7 @@ use crate::reprofile::DesireAnswer;
 use crate::state_feed::StateFeed;
 use crate::swap::Refusal;
 
-/// A served model as gossip holds it: the gogi identity entry without `status`, because the state of the engine
+/// A served model as gossip holds it: the nagaya-api identity entry without `status`, because the state of the engine
 /// gives the status (spec 2.3, 11.1).
 fn gossip_entry(model: &ServedModel) -> Value {
     let mut value = serde_json::to_value(model).expect("a served model is JSON data");
@@ -36,7 +36,7 @@ struct EngineRecord {
     identity: Option<String>,
     /// The models that the engine serves.
     models: Vec<String>,
-    /// The served models of the engine, each a gogi identity entry without `status` (spec 2.3, "What a node
+    /// The served models of the engine, each a nagaya-api identity entry without `status` (spec 2.3, "What a node
     /// publishes for the cluster"). The list is empty until the council attaches.
     served: Vec<Value>,
     state: EngineState,

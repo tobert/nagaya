@@ -111,12 +111,12 @@ const MASK_BLUR: u32 = 4;
 const STRENGTH: f64 = 0.75;
 const INPAINT_STRENGTH: f64 = 0.99;
 
-/// The content id of an object part. Rule 1 of gogi's checks ran before, so a bad id is a defect of the route.
+/// The content id of an object part. Rule 1 of nagaya-api's checks ran before, so a bad id is a defect of the route.
 fn content_id_of(object: &ObjectRef) -> ContentId {
     ContentId::from_hex(object.id.trim_start_matches("blake3:")).expect("rule 1 checked the content id of each part")
 }
 
-/// Check rules 3 and 4 of gogi's council API for each object that the request names ("A server checks each object
+/// Check rules 3 and 4 of nagaya-api for each object that the request names ("A server checks each object
 /// part"): the server holds it, as the media type that the part names. Give the bytes of each distinct object by id.
 fn held_objects(store: Option<&Mutex<ObjectStore>>, objects: &[Named]) -> Result<BTreeMap<String, u64>, ServiceError> {
     let mut read = BTreeMap::new();
@@ -419,7 +419,7 @@ pub fn check(
     let mut clip_skip = u64::from(config.clip_skip);
     let mut lora_refs = Vec::new();
     let (mut given_width, mut given_height, mut strength, mut mask_blur) = (None, None, None, None);
-    // A request asks for previews in the member `previews`, which needs `stream` (gogi "Steps and previews").
+    // A request asks for previews in the member `previews`, which needs `stream` (nagaya-api "Steps and previews").
     let previews = request.previews == Some(true);
     for (key, value) in &output.options {
         let at = format!("output.options.{key}");
@@ -914,7 +914,7 @@ pub fn png(image: &DecodedImage, text: Option<&str>) -> Result<Vec<u8>, ServiceE
 /// What a generation tells its route as it runs.
 enum Item {
     /// A step of each image ended: a `progress` event for each image, each with its `preview` when the request
-    /// asked for previews (gogi "Steps and previews").
+    /// asked for previews (nagaya-api "Steps and previews").
     Step(Vec<(ProgressEvent, Option<PreviewEvent>)>),
     /// The outputs begin: one pending id for each image.
     Outputs(Vec<OutputEvent>),
@@ -1163,7 +1163,7 @@ pub fn served_model(service: &ImageService, status: nagaya_api::identity::ModelS
                 ImageForm::Tokens => Vec::new(),
             },
             outputs: vec![PNG.to_owned()],
-            // A reply holds images and no text, so the model takes no build, decision or raw read (gogi c3acffe).
+            // A reply holds images and no text, so the model takes no build, decision or raw read (nagaya-api c3acffe).
             text_replies: false,
         }),
     }

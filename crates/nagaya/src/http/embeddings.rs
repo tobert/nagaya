@@ -1,6 +1,6 @@
-//! `POST /v1/nagaya/embeddings` of a served embedding model (spec 11.10, gogi "Embeddings").
+//! `POST /v1/nagaya/embeddings` of a served embedding model (spec 11.10, nagaya-api "Embeddings").
 //!
-//! The route checks the request with gogi's rules, and the family gives the ids of each input. A dry run answers with
+//! The route checks the request with nagaya-api's rules, and the family gives the ids of each input. A dry run answers with
 //! the token counts. Otherwise one job embeds each input, and the route cuts and normalizes each vector.
 
 use std::sync::Arc;
@@ -57,7 +57,7 @@ pub fn served_model(service: &EmbeddingService, status: ModelStatus) -> ServedMo
         layer_loops: None,
         cycles: None,
         capabilities: vec![Capability::Embed, Capability::DryRun],
-        // A model that only embeds writes no text, so it takes no build, decision, raw read or generation (gogi).
+        // A model that only embeds writes no text, so it takes no build, decision, raw read or generation (nagaya-api).
         media: Some(Media {
             inputs: Vec::new(),
             outputs: Vec::new(),
@@ -73,7 +73,7 @@ pub fn route(api: &Api, name: &str) -> Option<(Arc<EmbeddingService>, ServedMode
     Some((service, model))
 }
 
-/// The text of an input. The checks of gogi refused each object part, so each part is text.
+/// The text of an input. The checks of nagaya-api refused each object part, so each part is text.
 fn text_of(input: &Content) -> String {
     match input {
         Content::Text(text) => text.clone(),
@@ -87,7 +87,7 @@ fn text_of(input: &Content) -> String {
     }
 }
 
-/// The 413 `too_large` of an input past `context_tokens` (gogi "Embeddings"). Nothing is embedded.
+/// The 413 `too_large` of an input past `context_tokens` (nagaya-api "Embeddings"). Nothing is embedded.
 fn too_large(index: usize, tokens: u64, context_tokens: u64) -> Failure {
     let mut failure = Failure::new(
         StatusCode::PAYLOAD_TOO_LARGE,

@@ -1,4 +1,4 @@
-//! The nagaya process with the Gemma 4 engine on the two B70 cards: a decision, a generation, and gogi's conformance
+//! The nagaya process with the Gemma 4 engine on the two B70 cards: a decision, a generation, and nagaya-api's conformance
 //! suite (milestone 15s step 6, spec 11.1).
 //!
 //! The test starts the process in this test process: the test build of the binary has the fake inventory (`fake`
@@ -208,7 +208,7 @@ impl Host {
 }
 
 /// The process opens the engine on the cards by their PCI addresses, serves a decision and a generation, and passes
-/// gogi's conformance suite. The suite restarts the process once, to check that specs, pins and keeps survive.
+/// nagaya-api-conformance. The suite restarts the process once, to check that specs, pins and keeps survive.
 #[test]
 fn the_process_serves_gemma4_on_both_cards() {
     let Some(dir) = checkpoint() else {
@@ -279,7 +279,7 @@ fn the_process_serves_gemma4_on_both_cards() {
     }
     host.borrow_mut().close();
     // Spec 6.14 (decided 2026-11-11): a generation on an engine with a feed rule holds a decoded head, when the
-    // rendering of its reply has the sampled tokens. gogi's checks of the head run on such a head, and they skip a
+    // rendering of its reply has the sampled tokens. nagaya-api's checks of the head run on such a head, and they skip a
     // null head. So no check may fail.
     let failed: Vec<&str> = report
         .checks

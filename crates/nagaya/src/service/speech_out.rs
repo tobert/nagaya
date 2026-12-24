@@ -308,7 +308,7 @@ impl SpeakThen {
         self.next_phase = Some(parser.phase());
         let parsed = parser.finish(cut);
         let phase = self.next_phase.unwrap_or(Phase::Content);
-        // The tail of the parser joins the last token event (gogi "Streams").
+        // The tail of the parser joins the last token event (nagaya-api "Streams").
         let tail = tail_text(&parsed, phase).unwrap_or_default();
         self.parsed = Some(parsed);
         tail
@@ -387,7 +387,7 @@ impl SpeakThen {
                 n: n as u64,
                 tps: (seconds > 0.0).then(|| n as f64 / seconds),
             };
-            // A closed stream cancels the reply (gogi "Streams").
+            // A closed stream cancels the reply (nagaya-api "Streams").
             if events.send(event).is_err() {
                 return Ok(Want::Cancel);
             }
@@ -464,7 +464,7 @@ impl SpeakThen {
         Want::Done
     }
 
-    /// The finish of the reply. A reply whose text ended its turn ends its turn, whatever cut its audio (gogi
+    /// The finish of the reply. A reply whose text ended its turn ends its turn, whatever cut its audio (nagaya-api
     /// "Generations", `finish`).
     fn set_finish(&mut self, cut: Option<Finish>) {
         if self.parser.is_some() {

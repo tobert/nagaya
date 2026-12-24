@@ -1,4 +1,4 @@
-//! Context records of a service (gogi "Context records", spec 6.17, 11.13): the limit and the order of the drops,
+//! Context records of a service (nagaya-api "Context records", spec 6.17, 11.13): the limit and the order of the drops,
 //! pins, a restart, the check at a read, and what holds a record.
 
 mod service_support;

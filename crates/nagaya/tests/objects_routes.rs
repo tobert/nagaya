@@ -1,4 +1,4 @@
-//! The routes of objects on a council with an object store and no served model (spec 6.15, gogi "Objects and keeps").
+//! The routes of objects on a council with an object store and no served model (spec 6.15, nagaya-api "Objects and keeps").
 
 use std::sync::Arc;
 

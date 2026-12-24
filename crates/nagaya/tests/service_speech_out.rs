@@ -704,7 +704,7 @@ fn a_reply_holds_its_text_and_one_sealed_wav_whose_object_has_all_its_frames() {
         served.service.output_codes(&id).map(|codes| codes.len()),
         Some(46 * CODEBOOKS)
     );
-    // The reply's message holds the output after its text (gogi "Outputs").
+    // The reply's message holds the output after its text (nagaya-api "Outputs").
     let message = done.as_message().unwrap();
     assert_eq!(message.content.unwrap().parts().len(), 2);
 }
@@ -752,7 +752,7 @@ fn a_stream_sends_the_output_event_then_the_tokens_then_done_and_the_pending_id_
 }
 
 /// A reply with audio names the record of its context with its reply: the text, then the object part of its WAV
-/// (gogi "The reply in a record", spec 11.13). The record of the request's context is held too.
+/// (nagaya-api "The reply in a record", spec 11.13). The record of the request's context is held too.
 ///
 /// Falsified by a route that seals the reply and names no record: `done.context` is none.
 #[test]

@@ -1,5 +1,5 @@
-//! Several replies from one generation, through the router (gogi "Several replies", spec 11.15). The engine is the
-//! fake engine, and the family is the toy family. gogi's suite checks the shape of the response
+//! Several replies from one generation, through the router (nagaya-api "Several replies", spec 11.15). The engine is the
+//! fake engine, and the family is the toy family. nagaya-api-conformance checks the shape of the response
 //! (`http_conformance.rs`). These tests check what the suite cannot see.
 
 mod service_support;

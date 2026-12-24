@@ -352,7 +352,7 @@ async fn forward_to(
     Response::from_parts(head, Body::from_stream(relay.into_stream()))
 }
 
-/// The `error` event of a stream whose peer left: the 503 body with the request id (gogi "Streams").
+/// The `error` event of a stream whose peer left: the 503 body with the request id (nagaya-api "Streams").
 fn error_event(failure: &Failure, id: &RequestId) -> Bytes {
     let body = (*failure.body).clone().with_request_id(id.0.clone());
     let data = serde_json::to_string(&body).expect("an error body is JSON");

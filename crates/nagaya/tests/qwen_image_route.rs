@@ -411,7 +411,7 @@ fn the_second_request_of_a_prompt_takes_its_conditioning_from_the_store() {
     );
 }
 
-/// gogi's contract, "Steps and previews": a served model that makes no previews sends none, and that is not an error.
+/// nagaya-api's contract, "Steps and previews": a served model that makes no previews sends none, and that is not an error.
 #[test]
 fn a_stream_that_asks_for_previews_gets_its_steps_and_no_preview() {
     let fixture = Fixture::new();

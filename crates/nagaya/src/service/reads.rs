@@ -1,4 +1,4 @@
-//! Raw reads (gogi "Raw reads"): the letter log probabilities after each suffix, read after each context.
+//! Raw reads (nagaya-api "Raw reads"): the letter log probabilities after each suffix, read after each context.
 
 use std::sync::Arc;
 
@@ -81,7 +81,7 @@ impl Then for RawThen {
     }
 }
 
-/// The control text of a request, in the shape of gogi's signals.
+/// The control text of a request, in the shape of nagaya-api's signals.
 pub(crate) fn signals(hits: &[ControlHit]) -> Signals {
     Signals {
         control_text: hits
@@ -95,7 +95,7 @@ pub(crate) fn signals(hits: &[ControlHit]) -> Signals {
 }
 
 impl Service {
-    /// Read letter log probabilities after each suffix, after each context (gogi "Raw reads").
+    /// Read letter log probabilities after each suffix, after each context (nagaya-api "Raw reads").
     ///
     /// The route chose this service by the request's `model`. Each read builds its context, as a build does, and
     /// reads from the head.
@@ -110,7 +110,7 @@ impl Service {
         if let Some(index) = raw.suffixes.iter().position(Vec::is_empty) {
             return Err(Invalid::param("suffixes", format!("suffix {index} has no token")).into());
         }
-        // `request.validate()` above refuses an empty `suffixes` (gogi `ReadsRequest::validate`), and a family gives one
+        // `request.validate()` above refuses an empty `suffixes` (nagaya-api `ReadsRequest::validate`), and a family gives one
         // token list for each suffix. The test `a_read_with_no_suffix_is_a_400_before_any_family_code_runs` checks it.
         let longest = raw.suffixes.iter().map(Vec::len).max().expect("a request has a suffix");
         let suffixes = Arc::new(raw.suffixes);

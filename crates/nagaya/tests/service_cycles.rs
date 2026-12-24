@@ -1,4 +1,4 @@
-//! Cycles through the council (spec 11.17, gogi "Cycles"): the served model declares the cycles of its engine, the
+//! Cycles through the council (spec 11.17, nagaya-api "Cycles"): the served model declares the cycles of its engine, the
 //! count that runs reaches each segment of a job, it changes the numbers, and the default count shares model state
 //! with no count.
 

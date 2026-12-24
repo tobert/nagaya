@@ -431,7 +431,7 @@ fn a_decision_with_case_media_reads_the_image_and_refuses_an_unheld_object() {
     ));
 }
 
-/// Each object part follows the rules of gogi "Contexts" in order: a whole id, a media type that the model reads, the
+/// Each object part follows the rules of nagaya-api "Contexts" in order: a whole id, a media type that the model reads, the
 /// media type of the put, and an object that the server holds. The first that fails names the part.
 #[test]
 fn an_object_part_follows_the_rules_of_gogi_in_order() {

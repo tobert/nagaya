@@ -498,7 +498,7 @@ pub fn served_model(service: &SpeechService, status: nagaya_api::identity::Model
         media: Some(nagaya_api::identity::Media {
             inputs: Vec::new(),
             outputs: vec![WAV.to_owned()],
-            // A reply holds audio and no text, so the model takes no build, decision or raw read (gogi c3acffe).
+            // A reply holds audio and no text, so the model takes no build, decision or raw read (nagaya-api c3acffe).
             text_replies: false,
         }),
     }

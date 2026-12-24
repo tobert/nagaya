@@ -1,4 +1,4 @@
-//! Embeddings of a served embedding model in the process (spec 11.10, gogi "Embeddings"), with the fake embedding
+//! Embeddings of a served embedding model in the process (spec 11.10, nagaya-api "Embeddings"), with the fake embedding
 //! engine of the ABI.
 //!
 //! The family of these tests reads bytes: the ids of an input are `<bos>`, each byte of the prompt and the text plus 3,
@@ -360,7 +360,7 @@ fn a_zero_vector_fails_the_request_and_names_the_input() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
-/// The checks of gogi run before the 503 of a model that is not ready (spec 11.10), so a request that can never pass
+/// The checks of nagaya-api run before the 503 of a model that is not ready (spec 11.10), so a request that can never pass
 /// gets its 400 at once.
 #[test]
 fn a_bad_request_to_an_unloaded_embedding_model_is_a_400() {
@@ -420,7 +420,7 @@ fn an_input_past_context_tokens_is_a_413_and_nothing_is_embedded() {
     assert_eq!(fixture.calls(), 0);
 }
 
-/// A model that only embeds takes no text route (gogi "Embeddings").
+/// A model that only embeds takes no text route (nagaya-api "Embeddings").
 #[test]
 fn a_build_that_names_the_embedding_model_is_a_400_that_names_model() {
     let fixture = Fixture::new();

@@ -1,4 +1,4 @@
-//! Pins and the snapshot info of a service (gogi "Snapshots and pins", spec 6.10).
+//! Pins and the snapshot info of a service (nagaya-api "Snapshots and pins", spec 6.10).
 
 mod service_support;
 
@@ -376,7 +376,7 @@ fn voice_entry(f: &Fixture) -> SnapshotId {
     SnapshotId::parse(format!("blake3:{}", id.hex())).unwrap()
 }
 
-/// Snapshots and pins belong to the server (gogi "Served models"). The service reads and pins the snapshots of the
+/// Snapshots and pins belong to the server (nagaya-api "Served models"). The service reads and pins the snapshots of the
 /// other engines of its profile, such as a speech engine (spec 11.8a), and no others.
 #[test]
 fn a_snapshot_of_a_peer_engine_reads_and_pins_and_one_of_another_engine_does_not() {

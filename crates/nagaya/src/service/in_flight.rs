@@ -1,4 +1,4 @@
-//! The boundaries that the jobs in flight will hold (gogi "Contexts", "Requests in flight share a prefix").
+//! The boundaries that the jobs in flight will hold (nagaya-api "Contexts", "Requests in flight share a prefix").
 //!
 //! Two requests can be in flight together with contexts that begin with the same tokens, while the store holds no
 //! snapshot of them. Without this book, each job looks up its boundaries before the other holds one, and each feeds

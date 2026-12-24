@@ -1,4 +1,4 @@
-//! The job of `POST /v1/nagaya/control-vectors` (spec 11.12, gogi "Control vectors"): a prompt pass of each context
+//! The job of `POST /v1/nagaya/control-vectors` (spec 11.12, nagaya-api "Control vectors"): a prompt pass of each context
 //! with the residual tap, the means of the two sets, and the vector as canonical safetensors.
 
 use std::sync::Arc;
@@ -45,7 +45,7 @@ impl Then for TapThen {
 }
 
 impl Service {
-    /// Make a control vector from two sets of contexts (gogi "Control vectors", spec 11.12). The route ran gogi's
+    /// Make a control vector from two sets of contexts (nagaya-api "Control vectors", spec 11.12). The route ran nagaya-api's
     /// `validate` and `check` before. `put` holds the bytes of the vector as an object and gives its content id.
     ///
     /// Each context renders with the generation prompt and feeds in an empty slot, with no snapshot. The tap reads the

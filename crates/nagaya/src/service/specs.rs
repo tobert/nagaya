@@ -1,4 +1,4 @@
-//! Held specs: content-addressed, and kept in the store directory (gogi "Specs", spec 11.1).
+//! Held specs: content-addressed, and kept in the store directory (nagaya-api "Specs", spec 11.1).
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -28,7 +28,7 @@ fn file_name(id: &str) -> String {
     format!("{id}.json")
 }
 
-/// Whether a file name is the form of a spec file before gogi's BLAKE3 ids: the 64 hex digits of a SHA-256 id, with
+/// Whether a file name is the form of a spec file before nagaya-api's BLAKE3 ids: the 64 hex digits of a SHA-256 id, with
 /// no scheme.
 fn is_old_name(name: &str) -> bool {
     name.strip_suffix(".json")

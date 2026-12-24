@@ -1,5 +1,5 @@
 //! The nagaya process with `LFM3-1.7B` or `LFM3-Omni-2B` resident on card 0 (milestone 24 step 9, spec 11.11): the
-//! identity, a generation, and gogi's suite for the served model. This test covers text only; the media and the speech
+//! identity, a generation, and nagaya-api-conformance for the served model. This test covers text only; the media and the speech
 //! of Omni have their own gates.
 //!
 //! It needs card 0, `LFM3_MODEL_DIR` and `LFM3_OMNI_MODEL_DIR`. Stop `nagaya.service` first. Run it alone:
@@ -43,7 +43,7 @@ fn directory(variable: &str) -> Option<PathBuf> {
 }
 
 /// One LFM3 model resident on device 0, with one slot and an object store, as step 9 puts it on the B70 machine. The
-/// object store holds the control vectors (spec 11.12) and the media of Omni, and gogi's suite asks a server with such
+/// object store holds the control vectors (spec 11.12) and the media of Omni, and nagaya-api-conformance asks a server with such
 /// a model for objects. Each model gets its own process.
 fn profile(name: &str, dir: &Path) -> PlacementProfile {
     let card = card_support::device();
@@ -87,7 +87,7 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// Run gogi's suite on one served model, and give its counts and the names of the failed checks.
+/// Run nagaya-api-conformance on one served model, and give its counts and the names of the failed checks.
 fn suite(url: &str, model: &str) -> (usize, usize, usize, Vec<String>) {
     let report = run(
         Opts {
@@ -128,7 +128,7 @@ fn suite(url: &str, model: &str) -> (usize, usize, usize, Vec<String>) {
     (count(Status::Ok), count(Status::Fail), count(Status::Skip), failed)
 }
 
-/// The checks of gogi's suite for a served model with `control_vectors` (gogi `checks/control.rs`), as
+/// The checks of nagaya-api-conformance for a served model with `control_vectors` (nagaya-api `checks/control.rs`), as
 /// `tests/http_conformance.rs` names them.
 const CONTROL_CHECKS: [&str; 19] = [
     "a control vector response names its served model and counts each side",
@@ -166,7 +166,7 @@ fn the_process_serves_lfm3_omni_on_card_0() {
     }
 }
 
-/// Start a process with the model `name` from `dir`, then check its identity, a generation and gogi's suite.
+/// Start a process with the model `name` from `dir`, then check its identity, a generation and nagaya-api-conformance.
 fn serve(name: &str, dir: &Path) {
     let probe = FileProbe::new("/");
     let mut inventory = Probe::probe(&probe).expect("the inventory of this machine");

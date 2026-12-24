@@ -103,7 +103,7 @@ fn identity_lists_the_served_model_with_its_limits_capabilities_and_status() {
 }
 
 /// A context names `thinking`: a context without it, or with another value than a boolean, is a 400 that names
-/// `thinking` (gogi "Contexts"). Each route that reads a context refuses it.
+/// `thinking` (nagaya-api "Contexts"). Each route that reads a context refuses it.
 #[test]
 fn a_context_without_thinking_is_a_400_that_names_thinking() {
     let f = Fixture::new();
@@ -135,7 +135,7 @@ fn a_context_without_thinking_is_a_400_that_names_thinking() {
 }
 
 /// A served model that does not declare `control_vectors` refuses a context with a control list before the job (spec
-/// 11.12, gogi "Contexts"). The 400 names `control`, or `contexts[0].control` in a request with several contexts.
+/// 11.12, nagaya-api "Contexts"). The 400 names `control`, or `contexts[0].control` in a request with several contexts.
 /// Thus a list never runs as the plain model in silence.
 ///
 /// Falsified by routes that leave out the control check: each request runs with the plain model.
@@ -230,7 +230,7 @@ fn every_error_has_gogis_body_and_repeats_the_request_id() {
             None,
         ),
         ("GET", &unknown_snapshot, None, StatusCode::NOT_FOUND, "not_found", None),
-        // An id that is not a whole content id is a 400 naming it, never a lookup (gogi "Content ids").
+        // An id that is not a whole content id is a 400 naming it, never a lookup (nagaya-api "Content ids").
         (
             "GET",
             "/v1/nagaya/snapshots/nope",
@@ -658,7 +658,7 @@ fn a_body_that_does_not_arrive_whole_is_a_400_invalid_request() {
 }
 
 /// Kaibo review 2026-10-20, unverified items. `Service::read` takes the longest suffix with `.expect`, and the Qwen3.8
-/// queue read takes the queue name with `.expect`. gogi's `validate` and `Context::check` must refuse the bad request
+/// queue read takes the queue name with `.expect`. nagaya-api's `validate` and `Context::check` must refuse the bad request
 /// first. These requests reach no `.expect`: each is a 400 that names the parameter.
 #[test]
 fn a_read_with_no_suffix_is_a_400_before_any_family_code_runs() {
@@ -672,7 +672,7 @@ fn a_read_with_no_suffix_is_a_400_before_any_family_code_runs() {
     }
 }
 
-/// gogi "Continuations": `continue` is a boolean, and any other value is a 400 that names `continue`. The body does
+/// nagaya-api "Continuations": `continue` is a boolean, and any other value is a 400 that names `continue`. The body does
 /// not decode, so the error comes before any route code runs.
 #[test]
 fn a_continue_that_is_not_a_boolean_is_a_400_that_names_continue() {
@@ -792,7 +792,7 @@ fn a_server_answers_unavailable_until_the_council_attaches() {
     server.stop(Duration::from_secs(1));
 }
 
-/// gogi reads a string as one text part, so a context whose content is text parts is the context of that string. A
+/// nagaya-api reads a string as one text part, so a context whose content is text parts is the context of that string. A
 /// family panics on an object part, and a panic stops the process, so the text parts must reach it as text.
 #[test]
 fn text_parts_build_the_context_of_their_string() {
@@ -817,7 +817,7 @@ fn text_parts_build_the_context_of_their_string() {
 }
 
 /// Each route that reads a context refuses an object part, case_media and an output by name, because the served
-/// models of the nagaya read and write text only (gogi "Contexts", "Outputs").
+/// models of the nagaya read and write text only (nagaya-api "Contexts", "Outputs").
 #[test]
 fn every_route_that_reads_a_context_refuses_media_by_name() {
     let f = Fixture::new();
@@ -885,13 +885,13 @@ fn every_route_that_reads_a_context_refuses_media_by_name() {
     assert_eq!(status, StatusCode::OK);
 }
 
-/// The id of a context's record, as gogi's `context_id` gives it.
+/// The id of a context's record, as nagaya-api's `context_id` gives it.
 fn record_id(context: &Value) -> String {
     let context: nagaya_api::Context = serde_json::from_value(context.clone()).unwrap();
     nagaya_api::context_id(&context).to_string()
 }
 
-/// A parent that ends with an open message (gogi "Context records", spec 11.13). A generation that names it alone
+/// A parent that ends with an open message (nagaya-api "Context records", spec 11.13). A generation that names it alone
 /// continues the message, and its record holds one reply. A build reads the message closed.
 ///
 /// Falsified by `close: true` in the route of a generation: the reply is a new message after the closed one. Also by
@@ -1002,7 +1002,7 @@ fn each_route_names_the_parent_that_the_server_does_not_hold_and_a_raw_read_hold
     assert_eq!(second["reads"][0]["logprobs"], first["reads"][0]["logprobs"]);
 }
 
-/// A node that serves no text model holds no record (spec 6.17). A parent on it is gogi's 404, and the read of a
+/// A node that serves no text model holds no record (spec 6.17). A parent on it is nagaya-api's 404, and the read of a
 /// record is the 503 of a node with no home.
 ///
 /// Falsified by a `whole` that sends the body on when the node has no home: the 400 of the unknown member `parent`.

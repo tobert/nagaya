@@ -291,7 +291,7 @@ fn a_process_with_two_text_models_serves_each_by_its_name() {
         assert_eq!(status, StatusCode::OK, "{model}: {body}");
         assert_eq!(body["model"], json!(model), "{body}");
     }
-    // Two served models never share a snapshot (gogi "Served models").
+    // Two served models never share a snapshot (nagaya-api "Served models").
     assert_ne!(head(&council, ALPHA), head(&council, BETA));
 }
 

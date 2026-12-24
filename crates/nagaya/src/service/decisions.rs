@@ -1,4 +1,4 @@
-//! Decisions (gogi "Decisions"): a case read after each context, with the reads pooled.
+//! Decisions (nagaya-api "Decisions"): a case read after each context, with the reads pooled.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -301,7 +301,7 @@ fn with_case_turn(rendering: Option<&Rendering>, context: Option<&Context>, plan
 }
 
 impl Service {
-    /// Read a case after each context, and pool the reads (gogi "Decisions").
+    /// Read a case after each context, and pool the reads (nagaya-api "Decisions").
     ///
     /// The route chose this service by the request's `model`. Each read builds its context, as a build does, and
     /// reads from the head. The reads run one after another, in request order. A decision past its `timeout_ms` is
@@ -555,7 +555,7 @@ impl Service {
             queue_ms: None,
             ms: Some(started.elapsed().as_secs_f64() * 1000.0),
         };
-        // A number that fails the check is a defect, never an answer (gogi "Errors").
+        // A number that fails the check is a defect, never an answer (nagaya-api "Errors").
         math::verify(&response, &request.expect())
             .map_err(|mismatch| ServiceError::internal(format!("a decision failed its check: {mismatch}")))?;
         // A decision holds the record of each context that it read, and it names none (spec 11.13).
